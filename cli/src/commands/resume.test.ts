@@ -757,6 +757,34 @@ describe('resumeCommand', () => {
             expect(whatWasSaid()).toEqual({ out: '', err: '' })
         })
 
+        it('a session that cannot be resumed here anyway (it belongs to another machine) is told that, not asked about its model first', async () => {
+            stubStdin(false)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-elsewhere', machineId: 'machine-2' })
+            await expect(resumeCommand.run(createContext(['hapi-session-elsewhere']))).rejects.toThrow('process.exit:1')
+            // The refusal that was always there, and no question about a model that cannot be used from here either way.
+            const { out, err } = whatWasSaid()
+            expect(err).toContain('Session belongs to another machine (machine-2)')
+            expect(out).not.toMatch(/a model of the hub's catalog/)
+            expect(err).not.toMatch(/Resume it here anyway|hapi resume hapi-session-elsewhere --yolo/)
+            expect(runClaudeMock).not.toHaveBeenCalled()
+        })
+
+        it('nor is one whose directory is gone, nor one already in the hands of a local terminal', async () => {
+            stubStdin(false)
+            existsSyncMock.mockReturnValue(false)
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-gone-dir' })
+            await expect(resumeCommand.run(createContext(['hapi-session-gone-dir']))).rejects.toThrow('process.exit:1')
+            expect(whatWasSaid().err).toContain('Session directory does not exist')
+            expect(whatWasSaid().out).not.toMatch(/a model of the hub's catalog/)
+            existsSyncMock.mockReturnValue(true)
+
+            getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-taken', active: true, controlledByUser: true })
+            await expect(resumeCommand.run(createContext(['hapi-session-taken']))).rejects.toThrow('process.exit:1')
+            expect(whatWasSaid().err).toContain('already controlled by a local terminal')
+            expect(whatWasSaid().out).not.toMatch(/a model of the hub's catalog/)
+            expect(runClaudeMock).not.toHaveBeenCalled()
+        })
+
         it('a dsh session on a route of the catalog is said so too, and not resumed without one saying so', async () => {
             stubStdin(false)
             getLocalResumeTargetMock.mockResolvedValue({ ...onCatalog, sessionId: 'hapi-session-dsh-catalog', flavor: 'dsh', model: '["hapi-bbbbbbbb","m1"]' })

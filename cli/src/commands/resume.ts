@@ -304,7 +304,14 @@ async function resolveSessionId(api: ApiClient, machineId: string, args: string[
  * cannot be reopened here; hands an active remote session over to this
  * terminal so only one process ever drives the conversation.
  */
-export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarget, machineId: string): Promise<void> {
+/**
+ * Why a session cannot be resumed on this machine at all, whoever answers
+ * whatever: said before anything else is said or asked about it (such as
+ * whether to resume a session that is on a model of the hub's catalog).
+ * Asks for nothing and changes nothing — the handoff and the unarchiving
+ * stay with `prepareLocalResume`.
+ */
+export function assertSessionResumableHere(target: LocalResumeTarget, machineId: string): void {
     assertTargetMachine(target, machineId)
     assertDirectoryExists(target)
 
@@ -333,6 +340,15 @@ export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarg
     // between the fetch above and the handoff request below.
     if (target.flavor === 'agy' && target.active) {
         throw new Error('Antigravity is active. Stop it before resuming.')
+    }
+}
+
+export async function prepareLocalResume(api: ApiClient, target: LocalResumeTarget, machineId: string): Promise<void> {
+    assertSessionResumableHere(target, machineId)
+
+    // Shared Codex sessions support concurrent clients; no ownership handoff.
+    if (target.flavor === 'codex') {
+        return
     }
 
     if (target.active) {
@@ -441,6 +457,8 @@ export const resumeCommand: CommandDefinition = {
             const api = await ApiClient.create()
             const sessionId = await resolveSessionId(api, machineId, commandArgs)
             const target = await api.getLocalResumeTarget(sessionId)
+            // What keeps it from being resumed here at all is said first; the model it is on, next.
+            assertSessionResumableHere(target, machineId)
 
             if (!(await checkCatalogModelBeforeLocalResume(target, commandArgs))) return
             await prepareLocalResume(api, target, machineId)

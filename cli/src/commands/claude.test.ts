@@ -370,6 +370,23 @@ describe('claudeCommand resume identity', () => {
             expect(spies.log.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')).not.toContain("a model of the hub's catalog")
         })
 
+        it('a session that cannot be resumed here anyway (it belongs to another machine) is told that, not asked about its model first', async () => {
+            getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner({ ...onCatalog, machineId: 'machine-2' }), historical: false })
+            const spies = refuse()
+            try {
+                await expect(claudeCommand.run(createCommandContext(['--resume', claudeId]))).rejects.toThrow('process.exit:1')
+                const said = spies.log.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
+                const refused = spies.error.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
+                expect(refused).toContain('Session belongs to another machine (machine-2)')
+                expect(said).not.toContain("a model of the hub's catalog")
+                expect(refused).not.toContain('Resume it here anyway')
+                expect(runClaudeMock).not.toHaveBeenCalled()
+                expect(prepareSessionForLocalResumeMock).not.toHaveBeenCalled()
+            } finally {
+                restore(spies)
+            }
+        })
+
         it('a flag that says not to ask given to Claude Code itself (after `--`) does not count', async () => {
             getLocalResumeTargetByAgentSessionIdMock.mockResolvedValue({ target: owner(onCatalog), historical: false })
             const spies = refuse()

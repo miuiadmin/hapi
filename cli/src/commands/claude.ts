@@ -30,7 +30,7 @@ async function applyClaudeResumeIdentity(options: StartOptions, machineId: strin
     if (!parsed.request) return
 
     const { ApiClient } = await import('@/api/api')
-    const { prepareLocalResume, selectResumableSession, checkCatalogModelBeforeLocalResume, dontAskFlagGiven } = await import('./resume')
+    const { prepareLocalResume, selectResumableSession, assertSessionResumableHere, checkCatalogModelBeforeLocalResume, dontAskFlagGiven } = await import('./resume')
     const api = await ApiClient.create()
     const workingDirectory = options.workingDirectory ?? getInvokedCwd()
     const resolution = await resolveClaudeResume(parsed.request, {
@@ -43,6 +43,8 @@ async function applyClaudeResumeIdentity(options: StartOptions, machineId: strin
     if (resolution.kind !== 'reopen') return
 
     const { target, notice } = resolution
+    // What keeps it from being resumed here at all is said first; the model it is on, next.
+    assertSessionResumableHere(target, machineId)
     if (target.flavor !== 'claude') {
         throw new Error(`HAPI session ${target.sessionId} is a ${target.flavor} session; use hapi resume ${target.sessionId}`)
     }
