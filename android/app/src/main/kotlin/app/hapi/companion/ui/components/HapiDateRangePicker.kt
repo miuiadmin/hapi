@@ -385,9 +385,11 @@ internal class DatePickerPositionProvider(
         val row = anchor() ?: return IntOffset.Zero
         val offset = windowOffset()
         val margin = with(density) { 8.dp.roundToPx() }
+        val centerY = (row.top + row.bottom) / 2
+        val halfVisual = minOf((row.bottom - row.top) / 2, with(density) { 18.dp.roundToPx() })
         val position = datePickerPosition(
-            anchorTop = row.top + offset.y,
-            anchorBottom = row.bottom + offset.y,
+            anchorTop = centerY - halfVisual + offset.y,
+            anchorBottom = centerY + halfVisual + offset.y,
             anchorRight = row.right + offset.x,
             anchorCenter = windowSize.width / 2,
             pickerWidth = popupContentSize.width,

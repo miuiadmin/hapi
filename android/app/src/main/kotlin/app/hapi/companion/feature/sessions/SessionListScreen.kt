@@ -211,6 +211,8 @@ fun SessionListScreen(
     modifier: Modifier = Modifier,
     /** null ⇒ no export entry in the actions sheet (tests / previews). */
     sessionExport: SessionExportSupport? = null,
+    /** null ⇒ no "New session here" entry in directory group menu. */
+    onNewSessionInGroup: ((machineId: String?, directory: String) -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val botListState by viewModel.botListState.collectAsState()
@@ -586,6 +588,18 @@ fun SessionListScreen(
                     close()
                 },
             )
+            if (onNewSessionInGroup != null && target.directory != "Other") {
+                val machineId = target.key.substringBefore("::").takeIf { it != UNKNOWN_MACHINE_ID && it.isNotBlank() }
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_group_new),
+                    icon = HapiIcons.Plus,
+                    modifier = Modifier.testTag("group-menu-item-new-session"),
+                    onClick = {
+                        onNewSessionInGroup(machineId, target.directory)
+                        close()
+                    },
+                )
+            }
             val archivableCount = state.archivableGroupCounts[target.key] ?: 0
             if (archivableCount > 0) {
                 HapiActionMenuItem(
