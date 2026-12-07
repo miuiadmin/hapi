@@ -1152,6 +1152,7 @@ private class SessionListViewModelHolder : ViewModel() {
             onRefreshFeatures = hubGraph::refreshFeaturesAsync,
             botStore = hubGraph.botStore,
             botAgentAvailability = hubGraph.session.api::getMachineAgentAvailability,
+            fetchScratchlistSessionIds = hubGraph.session.api::getScratchlistSessionIds,
         ).also { model = it }
     }
 

@@ -122,6 +122,7 @@ import app.hapi.protocol.wire.ResumeSessionResponse
 import app.hapi.protocol.wire.RewindConversationRequest
 import app.hapi.protocol.wire.RewindConversationResponse
 import app.hapi.protocol.wire.ScratchlistEntriesResponse
+import app.hapi.protocol.wire.ScratchlistSessionIdsResponse
 import app.hapi.protocol.wire.ScratchlistEntryCreateRequest
 import app.hapi.protocol.wire.ScratchlistEntryResponse
 import app.hapi.protocol.wire.ScratchlistEntryUpdateRequest
@@ -1894,6 +1895,13 @@ class HapiApi internal constructor(
     /** `GET /api/sessions/:id/scratchlist` — all entries, `createdAt DESC`. */
     suspend fun getScratchlist(sessionId: String): ScratchlistEntriesResponse =
         request("GET", url("api", "sessions", sessionId, "scratchlist").build())
+
+    /** `GET /api/sessions/scratchlist-status` — session ids that have scratchlist entries. */
+    suspend fun getScratchlistSessionIds(): List<String> =
+        request<ScratchlistSessionIdsResponse>(
+            "GET",
+            url("api", "sessions", "scratchlist-status").build(),
+        ).sessionIds
 
     /**
      * `POST /api/sessions/:id/scratchlist` — 201 with the canonical row; 200

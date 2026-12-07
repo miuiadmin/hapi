@@ -111,6 +111,8 @@ fun HomeScreen(
                         onClearDates = viewModel::clearDateRange,
                         onDismissRequest = { viewMenuOpen = false },
                         onReset = viewModel::resetView,
+                        onSetWorkingOnly = viewModel::setWorkingOnly,
+                        onSetScratchlistOnly = viewModel::setScratchlistOnly,
                     )
                 },
             )

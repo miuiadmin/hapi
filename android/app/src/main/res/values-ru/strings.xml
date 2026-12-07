@@ -563,7 +563,11 @@
     <string name="sessions_group_pin">Закрепить группу сверху</string>
     <string name="sessions_group_unpin">Открепить группу</string>
     <string name="sessions_group_rename">Переименовать группу</string>
+    <string name="sessions_view_working_only">Только активные в работе</string>
+    <string name="sessions_view_scratchlist_only">С черновиками</string>
     <string name="sessions_group_copy_path">Копировать путь</string>
+    <string name="sessions_group_archive_all">Архивировать все</string>
+    <string name="sessions_group_archive_all_desc">Архивировать %1$d активных сессий в «%2$s»?</string>
     <string name="bots_section_title">Боты</string>
     <string name="bots_section_load_failed">Не удалось загрузить ботов.</string>
     <string name="bots_new">Новый бот</string>

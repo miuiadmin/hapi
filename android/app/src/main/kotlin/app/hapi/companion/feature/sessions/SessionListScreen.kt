@@ -233,6 +233,7 @@ fun SessionListScreen(
     var groupMenuAt by remember { mutableStateOf<Offset?>(null) }
     /** The group whose rename dialog is open (web `renameGroupTarget`). */
     var renameGroupRow by remember { mutableStateOf<GroupMenuTarget?>(null) }
+    var archiveAllGroupTarget by remember { mutableStateOf<GroupMenuTarget?>(null) }
 
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -585,7 +586,46 @@ fun SessionListScreen(
                     close()
                 },
             )
+            val archivableCount = state.archivableGroupCounts[target.key] ?: 0
+            if (archivableCount > 0) {
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_group_archive_all),
+                    icon = HapiIcons.Archive,
+                    destructive = true,
+                    modifier = Modifier.testTag("group-menu-item-archive-all"),
+                    onClick = {
+                        archiveAllGroupTarget = target
+                        close()
+                    },
+                )
+            }
         }
+    }
+    archiveAllGroupTarget?.let { target ->
+        val archivableCount = state.archivableGroupCounts[target.key] ?: 0
+        app.hapi.companion.ui.components.HapiAlertDialog(
+            onDismissRequest = { archiveAllGroupTarget = null },
+            title = { Text(stringResource(R.string.sessions_group_archive_all)) },
+            text = {
+                Text(stringResource(R.string.sessions_group_archive_all_desc, archivableCount, target.title))
+            },
+            confirmButton = {
+                app.hapi.companion.ui.components.HapiDialogConfirmButton(
+                    label = stringResource(R.string.sessions_action_archive),
+                    variant = app.hapi.companion.ui.components.HapiButtonVariant.Destructive,
+                    onClick = {
+                        viewModel.archiveDirectoryGroup(target.key)
+                        archiveAllGroupTarget = null
+                    },
+                )
+            },
+            dismissButton = {
+                app.hapi.companion.ui.components.HapiDialogDismissButton(
+                    label = stringResource(R.string.home_cancel),
+                    onClick = { archiveAllGroupTarget = null },
+                )
+            },
+        )
     }
     renameGroupRow?.let { target ->
         RenameGroupDialog(
