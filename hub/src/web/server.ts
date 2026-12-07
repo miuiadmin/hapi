@@ -1,4 +1,4 @@
-import { Hono, type MiddlewareHandler } from 'hono'
+import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { compress } from 'hono/compress'
 import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
@@ -74,6 +74,7 @@ import {
 } from './staticCompression'
 import { isBunCompiled } from '../utils/bunCompiled'
 import type { Store } from '../store'
+import { isLockError, saysLocked } from '../store/lockError'
 
 // Normalise upstream close codes before forwarding to the browser client.
 // Codes 1005/1006/1015 are reserved and cannot be sent in a close frame;
@@ -108,8 +109,6 @@ function isGeminiSetupCompleteFrame(message: string | ArrayBuffer | Uint8Array):
     }
 }
 
-/** What a write refused while the write gate is paused says: come back this many seconds later. */
-export const WRITE_GATE_RETRY_AFTER_S = 5
 const MAX_GEMINI_PENDING_BYTES = 1024 * 1024 // 1 MiB — rejects setup-window floods
 function frameByteSize(msg: string | ArrayBuffer | Uint8Array): number {
     return typeof msg === 'string' ? msg.length : (msg as ArrayBuffer | Uint8Array).byteLength
@@ -377,6 +376,73 @@ export function createFilteredRequestLogger(
     }
 }
 
+/** The answer to what failed only because the database is in another process's hands: 503, and when to come back. */
+function refusedByTheDatabase(c: Context<WebAppEnv>, retryAfter: number, detail?: string): Response {
+    const refused = c.json({
+        error: 'database_busy',
+        message: DATABASE_BUSY_MESSAGE,
+        retryAfterSeconds: retryAfter,
+        ...(detail === undefined ? {} : { detail }),
+    }, 503)
+    refused.headers.set('Retry-After', String(retryAfter))
+    return refused
+}
+
+const DATABASE_BUSY_MESSAGE = "The hub's database is being worked on by another process; try again in a few seconds."
+
+/**
+ * Reads the start of an answer — as far as `upToBytes`, or to its end — and gives what was read back, so that the
+ * answer goes on to whoever reads it next with nothing missing: `again` is the same answer, whole.
+ */
+async function readTheStartOf(answer: Response, upToBytes = 4096): Promise<{ text: string; again: () => Response }> {
+    if (answer.body === null) return { text: '', again: () => new Response(null, answer) }
+    const reader = answer.body.getReader()
+    const read: Uint8Array[] = []
+    const decoder = new TextDecoder()
+    let text = ''
+    let size = 0
+    let ended = false
+    while (size < upToBytes) {
+        let done: boolean
+        let value: Uint8Array | undefined
+        try {
+            ;({ done, value } = await reader.read())
+        } catch {
+            // Said nothing that could be read; what was read is what there is.
+            ended = true
+            break
+        }
+        if (done) {
+            ended = true
+            break
+        }
+        if (value) {
+            read.push(value)
+            size += value.byteLength
+            text += decoder.decode(value, { stream: true })
+        }
+    }
+    const again = (): Response => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+            for (const piece of read) controller.enqueue(piece)
+            if (ended) controller.close()
+        },
+        async pull(controller) {
+            try {
+                const { done, value } = await reader.read()
+                if (done) controller.close()
+                else controller.enqueue(value)
+            } catch (error) {
+                controller.error(error)
+            }
+        },
+        cancel(reason) {
+            return reader.cancel(reason)
+        }
+    }), answer)
+    return { text, again }
+}
+
 export function createWebApp(options: {
     getSyncEngine: () => SyncEngine | null
     getSseManager: () => SSEManager | null
@@ -408,18 +474,6 @@ export function createWebApp(options: {
     }))
 
     app.use('*', createFilteredRequestLogger())
-
-    // While another process holds the database, a write is refused at once, with when to come back
-    // (`store/writeGate.ts`); reads go on, and so does /health. Nothing waits for the database here: a request held
-    // for it would hold its connection too — and a write that went on would hold the whole hub for the lock.
-    const writeGate = options.store.writeGate
-    app.use('*', async (c, next) => {
-        if (c.req.method === 'GET' || c.req.method === 'HEAD' || new URL(c.req.url).pathname === '/health' || writeGate.canWrite()) {
-            return await next()
-        }
-        c.header('Retry-After', String(WRITE_GATE_RETRY_AFTER_S))
-        return c.json({ error: 'database_busy', message: "The hub's database is being worked on by another process; write again in a few seconds.", retryAfterSeconds: WRITE_GATE_RETRY_AFTER_S }, 503)
-    })
 
     const configuration = getConfiguration()
     const corsOrigins = options.corsOrigins ?? configuration.corsOrigins
@@ -475,6 +529,59 @@ export function createWebApp(options: {
         if (shouldVary) {
             c.res = withVaryAcceptEncoding(c.res)
         }
+    })
+
+    // The web's plane (`/api/*`) and the database being in another process's hands (`store/writeGate.ts`).
+    //
+    // A request that may write lets the gate ask, just before, whether the database can be written now, so that
+    // the gate knows when it cannot: it then keeps every statement from waiting on the lock for five seconds —
+    // which would hold the whole hub, not only this request — and the request fails at once (50 ms, 500 at first).
+    // The request itself is never refused for its method: logging in writes nothing, and nothing is held for the
+    // database.
+    //
+    // What fails because of the lock is answered `503` with `Retry-After` (`database_busy`): an error no handler
+    // caught (`onError` below, on every plane), and — here, on this plane — the answer of a handler that caught it
+    // and answered it itself, as the hub's routes do (a 409 or a 500 with the message): recognised by the answer
+    // saying so, while the gate knows the database is held. Any other answer is left as it was, and so is what the
+    // hub only passes on from elsewhere (`/cli/*`: a runner's proxy entry, the raw streams).
+    const writeGate = options.store.writeGate
+    let rewritesSinceLastLine = 0
+    let lastSaidAt = Number.NEGATIVE_INFINITY
+    app.use('*', async (c, next) => {
+        const path = c.req.path
+        if (!path.startsWith('/api/')) return next()
+        if (c.req.method !== 'GET' && c.req.method !== 'HEAD' && c.req.method !== 'OPTIONS') writeGate.canWrite()
+        await next()
+        const own = c.res
+        if (own.status < 400 || !writeGate.isHolding() || !own.body) return
+        // What was read is put back in front of the rest: the answer that comes out of here is read again — by the
+        // compression, by the server — and must be whole.
+        const { text: ownText, again } = await readTheStartOf(own)
+        if (!saysLocked(ownText)) {
+            c.res = again()
+            return
+        }
+        const retryAfter = writeGate.retryAfterSeconds()
+        rewritesSinceLastLine += 1
+        const now = Date.now()
+        if (now - lastSaidAt >= 10_000) {
+            lastSaidAt = now
+            console.warn(`[STORE] ${rewritesSinceLastLine} request(s) on this plane met the database in another process's hands and are answered 503 with Retry-After instead (last: ${c.req.method} ${path} — ${own.status})`)
+            rewritesSinceLastLine = 0
+        }
+        c.res = refusedByTheDatabase(c, retryAfter, ownText.slice(0, 200))
+    })
+    // An error about a lock that no handler caught used to be a 500. It says nothing about the request: the same
+    // one goes through once the database can be written. Anything else is answered as it always was.
+    app.onError((error, c) => {
+        if (!isLockError(error)) {
+            console.error(error)
+            return c.text('Internal Server Error', 500)
+        }
+        const retryAfter = writeGate.retryAfterSeconds()
+        // Returned, and returned only: Hono sets the error handler's answer itself, and an answer set twice is a
+        // body read twice (`ReadableStream has already been used`, and the caller gets a 500).
+        return refusedByTheDatabase(c, retryAfter)
     })
 
     // Health check endpoint (no auth required).

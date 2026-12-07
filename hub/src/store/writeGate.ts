@@ -49,6 +49,10 @@ export const QUEUE_MAX_PER_KEY = 10_000
 /** … and at most this much of them. Over a cap, the oldest go: an event that is minutes late is of little use, and the hub must not run out of memory for them. */
 export const QUEUE_MAX_BYTES = 64 * 1024 * 1024
 
+/** What a write refused because the database is in another process's hands is told: come back this many seconds later. A pause: as long as it takes to be asked again. A hesitation: sooner, it is usually over in a moment. */
+export const WRITE_GATE_RETRY_AFTER_PAUSED_S = 5
+export const WRITE_GATE_RETRY_AFTER_HESITATING_S = 1
+
 /** One thing to be done on the database's behalf when the database can take it. `size` is what it holds in memory, for the queue's cap. */
 export interface GatedWork {
     /** For the log and the tests: what it is, never what it carries. */
@@ -152,6 +156,11 @@ export class WriteGate {
         return this.enabled && this.state === 'paused'
     }
 
+    /** How long a request that met the lock is told to wait before it tries again: `Retry-After`, in seconds. */
+    retryAfterSeconds(): number {
+        return this.state === 'paused' ? WRITE_GATE_RETRY_AFTER_PAUSED_S : WRITE_GATE_RETRY_AFTER_HESITATING_S
+    }
+
     /**
      * For what is not kept to be done again — an HTTP write, which is answered 503 instead: whether it can go to the
      * database now. A no makes the gate hold, as an event it kept would have, so that what comes next is not handled
@@ -162,14 +171,23 @@ export class WriteGate {
      */
     canWrite(): boolean {
         if (!this.enabled) return true
-        if (this.state !== 'open') return false
         const answer = this.askDatabase()
         this.probeAnswerAt = this.now()
         this.probeAnswer = answer
-        if (answer) return true
+        if (answer) {
+            // The database is back, and the gate had not asked yet (it asks no oftener than every five seconds): it asks
+            // again at once, and lets what waited through there.
+            if (this.state !== 'open') this.pollIn(0)
+            return true
+        }
         this.foundLocked += 1
         this.hold()
         return false
+    }
+
+    /** Whether the database was found in another process's hands and has not been found released since. */
+    isHolding(): boolean {
+        return this.enabled && this.state !== 'open'
     }
 
     stats(): WriteGateStats {

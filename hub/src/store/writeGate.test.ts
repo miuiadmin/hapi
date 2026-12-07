@@ -527,14 +527,61 @@ describe('what is not kept to be done again', () => {
         rig.otherHolds()
         expect(rig.gate.canWrite()).toBe(false)
         expect(rig.gate.current).toBe('hesitating')
+        // Asked while the gate holds too: the database may be back before the gate asks again on its own.
         expect(rig.gate.canWrite()).toBe(false)
-        expect(rig.probed).toHaveLength(3)
+        expect(rig.probed).toHaveLength(4)
         expect(rig.gate.run(rig.event('meanwhile'))).toBe('queued')
         rig.otherLetsGo()
         rig.clock.after(25)
         expect(rig.handled).toEqual(['meanwhile'])
         expect(rig.gate.canWrite()).toBe(true)
-        expect(rig.gate.stats()).toMatchObject({ shortPauses: 1, foundLocked: 1 })
+        expect(rig.gate.stats()).toMatchObject({ shortPauses: 1, foundLocked: 2 })
+    })
+
+    it('canWrite: while the gate holds, the database is still asked for each write — and a write that finds it back has the gate ask again at once, so that what waited is let through on the next tick', () => {
+        const rig = make()
+        rig.otherHolds()
+        rig.gate.run(rig.event('waited-1'))
+        rig.gate.run(rig.event('waited-2'))
+        rig.clock.after(700)
+        expect(rig.gate.current).toBe('paused')
+        // A pause's ladder: the next asking would be a second away.
+        const asksSoFar = rig.probed.length
+        expect(rig.gate.canWrite()).toBe(false)
+        expect(rig.probed.length).toBe(asksSoFar + 1)
+        expect(rig.gate.current).toBe('paused')
+        rig.otherLetsGo()
+        expect(rig.gate.canWrite()).toBe(true)
+        expect(rig.gate.current).toBe('paused')
+        // Not on the next rung of the ladder: now.
+        rig.clock.after(0)
+        expect(rig.handled).toEqual(['waited-1', 'waited-2'])
+        expect(rig.gate.current).toBe('open')
+        expect(rig.gate.isHolding()).toBe(false)
+        expect(rig.clock.pending()).toBe(0)
+    })
+
+    it('isHolding: no while the database is the hub\'s or the gate is off; yes from the moment another process is found holding it until it is found released', () => {
+        const rig = make()
+        expect(rig.gate.isHolding()).toBe(false)
+        rig.otherHolds()
+        expect(rig.gate.canWrite()).toBe(false)
+        expect(rig.gate.isHolding()).toBe(true)
+        expect(rig.gate.retryAfterSeconds()).toBe(1)
+        rig.otherLetsGo()
+        rig.clock.after(25)
+        expect(rig.gate.isHolding()).toBe(false)
+        const previous = process.env.HAPI_DB_WRITE_GATE
+        process.env.HAPI_DB_WRITE_GATE = 'off'
+        try {
+            const off = make()
+            off.otherHolds()
+            expect(off.gate.canWrite()).toBe(true)
+            expect(off.gate.isHolding()).toBe(false)
+        } finally {
+            if (previous === undefined) delete process.env.HAPI_DB_WRITE_GATE
+            else process.env.HAPI_DB_WRITE_GATE = previous
+        }
     })
 
     it('canWrite: with the gate off it is always yes', () => {
@@ -635,4 +682,19 @@ describe('with another process altogether', () => {
             rmSync(dir, { recursive: true, force: true })
         }
     }, 20_000)
+})
+
+describe('what a refused request is told about waiting', () => {
+    it('a hesitation: a second, it is usually over in a moment; a pause: five, as long as it takes to be asked again', () => {
+        const rig = make()
+        expect(rig.gate.retryAfterSeconds()).toBe(1)
+        rig.otherHolds()
+        rig.gate.run(rig.event('e'))
+        expect(rig.gate.retryAfterSeconds()).toBe(1)
+        rig.clock.after(600)
+        expect(rig.gate.retryAfterSeconds()).toBe(5)
+        rig.otherLetsGo()
+        rig.clock.after(5_000)
+        expect(rig.gate.retryAfterSeconds()).toBe(1)
+    })
 })
