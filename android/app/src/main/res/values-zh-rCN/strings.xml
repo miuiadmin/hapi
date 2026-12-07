@@ -571,6 +571,9 @@
     <string name="sessions_group_rename">重命名分组</string>
     <string name="sessions_view_working_only">仅运行中</string>
     <string name="sessions_view_scratchlist_only">含草稿便签</string>
+    <string name="sessions_wide_empty_title">选择一个会话</string>
+    <string name="sessions_wide_empty_body">从左侧列表打开已有会话，或新建一个会话。</string>
+    <string name="sessions_wide_new_session">新建会话</string>
     <string name="sessions_group_new">在此目录新建会话</string>
     <string name="sessions_group_copy_path">复制路径</string>
     <string name="sessions_group_archive_all">全部归档</string>

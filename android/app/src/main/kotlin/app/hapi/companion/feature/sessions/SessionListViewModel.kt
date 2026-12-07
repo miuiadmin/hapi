@@ -1015,6 +1015,11 @@ class SessionListViewModel(
         }
     }
 
+    /** Sync the selected row highlight without firing a read acknowledgement. */
+    fun setSelectedSessionId(sessionId: String?) {
+        selectedSessionId.value = sessionId
+    }
+
     /** Keep the selected row visible under list filters; reading is acknowledged by the transcript. */
     fun onSessionOpened(sessionId: String) {
         selectedSessionId.value = sessionId

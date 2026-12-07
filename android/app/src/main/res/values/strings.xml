@@ -566,6 +566,9 @@
     <string name="sessions_group_rename">Rename group</string>
     <string name="sessions_view_working_only">Working only</string>
     <string name="sessions_view_scratchlist_only">Has scratchlist</string>
+    <string name="sessions_wide_empty_title">Select a session</string>
+    <string name="sessions_wide_empty_body">Choose a conversation from the sidebar or start a new one.</string>
+    <string name="sessions_wide_new_session">New session</string>
     <string name="sessions_group_new">New session here</string>
     <string name="sessions_group_copy_path">Copy path</string>
     <string name="sessions_group_archive_all">Archive all</string>

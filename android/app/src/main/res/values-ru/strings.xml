@@ -565,6 +565,9 @@
     <string name="sessions_group_rename">Переименовать группу</string>
     <string name="sessions_view_working_only">Только активные в работе</string>
     <string name="sessions_view_scratchlist_only">С черновиками</string>
+    <string name="sessions_wide_empty_title">Выберите сессию</string>
+    <string name="sessions_wide_empty_body">Откройте диалог на боковой панели или начните новую сессию.</string>
+    <string name="sessions_wide_new_session">Новая сессия</string>
     <string name="sessions_group_new">Новая сессия здесь</string>
     <string name="sessions_group_copy_path">Копировать путь</string>
     <string name="sessions_group_archive_all">Архивировать все</string>
