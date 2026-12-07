@@ -1,9 +1,9 @@
-import { describe, expect, it, spyOn } from 'bun:test'
+import { describe, expect, it, spyOn, afterEach } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openWithPatience } from './databaseOpen'
+import { openWithPatience, waitForWritableDatabase } from './databaseOpen'
 import { isLockError, lockCode } from './lockError'
 import { Store } from './index'
 
@@ -222,4 +222,87 @@ describe('the hub starting on a database that is being written by another proces
         for (const holder of holders.splice(0)) await holder.exited
         rmSync(dir, { recursive: true, force: true })
     }, 20_000)
+})
+
+describe('the wait before anything of the hub is started', () => {
+    const dirs: string[] = []
+    const scratch = (): string => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-store-wait-'))
+        dirs.push(dir)
+        return join(dir, 'hub.db')
+    }
+    afterEach(() => {
+        while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
+    })
+    const patienceOf = (said: string[], more: { pauseMs?: number; maxWaitMs?: number } = {}) => ({
+        pauseMs: () => more.pauseMs ?? 100,
+        maxWaitMs: more.maxWaitMs ?? 5_000,
+        sleep: (ms: number) => Bun.sleepSync(ms),
+        say: (line: string) => said.push(line),
+    })
+
+    it('a database that is the hub\'s is not waited for, and nothing is said', async () => {
+        const said: string[] = []
+        const path = scratch()
+        await waitForWritableDatabase(path, patienceOf(said))
+        await waitForWritableDatabase(':memory:', patienceOf(said))
+        expect(said).toEqual([])
+    })
+
+    it('one held by another process: asked again after a growing pause until it is released — said when the waiting begins and when it is over', async () => {
+        const said: string[] = []
+        const path = scratch()
+        new Store(path).close()
+        const holder = new Database(path, { create: true, readwrite: true, strict: true })
+        holder.exec('BEGIN IMMEDIATE')
+        // The holder lets go 350 ms in — from inside the wait's own sleeps, which are in place here.
+        const startedAt = performance.now()
+        let released = false
+        const patience = patienceOf(said)
+        const sleepInPlace = patience.sleep!
+        patience.sleep = (ms: number) => {
+            sleepInPlace(ms)
+            if (!released && performance.now() - startedAt >= 350) {
+                holder.exec('COMMIT')
+                released = true
+            }
+        }
+        await waitForWritableDatabase(path, patience)
+        const tookMs = performance.now() - startedAt
+        holder.close()
+        expect(tookMs).toBeGreaterThanOrEqual(340)
+        expect(tookMs).toBeLessThan(2_500)
+        expect(said[0]).toBe('[STORE] the database is locked by another process while the hub starts (SQLITE_BUSY); waiting 0.1 s before it is asked again')
+        expect(said.at(-1)).toMatch(/^\[STORE\] the database is the hub's again after [\d.]+ s of waiting for another process's lock \(\d+ attempts\)$/)
+        // The database is the hub's once it is: the wait leaves nothing open.
+        new Store(path).close()
+    }, 20_000)
+
+    it('held for longer than it waits: it gives up with the lock error, and says so', async () => {
+        const said: string[] = []
+        const path = scratch()
+        new Store(path).close()
+        const holder = new Database(path, { create: true, readwrite: true, strict: true })
+        holder.exec('BEGIN IMMEDIATE')
+        let failure: unknown
+        try {
+            await waitForWritableDatabase(path, patienceOf(said, { maxWaitMs: 300 }))
+        } catch (error) {
+            failure = error
+        }
+        try { holder.exec('ROLLBACK') } catch { /* nothing */ }
+        holder.close()
+        expect(failure).toMatchObject({ code: 'SQLITE_BUSY' })
+        // 100 ms, then 200 ms: three hundred waited; the fourth asking is the last, and gives up. One line when the
+        // waiting began — the next would be ten seconds in — and one for the giving up.
+        expect(said.filter((line) => line.includes('before it is asked again'))).toHaveLength(1)
+        expect(said.at(-1)).toBe(`[STORE] giving up on the database after 0.3 s of waiting for another process's lock (4 attempts): SQLITE_BUSY`)
+    }, 20_000)
+
+    it('a failure that is not about a lock is thrown at once', async () => {
+        const said: string[] = []
+        const path = join(scratch(), 'no-such-dir', 'hub.db')
+        await expect(waitForWritableDatabase(path, patienceOf(said))).rejects.toThrow()
+        expect(said).toEqual([])
+    })
 })
