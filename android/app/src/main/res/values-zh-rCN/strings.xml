@@ -1152,6 +1152,8 @@
     <string name="chat_config_offline_note">会话已离线 — 更改将在恢复后生效，也可能被拒绝。</string>
     <string name="chat_config_context">上下文</string>
     <string name="chat_config_terminal_note">会话由终端控制 — 配置更改会被拒绝。</string>
+    <string name="chat_config_switch_remote">切换到远程模式</string>
+    <string name="chat_config_switch_unconfirmed">切换尚未确认 — 请稍候，或重新打开此会话后再试。</string>
     <string name="chat_config_permission_mode">权限模式</string>
     <string name="chat_config_model">模型</string>
     <string name="chat_config_loading_models">正在加载模型…</string>

@@ -21,12 +21,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.modelUnavailableReason
+import app.hapi.companion.feature.sessions.words
+import app.hapi.companion.ui.components.ChatActionButton
+import app.hapi.companion.ui.components.ChatActionProminence
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.catalog.CatalogOption
@@ -55,6 +59,8 @@ fun SessionConfigSheet(
     onSetEffort: (String?) -> Unit,
     onLoadModelOptions: () -> Unit,
     onSetServiceTier: (String) -> Unit = {},
+    /** Terminal→remote hand-over (web `onSwitchToRemote`); null ⇒ no button (tests / previews). */
+    onSwitchToRemote: (() -> Unit)? = null,
 ) {
     // Re-run on flavor change: a reopened session of another flavor must fetch
     // its own catalogs ([ChatViewModel.loadModelOptions] dedupes per flavor).
@@ -68,6 +74,7 @@ fun SessionConfigSheet(
             onSetModel = onSetModel,
             onSetEffort = onSetEffort,
             onSetServiceTier = onSetServiceTier,
+            onSwitchToRemote = onSwitchToRemote,
         )
     }
 }
@@ -80,6 +87,8 @@ internal fun SessionConfigSheetContent(
     onSetEffort: (String?) -> Unit,
     onSetServiceTier: (String) -> Unit = {},
     contextUsage: ContextUsageIndicator? = null,
+    /** Terminal→remote hand-over (web `onSwitchToRemote`); null ⇒ no button (tests / previews). */
+    onSwitchToRemote: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     Column(
@@ -94,6 +103,58 @@ internal fun SessionConfigSheetContent(
             Notice(stringResource(R.string.chat_config_offline_note))
         } else if (config.controlledByUser) {
             Notice(stringResource(R.string.chat_config_terminal_note))
+        }
+
+        // The terminal note's answer (web: the composer's switch button,
+        // `showSwitchButton = Boolean(controlledByUser && onSwitchToRemote)` —
+        // ComposerButtons.tsx renders it as `composer.switchRemote`). It waits
+        // while its request is out, and goes with the note once the hub has
+        // the session back under remote control; an ordinary session never
+        // sees it.
+        if (config.controlledByUser && onSwitchToRemote != null) {
+            ChatActionButton(
+                onClick = onSwitchToRemote,
+                // Unconfirmed holds it too: a POST on the stale word would be
+                // read by the CLI as the opposite switch.
+                enabled = !config.switchRemotePending && !config.switchRemoteUnconfirmed,
+                prominence = ChatActionProminence.Primary,
+                modifier = Modifier.fillMaxWidth().testTag("chat-config-switch-remote"),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (config.switchRemotePending) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                    }
+                    Text(stringResource(R.string.chat_config_switch_remote))
+                }
+            }
+            val switchRefusal = config.switchRemoteRefusal
+            when {
+                // The ack came but the landing did not: not a failure — nothing
+                // may be asked again on the stale word, only waited on.
+                config.switchRemoteUnconfirmed -> Text(
+                    text = stringResource(R.string.chat_config_switch_unconfirmed),
+                    color = MaterialTheme.hapi.hint,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+                // What the last hand-over was refused with, said under the
+                // button for as long as the sheet is open (the toast says it
+                // once, as for every change not confirmed; the button is the
+                // retry, and it is back — a failure clears the latch at once).
+                switchRefusal != null -> Text(
+                    text = switchRefusal.words(),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 4.dp),
+                )
+            }
         }
 
         // Context remaining lives here rather than in a strip above the

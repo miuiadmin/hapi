@@ -1084,6 +1084,9 @@ internal fun ChatScreen(
             onSetEffort = viewModel::setEffort,
             onLoadModelOptions = viewModel::loadModelOptions,
             onSetServiceTier = viewModel::setServiceTier,
+            // Terminal-controlled sessions only (web passes it unconditionally;
+            // the sheet hides the button where the flag is off).
+            onSwitchToRemote = viewModel::switchToRemoteMode,
         )
     }
     if (outlineSheetOpen) {

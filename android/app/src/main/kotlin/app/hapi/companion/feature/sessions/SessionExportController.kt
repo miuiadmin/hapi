@@ -31,7 +31,10 @@ fun interface SessionExportFetcher {
 
 class ApiSessionExportFetcher(private val api: HapiApi) : SessionExportFetcher {
     override suspend fun fetch(sessionId: String, force: Boolean): SessionExportResponse =
-        api.getSessionExport(sessionId, force)
+        // The dialog runs on the composition scope; the response body is read
+        // inside the API, and cancellation closes the socket on the resuming
+        // thread. Do both off Main (a UI-initiated request must not touch it).
+        withContext(Dispatchers.IO) { api.getSessionExport(sessionId, force) }
 }
 
 /** Everything the dialog needs from the active hub + app graph. */

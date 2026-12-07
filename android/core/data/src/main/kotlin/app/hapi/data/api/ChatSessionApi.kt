@@ -164,6 +164,18 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
      */
     suspend fun forceStopSession(sessionId: String, request: ForceStopRequest): ForceStopResponse
 
+    /**
+     * `POST /api/sessions/:id/switch` — hand a terminal-controlled session to
+     * remote control (the hub refuses shared sessions with 409
+     * `control_mode_not_applicable`, and ones that are not active). A stand-in
+     * that cannot take it says so with [UnsupportedOperationException] (the
+     * [branchConversation] precedent); the sheet's caller treats that like any
+     * failed change.
+     */
+    suspend fun switchSession(sessionId: String) {
+        throw UnsupportedOperationException("switchSession not wired")
+    }
+
     /** `GET /api/features` — hub feature discovery (input translation availability). */
     suspend fun getFeatures(): FeaturesResponse
 

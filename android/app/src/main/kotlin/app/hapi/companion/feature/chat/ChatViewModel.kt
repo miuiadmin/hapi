@@ -506,6 +506,27 @@ data class SessionConfigUi(
     val active: Boolean,
     /** Terminal-controlled sessions reject config posts with 409. */
     val controlledByUser: Boolean,
+    /**
+     * True while the sheet's terminal→remote hand-over is running or its
+     * landing is being waited on; its button waits on it (web `isSwitching`,
+     * which holds until the flag is observed gone).
+     */
+    val switchRemotePending: Boolean = false,
+    /**
+     * True when a hand-over was acked but its landing never came within the
+     * budget and the fresh word still says the terminal owns the session:
+     * the sheet says so and keeps the button inert — no POST may ride that
+     * stale word (the CLI would read it as the opposite switch). The SSE
+     * word that it landed clears it; an explicit failure is the only other
+     * thing that re-arms the button.
+     */
+    val switchRemoteUnconfirmed: Boolean = false,
+    /**
+     * What the hub or the line said of the last hand-over that failed, for
+     * the sheet to say under its button until a later attempt replaces it;
+     * null when there is nothing to say.
+     */
+    val switchRemoteRefusal: DialogRefusal? = null,
     /** Raw wire mode; may be outside [permissionModes] (render verbatim). */
     val permissionMode: String?,
     /** Catalog modes for this flavor; empty → hide the section (pi). */
@@ -1376,6 +1397,27 @@ class ChatViewModel(
     val queuedOperationPending: StateFlow<Boolean> = queuedOpPending.asStateFlow()
     private val permissionOverrides = MutableStateFlow<Map<String, PermissionRowOverride>>(emptyMap())
     private val configOpPending = MutableStateFlow(false)
+
+    /**
+     * The terminal→remote hand-over's progress ([switchToRemoteMode]): the
+     * busy latch the sheet's button waits on, whether its landing stayed
+     * unconfirmed, and what the hub said of the last one that failed — the
+     * sheet says the latter two under its button until a later word replaces
+     * them.
+     */
+    private data class SwitchRemoteProgress(
+        val pending: Boolean = false,
+        val unconfirmed: Boolean = false,
+        val refusal: DialogRefusal? = null,
+    )
+
+    private val switchRemoteProgress = MutableStateFlow(SwitchRemoteProgress())
+
+    /** Single-flight guard: one hand-over may run — or be waited on — at a time. */
+    private val switchRemoteFlight = AtomicBoolean(false)
+
+    /** The standing watch for an unconfirmed hand-over's landing; null when there is none. */
+    private var switchRemoteUnconfirmedJob: Job? = null
     private val composerFocusRequest = MutableStateFlow(0L)
     private data class CodexPlanOperations(
         val pendingPlanId: String? = null,
@@ -2058,8 +2100,9 @@ class ChatViewModel(
         summaryFlow(),
         catalogs,
         configOpPending,
-    ) { detail, summary, catalogs, _ ->
-        buildConfigUi(detail, summary, catalogs)
+        switchRemoteProgress,
+    ) { detail, summary, catalogs, _, progress ->
+        buildConfigUi(detail, summary, catalogs, switchRemote = progress)
     }.stateIn(scope, SharingStarted.Eagerly, buildConfigUi(null, null, ConfigCatalogs()))
 
     // ------------------------------------------------- conversation history --
@@ -5453,6 +5496,137 @@ class ChatViewModel(
         )
     }
 
+    /**
+     * How long the hand-over's landing is waited for after its request was
+     * acked (the hub's control RPC answers within 10 s; the CLI's loop then
+     * publishes the new owner). Past it one more detail ask is made, and a
+     * word that still says the terminal owns the session settles the attempt
+     * as unconfirmed — never as a silent success or a re-armable failure.
+     */
+    private val switchRemoteLandBudgetMs = 60_000L
+
+    /**
+     * `POST /api/sessions/:id/switch` — hand a terminal-controlled session to
+     * remote control (web `handleSwitchToRemote` → `useSessionActions`'
+     * `switchSession`). No optimistic flip: the hub's word is what takes the
+     * terminal's control away, and its 200 only acks the CLI's local exit —
+     * the session record keeps the old owner until the loop publishes the new
+     * one. So the busy latch holds until the detail is observed no longer
+     * terminal-controlled (web `isSwitching`, cleared only on the observed
+     * flag or an error; the SSE patch or a reload brings it). If the word
+     * does not come within the budget, one more ask is made and, still local,
+     * the hand-over is unconfirmed: said so under the button, which stays
+     * inert — a POST on that stale word would be read by the CLI as the
+     * opposite switch — until the SSE word lands (a reopened chat's fresh
+     * detail is the other way out; an explicit failure is the only other
+     * thing that re-arms it). A session not under terminal control
+     * (shared-clients ones included, web SessionChat.tsx:1311) makes no
+     * request, as the hub would refuse it (409
+     * `control_mode_not_applicable`). A failure clears the latch and hands
+     * the gate back at once — a retry is live while the record rolls forward
+     * in the background, however slowly the line answers that read — and is
+     * said through the app's change-not-confirmed path with a way to ask
+     * again, staying under the sheet's button
+     * ([SessionConfigUi.switchRemoteRefusal]): the web only resets its latch
+     * silently, but there is nothing else on a phone to say the tap did
+     * nothing.
+     */
+    fun switchToRemoteMode() {
+        if (!terminalControlled(currentDetail())) return
+        // An unconfirmed hand-over is not a failure: its word may still land,
+        // and a POST on the stale one would be read as the opposite switch.
+        if (switchRemoteProgress.value.unconfirmed) return
+        if (!switchRemoteFlight.compareAndSet(false, true)) return
+        switchRemoteProgress.value = SwitchRemoteProgress(pending = true)
+        scope.launch {
+            try {
+                withContext(wireDispatcher) { api.switchSession(sessionId) }
+                // The web invalidates the list query right away…
+                sessionStore.scheduleRefresh()
+                val landed = withTimeoutOrNull(switchRemoteLandBudgetMs) {
+                    // …and the session query: one ask now, then the word of the
+                    // landing, which arrives by this read or the SSE patch.
+                    reloadDetailBestEffort()
+                    sessionStore.sessionDetail(sessionId).first { !terminalControlled(it) }
+                    Unit
+                }
+                // One more ask before deciding anything, so a slow answer to the
+                // first does not settle what has not been asked twice.
+                var settled = landed != null
+                if (!settled) {
+                    reloadDetailBestEffort()
+                    settled = !terminalControlled(currentDetail())
+                }
+                if (settled) {
+                    switchRemoteProgress.value = SwitchRemoteProgress()
+                } else {
+                    switchRemoteProgress.value = SwitchRemoteProgress(unconfirmed = true)
+                    observeUnconfirmedLanding()
+                }
+                // The latch lets go, then the gate: a tap between the two is
+                // only ever swallowed, never doubled.
+                switchRemoteFlight.set(false)
+            } catch (cancellation: CancellationException) {
+                // The scope is going away (the chat left for good); the gate
+                // dies with it.
+                throw cancellation
+            } catch (error: Exception) {
+                val refusal = configChangeRefusal(error)
+                // The gate hands back with the latch (web resets its
+                // `isSwitching` on error): whatever the line does to the
+                // roll-forward read below, a retry is live now.
+                switchRemoteProgress.value = SwitchRemoteProgress(refusal = refusal)
+                switchRemoteFlight.set(false)
+                notice(ChatNotice.ChangeNotConfirmed(refusal) { switchToRemoteMode() })
+                // Roll forward to server truth out of the retry's way: bounded,
+                // silent when the line is down (the detail flow carries the
+                // word when it returns).
+                launch {
+                    withTimeoutOrNull(switchRemoteLandBudgetMs) { reloadDetailBestEffort() }
+                }
+            }
+        }
+    }
+
+    /**
+     * The standing watch for an unconfirmed hand-over: only the word that it
+     * landed clears it. A fresh word that still says the terminal owns the
+     * session is not a failure the page can tell from an unrelated patch —
+     * the button waits either way (a reopened chat starts over on fresh
+     * words; an explicit failure is what re-arms it there).
+     */
+    private fun observeUnconfirmedLanding() {
+        if (switchRemoteUnconfirmedJob != null) return
+        switchRemoteUnconfirmedJob = scope.launch {
+            try {
+                sessionStore.sessionDetail(sessionId).first { !terminalControlled(it) }
+                switchRemoteUnconfirmedJob = null
+                if (switchRemoteProgress.value.unconfirmed) {
+                    switchRemoteProgress.value = SwitchRemoteProgress()
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                switchRemoteUnconfirmedJob = null
+            }
+        }
+    }
+
+    /**
+     * Best-effort detail reload (web invalidates the session query): a
+     * failure is not spoken — the landing wait or SSE brings the hub's word
+     * either way. Never swallows cancellation.
+     */
+    private suspend fun reloadDetailBestEffort() {
+        try {
+            withContext(wireDispatcher) { sessionStore.loadSessionDetail(sessionId) }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // The line may be down; the detail flow still carries the word when it returns.
+        }
+    }
+
     /** Flavors whose config sheet asks for a dynamic catalog (claude's falling back to its built-in list). */
     private val configCatalogFlavors = setOf("claude", "codex", "opencode", "grok", "pi", "cursor", "dsh", "hermes", "zcode")
 
@@ -5745,6 +5919,7 @@ class ChatViewModel(
         detail: Session?,
         summary: SessionSummary?,
         catalogs: ConfigCatalogs,
+        switchRemote: SwitchRemoteProgress = SwitchRemoteProgress(),
     ): SessionConfigUi {
         val flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor
         var model = detail?.model
@@ -5893,6 +6068,9 @@ class ChatViewModel(
             flavor = flavor,
             active = detail?.active ?: summary?.active ?: false,
             controlledByUser = terminalControlled(detail),
+            switchRemotePending = switchRemote.pending,
+            switchRemoteUnconfirmed = switchRemote.unconfirmed,
+            switchRemoteRefusal = switchRemote.refusal,
             permissionMode = detail?.permissionMode,
             permissionModes = PermissionModes.forFlavor(flavor),
             model = model,

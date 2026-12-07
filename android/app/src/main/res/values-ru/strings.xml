@@ -1149,6 +1149,8 @@
     <string name="chat_config_offline_note">Сессия офлайн — изменения применятся после возобновления или могут быть отклонены.</string>
     <string name="chat_config_context">Контекст</string>
     <string name="chat_config_terminal_note">Сессией управляют из терминала — изменения конфигурации будут отклонены.</string>
+    <string name="chat_config_switch_remote">Переключиться в удалённый режим</string>
+    <string name="chat_config_switch_unconfirmed">Переключение ещё не подтверждено — подождите немного или заново откройте этот чат и попробуйте снова.</string>
     <string name="chat_config_permission_mode">Режим разрешений</string>
     <string name="chat_config_model">Модель</string>
     <string name="chat_config_loading_models">Загрузка моделей…</string>

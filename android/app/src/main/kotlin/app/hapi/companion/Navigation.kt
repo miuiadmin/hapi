@@ -17,6 +17,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
@@ -431,6 +432,10 @@ fun HapiNavigation() {
             wideFilesSessionId = null
         }
     }
+    // Every export entry reads its support from the local `hubGraph` in its
+    // destination, never an outer value captured across a hub swap; the list,
+    // sidebar and chat subtrees are keyed on the graph so an open dialog goes
+    // with the fetcher that opened it.
 
     AppToasts(navController, activeHubGraph) {
     val renderNavHost: @Composable (Modifier) -> Unit = { navModifier ->
@@ -487,28 +492,35 @@ fun HapiNavigation() {
                     key = "sessions",
                     factory = viewModelFactory { SessionListViewModelHolder() },
                 )
-                HomeScreen(
-                    viewModel = holder.forHub(
-                        hubGraph,
-                        graph.sessionListOrderPrefs,
-                        graph.displayPrefs,
-                        graph.sessionGroupCollapsePrefs,
-                        graph.sessionGroupDisplayPrefs,
-                    ),
-                    activeHubUrl = activeHubUrl,
-                    pairedHubs = registryState.hubs,
-                    onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
-                    onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
-                    onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
-                    onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
-                    onNewSession = { navController.navigate(Routes.newSession()) },
-                    onNewSessionInGroup = { machineId, directory ->
-                        navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
-                    },
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                    connectionChrome = hubGraph.connectionChrome,
-                    runnerSkewChrome = hubGraph.runnerSkewChrome,
-                )
+                // The key (not just the graph read) rebuilds the list, its
+                // long-press menu and any open export dialog together on a hub
+                // swap — the old hub's fetcher cannot finish a row the new
+                // hub is showing.
+                key(hubGraph) {
+                    HomeScreen(
+                        viewModel = holder.forHub(
+                            hubGraph,
+                            graph.sessionListOrderPrefs,
+                            graph.displayPrefs,
+                            graph.sessionGroupCollapsePrefs,
+                            graph.sessionGroupDisplayPrefs,
+                        ),
+                        activeHubUrl = activeHubUrl,
+                        pairedHubs = registryState.hubs,
+                        onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
+                        onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
+                        onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
+                        onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
+                        onNewSession = { navController.navigate(Routes.newSession()) },
+                        onNewSessionInGroup = { machineId, directory ->
+                            navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                        },
+                        onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                        connectionChrome = hubGraph.connectionChrome,
+                        runnerSkewChrome = hubGraph.runnerSkewChrome,
+                        sessionExport = hubGraph.sessionExportSupport,
+                    )
+                }
             }
         }
 
@@ -733,56 +745,63 @@ fun HapiNavigation() {
                 navController.popBackStack()
             } } }
             BackHandler(enabled = assignedShare != null, onBack = closeChat)
-            ChatHost(
-                viewModel = holder.viewModel,
-                media = remember(hubGraph, sessionId, appContext) {
-                    ChatMedia(
-                        imageLoader = hubGraph.imageLoader,
-                        generatedImageUrl = { imageId ->
-                            hubGraph.generatedImageUrl(sessionId, imageId)
-                        },
-                        // Non-image generated media (video/audio/file): same
-                        // endpoint, same authed client (JWT + silent 401
-                        // re-auth + ETag disk cache) as the image loader.
-                        fetchGeneratedMedia = { url, imageId, fileName ->
-                            fetchGeneratedMediaFile(
-                                hubGraph.session.imageClient,
-                                url,
-                                appContext.cacheDir,
-                                imageId,
-                                fileName,
-                            )
-                        },
-                    )
-                },
-                onBack = closeChat,
-                onNavigateToSession = { supersededId ->
-                    // Resume/reopen handed the conversation to a different id:
-                    // replace this chat entry with the superseding session.
-                    navController.navigate(Routes.chat(supersededId)) {
-                        popUpTo(Routes.CHAT) { inclusive = true }
-                    }
-                },
-                dictation = holder.dictation,
-                voiceAssistant = holder.voiceAssistant,
-                voiceInputMode = voiceSettings.voiceMode,
-                chatShortcuts = chatShortcuts,
-                onOpenFiles = {
-                    if (wideFilesAvailable) {
-                        wideFilesSessionId = if (wideFilesSessionId == sessionId) null else sessionId
-                    } else {
-                        navController.navigate(Routes.files(sessionId))
-                    }
-                },
-                onOpenFile = { path, line ->
-                    // Chat citations open full mode; the cited line renders as
-                    // a hint chip (no per-line highlight — B-M4c trade-off).
-                    navController.navigate(Routes.fileViewer(sessionId, path, mode = "file", line = line))
-                },
-                onOpenScratchlist = { navController.navigate(Routes.scratchlist(sessionId)) },
-                onOpenSession = { targetId -> navController.navigate(Routes.chat(targetId)) },
-                onOpenTerminal = { navController.navigate(Routes.terminal(sessionId)) },
-            )
+            // The whole host is keyed by the hub graph, not only the ViewModel:
+            // an exit-animation frame can still compose an old chat entry while
+            // the active graph has already moved, and the remembered export
+            // dialog must go with the entry (and its fetcher) that opened it.
+            key(hubGraph) {
+                ChatHost(
+                    viewModel = holder.viewModel,
+                    media = remember(hubGraph, sessionId, appContext) {
+                        ChatMedia(
+                            imageLoader = hubGraph.imageLoader,
+                            generatedImageUrl = { imageId ->
+                                hubGraph.generatedImageUrl(sessionId, imageId)
+                            },
+                            // Non-image generated media (video/audio/file): same
+                            // endpoint, same authed client (JWT + silent 401
+                            // re-auth + ETag disk cache) as the image loader.
+                            fetchGeneratedMedia = { url, imageId, fileName ->
+                                fetchGeneratedMediaFile(
+                                    hubGraph.session.imageClient,
+                                    url,
+                                    appContext.cacheDir,
+                                    imageId,
+                                    fileName,
+                                )
+                            },
+                        )
+                    },
+                    onBack = closeChat,
+                    onNavigateToSession = { supersededId ->
+                        // Resume/reopen handed the conversation to a different id:
+                        // replace this chat entry with the superseding session.
+                        navController.navigate(Routes.chat(supersededId)) {
+                            popUpTo(Routes.CHAT) { inclusive = true }
+                        }
+                    },
+                    dictation = holder.dictation,
+                    voiceAssistant = holder.voiceAssistant,
+                    voiceInputMode = voiceSettings.voiceMode,
+                    chatShortcuts = chatShortcuts,
+                    onOpenFiles = {
+                        if (wideFilesAvailable) {
+                            wideFilesSessionId = if (wideFilesSessionId == sessionId) null else sessionId
+                        } else {
+                            navController.navigate(Routes.files(sessionId))
+                        }
+                    },
+                    onOpenFile = { path, line ->
+                        // Chat citations open full mode; the cited line renders as
+                        // a hint chip (no per-line highlight — B-M4c trade-off).
+                        navController.navigate(Routes.fileViewer(sessionId, path, mode = "file", line = line))
+                    },
+                    onOpenScratchlist = { navController.navigate(Routes.scratchlist(sessionId)) },
+                    onOpenSession = { targetId -> navController.navigate(Routes.chat(targetId)) },
+                    onOpenTerminal = { navController.navigate(Routes.terminal(sessionId)) },
+                    sessionExport = hubGraph.sessionExportSupport,
+                )
+            }
         }
 
         composable(
@@ -1115,27 +1134,35 @@ fun HapiNavigation() {
         }
         Row(Modifier.fillMaxSize()) {
             Box(Modifier.width(app.hapi.companion.feature.home.wideSidebarWidth(screenWidthDp)).fillMaxHeight()) {
-                HomeScreen(
-                    viewModel = sidebarVm,
-                    activeHubUrl = wideHubUrl,
-                    pairedHubs = registryState.hubs,
-                    onSwitchHub = { hub -> sidebarScope.launch { graph.hubRegistry.setActiveHub(hub) } },
-                    onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
-                    onSignOut = { sidebarScope.launch { graph.signOut(wideHubUrl) } },
-                    onOpenSession = { sessionId ->
-                        navController.navigate(Routes.chat(sessionId)) {
-                            popUpTo(Routes.HOME)
-                            launchSingleTop = true
-                        }
-                    },
-                    onNewSession = { navController.navigate(Routes.newSession()) },
-                    onNewSessionInGroup = { machineId, directory ->
-                        navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
-                    },
-                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                    connectionChrome = wideHubGraph.connectionChrome,
-                    runnerSkewChrome = wideHubGraph.runnerSkewChrome,
-                )
+                // Keyed on the graph: a hub swap rebuilds the whole sidebar
+                // list, its open menu and any export dialog with it, so the
+                // new fetcher can never finish a row the old hub started.
+                key(wideHubGraph) {
+                    HomeScreen(
+                        viewModel = sidebarVm,
+                        activeHubUrl = wideHubUrl,
+                        pairedHubs = registryState.hubs,
+                        onSwitchHub = { hub -> sidebarScope.launch { graph.hubRegistry.setActiveHub(hub) } },
+                        onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
+                        onSignOut = { sidebarScope.launch { graph.signOut(wideHubUrl) } },
+                        onOpenSession = { sessionId ->
+                            navController.navigate(Routes.chat(sessionId)) {
+                                popUpTo(Routes.HOME)
+                                launchSingleTop = true
+                            }
+                        },
+                        onNewSession = { navController.navigate(Routes.newSession()) },
+                        onNewSessionInGroup = { machineId, directory ->
+                            navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                        },
+                        onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                        connectionChrome = wideHubGraph.connectionChrome,
+                        runnerSkewChrome = wideHubGraph.runnerSkewChrome,
+                        // Same active-hub support as the phone list: the wide
+                        // sidebar's menu is the same web action menu.
+                        sessionExport = wideHubGraph.sessionExportSupport,
+                    )
+                }
             }
             Box(
                 Modifier

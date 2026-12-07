@@ -513,15 +513,19 @@ fun SessionListScreen(
                 },
             )
             HapiActionMenuGap()
-            HapiActionMenuItem(
-                text = stringResource(R.string.sessions_action_export),
-                icon = HapiIcons.Download,
-                onClick = {
-                    exportRow = row
-                    close()
-                },
-            )
-            HapiActionMenuGap()
+            // Web gates the entry on having the api; null support (tests /
+            // previews without a hub) keeps the entry off rather than a dead tap.
+            if (sessionExport != null) {
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_action_export),
+                    icon = HapiIcons.Download,
+                    onClick = {
+                        exportRow = row
+                        close()
+                    },
+                )
+                HapiActionMenuGap()
+            }
             if (!summary.active && !summary.metadata?.agentSessionId.isNullOrBlank()) {
                 when (summary.metadata?.flavor) {
                     "codex" -> {

@@ -527,6 +527,10 @@ class AppGraph(context: Context) {
                 authEvents = authEvents,
                 context = appContext,
                 fallbackUrls = fallbackUrls,
+                // The export dialog's format choice is one app-wide
+                // preference (web localStorage twin), shared by every hub;
+                // only the fetcher is per-hub.
+                sessionExportFormatStore = sessionExportFormatStore,
             ).also { graph ->
                 // A hub activated while backgrounded must not burn retries.
                 if (!isForeground) graph.setLifecycleForeground(false)

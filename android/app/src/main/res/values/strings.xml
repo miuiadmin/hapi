@@ -1154,6 +1154,8 @@
     <string name="chat_config_offline_note">Session is offline — changes apply after it resumes or may be rejected.</string>
     <string name="chat_config_context">Context</string>
     <string name="chat_config_terminal_note">Session is controlled from the terminal — config changes will be rejected.</string>
+    <string name="chat_config_switch_remote">Switch to remote mode</string>
+    <string name="chat_config_switch_unconfirmed">Switch not confirmed yet — wait a moment or reopen this chat, then try again.</string>
     <string name="chat_config_permission_mode">Permission mode</string>
     <string name="chat_config_model">Model</string>
     <string name="chat_config_loading_models">Loading models…</string>

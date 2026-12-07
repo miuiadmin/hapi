@@ -1142,6 +1142,8 @@
     <string name="chat_config_offline_note">セッションはオフラインです。変更は再開後に適用されるか、拒否される場合があります。</string>
     <string name="chat_config_context">コンテキスト</string>
     <string name="chat_config_terminal_note">セッションはターミナルから操作されています。設定の変更は拒否されます。</string>
+    <string name="chat_config_switch_remote">リモートモードに切り替え</string>
+    <string name="chat_config_switch_unconfirmed">切り替えはまだ確認できていません。少し待つか、このチャットを開き直してからもう一度お試しください。</string>
     <string name="chat_config_permission_mode">権限モード</string>
     <string name="chat_config_model">モデル</string>
     <string name="chat_config_loading_models">モデルを読み込み中…</string>

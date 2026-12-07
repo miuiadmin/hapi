@@ -735,7 +735,7 @@ class HapiApi internal constructor(
         this.request("POST", url("api", "sessions", sessionId, "force-stop").build(), request.toJsonBody())
 
     /** `POST /api/sessions/:id/switch` — hand a terminal-controlled session to remote control. */
-    suspend fun switchSession(sessionId: String) {
+    override suspend fun switchSession(sessionId: String) {
         request<Unit>("POST", url("api", "sessions", sessionId, "switch").build(), EMPTY_JSON)
     }
 

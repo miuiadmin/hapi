@@ -7,6 +7,9 @@ import app.hapi.companion.feature.chat.composer.RecentSkills
 import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshots
 import app.hapi.companion.feature.home.ConnectionChrome
 import app.hapi.companion.feature.home.RunnerSkewChrome
+import app.hapi.companion.feature.sessions.ApiSessionExportFetcher
+import app.hapi.companion.feature.sessions.SessionExportFormatStore
+import app.hapi.companion.feature.sessions.SessionExportSupport
 import app.hapi.data.HubSession
 import app.hapi.data.auth.AuthEvents
 import app.hapi.data.auth.CredentialStore
@@ -77,6 +80,8 @@ class HubGraph(
     /** Application context: Coil loader + cache/files roots derive from it. */
     context: Context,
     fallbackUrls: List<String> = emptyList(),
+    /** Export-dialog format choice; the app-wide [AppGraph] store, shared by every hub (web localStorage twin). */
+    sessionExportFormatStore: SessionExportFormatStore? = null,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : Closeable {
 
@@ -305,6 +310,21 @@ class HubGraph(
 
     /** Hub-lifetime bot summary & ledger-tick store (`GET /api/bots`, SSE `bots-changed`). */
     val botStore: BotStore = BotStore(api = session.api, scope = scope)
+
+    /**
+     * The sessions' export dialog support (web `api` + `localStorage`
+     * format twin): the fetcher is this hub's own REST client — a session of
+     * another hub is never asked of this one — while the format choice is
+     * the one app-wide preference every hub shares, like the web's single
+     * localStorage key. Null format store (tests / previews) keeps the
+     * dialog entry hidden rather than half-working.
+     */
+    val sessionExportSupport: SessionExportSupport? = sessionExportFormatStore?.let { formatStore ->
+        SessionExportSupport(
+            fetcher = ApiSessionExportFetcher(session.api),
+            formatStore = formatStore,
+        )
+    }
 
     private val mutableFeatures = MutableStateFlow<FeaturesResponse?>(null)
     /** Cached `GET /api/features` (`githubPrAwareness`, `prChipDisplay`, `inputTranslation`). */

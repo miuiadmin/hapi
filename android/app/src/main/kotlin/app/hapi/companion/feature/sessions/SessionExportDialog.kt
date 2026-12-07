@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.sessions
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
@@ -163,8 +164,15 @@ fun SessionExportDialog(
     LaunchedEffect(state) {
         val current = state as? SessionExportUiState.Ready ?: return@LaunchedEffect
         when (current.outlet) {
-            SessionExportOutlet.SAVE ->
+            SessionExportOutlet.SAVE -> try {
                 saveLauncher.launch(current.artifact.format.mimeType to current.artifact.filename)
+            } catch (_: ActivityNotFoundException) {
+                controller.writeFailed()
+            } catch (_: SecurityException) {
+                // A profile or policy can refuse the system picker; the dialog
+                // stays up and can retry or share instead.
+                controller.writeFailed()
+            }
             SessionExportOutlet.SHARE -> shareArtifact(current.artifact)
         }
     }
