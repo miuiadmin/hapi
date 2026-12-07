@@ -46,6 +46,7 @@ class SettingsBackupGateway(
     private val dictationPrefs: DictationPrefs,
     private val sessionGroupDisplayPrefs: SessionGroupDisplayPrefs,
     private val nowIso: () -> String = { Instant.now().toString() },
+    private val voicePrefs: VoicePrefs = InMemoryVoicePrefs(),
 ) {
     private val prettyJson = Json {
         prettyPrint = true
@@ -63,6 +64,7 @@ class SettingsBackupGateway(
         val exportFormat = sessionExportFormatStore.read()
         val dictationProvider = dictationPrefs.providerId.first()
         val dictationLang = dictationPrefs.language.first()
+        val voice = voicePrefs.settings.first()
         val groupDisplay = sessionGroupDisplayPrefs.settings(hubUrl).first()
 
         val map = linkedMapOf<String, String>()
@@ -94,6 +96,12 @@ class SettingsBackupGateway(
         map["hapi.sessionExportFormat"] = exportFormat.storageValue
         dictationProvider?.let { map["hapi-transcription-provider"] = it }
         dictationLang?.let { map["hapi-voice-lang"] = it }
+        map["hapi-voice-mode"] = voice.voiceMode.storageKey
+        voice.backend?.let { map["hapi-voice-backend"] = it }
+        if (voice.proactiveOpening) map["hapi-voice-proactive"] = "true"
+        voice.elevenLabsVoiceId?.let { map["hapi-voice-elevenlabs"] = it }
+        voice.geminiVoiceId?.let { map["hapi-voice-gemini"] = it }
+        voice.qwenVoiceId?.let { map["hapi-voice-qwen"] = it }
         map["hapi-session-list-sort"] = order.sort.storageKey
         map["hapi-session-list-active-first"] = order.activeFirst.toString()
         if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
@@ -187,6 +195,16 @@ class SettingsBackupGateway(
         sessionExportFormatStore.write(SessionExportFormat.fromStorageValue(settings["hapi.sessionExportFormat"]))
         dictationPrefs.setProviderId(settings["hapi-transcription-provider"]?.takeIf { it.isNotBlank() })
         dictationPrefs.setLanguage(settings["hapi-voice-lang"]?.takeIf { it.isNotBlank() })
+        voicePrefs.update { cur ->
+            cur.copy(
+                voiceMode = VoiceInputMode.fromStorageKey(settings["hapi-voice-mode"]),
+                backend = settings["hapi-voice-backend"]?.takeIf { it.isNotBlank() },
+                proactiveOpening = settings["hapi-voice-proactive"] == "true",
+                elevenLabsVoiceId = settings["hapi-voice-elevenlabs"]?.takeIf { it.isNotBlank() },
+                geminiVoiceId = settings["hapi-voice-gemini"]?.takeIf { it.isNotBlank() },
+                qwenVoiceId = settings["hapi-voice-qwen"]?.takeIf { it.isNotBlank() },
+            )
+        }
 
         val nextGroups = settings["hapi.groupSettings.v1"]
             ?.let(SessionGroupDisplayPrefs::decode)

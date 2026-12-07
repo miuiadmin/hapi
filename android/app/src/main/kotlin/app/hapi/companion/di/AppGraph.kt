@@ -27,7 +27,9 @@ import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.CodeWrapPrefs
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.DataStoreDisplayPrefs
+import app.hapi.companion.feature.settings.DataStoreVoicePrefs
 import app.hapi.companion.feature.settings.DisplayPrefs
+import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.LanguagePrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.companion.feature.settings.ThemePrefs
@@ -159,6 +161,8 @@ class AppGraph(context: Context) {
      * on another hub self-heals through the first-standard fallback.
      */
     val dictationPrefs: DictationPrefs = DataStoreDictationPrefs(appContext.hapiDataStore)
+
+    val voicePrefs: VoicePrefs = DataStoreVoicePrefs(appContext.hapiDataStore)
 
     /**
      * Eagerly-cached dictation prefs for non-suspend consumers

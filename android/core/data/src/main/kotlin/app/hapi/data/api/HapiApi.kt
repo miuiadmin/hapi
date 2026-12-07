@@ -2,6 +2,13 @@ package app.hapi.data.api
 
 import app.hapi.data.store.BotApi
 import app.hapi.protocol.wire.BotDeletedResponse
+import app.hapi.protocol.wire.GeminiTokenResponse
+import app.hapi.protocol.wire.QwenTokenResponse
+import app.hapi.protocol.wire.TranscriptionCredentialStatus
+import app.hapi.protocol.wire.TranscriptionCredentialsUpdate
+import app.hapi.protocol.wire.VoiceBackendResponse
+import app.hapi.protocol.wire.VoiceTokenResponse
+import app.hapi.protocol.wire.VoicesResponse
 import app.hapi.protocol.wire.BotItemCommentRequest
 import app.hapi.protocol.wire.BotItemEventsResponse
 import app.hapi.protocol.wire.BotItemListResponse
@@ -11,8 +18,14 @@ import app.hapi.protocol.wire.BotWorkersResponse
 import app.hapi.protocol.wire.CreateBotItemRequest
 import app.hapi.protocol.wire.CreateBotRequest
 import app.hapi.protocol.wire.NeedsYouResponse
+import app.hapi.protocol.wire.AddModelCatalogModelRequest
+import app.hapi.protocol.wire.ModelCallAuditResponse
+import app.hapi.protocol.wire.ModelCatalogStatusResponse
+import app.hapi.protocol.wire.SetModelCatalogModelsShownRequest
 import app.hapi.protocol.wire.UpdateBotItemRequest
 import app.hapi.protocol.wire.UpdateBotRequest
+import app.hapi.protocol.wire.UpdateModelCatalogModelRequest
+import app.hapi.protocol.wire.UpdateModelCatalogSourceRequest
 import app.hapi.protocol.wire.SessionReadStateRequest
 import app.hapi.protocol.wire.SessionReadStateResponse
 import app.hapi.data.auth.HubUrls
@@ -220,7 +233,7 @@ class HapiApi internal constructor(
     private val authClient: OkHttpClient = client,
     internal val callTimeouts: HapiCallTimeouts = HapiCallTimeouts.DEFAULT,
     private val uploadRetryDelayMs: suspend (Long) -> Unit = { delay(it) },
-) : ChatSessionApi, SessionTasksApi, BotApi {
+) : ChatSessionApi, SessionTasksApi, BotApi, ModelCatalogApi, VoiceApi {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
         hubUrl: String,
@@ -1137,6 +1150,95 @@ class HapiApi internal constructor(
 
     override suspend fun listBotWorkers(botId: String): BotWorkersResponse =
         request("GET", url("api", "bots", botId, "workers").build())
+
+    // ------------------------------------------------------------ model catalog
+
+    override suspend fun getModelCatalog(): ModelCatalogStatusResponse =
+        request("GET", url("api", "model-catalog").build())
+
+    override suspend fun getModelCatalogCalls(machineId: String): ModelCallAuditResponse =
+        request("GET", url("api", "model-catalog", "calls").addQueryParameter("machineId", machineId).build())
+
+    override suspend fun updateModelCatalogSource(
+        sourceId: String,
+        request: UpdateModelCatalogSourceRequest,
+    ): ModelCatalogStatusResponse =
+        request("PATCH", url("api", "model-catalog", "sources", sourceId).build(), request.toJsonObject().toJsonBody())
+
+    override suspend fun addModelCatalogModel(request: AddModelCatalogModelRequest): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "models").build(), request.toJsonBody())
+
+    override suspend fun updateModelCatalogModel(
+        modelId: String,
+        request: UpdateModelCatalogModelRequest,
+    ): ModelCatalogStatusResponse =
+        request("PATCH", url("api", "model-catalog", "models", modelId).build(), request.toJsonObject().toJsonBody())
+
+    override suspend fun setModelCatalogModelsShown(
+        request: SetModelCatalogModelsShownRequest,
+    ): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "models", "shown").build(), request.toJsonBody())
+
+    override suspend fun discoverModelCatalogSource(sourceId: String): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "sources", sourceId, "discover").build(), "{}".toJsonBody())
+
+    override suspend fun recollectModelCatalogMachine(machineId: String): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "machines", machineId, "collect").build(), "{}".toJsonBody())
+
+    override suspend fun probeModelCatalogMachine(machineId: String): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "machines", machineId, "probe").build(), "{}".toJsonBody())
+
+    override suspend fun deleteModelCatalogSource(sourceId: String): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog", "sources", sourceId).build())
+
+    override suspend fun deleteModelCatalogMachine(machineId: String): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog", "machines", machineId).build())
+
+    override suspend fun acknowledgeModelCatalogUnreadable(): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "unreadable", "acknowledge").build(), "{}".toJsonBody())
+
+    override suspend fun deleteModelCatalogModel(modelId: String): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog", "models", modelId).build())
+
+    override suspend fun deleteModelCatalog(): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog").build())
+
+    // ------------------------------------------------------------ voice
+
+    override suspend fun getVoiceBackend(): VoiceBackendResponse =
+        request("GET", url("api", "voice", "backend").build())
+
+    override suspend fun getVoices(): VoicesResponse =
+        request("GET", url("api", "voice", "voices").build())
+
+    override suspend fun getTranscriptionCredentials(): TranscriptionCredentialStatus =
+        request("GET", url("api", "voice", "transcription", "credentials").build())
+
+    override suspend fun updateTranscriptionCredentials(
+        update: TranscriptionCredentialsUpdate,
+    ): TranscriptionCredentialStatus =
+        request(
+            "PUT",
+            url("api", "voice", "transcription", "credentials").build(),
+            update.toJsonObject().toJsonBody(),
+        )
+
+    override suspend fun postVoiceToken(agentId: String?): VoiceTokenResponse {
+        val body = if (agentId != null) {
+            kotlinx.serialization.json.buildJsonObject {
+                put("agentId", kotlinx.serialization.json.JsonPrimitive(agentId))
+            }
+        } else {
+            kotlinx.serialization.json.buildJsonObject {}
+        }
+        return request("POST", url("api", "voice", "token").build(), body.toJsonBody())
+    }
+
+    override suspend fun postQwenToken(): QwenTokenResponse =
+        request("POST", url("api", "voice", "qwen-token").build(), "{}".toJsonBody())
+
+    override suspend fun postGeminiToken(): GeminiTokenResponse =
+        request("POST", url("api", "voice", "gemini-token").build(), "{}".toJsonBody())
 
     /** `POST /api/machines/:id/list-directory` (RPC-wrapped: check `success`). */
     suspend fun listMachineDirectory(

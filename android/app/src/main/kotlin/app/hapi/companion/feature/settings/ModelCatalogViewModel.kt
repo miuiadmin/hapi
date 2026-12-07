@@ -1,0 +1,301 @@
+package app.hapi.companion.feature.settings
+
+import app.hapi.data.api.ModelCatalogApi
+import app.hapi.protocol.wire.AddModelCatalogModelRequest
+import app.hapi.protocol.wire.ModelCallAuditResponse
+import app.hapi.protocol.wire.ModelCatalogStatusResponse
+import app.hapi.protocol.wire.OptionalField
+import app.hapi.protocol.wire.SetModelCatalogModelsShownRequest
+import app.hapi.protocol.wire.UpdateModelCatalogModelRequest
+import app.hapi.protocol.wire.UpdateModelCatalogSourceRequest
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class MachineBusyAction(
+    val machineId: String,
+    val kind: Kind,
+) {
+    enum class Kind { RECOLLECT, PROBE }
+}
+
+data class ModelCallsAuditState(
+    val loading: Boolean = false,
+    val response: ModelCallAuditResponse? = null,
+    val error: String? = null,
+)
+
+data class ModelCatalogScreenState(
+    val loading: Boolean = true,
+    val refreshing: Boolean = false,
+    val status: ModelCatalogStatusResponse? = null,
+    val loadError: String? = null,
+    val mutationBusy: Boolean = false,
+    val mutationError: String? = null,
+    val discoveringSourceId: String? = null,
+    val machineBusy: MachineBusyAction? = null,
+    val machineError: Pair<String, String>? = null,
+    val selectedCallsMachineId: String? = null,
+    val callsByMachine: Map<String, ModelCallsAuditState> = emptyMap(),
+)
+
+class ModelCatalogViewModel(
+    private val api: ModelCatalogApi,
+    private val scope: CoroutineScope,
+    loadOnInit: Boolean = true,
+) {
+    private val mutableState = MutableStateFlow(ModelCatalogScreenState())
+    val state: StateFlow<ModelCatalogScreenState> = mutableState.asStateFlow()
+
+    init {
+        if (loadOnInit) refresh(initial = true)
+    }
+
+    fun refresh(initial: Boolean = false) {
+        scope.launch { refreshNow(initial = initial) }
+    }
+
+    suspend fun refreshNow(initial: Boolean = false) {
+        mutableState.update {
+            it.copy(
+                loading = initial && it.status == null,
+                refreshing = !initial,
+                loadError = null,
+            )
+        }
+        try {
+            val response = api.getModelCatalog()
+            mutableState.update { cur ->
+                val defaultMachine = cur.selectedCallsMachineId
+                    ?.takeIf { id -> response.machines.any { it.machineId == id } }
+                    ?: response.machines.firstOrNull { it.gone != true }?.machineId
+                    ?: response.machines.firstOrNull()?.machineId
+                cur.copy(
+                    loading = false,
+                    refreshing = false,
+                    status = response,
+                    loadError = null,
+                    selectedCallsMachineId = defaultMachine,
+                )
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            mutableState.update {
+                it.copy(
+                    loading = false,
+                    refreshing = false,
+                    loadError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                )
+            }
+        }
+    }
+
+    fun toggleModelShown(modelId: String, shown: Boolean) {
+        runStatusMutation { api.setModelCatalogModelsShown(SetModelCatalogModelsShownRequest(listOf(modelId), shown)) }
+    }
+
+    fun toggleManyShown(ids: List<String>, shown: Boolean) {
+        if (ids.isEmpty()) return
+        runStatusMutation { api.setModelCatalogModelsShown(SetModelCatalogModelsShownRequest(ids, shown)) }
+    }
+
+    fun setSourceContext1m(sourceId: String, enabled: Boolean) {
+        runStatusMutation {
+            api.updateModelCatalogSource(sourceId, UpdateModelCatalogSourceRequest(context1m = enabled))
+        }
+    }
+
+    suspend fun renameSource(sourceId: String, name: String) {
+        applyStatusMutation {
+            api.updateModelCatalogSource(sourceId, UpdateModelCatalogSourceRequest(name = name.trim()))
+        }
+    }
+
+    suspend fun setSourceAddress(sourceId: String, baseUrl: String) {
+        applyStatusMutation {
+            api.updateModelCatalogSource(sourceId, UpdateModelCatalogSourceRequest(baseUrl = baseUrl.trim()))
+        }
+    }
+
+    suspend fun setSourceFastModel(sourceId: String, fastModel: String?) {
+        applyStatusMutation {
+            api.updateModelCatalogSource(
+                sourceId,
+                UpdateModelCatalogSourceRequest(fastModel = OptionalField.Present(fastModel)),
+            )
+        }
+    }
+
+    suspend fun addModel(sourceId: String, model: String, name: String?) {
+        applyStatusMutation {
+            api.addModelCatalogModel(
+                AddModelCatalogModelRequest(
+                    sourceId = sourceId,
+                    model = model.trim(),
+                    name = name?.trim()?.takeIf { it.isNotEmpty() },
+                ),
+            )
+        }
+    }
+
+    suspend fun renameModel(modelId: String, name: String?) {
+        applyStatusMutation {
+            api.updateModelCatalogModel(
+                modelId,
+                UpdateModelCatalogModelRequest(name = OptionalField.Present(name)),
+            )
+        }
+    }
+
+    fun discoverSource(sourceId: String) {
+        if (mutableState.value.discoveringSourceId != null) return
+        mutableState.update { it.copy(discoveringSourceId = sourceId, mutationError = null) }
+        scope.launch {
+            try {
+                val updated = api.discoverModelCatalogSource(sourceId)
+                mutableState.update { it.copy(status = updated, discoveringSourceId = null) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(
+                        discoveringSourceId = null,
+                        mutationError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun deleteSource(sourceId: String) {
+        applyStatusMutation { api.deleteModelCatalogSource(sourceId) }
+    }
+
+    suspend fun deleteModel(modelId: String) {
+        applyStatusMutation { api.deleteModelCatalogModel(modelId) }
+    }
+
+    fun recollectMachine(machineId: String) {
+        runMachineAction(machineId, MachineBusyAction.Kind.RECOLLECT) {
+            api.recollectModelCatalogMachine(machineId)
+        }
+    }
+
+    fun probeMachine(machineId: String) {
+        runMachineAction(machineId, MachineBusyAction.Kind.PROBE) {
+            api.probeModelCatalogMachine(machineId)
+        }
+    }
+
+    fun forgetMachine(machineId: String) {
+        mutableState.update { it.copy(machineError = null) }
+        scope.launch {
+            try {
+                val updated = api.deleteModelCatalogMachine(machineId)
+                mutableState.update { it.copy(status = updated) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(machineError = machineId to (e.message?.takeIf { m -> m.isNotBlank() } ?: ""))
+                }
+            }
+        }
+    }
+
+    fun acknowledgeUnreadable() {
+        runStatusMutation { api.acknowledgeModelCatalogUnreadable() }
+    }
+
+    suspend fun disableCatalog() {
+        applyStatusMutation { api.deleteModelCatalog() }
+    }
+
+    fun selectCallsMachine(machineId: String) {
+        mutableState.update { it.copy(selectedCallsMachineId = machineId) }
+        loadCalls(machineId)
+    }
+
+    fun loadCalls(machineId: String) {
+        mutableState.update { cur ->
+            val prev = cur.callsByMachine[machineId] ?: ModelCallsAuditState()
+            cur.copy(callsByMachine = cur.callsByMachine + (machineId to prev.copy(loading = true, error = null)))
+        }
+        scope.launch {
+            try {
+                val res = api.getModelCatalogCalls(machineId)
+                mutableState.update { cur ->
+                    cur.copy(callsByMachine = cur.callsByMachine + (machineId to ModelCallsAuditState(loading = false, response = res)))
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                mutableState.update { cur ->
+                    val prev = cur.callsByMachine[machineId] ?: ModelCallsAuditState()
+                    cur.copy(
+                        callsByMachine = cur.callsByMachine + (
+                            machineId to prev.copy(
+                                loading = false,
+                                error = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                            )
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun runStatusMutation(call: suspend () -> ModelCatalogStatusResponse) {
+        if (mutableState.value.mutationBusy) return
+        mutableState.update { it.copy(mutationBusy = true, mutationError = null) }
+        scope.launch {
+            try {
+                val updated = call()
+                mutableState.update { it.copy(status = updated, mutationBusy = false) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(
+                        mutationBusy = false,
+                        mutationError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun applyStatusMutation(call: suspend () -> ModelCatalogStatusResponse) {
+        val updated = call()
+        mutableState.update { it.copy(status = updated, mutationError = null) }
+    }
+
+    private fun runMachineAction(
+        machineId: String,
+        kind: MachineBusyAction.Kind,
+        call: suspend () -> ModelCatalogStatusResponse,
+    ) {
+        if (mutableState.value.machineBusy != null) return
+        mutableState.update { it.copy(machineBusy = MachineBusyAction(machineId, kind), machineError = null) }
+        scope.launch {
+            try {
+                val updated = call()
+                mutableState.update { it.copy(status = updated, machineBusy = null) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(
+                        machineBusy = null,
+                        machineError = machineId to (e.message?.takeIf { m -> m.isNotBlank() } ?: ""),
+                    )
+                }
+            }
+        }
+    }
+}
