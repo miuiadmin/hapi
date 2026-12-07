@@ -11,6 +11,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,6 +39,12 @@ fun VoiceStatusBar(
     modifier: Modifier = Modifier,
 ) {
     if (state is VoiceAssistantState.Idle) return
+    LaunchedEffect(state) {
+        if (state is VoiceAssistantState.Error) {
+            delay(3_000L)
+            onDismissError()
+        }
+    }
     val tokens = MaterialTheme.hapiTokens
 
     Surface(

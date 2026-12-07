@@ -76,6 +76,8 @@ data class SessionSummaryMetadata(
     val lastModelError: LastModelError? = null,
     /** `metadata.externalRefs`: linked GitHub PRs and cached forge snapshots. */
     val externalRefs: List<GithubPrExternalRef>? = null,
+    /** Set when this session was superseded/reopened/migrated into a newer session. */
+    val supersededBySessionId: String? = null,
 )
 
 /**

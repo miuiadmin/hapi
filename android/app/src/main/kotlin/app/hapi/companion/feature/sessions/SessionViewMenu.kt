@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -180,7 +181,7 @@ private fun DateRow(
     var pickerOpen by remember { mutableStateOf(false) }
     // The row's box in the menu's window, for placing the picker; the menu's window is a popup, itself placed.
     var rowBounds by remember { mutableStateOf<IntRect?>(null) }
-    val menuWindowOffset = LocalPopupWindowOffset.current ?: IntOffset.Zero
+    val latestMenuWindowOffset by rememberUpdatedState(LocalPopupWindowOffset.current ?: IntOffset.Zero)
     Box {
         HapiMenuDateRow(
             label = stringResource(R.string.sessions_view_date),
@@ -192,7 +193,7 @@ private fun DateRow(
         )
         if (pickerOpen) {
             HapiDateRangePickerPopup(
-                windowOffset = { menuWindowOffset },
+                windowOffset = { latestMenuWindowOffset },
                 anchor = { rowBounds },
                 currentStart = state.dateRange?.startEpochDay,
                 currentEnd = state.dateRange?.endEpochDay,
