@@ -60,6 +60,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { BranchConversationRequest, BranchConversationResponse } from '@hapi/protocol/apiTypes'
 import { branchSessionId, buildBranchPrompt } from './branchTranscript'
 import type { Store, CancelQueuedMessageOptions, CancelQueuedMessageResult } from '../store'
+import { isLockError } from '../store/lockError'
 import type { StoredMessage } from '../store/types'
 import type {
     MessageContentSearchMatch,
@@ -3307,25 +3308,36 @@ export class SyncEngine {
         this.jobWakeRequeueTimer = setTimeout(() => {
             this.jobWakeRequeueTimer = null
             this.jobTerminalWakeRetryAttempts.clear()
-            let pending: import('../store/types').StoredSessionJob[] = []
-            try {
-                // Hub restart leaves pending:<claimId> markers with no in-flight
-                // deliverer — clear them so rows are reclaimable.
-                this.store.sessionJobs.clearAbandonedProvisionalWakeClaims()
-                pending = this.store.sessionJobs.listPendingTerminalWakes()
-            } catch (error) {
-                console.warn('[session-job-wake] list pending failed', {
-                    error: error instanceof Error ? error.message : String(error),
-                })
-                return
-            }
-            for (const job of pending) {
-                const session = this.sessionCache.getSession(job.sessionId)
-                if (!session) continue
-                const loc = this.resolveJobWakeLocation(job.sessionId, job.key, session.namespace)
-                this.maybeScheduleJobTerminalWake(loc.sessionId, loc.jobKey)
-            }
+            // Through the write gate (store/writeGate.ts). This writes, and while another process holds the database
+            // it would wait on the lock for five seconds — with the whole hub — and, failing, leave the wakes
+            // unclaimed until the hub's next start or the next machine coming online. Kept by the gate, it is done
+            // as soon as the database is the hub's again.
+            this.store.writeGate.run({ name: 'jobTerminalWakeRequeue', size: 0, invoke: () => this.reclaimJobTerminalWakes() })
         }, 250)
+    }
+
+    /** The wakes that are still to be delivered are asked for again (`requeuePendingJobTerminalWakes`). */
+    private reclaimJobTerminalWakes(): void {
+        let pending: import('../store/types').StoredSessionJob[] = []
+        try {
+            // Hub restart leaves pending:<claimId> markers with no in-flight
+            // deliverer — clear them so rows are reclaimable.
+            this.store.sessionJobs.clearAbandonedProvisionalWakeClaims()
+            pending = this.store.sessionJobs.listPendingTerminalWakes()
+        } catch (error) {
+            // Not the database being in another process's hands: that one is for the gate, to have it all done again.
+            if (isLockError(error)) throw error
+            console.warn('[session-job-wake] list pending failed', {
+                error: error instanceof Error ? error.message : String(error),
+            })
+            return
+        }
+        for (const job of pending) {
+            const session = this.sessionCache.getSession(job.sessionId)
+            if (!session) continue
+            const loc = this.resolveJobWakeLocation(job.sessionId, job.key, session.namespace)
+            this.maybeScheduleJobTerminalWake(loc.sessionId, loc.jobKey)
+        }
     }
 
     /**
@@ -3835,7 +3847,7 @@ export class SyncEngine {
         this.wakeSessionsWithMatureMessages(maturedSessionIds ?? [])
         // Same cadence as the scheduled-message scan above: one hub timer drives both.
         this.runSessionTaskTick()
-        void this.reconcileOpenCodeClears()
+        void this.startWhenWritable('opencodeClears', () => this.reconcileOpenCodeClears())
         this.reconcileDerivedToolWork()
         // Telemetry maintenance (P0) rides the same 5s tick: hub-plane queue
         // flush, dirty-bucket rollup, throttled retention sweep and the L3
@@ -3890,6 +3902,21 @@ export class SyncEngine {
         const graceUntil = this.sessionCache.getQueuedThinkingGraceDeadline(session.id)
         if (graceUntil !== null && graceUntil > now) return false
         return true
+    }
+
+    /**
+     * Starts what is not waited for. Should it fail only because the database is in another process's hands, it is
+     * kept by the write gate and started again once the database is the hub's — as an event that met the lock is
+     * (store/writeGate.ts) — at most five times; before, such a failure was one nobody caught, and the work was lost
+     * until whatever brought it round again. Anything else it fails with is left as it was: an error nothing caught.
+     *
+     * What comes back is the first start, kept or not: whoever wants to know how that went can; the hub does not.
+     */
+    private startWhenWritable(name: string, work: () => Promise<void>, triesLeft = 5): Promise<void> {
+        return work().catch((error: unknown) => {
+            if (!isLockError(error) || triesLeft <= 0) throw error
+            this.store.writeGate.run({ name, size: 0, invoke: () => { void this.startWhenWritable(name, work, triesLeft - 1) } })
+        })
     }
 
     private async reconcileOpenCodeClears(): Promise<void> {
