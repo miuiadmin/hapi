@@ -203,6 +203,9 @@
     <string name="settings_chat_toolbar_mode_right">Справа</string>
     <string name="settings_chat_toolbar_mode_split">По краям</string>
     <string name="settings_chat_toolbar_items">Кнопки панели</string>
+    <string name="settings_chat_toolbar_group_visible">Показать</string>
+    <string name="settings_chat_toolbar_move_up">Переместить «%1$s» выше</string>
+    <string name="settings_chat_toolbar_move_down">Переместить «%1$s» ниже</string>
     <string name="settings_chat_toolbar_group_left">Слева</string>
     <string name="settings_chat_toolbar_group_right">Справа</string>
     <string name="settings_chat_toolbar_group_hidden">Скрытые</string>

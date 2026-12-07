@@ -38,4 +38,35 @@ class ComposerToolbarLayoutTest {
         assertEquals(ComposerToolbarGroup.RIGHT, decoded.groupOf(ComposerToolbarItemId.ABORT))
         assertEquals(ComposerToolbarGroup.HIDDEN, decoded.groupOf(ComposerToolbarItemId.SCHEDULE))
     }
+
+    @Test
+    fun `a single toolbar can reorder across the split boundary`() {
+        val settings = ComposerToolbarItemId.SETTINGS
+        val abort = ComposerToolbarItemId.ABORT
+        val layout = ComposerToolbarLayout.DEFAULT.moveItem(abort, ComposerToolbarGroup.RIGHT)
+        val lastIndex = layout.left.lastIndex
+        val reordered = layout.moveByOffset(abort, -1)
+        assertEquals(layout.left.take(lastIndex) + abort, reordered.left)
+        assertEquals(listOf(layout.left.last()), reordered.right)
+        assertEquals(layout, reordered.moveByOffset(abort, 1))
+        assertEquals(layout, layout.moveByOffset(abort, 1))
+        assertEquals(layout, layout.moveByOffset(settings, 0))
+    }
+
+    @Test
+    fun `split and hidden items only reorder within their group`() {
+        val abort = ComposerToolbarItemId.ABORT
+        val schedule = ComposerToolbarItemId.SCHEDULE
+        val scratchlist = ComposerToolbarItemId.SCRATCHLIST
+        val layout = ComposerToolbarLayout.DEFAULT.copy(mode = ComposerToolbarLayoutMode.SPLIT)
+            .moveItem(abort, ComposerToolbarGroup.RIGHT)
+            .moveItem(schedule, ComposerToolbarGroup.HIDDEN)
+            .moveItem(scratchlist, ComposerToolbarGroup.HIDDEN)
+
+        assertEquals(layout, layout.moveByOffset(abort, -1))
+        val reordered = layout.moveByOffset(scratchlist, -1)
+        assertEquals(listOf(scratchlist, schedule), reordered.hidden)
+        assertEquals(layout.left, reordered.left)
+        assertEquals(layout.right, reordered.right)
+    }
 }

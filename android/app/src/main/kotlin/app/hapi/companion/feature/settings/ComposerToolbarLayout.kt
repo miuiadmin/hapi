@@ -83,18 +83,25 @@ data class ComposerToolbarLayout(
         return copy(left = nextLeft, right = nextRight, hidden = nextHidden)
     }
 
+    /** In a single-row layout the two visible groups form one order. */
+    fun orderFor(item: ComposerToolbarItemId): List<ComposerToolbarItemId> = when (groupOf(item)) {
+        ComposerToolbarGroup.LEFT -> if (mode == ComposerToolbarLayoutMode.SPLIT) left else left + right
+        ComposerToolbarGroup.RIGHT -> if (mode == ComposerToolbarLayoutMode.SPLIT) right else left + right
+        ComposerToolbarGroup.HIDDEN -> hidden
+    }
+
     fun moveByOffset(item: ComposerToolbarItemId, delta: Int): ComposerToolbarLayout {
+        val order = orderFor(item)
+        val index = order.indexOf(item)
+        if (index < 0) return this
+        val nextIndex = (index + delta).coerceIn(0, order.lastIndex)
+        if (nextIndex == index) return this
         val group = groupOf(item)
-        val list = when (group) {
-            ComposerToolbarGroup.LEFT -> left
-            ComposerToolbarGroup.RIGHT -> right
-            ComposerToolbarGroup.HIDDEN -> hidden
+        if (mode == ComposerToolbarLayoutMode.SPLIT || group == ComposerToolbarGroup.HIDDEN) {
+            return moveItem(item, group, nextIndex)
         }
-        val idx = list.indexOf(item)
-        if (idx < 0) return this
-        val targetIdx = (idx + delta).coerceIn(0, list.lastIndex)
-        if (targetIdx == idx) return this
-        return moveItem(item, group, targetIdx)
+        val reordered = order.toMutableList().apply { add(nextIndex, removeAt(index)) }
+        return copy(left = reordered.take(left.size), right = reordered.drop(left.size))
     }
 
     fun encodeJson(): String = HapiJson.encodeToString(

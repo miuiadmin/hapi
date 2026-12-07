@@ -204,6 +204,9 @@
     <string name="settings_chat_toolbar_mode_right">Right</string>
     <string name="settings_chat_toolbar_mode_split">Split</string>
     <string name="settings_chat_toolbar_items">Toolbar items</string>
+    <string name="settings_chat_toolbar_group_visible">Show</string>
+    <string name="settings_chat_toolbar_move_up">Move %1$s up</string>
+    <string name="settings_chat_toolbar_move_down">Move %1$s down</string>
     <string name="settings_chat_toolbar_group_left">Left</string>
     <string name="settings_chat_toolbar_group_right">Right</string>
     <string name="settings_chat_toolbar_group_hidden">Hidden</string>

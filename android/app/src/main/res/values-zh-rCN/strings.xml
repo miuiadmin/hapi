@@ -210,6 +210,9 @@
     <string name="settings_chat_toolbar_mode_right">靠右</string>
     <string name="settings_chat_toolbar_mode_split">两端对齐</string>
     <string name="settings_chat_toolbar_items">工具栏按钮</string>
+    <string name="settings_chat_toolbar_group_visible">显示</string>
+    <string name="settings_chat_toolbar_move_up">上移%1$s</string>
+    <string name="settings_chat_toolbar_move_down">下移%1$s</string>
     <string name="settings_chat_toolbar_group_left">左侧</string>
     <string name="settings_chat_toolbar_group_right">右侧</string>
     <string name="settings_chat_toolbar_group_hidden">已隐藏</string>
