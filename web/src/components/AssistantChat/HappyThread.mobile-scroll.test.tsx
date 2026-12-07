@@ -2388,17 +2388,18 @@ describe('arrival of a message just sent', () => {
         searchTargetTestState.extras = { messagesVersion: 2, historyVersion: 0 }
         view.rerenderThread(0)
 
-        // One row's worth of glide for the whole list, then the bubble settling into place.
-        expect(played.map((entry) => entry.element)).toEqual([list, row.querySelector('.happy-user-bubble')])
-        const glide = played[0]!.keyframes as Keyframe[]
-        expect((glide[0] as CSSStyleLike).transform).toBe('translateY(72px)')
-        expect((glide[1] as CSSStyleLike).transform).toBe('translateY(0)')
+        // The row alone fades in, in place: the list is never translated, the bubble never scaled
+        // or offset — nothing is left mid-motion for a message being taken to jump from.
+        expect(played.map((entry) => entry.element)).toEqual([row])
+        const keyframes = played[0]!.keyframes as (Keyframe & { transform?: string })[]
+        expect(keyframes).toEqual([{ opacity: 0 }, { opacity: 1 }])
+        expect(keyframes.every((frame) => frame.transform === undefined)).toBe(true)
 
         // Another commit, with or without a new window behind it, does not play it again.
         act(() => { view.rerenderThread(1) })
         searchTargetTestState.extras = { messagesVersion: 3, historyVersion: 0 }
         view.rerenderThread(1)
-        expect(played).toHaveLength(2)
+        expect(played).toHaveLength(1)
     })
 
     it('plays for the next one when it takes the place of the one before it, and only then', () => {
@@ -2415,11 +2416,11 @@ describe('arrival of a message just sent', () => {
         act(() => { markMessagesConsumed(sessionId, ['local-first'], 9_000) })
         searchTargetTestState.extras = { messagesVersion: 2, historyVersion: 0 }
         view.rerenderThread(0)
-        expect(played).toHaveLength(2)
-        expect(played.map((entry) => entry.element)).toEqual([list, list.lastElementChild!.querySelector('.happy-user-bubble')])
+        expect(played).toHaveLength(1)
+        expect(played.map((entry) => entry.element)).toEqual([list.lastElementChild])
 
         act(() => { view.rerenderThread(1) })
-        expect(played).toHaveLength(2)
+        expect(played).toHaveLength(1)
     })
 
     it('plays nothing for what was already waiting when the conversation opened', () => {
@@ -2440,5 +2441,3 @@ describe('arrival of a message just sent', () => {
         expect(played).toHaveLength(0)
     })
 })
-
-type CSSStyleLike = { transform?: string }

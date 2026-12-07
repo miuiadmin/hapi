@@ -129,6 +129,23 @@ describe('user-only completed fork boundary', () => {
         expect(screen.queryByRole('button', { name: 'Branch with options' })).toBeNull()
     })
 
+    it('takes the waiting row\'s place without moving it: the actions row under the bubble is the pending footer\'s own footprint', () => {
+        state.thread.isRunning = false
+        state.message.metadata.custom.invokedAt = 10
+        mount()
+        const root = screen.getByText('Interrupted prompt').closest('.happy-message') as HTMLElement
+        // The settled row is a bubble and one actions row under it — the same margin, height and
+        // alignment the waiting row kept while the message was on its way (PendingUserMessages), so
+        // being taken changes the footer's content and nothing else.
+        expect(root.children).toHaveLength(2)
+        const actions = root.querySelector('.happy-message-actions') as HTMLElement
+        expect(root.lastElementChild).toBe(actions)
+        expect(actions.className.split(/\s+/)).toEqual(['happy-message-actions', 'mt-1', 'flex', 'h-5', 'items-center', 'gap-1', 'justify-end'])
+        // It is no pending row: no arrival marker, so the entrance never plays for it again.
+        expect(root).not.toHaveAttribute('data-hapi-pending-row')
+        expect(root).not.toHaveAttribute('data-hapi-local-send')
+    })
+
     it('retains current-fork semantics for the same card when idle', async () => {
         state.thread.isRunning = false
         mount()

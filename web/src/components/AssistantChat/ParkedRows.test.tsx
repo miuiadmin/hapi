@@ -81,9 +81,14 @@ function setup(messages: DecryptedMessage[], options: { sessionOffline?: boolean
     return { ...view, deliverQueuedMessageNow, resumeSession }
 }
 
-/** The panel (the drawer) and the thread's waiting row, each with its own copy of a row. */
-const panel = () => screen.getByRole('dialog')
+/** The panel (the drawer), named so the row's own open menu (also a dialog) is not it. */
+const panel = () => screen.getByRole('dialog', { name: 'pendingPanel.title' })
 const threadRow = () => document.querySelector('[data-hapi-pending-row="true"]') as HTMLElement
+/** The thread's row keeps its actions behind its menu: open it, and its buttons are read there. */
+const threadMenu = () => {
+    fireEvent.click(within(threadRow()).getByTestId('pending-row-menu'))
+    return within(screen.getByTestId('pending-row-menu-content'))
+}
 
 describe('a parked row', () => {
     beforeEach(() => {
@@ -100,8 +105,9 @@ describe('a parked row', () => {
         setup([row('a')])
         const line = threadRow()
         expect(within(line).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.sending')
-        expect(within(line).getByRole('button', { name: 'queuedMessages.deliverNow' })).toBeTruthy()
-        expect(within(line).queryByTestId('user-send-parked-send')).toBeNull()
+        const menu = threadMenu()
+        expect(menu.getByRole('button', { name: 'queuedMessages.deliverNow' })).toBeTruthy()
+        expect(menu.queryByTestId('user-send-parked-send')).toBeNull()
     })
 
     it('is parked the moment a stop leaves it there: it says so, in the thread and in the panel, and Send sends it', async () => {
@@ -110,12 +116,13 @@ describe('a parked row', () => {
 
         const line = threadRow()
         expect(within(line).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.parked')
-        const threadSend = within(line).getByTestId('user-send-parked-send')
+        const menu = threadMenu()
+        const threadSend = menu.getByTestId('user-send-parked-send')
         expect(threadSend).toHaveTextContent('queuedMessages.sendParked')
         // Edit and cancel are where they were
-        expect(within(line).getByRole('button', { name: 'queuedMessages.edit' })).toBeTruthy()
-        expect(within(line).getByTestId('user-send-cancel')).toBeTruthy()
-        expect(within(line).queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
+        expect(menu.getByRole('button', { name: 'queuedMessages.edit' })).toBeTruthy()
+        expect(menu.getByTestId('user-send-cancel')).toBeTruthy()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
 
         const panelRow = within(panel()).getByTestId('pending-panel-row')
         expect(panelRow).toHaveTextContent('queuedMessages.parked')
@@ -136,7 +143,7 @@ describe('a parked row', () => {
         act(() => { vi.setSystemTime(1_000_000 + PARKED_AFTER_MS) })
         act(() => { vi.advanceTimersByTime(PARKED_AFTER_MS) })
         expect(within(threadRow()).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.parked')
-        expect(within(threadRow()).getByTestId('user-send-parked-send')).toHaveTextContent('queuedMessages.sendParked')
+        expect(threadMenu().getByTestId('user-send-parked-send')).toHaveTextContent('queuedMessages.sendParked')
     })
 
     it('is not parked while the page has no stream up, though the agent is said to be free: that may be a word from before', () => {
@@ -166,13 +173,13 @@ describe('a parked row', () => {
         setup([row('a')], { sessionOffline: true })
         act(() => { vi.advanceTimersByTime(PARKED_AFTER_MS) })
         expect(within(threadRow()).getByTestId('user-send-status')).toHaveTextContent('queuedMessages.parked')
-        expect(within(threadRow()).getByTestId('user-send-parked-send')).toHaveTextContent('queuedMessages.resumeAndSend')
+        expect(threadMenu().getByTestId('user-send-parked-send')).toHaveTextContent('queuedMessages.resumeAndSend')
     })
 
     it('of a session that is offline is sent by resuming the session', async () => {
         noteStopped('session-1', true)
         const { deliverQueuedMessageNow, resumeSession } = setup([row('a')], { sessionOffline: true })
-        const send = within(threadRow()).getByTestId('user-send-parked-send')
+        const send = threadMenu().getByTestId('user-send-parked-send')
         expect(send).toHaveTextContent('queuedMessages.resumeAndSend')
         await act(async () => { fireEvent.click(send) })
         expect(resumeSession).toHaveBeenCalledWith('session-1')
@@ -184,8 +191,9 @@ describe('a parked row', () => {
         setup([row(`${SESSION_TASK_MESSAGE_LOCAL_ID_PREFIX}task-1:1`), row('b')])
         const line = threadRow()
         expect(within(line).getByTestId('user-send-status')).not.toHaveTextContent('queuedMessages.parked')
-        expect(within(line).queryByTestId('user-send-parked-send')).toBeNull()
-        expect(within(line).getByRole('button', { name: 'queuedMessages.skipTaskPrompt' })).toBeTruthy()
+        const menu = threadMenu()
+        expect(menu.queryByTestId('user-send-parked-send')).toBeNull()
+        expect(menu.getByRole('button', { name: 'queuedMessages.skipTaskPrompt' })).toBeTruthy()
     })
 
     it('is sent with the rest, one after the other, by what sends the queue after a stop', async () => {

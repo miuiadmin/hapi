@@ -82,6 +82,11 @@ export type UserSendStateProps = {
     agentBusy: boolean
     /** Retries the failed send from its row. */
     onRetry?: () => void
+    /**
+     * Where the status is drawn: in the bubble's own colours, on the line inside it (`bubble`, the
+     * default), or in the page's hint colour below the bubble, in a pending row's footer (`hint`).
+     */
+    tone?: 'bubble' | 'hint'
 }
 
 /** Inside the bubble, under the text: what is happening to the message and, at the end of the same line, what
@@ -113,12 +118,15 @@ export function UserSendStatus(props: UserSendStateProps) {
         || key === 'queuedMessages.compactionPending'
         || key === 'queuedMessages.deliveryPending'
         || key === 'queuedMessages.steerOutcomeUnknown'
+    const ink = phase === 'failed'
+        ? 'text-red-500'
+        : props.tone === 'hint' ? 'text-[var(--app-hint)]' : 'text-[var(--app-chat-user-fg)] opacity-60'
     return (
         <div
             data-testid="user-send-status"
             data-phase={phase}
             title={reason ?? undefined}
-            className={`flex min-w-0 items-center gap-1.5 ${phase === 'failed' ? 'text-red-500' : 'text-[var(--app-chat-user-fg)] opacity-60'}`}
+            className={`flex min-w-0 items-center gap-1.5 text-[11px] leading-4 ${ink}`}
         >
             {phase === 'failed' ? (
                 <svg className="block h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">

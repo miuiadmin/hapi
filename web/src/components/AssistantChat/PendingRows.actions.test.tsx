@@ -200,6 +200,15 @@ function renderQueuedMessage(
     }
 }
 
+/**
+ * The thread's waiting row keeps its actions behind its menu (PendingRowMenu): open it, and its
+ * buttons are read there. The pending panel's rows show theirs inline, as before.
+ */
+const openThreadMenu = () => {
+    fireEvent.click(screen.getByTestId('pending-row-menu'))
+    return within(screen.getByTestId('pending-row-menu-content'))
+}
+
 beforeEach(() => {
     mocks.composerText = ''
     mocks.composerSetText.mockReset()
@@ -282,7 +291,10 @@ describe('a waiting row during compaction', () => {
         view.rerender(rows())
         expect(screen.queryByText('queuedMessages.compactionPending')).toBeNull()
         expect(screen.getAllByText('queuedMessages.steerOutcomeUnknown')).toHaveLength(2)
-        expect(screen.getAllByRole('button', { name: 'queuedMessages.retryOutcome' })).toHaveLength(2)
+        // The thread's row resolves from its menu; the panel's row, from its own buttons: both have it.
+        expect(openThreadMenu().getByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeTruthy()
+        expect(within(document.querySelector('[data-testid="pending-panel-row"]') as HTMLElement)
+            .getByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeTruthy()
     })
 
     it('does not change a waiting message into an uncertain or consumed message', () => {
@@ -724,7 +736,7 @@ describe('editing a scheduled message', () => {
     it('keeps the already-invoked toast behavior', async () => {
         const { onEdit } = renderQueuedMessage()
 
-        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.edit' }))
+        fireEvent.click(openThreadMenu().getByRole('button', { name: 'queuedMessages.edit' }))
         await resolveCancel({ status: 'invoked' })
 
         expect(mocks.composerSetText).not.toHaveBeenCalled()
@@ -740,7 +752,7 @@ describe('editing a scheduled message', () => {
     it('does not prefill when a normal cancel returns busy (steer still may deliver)', async () => {
         const { onEdit } = renderQueuedMessage()
 
-        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.edit' }))
+        fireEvent.click(openThreadMenu().getByRole('button', { name: 'queuedMessages.edit' }))
         await resolveCancel({ status: 'busy', localId: 'local-server-message-id' })
 
         expect(mocks.composerSetText).not.toHaveBeenCalled()
@@ -754,7 +766,7 @@ describe('editing a scheduled message', () => {
         const { onEdit } = renderQueuedMessage(null, null, 0, false, null, { deliveryState: 'indeterminate' })
 
         expect(screen.getByText('queuedMessages.steerOutcomeUnknown')).toBeTruthy()
-        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.edit' }))
+        fireEvent.click(openThreadMenu().getByRole('button', { name: 'queuedMessages.edit' }))
         await resolveCancel({ status: 'busy', localId: 'local-server-message-id' })
 
         expect(mocks.composerSetText).not.toHaveBeenCalled()
@@ -1017,40 +1029,56 @@ describe('prompts inserted by a task', () => {
         const api = { steerMessage: mocks.steerMessage } as unknown as ApiClient
         renderQueuedMessage(null, null, 0, true, api, { localId: 'hapi-task:task-1:2' })
         expect(screen.getByText('queuedMessages.fromTask')).toBeTruthy()
-        expect(screen.getByRole('button', { name: 'queuedMessages.skipTaskPrompt' })).toBeTruthy()
-        expect(screen.queryByRole('button', { name: 'queuedMessages.edit' })).toBeNull()
-        expect(screen.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
-        expect(screen.queryByRole('button', { name: 'queuedMessages.cancel' })).toBeNull()
+        const menu = openThreadMenu()
+        expect(menu.getByRole('button', { name: 'queuedMessages.skipTaskPrompt' })).toBeTruthy()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.edit' })).toBeNull()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.cancel' })).toBeNull()
         // The task sends the prompt in its own time; the fork's ↑ (deliver now) stays off too.
-        expect(screen.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
     })
 
     it('keeps Edit, Cancel and Steer for a prompt the user queued', () => {
         const api = { steerMessage: mocks.steerMessage } as unknown as ApiClient
         renderQueuedMessage(null, null, 0, true, api, { localId: 'local-server-message-id' })
         expect(screen.queryByText('queuedMessages.fromTask')).toBeNull()
-        expect(screen.getByRole('button', { name: 'queuedMessages.edit' })).toBeTruthy()
-        expect(screen.getByRole('button', { name: 'queuedMessages.steer' })).toBeTruthy()
-        expect(screen.getByRole('button', { name: 'queuedMessages.cancel' })).toBeTruthy()
+        const menu = openThreadMenu()
+        expect(menu.getByRole('button', { name: 'queuedMessages.edit' })).toBeTruthy()
+        expect(menu.getByRole('button', { name: 'queuedMessages.steer' })).toBeTruthy()
+        expect(menu.getByRole('button', { name: 'queuedMessages.cancel' })).toBeTruthy()
     })
 
-    it('gives the row buttons a 32 px target and a wider gap under a coarse pointer only', () => {
+    it('gives the panel row buttons a 32 px target and a wider gap under a coarse pointer only', () => {
         const api = { steerMessage: mocks.steerMessage } as unknown as ApiClient
-        renderQueuedMessage(null, null, 0, true, api)
+        // The first row is the thread's — its actions are behind its menu — so the panel's row is
+        // where the row buttons are read: the ones the thread's menu items answer to.
+        mocks.messageWindowState = { messages: [
+            makeQueuedMessage(null, 'server-a'),
+            makeQueuedMessage(null, 'server-b'),
+        ] }
+        render(
+            <QueryClientProvider client={new QueryClient({ defaultOptions: { mutations: { retry: false } } })}>
+                <Rows api={api} canSteer deliveryActive />
+            </QueryClientProvider>
+        )
+        const panelRow = within(document.querySelector('[data-testid="pending-panel-row"]') as HTMLElement)
         // jsdom applies no media query, so the classes are what is checked: gap 1 by default,
         // 1.5 under (pointer: coarse), like the task bar.
-        const group = screen.getByRole('button', { name: 'queuedMessages.cancel' }).parentElement as HTMLElement
+        const group = panelRow.getByRole('button', { name: 'queuedMessages.cancel' }).parentElement as HTMLElement
         expect(group.className.split(/\s+/)).toEqual(expect.arrayContaining(['gap-1', 'pointer-coarse:gap-1.5']))
         for (const name of ['queuedMessages.edit', 'queuedMessages.steer']) {
-            const classes = screen.getByRole('button', { name }).className.split(/\s+/)
+            const classes = panelRow.getByRole('button', { name }).className.split(/\s+/)
             expect(classes, name).toEqual(expect.arrayContaining(['h-6', 'w-6', 'pointer-coarse:h-8', 'pointer-coarse:w-8']))
         }
         // Cancel is red, and that is the only difference: the same size and shape as the others, with no ring
         // of its own (2026-11-28, the user: it stood out too much next to them).
         const geometry = (classes: string[]) => classes.filter((name) => /^(h-|w-|rounded|flex$|items-|justify-|pointer-coarse:[hw])/.test(name))
-        const cancel = screen.getByRole('button', { name: 'queuedMessages.cancel' }).className.split(/\s+/)
+        const cancel = panelRow.getByRole('button', { name: 'queuedMessages.cancel' }).className.split(/\s+/)
         expect(cancel).toEqual(expect.arrayContaining(['text-red-500']))
-        expect(geometry(cancel)).toEqual(geometry(screen.getByRole('button', { name: 'queuedMessages.edit' }).className.split(/\s+/)))
+        expect(geometry(cancel)).toEqual(geometry(panelRow.getByRole('button', { name: 'queuedMessages.edit' }).className.split(/\s+/)))
+        // The thread's row keeps the same actions behind its menu, opened on purpose.
+        const menu = openThreadMenu()
+        expect(menu.getByRole('button', { name: 'queuedMessages.cancel' }).className.split(/\s+/)).toContain('text-red-500')
     })
 })
 
@@ -1068,11 +1096,11 @@ describe('steer action', () => {
 
     it('shows the Steer button only when canSteer is set and the row is immediate', () => {
         const immediate = renderSteerable(true)
-        expect(screen.getByRole('button', { name: 'queuedMessages.steer' })).toBeTruthy()
+        expect(openThreadMenu().getByRole('button', { name: 'queuedMessages.steer' })).toBeTruthy()
         immediate.unmount()
 
         renderSteerable(false)
-        expect(screen.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
+        expect(openThreadMenu().queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
     })
 
     it('hides the Steer button on future-scheduled rows', () => {
@@ -1084,7 +1112,7 @@ describe('steer action', () => {
     it('calls the steer api with the session and message id', async () => {
         renderSteerable(true)
 
-        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.steer' }))
+        fireEvent.click(openThreadMenu().getByRole('button', { name: 'queuedMessages.steer' }))
 
         await waitFor(() => expect(mocks.steerMessage).toHaveBeenCalledWith('session-1', 'server-message-id'))
         // Settle the pending mutation so the queued-operation token releases;
@@ -1098,7 +1126,7 @@ describe('steer action', () => {
     it('toasts when the steer fails and leaves the row queued', async () => {
         renderSteerable(true)
 
-        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.steer' }))
+        fireEvent.click(openThreadMenu().getByRole('button', { name: 'queuedMessages.steer' }))
         await waitFor(() => expect(mocks.steerMessage).toHaveBeenCalled())
         await act(async () => {
             mocks.resolveSteer?.({ status: 'failed', error: 'Session is not streaming', localId: 'local-server-message-id' })
@@ -1116,7 +1144,7 @@ describe('steer action', () => {
     it('does not toast on a successful steer (the consumed event clears the row)', async () => {
         renderSteerable(true)
 
-        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.steer' }))
+        fireEvent.click(openThreadMenu().getByRole('button', { name: 'queuedMessages.steer' }))
         await waitFor(() => expect(mocks.steerMessage).toHaveBeenCalled())
         await act(async () => {
             mocks.resolveSteer?.({ status: 'steered', localId: 'local-server-message-id' })
@@ -1129,7 +1157,7 @@ describe('steer action', () => {
     it('reconciles a stale queued row when the steer returns invoked (missed consumption SSE)', async () => {
         renderSteerable(true)
 
-        fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.steer' }))
+        fireEvent.click(openThreadMenu().getByRole('button', { name: 'queuedMessages.steer' }))
         await waitFor(() => expect(mocks.steerMessage).toHaveBeenCalled())
         await act(async () => {
             mocks.resolveSteer?.({
@@ -1153,22 +1181,24 @@ describe('unconfirmed delivery actions', () => {
     it('shows confirmation pending without Steer or Retry while the turn owns the delivery', () => {
         renderQueuedMessage(null, null, 0, true, null, { deliveryState: 'indeterminate', deliveryPending: true })
         expect(screen.getByText('queuedMessages.deliveryPending')).toBeInTheDocument()
-        expect(screen.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
-        expect(screen.queryByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeNull()
-        expect(screen.getByRole('button', { name: 'queuedMessages.cancel' })).toBeDisabled()
+        const menu = openThreadMenu()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeNull()
+        expect(menu.getByRole('button', { name: 'queuedMessages.cancel' })).toBeDisabled()
     })
 
     it.each([false, true])('keeps explicit resolution for real uncertainty when steer capability is %s', (canSteer) => {
         renderQueuedMessage(null, null, 0, canSteer, null, { deliveryState: 'indeterminate' })
         expect(screen.getByText('queuedMessages.steerOutcomeUnknown')).toBeInTheDocument()
-        expect(screen.getByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeEnabled()
-        expect(screen.getByRole('button', { name: 'queuedMessages.cancel' })).toBeEnabled()
+        const menu = openThreadMenu()
+        expect(menu.getByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeEnabled()
+        expect(menu.getByRole('button', { name: 'queuedMessages.cancel' })).toBeEnabled()
     })
 
     it('offers explicit resolution when the pending owner is no longer steerable', () => {
         renderQueuedMessage(null, null, 0, false, null, { deliveryState: 'indeterminate', deliveryPending: true })
         expect(screen.getByText('queuedMessages.steerOutcomeUnknown')).toBeInTheDocument()
-        expect(screen.getByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeEnabled()
+        expect(openThreadMenu().getByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeEnabled()
         expect(screen.queryByText('queuedMessages.deliveryPending')).toBeNull()
     })
 })
@@ -1177,17 +1207,18 @@ describe('unconfirmed delivery actions', () => {
 it('keeps a live confirmation pending during normal drain after new Steer admission closes', () => {
     renderQueuedMessage(null, null, 0, false, null, { deliveryState: 'indeterminate', deliveryPending: true }, true)
     expect(screen.getByText('queuedMessages.deliveryPending')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeNull()
+    expect(openThreadMenu().queryByRole('button', { name: 'queuedMessages.retryOutcome' })).toBeNull()
 })
 
 
 it('does not expose a second Steer when REST success beats the pending SSE', async () => {
     const api = { steerMessage: vi.fn().mockResolvedValue({ status: 'steered', localId: 'local-server-message-id' }), getQueuedState: vi.fn().mockResolvedValue({ queuedLocalIds: [], indeterminateLocalIds: ['local-server-message-id'], dispatchingLocalIds: ['local-server-message-id'], invokedLocalMessages: [] }) } as unknown as ApiClient
     renderQueuedMessage(null, null, 0, true, api)
-    fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.steer' }))
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull())
+    const menu = openThreadMenu()
+    fireEvent.click(menu.getByRole('button', { name: 'queuedMessages.steer' }))
+    await waitFor(() => expect(menu.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull())
     expect(await screen.findByText('queuedMessages.deliveryPending')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
+    expect(menu.queryByRole('button', { name: 'queuedMessages.steer' })).toBeNull()
     expect(mocks.addToast).not.toHaveBeenCalled()
 })
 
@@ -1196,7 +1227,7 @@ describe('send-now affordance', () => {
         const deliverNow = vi.fn().mockResolvedValue({ status: 'delivered', localId: 'local-server-message-id' })
         const api = { deliverQueuedMessageNow: deliverNow } as unknown as ApiClient
         renderQueuedMessage(null, null, 0, false, api)
-        const button = screen.getByRole('button', { name: 'queuedMessages.deliverNow' })
+        const button = openThreadMenu().getByRole('button', { name: 'queuedMessages.deliverNow' })
         await act(async () => {
             fireEvent.click(button)
         })
@@ -1205,13 +1236,14 @@ describe('send-now affordance', () => {
 
     it('hides ↑ while a turn is dispatching, even when steer is not available', () => {
         renderQueuedMessage(null, null, 0, false, null, {}, true)
-        expect(screen.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
+        expect(openThreadMenu().queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
     })
 
     it('hides ↑ while steer owns the row (mid-turn case)', () => {
         renderQueuedMessage(null, null, 0, true, null)
-        expect(screen.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
-        expect(screen.getByRole('button', { name: 'queuedMessages.steer' })).toBeTruthy()
+        const menu = openThreadMenu()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
+        expect(menu.getByRole('button', { name: 'queuedMessages.steer' })).toBeTruthy()
     })
 
     it('hides ↑ for future-scheduled rows', () => {
@@ -1221,31 +1253,33 @@ describe('send-now affordance', () => {
 
     it('shows ↑ for a scheduled row once it has matured', () => {
         renderQueuedMessage(Date.now() - 1_000, null, 0, false, null)
-        expect(screen.getByRole('button', { name: 'queuedMessages.deliverNow' })).toBeTruthy()
+        expect(openThreadMenu().getByRole('button', { name: 'queuedMessages.deliverNow' })).toBeTruthy()
     })
 
     it('hides ↑ for a prompt a task sent — the task tracks that row and sends it itself', () => {
         renderQueuedMessage(null, null, 0, false, null, { localId: 'hapi-task:task-1:2' })
         expect(screen.getByText('queuedMessages.fromTask')).toBeTruthy()
-        expect(screen.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
-        expect(screen.getByRole('button', { name: 'queuedMessages.skipTaskPrompt' })).toBeTruthy()
+        const menu = openThreadMenu()
+        expect(menu.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
+        expect(menu.getByRole('button', { name: 'queuedMessages.skipTaskPrompt' })).toBeTruthy()
     })
 
     it('hides ↑ for shared-native sessions — the hub refuses deliver-now for them', () => {
         renderQueuedMessage(null, null, 0, false, null, {}, false, true)
-        expect(screen.queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
+        expect(openThreadMenu().queryByRole('button', { name: 'queuedMessages.deliverNow' })).toBeNull()
     })
 
     it('toasts when the runner cannot accept the re-delivery and keeps the row actionable', async () => {
         const deliverNow = vi.fn().mockResolvedValue({ status: 'unavailable', localId: 'local-server-message-id' })
         const api = { deliverQueuedMessageNow: deliverNow } as unknown as ApiClient
         renderQueuedMessage(null, null, 0, false, api)
+        const menu = openThreadMenu()
         await act(async () => {
-            fireEvent.click(screen.getByRole('button', { name: 'queuedMessages.deliverNow' }))
+            fireEvent.click(menu.getByRole('button', { name: 'queuedMessages.deliverNow' }))
         })
         await waitFor(() => expect(mocks.addToast).toHaveBeenCalledTimes(1))
         expect(mocks.addToast.mock.calls[0][0].title).toBe('queuedMessages.deliverNowUnavailable')
         // The row is untouched; the affordance stays available for another try.
-        expect(screen.getByRole('button', { name: 'queuedMessages.deliverNow' })).toBeTruthy()
+        expect(menu.getByRole('button', { name: 'queuedMessages.deliverNow' })).toBeTruthy()
     })
 })

@@ -1225,6 +1225,7 @@ export default {
   'queuedMessages.retry': 'Retry',
   'queuedMessages.cancel': 'Cancel message',
   'queuedMessages.cancelSending': 'Cancel sending',
+  'queuedMessages.rowActions': 'Message actions',
   'queuedMessages.dismissFailed': 'Remove this message',
   'queuedMessages.cancelled': 'Cancelled',
   'queuedMessages.cancelledUnconfirmed': 'Removed from the queue, but the agent could not be reached. If it already has the message, it may still run.',

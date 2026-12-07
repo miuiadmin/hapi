@@ -1156,6 +1156,7 @@ export default {
   'queuedMessages.retry': '再試行',
   'queuedMessages.cancel': 'このメッセージをキャンセル',
   'queuedMessages.cancelSending': '送信をキャンセル',
+  'queuedMessages.rowActions': 'メッセージ操作',
   'queuedMessages.dismissFailed': 'このメッセージを削除',
   'queuedMessages.cancelled': '送信をキャンセルしました',
   'queuedMessages.cancelledUnconfirmed': 'キューから削除しましたが、エージェントに接続できません。すでに受け取っている場合は実行されることがあります。',

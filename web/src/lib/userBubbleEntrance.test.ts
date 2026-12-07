@@ -12,13 +12,9 @@ function box(height: number): HTMLElement {
     return element
 }
 
-function thread(listHeight: number, viewportHeight: number) {
-    const viewport = document.createElement('div') as HTMLElement
-    Object.defineProperties(viewport, {
-        scrollHeight: { configurable: true, value: listHeight },
-        clientHeight: { configurable: true, value: viewportHeight },
-    })
-    const list = box(listHeight)
+function thread() {
+    const viewport = box(530)
+    const list = box(2_000)
     const row = box(60)
     const bubble = box(60)
     bubble.className = 'happy-user-bubble'
@@ -47,36 +43,24 @@ describe('playUserBubbleEntrance', () => {
         else Reflect.deleteProperty(Element.prototype, 'animate')
     })
 
-    it('with the thread pinned to its bottom, the whole conversation glides up by one row and the bubble settles', () => {
-        const { list, row, bubble, viewport } = thread(2_000, 530)
-        expect(playUserBubbleEntrance({ list, row, viewport, pinnedToBottom: true, reduceMotion: false })).toBe(true)
-        // The row is 60 tall and the list leaves 12 between rows.
-        expect(played.map((entry) => entry.element)).toEqual([list, bubble])
-        expect(played[0]!.keyframes).toEqual([{ transform: 'translateY(72px)' }, { transform: 'translateY(0)' }])
-        expect(played[1]!.keyframes).toEqual([{ transform: 'scale(0.96)' }, { transform: 'scale(1)' }])
-    })
-
-    it('with the reader scrolled up, nothing glides: the new row is out of sight, so only the bubble settles', () => {
-        const { list, row, bubble, viewport } = thread(2_000, 530)
-        playUserBubbleEntrance({ list, row, viewport, pinnedToBottom: false, reduceMotion: false })
-        expect(played.map((entry) => entry.element)).toEqual([bubble])
-    })
-
-    it('with a conversation too short to scroll, the row itself rises a little way and fades in', () => {
-        const { list, row, bubble, viewport } = thread(300, 530)
-        playUserBubbleEntrance({ list, row, viewport, pinnedToBottom: true, reduceMotion: false })
-        expect(played.map((entry) => entry.element)).toEqual([bubble])
-        const from = played[0]!.keyframes[0] as Keyframe & { opacity?: number }
-        expect(from.transform).toBe('translateY(20px) scale(0.97)')
-        expect(from.opacity).toBe(0)
+    it('fades the row in, in place: the thread does not move and the row is not scaled or offset', () => {
+        const { row } = thread()
+        expect(playUserBubbleEntrance({ row, reduceMotion: false })).toBe(true)
+        // Only the row itself animates — never the list, never a second element of the row.
+        expect(played.map((entry) => entry.element)).toEqual([row])
+        // Opacity is all that runs: a message being taken swaps the row's footer content where the
+        // row stands, and no transform or scroll can be caught mid-motion by that swap.
+        const keyframes = played[0]!.keyframes as (Keyframe & { transform?: string })[]
+        expect(keyframes).toEqual([{ opacity: 0 }, { opacity: 1 }])
+        expect(keyframes.every((frame) => frame.transform === undefined)).toBe(true)
     })
 
     it('plays nothing where the page asks not to, or cannot, animate', () => {
-        const { list, row, viewport } = thread(2_000, 530)
-        expect(playUserBubbleEntrance({ list, row, viewport, pinnedToBottom: true, reduceMotion: true })).toBe(false)
+        const { row } = thread()
+        expect(playUserBubbleEntrance({ row, reduceMotion: true })).toBe(false)
         expect(played).toHaveLength(0)
 
         Reflect.deleteProperty(Element.prototype, 'animate')
-        expect(playUserBubbleEntrance({ list, row, viewport, pinnedToBottom: true, reduceMotion: false })).toBe(false)
+        expect(playUserBubbleEntrance({ row, reduceMotion: false })).toBe(false)
     })
 })

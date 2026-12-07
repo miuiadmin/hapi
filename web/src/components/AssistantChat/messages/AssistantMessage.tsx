@@ -31,6 +31,9 @@ export const HappyAssistantMessage = memo(function HappyAssistantMessage() {
     const ctx = useHappyChatContext()
     const showSessionSummaryInChat = useSessionSummaryInChat()
     const messageId = useAuiState((s) => s.message.id)
+    const isOptimisticPlaceholder = useAuiState(({ message }) => (
+        message.role === 'assistant' && message.metadata.isOptimistic === true && message.content.length === 0
+    ))
     const elementId = getConversationMessageAnchorId(messageId)
     const sourceMessageIds = useAuiState((s) => {
         const custom = s.message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
@@ -66,6 +69,11 @@ export const HappyAssistantMessage = memo(function HappyAssistantMessage() {
     const messageModel = useAuiState(({ message }) => (message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined)?.model)
     const turnCount = useAuiState(({ message }) => (message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined)?.turnCount)
     const roundSummary = useAuiState(({ message }) => (message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined)?.roundSummary)
+
+    // The runtime inserts an empty optimistic assistant after the taken prompt until real
+    // output exists. Keep it in the runtime (the turn is running), not in the transcript.
+    // Rendering its footer plus the list gap would move the bubble's landing at pickup.
+    if (isOptimisticPlaceholder) return null
 
     const metadata = { durationMs, usage, model: messageModel ?? null, turnCount, roundSummary }
 

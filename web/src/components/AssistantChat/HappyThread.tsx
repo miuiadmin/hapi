@@ -3051,9 +3051,10 @@ export const HappyThread = memo(function HappyThread(props: {
         clearFailureRetryTimer
     ])
 
-    // A message the user just sent rises out of the composer the moment its row shows (it is
-    // drawn after the thread's messages; see PendingUserMessages). The tail has already followed
-    // above, so the row is in place and the entrance only moves pixels.
+    // A message the user just sent fades in where its row shows (it is drawn after the thread's
+    // messages; see PendingUserMessages). The tail has already followed above, so the row stands in
+    // its place and the entrance moves nothing: only the row's opacity runs, and a message being
+    // taken swaps the row's footer content in place — no transform or scroll is left mid-motion.
     //
     // It runs with the tail-following above because a waiting row nearly always arrives with a new
     // window, which is what this effect is keyed on; the last row not being a new arrival costs
@@ -3067,18 +3068,15 @@ export const HappyThread = memo(function HappyThread(props: {
         if (row.dataset.hapiLocalSend !== 'true' || arrivalsPlayed.current.has(row)) return
         arrivalsPlayed.current.add(row)
         playUserBubbleEntrance({
-            list,
             row,
-            viewport: viewportRef.current,
-            pinnedToBottom: autoScrollEnabledRef.current && atBottomRef.current,
             reduceMotion: prefersReducedMotion(),
         })
     }, [appliedMessagesVersion, props.sessionId])
 
     /**
      * A waiting row has just been drawn in the thread: the tail follows it and, if it is a new
-     * arrival, it rises. The same as the two effects above do for a new window, run from the row so
-     * that it also happens when only the agent's being free has changed.
+     * arrival, it fades in. The same as the two effects above do for a new window, run from the row
+     * so that it also happens when only the agent's being free has changed.
      */
     const pendingRowShown = useCallback((row: HTMLElement) => {
         const viewport = viewportRef.current
@@ -3097,10 +3095,7 @@ export const HappyThread = memo(function HappyThread(props: {
         if (!list || row.dataset.hapiLocalSend !== 'true' || arrivalsPlayed.current.has(row)) return
         arrivalsPlayed.current.add(row)
         playUserBubbleEntrance({
-            list,
             row,
-            viewport,
-            pinnedToBottom: autoScrollEnabledRef.current && atBottomRef.current,
             reduceMotion: prefersReducedMotion(),
         })
     }, [scrollToBottomInstant, hasBlockingScrollRestore])

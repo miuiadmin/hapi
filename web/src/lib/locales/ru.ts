@@ -1074,6 +1074,7 @@ export default {
   'queuedMessages.retry': 'Повторить',
   'queuedMessages.cancel': 'Отменить сообщение',
   'queuedMessages.cancelSending': 'Отменить отправку',
+  'queuedMessages.rowActions': 'Действия с сообщением',
   'queuedMessages.dismissFailed': 'Удалить это сообщение',
   'queuedMessages.cancelled': 'Отправка отменена',
   'queuedMessages.cancelledUnconfirmed': 'Удалено из очереди, но агент недоступен. Если сообщение уже дошло до него, оно может быть выполнено.',

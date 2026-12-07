@@ -1223,6 +1223,7 @@ export default {
   'queuedMessages.retry': '重试',
   'queuedMessages.cancel': '取消这条消息',
   'queuedMessages.cancelSending': '取消发送',
+  'queuedMessages.rowActions': '消息操作',
   'queuedMessages.dismissFailed': '删掉这条消息',
   'queuedMessages.cancelled': '已取消发送',
   'queuedMessages.cancelledUnconfirmed': '已从排队中移除，但没连上代理。代理若已收到这条消息，仍可能执行。',

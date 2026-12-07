@@ -21,9 +21,11 @@ import {
     shouldShowScrollToBottomButton,
     ThreadMessagesById,
 } from '@/components/AssistantChat/HappyThread'
-import { AssistantRuntimeProvider, useExternalStoreRuntime } from '@assistant-ui/react'
+import { AssistantRuntimeProvider, useAuiState, useExternalStoreRuntime } from '@assistant-ui/react'
 import type { ThreadMessageLike } from '@assistant-ui/react'
 import type { ConversationOutlineItem } from '@/chat/outline'
+import { HappyChatProvider, type HappyChatContextValue } from '@/components/AssistantChat/context'
+import { HappyAssistantMessage } from '@/components/AssistantChat/messages/AssistantMessage'
 
 const outlineItems: ConversationOutlineItem[] = [
     {
@@ -120,6 +122,69 @@ describe('ThreadMessagesById', () => {
             expect(screen.queryByTestId('user-message')).not.toBeInTheDocument()
             expect(screen.queryByTestId('assistant-message')).not.toBeInTheDocument()
         })
+    })
+
+    it('does not add a timestamp-only assistant row below a taken prompt while the agent starts its reply', async () => {
+        const context: HappyChatContextValue = {
+            api: {} as HappyChatContextValue['api'], sessionId: 'optimistic-tail', metadata: null,
+            terminalToolDisplayMode: 'detailed', showSessionSummaryInChat: false, disabled: false,
+            onRefresh: () => {}, loadOlderMessagesPreservingScroll: async () => 'terminal-stop',
+        }
+        const previous: ThreadMessageLike = { id: 'previous', role: 'assistant', content: 'Previous answer' }
+        const taken: ThreadMessageLike = { id: 'prompt', role: 'user', content: 'Taken prompt' }
+        const reply: ThreadMessageLike = { id: 'reply', role: 'assistant', content: 'Real reply' }
+
+        function RunningState() {
+            const running = useAuiState(s => s.thread.isRunning)
+            const optimistic = useAuiState(s => {
+                const last = s.thread.messages.at(-1)
+                return last?.role === 'assistant' && last.metadata.isOptimistic === true
+            })
+            return <span data-testid="runtime-state" data-running={running} data-optimistic={optimistic} />
+        }
+
+        function Harness({ messages }: { messages: ThreadMessageLike[] }) {
+            // Use the real external-store runtime: it appends its own optimistic placeholder
+            // when the running agent has accepted this user message but has not produced output.
+            const runtime = useExternalStoreRuntime({
+                messages,
+                convertMessage: message => message,
+                isRunning: true,
+                onNew: async () => {},
+            })
+            return (
+                <I18nProvider>
+                    <AssistantRuntimeProvider runtime={runtime}>
+                        <HappyChatProvider value={context}>
+                            <RunningState />
+                            <div data-testid="loaded-tail" className="happy-thread-messages flex flex-col gap-3">
+                                <ThreadMessagesById components={{
+                                    UserMessage: () => <div>Taken prompt</div>,
+                                    AssistantMessage: HappyAssistantMessage,
+                                }} />
+                            </div>
+                        </HappyChatProvider>
+                    </AssistantRuntimeProvider>
+                </I18nProvider>
+            )
+        }
+
+        const view = render(<Harness messages={[previous]} />)
+        const list = screen.getByTestId('loaded-tail')
+        expect(list.children).toHaveLength(1)
+        view.rerender(<Harness messages={[previous, taken]} />)
+        await waitFor(() => expect(screen.getByTestId('runtime-state')).toHaveAttribute('data-optimistic', 'true'))
+        // Keep the run active (composer/Stop depend on it), but lay out no extra row or gap
+        // after the prompt. Previously the placeholder's empty body still had a timestamp/footer.
+        expect(screen.getByTestId('runtime-state')).toHaveAttribute('data-running', 'true')
+        expect(list.children).toHaveLength(2)
+        expect(list.lastElementChild).toHaveTextContent('Taken prompt')
+
+        view.rerender(<Harness messages={[previous, taken, reply]} />)
+        await waitFor(() => expect(list.lastElementChild).toHaveTextContent('Real reply'))
+        expect(screen.getByTestId('runtime-state')).toHaveAttribute('data-optimistic', 'false')
+        expect(list.children).toHaveLength(3)
+        expect(list.lastElementChild).toHaveAttribute('data-hapi-message-role', 'assistant')
     })
 })
 
