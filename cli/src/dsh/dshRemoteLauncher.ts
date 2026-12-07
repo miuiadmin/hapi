@@ -385,12 +385,12 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
 
 
             if (this.abortCompletion) {
-                // An abort is closing (or just closed) the ACP session; let it
-                // finish before dequeuing, so this message never targets the
-                // session being closed nor skips the respawn branch.
+                // The close may still be in flight after this batch was
+                // collected. The initiating caller owns any rejection; the
+                // loop waits for settlement, then checks whether it can dispatch.
                 const pending = this.abortCompletion
                 this.abortCompletion = null
-                await pending
+                await pending.catch(() => {})
                 if (generationAtDequeue !== this.abortGeneration) {
                     // A user stop landed while this batch waited for the pending
                     // close: the user saw 'Session aborted' and the queue was
