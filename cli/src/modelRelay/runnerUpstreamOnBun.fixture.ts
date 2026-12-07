@@ -11,18 +11,29 @@ import { startRunnerRelay } from './runnerRelay'
  * answer and then says nothing, it makes two requests and says — in one line of
  * JSON on stdout — what became of each.
  *
- *  1. A plain `fetch`, without the relay: cut by the runtime's timer a little
- *     after its idle seconds — or not, on a Bun that does not know the setting.
+ *  1. A plain `fetch`, without the relay: cut by the runtime's timer — or not,
+ *     on a Bun that does not know the setting. The timer does not cut at the
+ *     idle seconds: it is kept in sweeps four seconds apart, so with two
+ *     seconds asked for the request is cut somewhere between four and eight
+ *     seconds after its last word (measured, Bun 1.3.14: macOS 4.00 s four
+ *     times out of four; a Linux CI runner 7.99 s). It is waited for up to
+ *     twenty seconds, and when it cut is what the second request goes by.
  *  2. The same gateway through the relay: the call has waits of its own, and
- *     the runtime's is switched off; a silence three times the runtime's timer
- *     must leave the call on, and the gateway's end must reach the hub as `end`.
+ *     the runtime's is switched off; a silence longer than the first request
+ *     was given — at least SILENCE_MS, and three seconds more than the runtime
+ *     took to give up on it — must leave the call on, and the gateway's end
+ *     must reach the hub as `end`.
  *
  *   env  BUN_CONFIG_HTTP_IDLE_TIMEOUT  the runtime's idle timer, in seconds (set by the test)
- *   env  SILENCE_MS                    how long the gateway says nothing in the second request (default 6000)
+ *   env  SILENCE_MS                    the least the gateway says nothing in the second request (default 6000)
+ *   env  CONTROL_WAIT_MS               how long the first request is watched for the runtime to cut it (default 20000)
  */
 
 const IDLE_S = Number(process.env.BUN_CONFIG_HTTP_IDLE_TIMEOUT ?? '0')
 const SILENCE_MS = Number(process.env.SILENCE_MS ?? '6000')
+const CONTROL_WAIT_MS = Number(process.env.CONTROL_WAIT_MS ?? '20000')
+/** How much longer than the runtime's own cut the gateway is silent in the request through the relay. */
+const LONGER_THAN_THE_RUNTIME_MS = 3000
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 async function until(what: () => boolean, ms: number): Promise<boolean> {
     const deadline = Date.now() + ms
@@ -98,7 +109,7 @@ async function plainFetch(base: string): Promise<Answer> {
         (read) => ({ kind: 'read' as const, done: read.done }),
         (error: unknown) => ({ kind: 'failed' as const, error: `${(error as Error)?.name ?? ''}: ${(error as Error)?.message ?? ''}` }),
     )
-    const outcome = await Promise.race([reading, sleep(SILENCE_MS + 2000).then(() => ({ kind: 'quiet' as const }))])
+    const outcome = await Promise.race([reading, sleep(CONTROL_WAIT_MS).then(() => ({ kind: 'quiet' as const }))])
     if (outcome.kind === 'quiet') return answer
     answer.cutAfterSilenceMs = Date.now() - since
     if (outcome.kind === 'failed') answer.error = outcome.error
@@ -106,7 +117,7 @@ async function plainFetch(base: string): Promise<Answer> {
     return answer
 }
 
-async function throughTheRelay(base: string, finish: () => void): Promise<Answer & { frames: string[] }> {
+async function throughTheRelay(base: string, finish: () => void, silenceMs: number): Promise<Answer & { frames: string[] }> {
     const { configuration } = await import('@/configuration')
     configuration._setCliApiToken('scratch-token-of-the-relay-fixture')
     const socket = new FakeSocket('ws://127.0.0.1:1/api/runner-relay?machineId=m-scratch', {})
@@ -125,12 +136,11 @@ async function throughTheRelay(base: string, finish: () => void): Promise<Answer
         socket.receiveText(JSON.stringify({ t: 'open', id: 1, session: 'sess-scratch', tokenHash: 'hash-scratch', source, method: 'POST', path: '/v1/messages', headers: {}, bodyBytes: 0, authStyle: 'x-api-key' }))
         if (!(await until(() => socket.hasDataOf(1), 5000))) throw new Error(`the gateway's first word did not come through: ${JSON.stringify(socket.textFrames())}`)
         answer.firstWordAt = Date.now()
-        // The gateway says nothing for three of the runtime's timers.
-        const since = Date.now()
-        await sleep(SILENCE_MS)
+        // The gateway says nothing for longer than the runtime took to give up on the plain request.
+        await sleep(silenceMs)
         const soFar = socket.textFrames().filter((frame) => frame.id === 1 && frame.t === 'error')
         if (soFar.length > 0) {
-            answer.cutAfterSilenceMs = SILENCE_MS
+            answer.cutAfterSilenceMs = silenceMs
             answer.error = String(soFar[0]!.message ?? '')
             return { ...answer, frames: socket.textFrames().map((frame) => String(frame.t)) }
         }
@@ -149,8 +159,10 @@ async function main(): Promise<void> {
     const gateway = await startGateway()
     try {
         const control = await plainFetch(gateway.base)
-        const relay = await throughTheRelay(gateway.base, gateway.finish)
-        console.log(JSON.stringify({ runtime: typeof Bun !== 'undefined' ? Bun.version : null, idleSeconds: IDLE_S, silenceMs: SILENCE_MS, control, relay }))
+        // Longer than the runtime's own cut by a good margin, and SILENCE_MS at the least.
+        const silenceMs = Math.max(SILENCE_MS, (control.cutAfterSilenceMs ?? 0) + LONGER_THAN_THE_RUNTIME_MS)
+        const relay = await throughTheRelay(gateway.base, gateway.finish, silenceMs)
+        console.log(JSON.stringify({ runtime: typeof Bun !== 'undefined' ? Bun.version : null, idleSeconds: IDLE_S, silenceMs, control, relay }))
     } finally {
         await gateway.stop()
     }

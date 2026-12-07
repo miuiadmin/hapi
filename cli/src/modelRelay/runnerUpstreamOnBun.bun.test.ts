@@ -12,6 +12,7 @@ interface Report {
     failure?: string
     runtime: string | null
     idleSeconds: number
+    /** How long the gateway said nothing in the request through the relay: at least what was asked, and longer than the plain request was given. */
     silenceMs: number
     /** The plain `fetch`: cut by the runtime's idle timer after its silence, or left alone where the runtime does not know the setting. */
     control: { cutAfterSilenceMs: number | null; error: string | null }
@@ -39,6 +40,7 @@ async function runOnBun(): Promise<Report> {
         const line = stdout.split('\n').find((candidate) => candidate.startsWith('{'))
         if (code !== 0 || !line) throw new Error(`the relay on Bun did not report (exit ${code}): ${stderr.slice(-600) || stdout.slice(-600)}`)
         const report = JSON.parse(line) as Report
+        // What was measured goes with a failure: on CI the first form of this test said "expected 7998 to be less than 6000" and nothing of the rest.
         if (report.failure) throw new Error(`the relay on Bun failed: ${report.failure}`)
         return report
     } finally {
@@ -53,25 +55,32 @@ async function runOnBun(): Promise<Report> {
  * says nothing trips it — as "could not reach it: timed out" — before the
  * call's own wait on a silent answer, or level with it. The relay switches
  * that timer off for its requests: the call's waits are its own.
+ *
+ * The timer is kept in sweeps four seconds apart (the fixture says it): with
+ * two seconds asked for, a plain request is cut four to eight seconds after
+ * its last word — four on a Mac, eight on a Linux CI runner. So the request
+ * through the relay is silent for longer than the plain one was given, not
+ * for a silence fixed at three times two seconds.
  */
 describe('the runner relay on Bun: the runtime\'s own idle timer', () => {
-    it('a gateway that began to answer and then says nothing for three of the runtime\'s timers is not given up on by it; the answer\'s end reaches the hub', async (ctx) => {
+    it('a gateway that began to answer and then says nothing for longer than the runtime gave a plain request is not given up on through the relay; the answer\'s end reaches the hub', async (ctx) => {
         const report = await runOnBun()
+        const asMeasured = `as measured: ${JSON.stringify(report)}`
         expect(report.runtime).toMatch(/^\d+\./)
         expect(report.idleSeconds).toBe(2)
-        // A plain request is cut by the runtime's timer a little after its two seconds: that the timer is there, and as short as asked.
+        // A plain request is cut by the runtime's timer: that the timer is there, and as short as this Bun keeps it.
         if (report.control.cutAfterSilenceMs === null) {
-            ctx.skip(true, `this Bun (${report.runtime}) does not shorten its idle timer with BUN_CONFIG_HTTP_IDLE_TIMEOUT`)
+            ctx.skip(true, `this Bun (${report.runtime}) did not cut a plain request that fell silent, in twenty seconds, with BUN_CONFIG_HTTP_IDLE_TIMEOUT=2`)
             return
         }
-        expect(report.control.error).toMatch(/timed out/i)
-        expect(report.control.cutAfterSilenceMs).toBeGreaterThanOrEqual(1500)
-        expect(report.control.cutAfterSilenceMs).toBeLessThan(report.silenceMs)
-        // Through the relay: six seconds of silence, no error frame; then the gateway's end, and the hub gets `end`.
-        expect(report.relay.cutAfterSilenceMs).toBeNull()
-        expect(report.relay.error).toBeNull()
-        expect(report.relay.ended).toBe(true)
-        expect(report.relay.frames.filter((frame) => frame === 'error')).toEqual([])
-        expect(report.relay.frames).toContain('end')
+        expect(report.control.error, asMeasured).toMatch(/timed out/i)
+        expect(report.control.cutAfterSilenceMs, asMeasured).toBeGreaterThanOrEqual(1500)
+        // Through the relay: a silence longer than that, no error frame; then the gateway's end, and the hub gets `end`.
+        expect(report.silenceMs, asMeasured).toBeGreaterThan(report.control.cutAfterSilenceMs!)
+        expect(report.relay.cutAfterSilenceMs, asMeasured).toBeNull()
+        expect(report.relay.error, asMeasured).toBeNull()
+        expect(report.relay.ended, asMeasured).toBe(true)
+        expect(report.relay.frames.filter((frame) => frame === 'error'), asMeasured).toEqual([])
+        expect(report.relay.frames, asMeasured).toContain('end')
     }, 60_000)
 })
