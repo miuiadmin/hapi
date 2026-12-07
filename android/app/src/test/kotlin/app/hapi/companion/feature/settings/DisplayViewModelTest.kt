@@ -43,6 +43,12 @@ class DisplayViewModelTest {
             viewModel.setShowPresenceBadge(false)
             assertFalse(awaitItem().showPresenceBadge)
 
+            viewModel.setEagerLoading(true)
+            assertTrue(awaitItem().eagerLoading)
+
+            viewModel.setBaselineMode(true)
+            assertTrue(awaitItem().baselineMode)
+
             viewModel.setSessionListStatusMode(SessionListStatusMode.DETAILED)
             assertEquals(SessionListStatusMode.DETAILED, awaitItem().sessionListStatusMode)
 

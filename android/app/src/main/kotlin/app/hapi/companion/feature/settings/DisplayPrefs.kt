@@ -127,6 +127,10 @@ data class DisplaySettings(
     val compactRows: Boolean = false,
     /** Presence indicator badge on session icon corner (web default `true`). */
     val showPresenceBadge: Boolean = true,
+    /** Prefetch active & top recent sessions in the background for faster opening. */
+    val eagerLoading: Boolean = false,
+    /** Prefetch all sessions in the list for instant opening everywhere. */
+    val baselineMode: Boolean = false,
     /** Row status detail (web `hapi-session-list-status-mode`, default standard). */
     val sessionListStatusMode: SessionListStatusMode = SessionListStatusMode.STANDARD,
     /** Session metadata visibility gates. */
@@ -203,6 +207,8 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
             keepUnreadSessionsVisible = prefs[KEEP_UNREAD_KEY] ?: true,
             compactRows = prefs[COMPACT_ROWS_KEY] ?: false,
             showPresenceBadge = prefs[SHOW_PRESENCE_BADGE_KEY] ?: true,
+            eagerLoading = prefs[EAGER_LOADING_KEY] ?: false,
+            baselineMode = prefs[BASELINE_MODE_KEY] ?: false,
             sessionListStatusMode = SessionListStatusMode.fromStorageKey(prefs[STATUS_MODE_KEY]),
             headerMetadata = SessionHeaderMetadata(
                 showLabels = prefs[HEADER_SHOW_LABELS_KEY] ?: true,
@@ -229,6 +235,8 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         prefs[KEEP_UNREAD_KEY] = next.keepUnreadSessionsVisible
         prefs[COMPACT_ROWS_KEY] = next.compactRows
         prefs[SHOW_PRESENCE_BADGE_KEY] = next.showPresenceBadge
+        prefs[EAGER_LOADING_KEY] = next.eagerLoading
+        prefs[BASELINE_MODE_KEY] = next.baselineMode
         prefs[STATUS_MODE_KEY] = next.sessionListStatusMode.storageKey
         prefs[HEADER_SHOW_LABELS_KEY] = next.headerMetadata.showLabels
         prefs[HEADER_AGENT_KEY] = next.headerMetadata.agent
@@ -252,6 +260,8 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         val KEEP_UNREAD_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("keep_unread_sessions_visible")
         val COMPACT_ROWS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_compact_rows")
         val SHOW_PRESENCE_BADGE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_show_presence_badge")
+        val EAGER_LOADING_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_eager_loading")
+        val BASELINE_MODE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_baseline_mode")
         val STATUS_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("session_list_status_mode")
         val FONT_SCALE_KEY: Preferences.Key<Float> = floatPreferencesKey("font_scale")
         val HEADER_SHOW_LABELS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_show_labels")

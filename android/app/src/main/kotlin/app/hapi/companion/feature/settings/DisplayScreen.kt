@@ -31,6 +31,8 @@ fun SettingsDisplayScreen(
         onSetKeepUnreadSessionsVisible = viewModel::setKeepUnreadSessionsVisible,
         onSetCompactRows = viewModel::setCompactRows,
         onSetShowPresenceBadge = viewModel::setShowPresenceBadge,
+        onSetEagerLoading = viewModel::setEagerLoading,
+        onSetBaselineMode = viewModel::setBaselineMode,
         onSetSessionListStatusMode = viewModel::setSessionListStatusMode,
         onSetFontScale = viewModel::setFontScale,
         onSetHeaderMetadata = viewModel::setHeaderMetadata,
@@ -54,6 +56,8 @@ internal fun SettingsDisplayContent(
     onSetKeepUnreadSessionsVisible: (Boolean) -> Unit = {},
     onSetCompactRows: (Boolean) -> Unit = {},
     onSetShowPresenceBadge: (Boolean) -> Unit = {},
+    onSetEagerLoading: (Boolean) -> Unit = {},
+    onSetBaselineMode: (Boolean) -> Unit = {},
 ) {
     SettingsPage(
         title = stringResource(R.string.settings_category_display),
@@ -105,6 +109,20 @@ internal fun SettingsDisplayContent(
                 description = stringResource(R.string.settings_display_show_presence_badge_description),
                 checked = settings.showPresenceBadge,
                 onCheckedChange = onSetShowPresenceBadge,
+            )
+            SettingsDivider()
+            SwitchRow(
+                label = stringResource(R.string.settings_display_eager_loading),
+                description = stringResource(R.string.settings_display_eager_loading_description),
+                checked = settings.eagerLoading,
+                onCheckedChange = onSetEagerLoading,
+            )
+            SettingsDivider()
+            SwitchRow(
+                label = stringResource(R.string.settings_display_baseline_mode),
+                description = stringResource(R.string.settings_display_baseline_mode_description),
+                checked = settings.baselineMode,
+                onCheckedChange = onSetBaselineMode,
             )
             SettingsDivider()
             ChoiceRow(

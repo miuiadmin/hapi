@@ -80,6 +80,8 @@ class SettingsBackupGateway(
         map["hapi-keep-unread-sessions-visible"] = display.keepUnreadSessionsVisible.toString()
         map["hapi-session-list-compact-rows"] = display.compactRows.toString()
         map["hapi-session-list-show-presence-badge"] = display.showPresenceBadge.toString()
+        map["hapi-session-list-eager-loading"] = display.eagerLoading.toString()
+        map["hapi-session-list-baseline-mode"] = display.baselineMode.toString()
         map["hapi-session-list-status-mode"] = display.sessionListStatusMode.storageKey
         map["hapi-session-header-metadata"] = encodeHeaderMetadata(display.headerMetadata)
         map["hapi-code-wrap"] = codeWrap.toString()
@@ -161,6 +163,10 @@ class SettingsBackupGateway(
                     ?: defaultDisplay.compactRows,
                 showPresenceBadge = settings["hapi-session-list-show-presence-badge"]?.toBooleanStrictOrNull()
                     ?: defaultDisplay.showPresenceBadge,
+                eagerLoading = settings["hapi-session-list-eager-loading"]?.toBooleanStrictOrNull()
+                    ?: defaultDisplay.eagerLoading,
+                baselineMode = settings["hapi-session-list-baseline-mode"]?.toBooleanStrictOrNull()
+                    ?: defaultDisplay.baselineMode,
                 sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings["hapi-session-list-status-mode"]),
                 headerMetadata = decodeHeaderMetadata(settings["hapi-session-header-metadata"]),
                 fontScale = settings["hapi-font-scale"]?.toFloatOrNull()

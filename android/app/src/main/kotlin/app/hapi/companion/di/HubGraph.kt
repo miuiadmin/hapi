@@ -18,6 +18,7 @@ import app.hapi.data.sse.GlobalSsePipe
 import app.hapi.data.sse.AndroidNetworkMonitor
 import app.hapi.data.sse.NetworkRoute
 import app.hapi.data.sse.OkHttpSseTransport
+import app.hapi.data.network.NetworkProfileMonitor
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.data.sse.SseTokenProvider
@@ -115,6 +116,8 @@ class HubGraph(
     val visibilityReporter: VisibilityReporter =
         VisibilityReporter(session.api::setVisibility, scope)
 
+    val networkProfileMonitor: NetworkProfileMonitor = NetworkProfileMonitor()
+
     private val sseTransport: OkHttpSseTransport = OkHttpSseTransport()
 
     /**
@@ -135,10 +138,14 @@ class HubGraph(
         scope = scope,
         onConnectionClosed = { _, subscriptionId -> visibilityReporter.onClose(subscriptionId) },
         onUnsubscribed = visibilityReporter::onUnsubscribe,
-        onTransportSuccess = { endpoint -> endpointRouter.recordSuccess(endpoint) },
+        onTransportSuccess = { endpoint ->
+            endpointRouter.recordSuccess(endpoint)
+            networkProfileMonitor.setSlowTransport(false)
+        },
         onTransportFailure = { endpoint, code ->
             if (code == null || code in 502..504) {
                 endpointRouter.recordNetworkFailure(endpoint)
+                networkProfileMonitor.setSlowTransport(true)
             } else {
                 endpointRouter.recordHttpResponse(code, endpoint)
             }
@@ -234,12 +241,15 @@ class HubGraph(
     fun prefetchSessionTail(sessionId: String) {
         if (sessionId.isBlank()) return
         scope.launch {
-            runCatching {
-                val store = messageWindows.open(sessionId)
-                store.activate()
-                store.syncTail()
-            }
+            runCatching { prefetchSessionTailNow(sessionId) }
         }
+    }
+
+    suspend fun prefetchSessionTailNow(sessionId: String) {
+        if (sessionId.isBlank()) return
+        val store = messageWindows.open(sessionId)
+        store.activate()
+        store.syncTail()
     }
 
     /**

@@ -157,6 +157,10 @@
     <string name="settings_display_compact_rows_description">Меньшие иконки и плотнее строки, без подзаголовка проекта</string>
     <string name="settings_display_show_presence_badge">Значок статуса на иконке</string>
     <string name="settings_display_show_presence_badge_description">Показывать значок статуса (работает/ожидает/остановлена) в углу иконки</string>
+    <string name="settings_display_eager_loading">Упреждающая загрузка</string>
+    <string name="settings_display_eager_loading_description">Фоновая предзагрузка активных и верхних недавних сессий для быстрого открытия</string>
+    <string name="settings_display_baseline_mode">Базовый режим</string>
+    <string name="settings_display_baseline_mode_description">Предзагружать все сессии в списке для мгновенного открытия (больше запросов к хабу)</string>
     <string name="settings_chat_tool_card_display">Карточки инструментов</string>
     <string name="settings_chat_tool_card_display_grouped">Группой</string>
     <string name="settings_chat_tool_card_display_compact">Компактно</string>

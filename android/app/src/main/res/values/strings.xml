@@ -158,6 +158,10 @@
     <string name="settings_display_compact_rows_description">Smaller icons and tighter row spacing, no project subtitle line</string>
     <string name="settings_display_show_presence_badge">Presence badge on avatar</string>
     <string name="settings_display_show_presence_badge_description">Presence badge on the session icon corner (working/waiting/stopped)</string>
+    <string name="settings_display_eager_loading">Eager loading</string>
+    <string name="settings_display_eager_loading_description">Prefetch active sessions and the top recent sessions in the background for faster opening</string>
+    <string name="settings_display_baseline_mode">Baseline mode</string>
+    <string name="settings_display_baseline_mode_description">Prefetch every session in the list for instant opening everywhere (uses more hub requests)</string>
     <string name="settings_chat_tool_card_display">Tool cards</string>
     <string name="settings_chat_tool_card_display_grouped">Grouped</string>
     <string name="settings_chat_tool_card_display_compact">Compact</string>

@@ -48,6 +48,14 @@ class DisplayViewModel(
         write { it.copy(showPresenceBadge = enabled) }
     }
 
+    fun setEagerLoading(enabled: Boolean) {
+        write { it.copy(eagerLoading = enabled) }
+    }
+
+    fun setBaselineMode(enabled: Boolean) {
+        write { it.copy(baselineMode = enabled) }
+    }
+
     fun setSessionListStatusMode(mode: SessionListStatusMode) {
         write { it.copy(sessionListStatusMode = mode) }
     }

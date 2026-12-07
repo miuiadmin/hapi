@@ -164,6 +164,10 @@
     <string name="settings_display_compact_rows_description">更小的图标和更紧凑的行间距，隐藏项目副标题行</string>
     <string name="settings_display_show_presence_badge">头像角标在线状态</string>
     <string name="settings_display_show_presence_badge_description">在会话图标的角落显示在线状态徽章（运行中/等待/已停止）</string>
+    <string name="settings_display_eager_loading">积极加载</string>
+    <string name="settings_display_eager_loading_description">自动预取活跃会话及最靠前的几个最近会话，点开更快</string>
+    <string name="settings_display_baseline_mode">基线模式</string>
+    <string name="settings_display_baseline_mode_description">预取列表里的全部会话，点开即现（会增加 hub 请求量）</string>
     <string name="settings_chat_tool_card_display">工具卡片</string>
     <string name="settings_chat_tool_card_display_grouped">分组</string>
     <string name="settings_chat_tool_card_display_compact">紧凑</string>

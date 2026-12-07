@@ -1084,6 +1084,7 @@ private class SessionListViewModelHolder : ViewModel() {
     private var graph: HubGraph? = null
     private var scope: CoroutineScope? = null
     private var model: SessionListViewModel? = null
+    private var prefetcher: app.hapi.companion.feature.sessions.EagerSessionPrefetcher? = null
 
     fun forHub(
         hubGraph: HubGraph,
@@ -1093,11 +1094,19 @@ private class SessionListViewModelHolder : ViewModel() {
         groupDisplayPrefs: SessionGroupDisplayPrefs,
     ): SessionListViewModel {
         model?.takeIf { graph === hubGraph }?.let { return it }
+        prefetcher?.stop()
         model?.stop()
         scope?.cancel()
         val nextScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         graph = hubGraph
         scope = nextScope
+        prefetcher = app.hapi.companion.feature.sessions.EagerSessionPrefetcher(
+            sessionsFlow = hubGraph.sessionStore.sessions,
+            displaySettingsFlow = displayPrefs.settings,
+            networkProfileFlow = hubGraph.networkProfileMonitor.profile,
+            prefetchSession = hubGraph::prefetchSessionTailNow,
+            scope = nextScope,
+        )
         return SessionListViewModel(
             sessionStore = hubGraph.sessionStore,
             machineStore = hubGraph.machineStore,
@@ -1130,6 +1139,7 @@ private class SessionListViewModelHolder : ViewModel() {
     }
 
     override fun onCleared() {
+        prefetcher?.stop()
         model?.stop()
         scope?.cancel()
     }

@@ -160,6 +160,10 @@
     <string name="settings_display_compact_rows_description">アイコンを小さくして行間を詰め、プロジェクト行を隠します</string>
     <string name="settings_display_show_presence_badge">アバターの状態バッジ</string>
     <string name="settings_display_show_presence_badge_description">アイコン隅にオンライン状態バッジ（作業中/待機/停止）を表示します</string>
+    <string name="settings_display_eager_loading">先読み読み込み</string>
+    <string name="settings_display_eager_loading_description">実行中のセッションと上位の最近セッションをバックグラウンドで先読みします</string>
+    <string name="settings_display_baseline_mode">ベースラインモード</string>
+    <string name="settings_display_baseline_mode_description">一覧の全セッションを先読みして即座に開けるようにします（通信量が増えます）</string>
     <string name="settings_chat_tool_card_display">ツールカード</string>
     <string name="settings_chat_tool_card_display_grouped">グループ</string>
     <string name="settings_chat_tool_card_display_compact">コンパクト</string>
