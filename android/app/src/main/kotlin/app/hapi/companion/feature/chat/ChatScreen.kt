@@ -59,6 +59,7 @@ import androidx.compose.runtime.remember
 
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -97,6 +98,10 @@ import app.hapi.companion.feature.chat.composer.ComposerStatus
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
+import app.hapi.companion.feature.chat.voice.VoiceAssistantController
+import app.hapi.companion.feature.chat.voice.VoiceAssistantState
+import app.hapi.companion.feature.chat.voice.VoiceStatusBar
+import app.hapi.companion.feature.settings.VoiceInputMode
 import app.hapi.companion.feature.chat.composer.displayedPermissionMode
 import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
@@ -187,6 +192,10 @@ internal fun ChatScreen(
     toasts: HapiToastHostState = LocalHapiToasts.current,
     /** null ⇒ mic button hidden (tests / previews without a controller). */
     dictation: DictationController? = null,
+    /** null ⇒ voice assistant mode unavailable (tests / previews). */
+    voiceAssistant: VoiceAssistantController? = null,
+    /** Active voice mode (`ASSISTANT` vs `DICTATION`). */
+    voiceInputMode: VoiceInputMode = VoiceInputMode.DICTATION,
     /** Top-bar folder icon → session files browser (B-M4c). */
     onOpenFiles: () -> Unit = {},
     /** Markdown file citations → file viewer (full mode; optional line hint). */
@@ -328,9 +337,13 @@ internal fun ChatScreen(
             )
         }
     }
-    // ------------------------------------------------------------ dictation --
+    // ------------------------------------------------------------ dictation & voice assistant --
     val dictationState = dictation?.state?.collectAsState()?.value ?: DictationState.Idle
     val dictationAvailable = dictation?.isAvailable?.collectAsState()?.value ?: false
+    val voiceAssistantState = voiceAssistant?.state?.collectAsState()?.value ?: VoiceAssistantState.Idle
+    var pendingVoiceAction by remember { mutableStateOf<String?>(null) }
+    val latestSessionTitle by rememberUpdatedState(state.header.title)
+    val latestSessionSubtitle by rememberUpdatedState(state.header.agentLabel)
     LaunchedEffect(dictation) {
         dictation?.refreshAvailability()
     }
@@ -359,15 +372,38 @@ internal fun ChatScreen(
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        val action = pendingVoiceAction
+        pendingVoiceAction = null
         if (granted) {
-            dictation?.toggle()
+            if (action == "assistant") {
+                voiceAssistant?.toggle(latestSessionTitle, latestSessionSubtitle)
+            } else {
+                dictation?.toggle()
+            }
         } else {
             scope.launch {
                 toasts.showNotice(context.getString(R.string.chat_notice_mic_permission))
             }
         }
     }
+    val onToggleVoiceAssistant: () -> Unit = toggleVoice@{
+        val va = voiceAssistant ?: return@toggleVoice
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        when {
+            voiceAssistantState !is VoiceAssistantState.Idle && voiceAssistantState !is VoiceAssistantState.Error -> va.stop()
+            granted -> va.toggle(latestSessionTitle, latestSessionSubtitle)
+            else -> {
+                pendingVoiceAction = "assistant"
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
     val onDictationToggle: () -> Unit = toggle@{
+        if (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null) {
+            onToggleVoiceAssistant()
+            return@toggle
+        }
         val controller = dictation ?: return@toggle
         // Stopping never needs the permission; starting checks + requests it.
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -375,7 +411,10 @@ internal fun ChatScreen(
         when {
             dictationState !is DictationState.Idle -> controller.toggle()
             granted -> controller.toggle()
-            else -> micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            else -> {
+                pendingVoiceAction = "dictation"
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
         }
     }
     val slashSuggestions by viewModel.slashSuggestions.collectAsState()
@@ -597,6 +636,8 @@ internal fun ChatScreen(
                         },
                         onToggleConciseView = { viewModel.setConciseView(!conciseView) },
                         conciseViewEnabled = conciseView,
+                        onToggleVoiceAssistant = if (voiceAssistant != null) onToggleVoiceAssistant else null,
+                        voiceAssistantActive = voiceAssistantState is VoiceAssistantState.Connecting || voiceAssistantState is VoiceAssistantState.Connected,
                         onRename = { renameDialogOpen = true },
                         onExport = if (sessionExport != null) {
                             { exportDialogOpen = true }
@@ -731,7 +772,11 @@ internal fun ChatScreen(
                                 make = TaskMaker { request, text, onDone -> viewModel.createTask(request, text, onDone) },
                                 history = if (viewModel.sessionId in taskHistoryBlind) null else viewModel.taskHistorySource(),
                             ),
-                            dictation = if (dictationAvailable) dictationState else null,
+                            dictation = if (dictationAvailable || (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null)) {
+                                dictationState
+                            } else {
+                                null
+                            },
                             onDictationToggle = onDictationToggle,
                             onDictationCancel = { dictation?.cancel() },
                             onOpenFiles = onOpenFiles,
@@ -778,6 +823,14 @@ internal fun ChatScreen(
                     // Metadata-driven via SSE, visible even while the transcript is
                     // still loading (#873).
                     cursorMigrationBanner?.let { CursorMigrationBanner(state = it) }
+                    voiceAssistant?.let { va ->
+                        VoiceStatusBar(
+                            state = voiceAssistantState,
+                            onToggleMute = va::toggleMute,
+                            onStop = va::stop,
+                            onDismissError = va::dismissError,
+                        )
+                    }
                     homeBot?.let { bot ->
                         BotLedgerBar(
                             bot = bot,
@@ -1110,6 +1163,8 @@ private fun SessionOverflowMenu(
     /** null ⇒ no concise-view row (tests / previews). The web has it as a header button. */
     onToggleConciseView: (() -> Unit)? = null,
     conciseViewEnabled: Boolean = false,
+    onToggleVoiceAssistant: (() -> Unit)? = null,
+    voiceAssistantActive: Boolean = false,
     /** null ⇒ hidden (hub has no translation provider and the session is off). */
     onToggleTranslateInput: (() -> Unit)? = null,
     translateInputEnabled: Boolean = false,
@@ -1125,15 +1180,28 @@ private fun SessionOverflowMenu(
             LinkedPrMenuSection(info = linkedPr, onOpen = { open = false })
         }
         HapiActionMenuHeading()
-        HapiActionMenuItem(
-            text = stringResource(R.string.sessions_action_rename),
-            icon = HapiIcons.Edit,
-            onClick = {
-                open = false
-                onRename()
-            },
-        )
-        HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_rename),
+                icon = HapiIcons.Edit,
+                onClick = {
+                    open = false
+                    onRename()
+                },
+            )
+            HapiActionMenuGap()
+        if (onToggleVoiceAssistant != null) {
+            HapiActionMenuItem(
+                text = stringResource(
+                    if (voiceAssistantActive) R.string.chat_voice_assistant_stop else R.string.chat_voice_assistant_start,
+                ),
+                icon = app.hapi.companion.ui.components.MicGlyph,
+                onClick = {
+                    open = false
+                    onToggleVoiceAssistant()
+                },
+            )
+            HapiActionMenuGap()
+        }
         if (onLinkPr != null) {
             HapiActionMenuItem(
                 text = stringResource(R.string.sessions_menu_link_pr),

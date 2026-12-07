@@ -42,7 +42,11 @@ import app.hapi.companion.feature.chat.attachments.AttachmentPreparer
 import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.HapiDictationApi
+import app.hapi.companion.feature.chat.voice.OkHttpVoiceAssistantSocketFactory
+import app.hapi.companion.feature.chat.voice.VoiceAssistantController
 import app.hapi.companion.feature.settings.DictationSettingsViewModel
+import app.hapi.companion.feature.settings.VoiceInputMode
+import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.ChatSettingsViewModel
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
@@ -631,8 +635,9 @@ fun HapiNavigation() {
             }
             val holder = viewModel<ChatViewModelHolder>(
                 key = "chat:${hubGraph.hubUrl}:$sessionId",
-                factory = viewModelFactory { ChatViewModelHolder(hubGraph, sessionId, appContext) },
+                factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
             )
+            val voiceSettings by graph.voicePrefs.settings.collectAsState(initial = app.hapi.companion.feature.settings.VoiceSettings())
             DisposableEffect(holder) {
                 composedChat.value = ComposedChat(hubGraph.hubUrl, holder.viewModel)
                 onDispose {
@@ -694,6 +699,8 @@ fun HapiNavigation() {
                     }
                 },
                 dictation = holder.dictation,
+                voiceAssistant = holder.voiceAssistant,
+                voiceInputMode = voiceSettings.voiceMode,
                 onOpenFiles = { navController.navigate(Routes.files(sessionId)) },
                 onOpenFile = { path, line ->
                     // Chat citations open full mode; the cited line renders as
@@ -751,7 +758,7 @@ fun HapiNavigation() {
                 viewModel<ChatViewModelHolder>(
                     viewModelStoreOwner = owner,
                     key = "chat:${hubGraph.hubUrl}:$sessionId",
-                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, sessionId, appContext) },
+                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
                 )
             }
             // Only the header of the conversation is read, not its whole state: the conversation may be streaming
@@ -851,7 +858,7 @@ fun HapiNavigation() {
                 viewModel<ChatViewModelHolder>(
                     viewModelStoreOwner = owner,
                     key = "chat:${hubGraph.hubUrl}:$sessionId",
-                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, sessionId, appContext) },
+                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
                 )
             }
             ScratchlistScreen(
@@ -1131,6 +1138,8 @@ private class SessionListViewModelHolder : ViewModel() {
 /** Same shell for the per-session [ChatViewModel] (+ its dictation controller). */
 private class ChatViewModelHolder(
     hubGraph: HubGraph,
+    voicePrefs: VoicePrefs,
+    dictationPrefs: app.hapi.companion.feature.chat.composer.DictationPrefs,
     sessionId: String,
     appContext: Context,
 ) : ViewModel() {
@@ -1170,7 +1179,29 @@ private class ChatViewModelHolder(
         scope = scope,
     )
 
+    val voiceAssistant = VoiceAssistantController(
+        voiceApi = hubGraph.session.api,
+        voicePrefs = voicePrefs,
+        dictationPrefs = dictationPrefs,
+        baseUrlProvider = { hubGraph.endpointRouter.activeBaseUrl.value },
+        jwtProvider = {
+            withContext(Dispatchers.IO) {
+                hubGraph.session.authenticator.currentJwt() ?: hubGraph.session.ensureFreshToken()
+            }
+        },
+        socketFactory = OkHttpVoiceAssistantSocketFactory(hubGraph.terminalHttpClient),
+        onSendAgentMessage = { msg -> viewModel.sendVoiceMessage(msg) },
+        onResolvePermission = { requestId, allow ->
+            viewModel.resolvePermission(
+                requestId,
+                if (allow) app.hapi.companion.feature.chat.PermissionAction.Allow else app.hapi.companion.feature.chat.PermissionAction.Deny,
+            )
+        },
+        scope = scope,
+    )
+
     override fun onCleared() {
+        voiceAssistant.stop()
         dictation.cancel()
         // Leaving the chat for good (not rotation): un-sent uploaded
         // attachments are discarded after a best-effort hub delete (B-M3f;

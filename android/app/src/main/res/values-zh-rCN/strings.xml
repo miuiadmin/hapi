@@ -919,6 +919,17 @@
     <string name="chat_park_draft">将草稿存入草稿夹</string>
     <string name="chat_composer_add_attachment">添加文件</string>
     <string name="chat_composer_mic">开始语音输入</string>
+    <string name="chat_voice_assistant_start">语音助手</string>
+    <string name="chat_voice_assistant_stop">结束语音助手</string>
+    <string name="chat_voice_status_connecting">正在连接语音助手（%1$s）…</string>
+    <string name="chat_voice_status_connected">语音助手对话中 · %1$s</string>
+    <string name="chat_voice_status_muted">语音助手已静音 · %1$s</string>
+    <string name="chat_voice_status_mute">静音</string>
+    <string name="chat_voice_status_unmute">取消静音</string>
+    <string name="chat_voice_status_end">挂断</string>
+    <string name="chat_voice_status_elevenlabs_unsupported">安卓端实时语音通话请在“设置 → 语音”中选择 Gemini Live 或 Qwen Realtime。</string>
+    <string name="chat_voice_status_no_backend">hub 尚未配置语音助手后端。</string>
+    <string name="chat_voice_status_failed">语音助手连接失败。</string>
     <string name="chat_composer_stop_recording">停止录音</string>
     <string name="chat_composer_send">发送</string>
     <string name="chat_composer_send_to_scratchlist">存入草稿夹</string>
