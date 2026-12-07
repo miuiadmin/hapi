@@ -24,6 +24,7 @@ class SettingsHubCatalogTest {
                 Routes.SETTINGS_PASSKEYS,
                 Routes.SETTINGS_DISPLAY,
                 Routes.SETTINGS_CHAT,
+                Routes.SETTINGS_SHORTCUTS,
                 Routes.SETTINGS_VOICE,
                 Routes.SETTINGS_MODELS,
                 Routes.SETTINGS_USAGE,
@@ -34,7 +35,7 @@ class SettingsHubCatalogTest {
     }
 
     @Test
-    fun `non-owners see the ungated general display chat voice and passkeys categories`() {
+    fun `non-owners see the ungated general display chat shortcuts voice and passkeys categories`() {
         val routes = SettingsHubCatalog.visibleEntries(SettingsHubState(isOwner = false))
             .map { it.route }
 
@@ -44,6 +45,7 @@ class SettingsHubCatalogTest {
                 Routes.SETTINGS_PASSKEYS,
                 Routes.SETTINGS_DISPLAY,
                 Routes.SETTINGS_CHAT,
+                Routes.SETTINGS_SHORTCUTS,
                 Routes.SETTINGS_VOICE,
             ),
             routes,

@@ -63,6 +63,11 @@ object SettingsHubCatalog {
             descriptionRes = R.string.settings_category_chat_summary,
         ),
         SettingsHubEntry(
+            route = Routes.SETTINGS_SHORTCUTS,
+            titleRes = R.string.settings_shortcuts_title,
+            descriptionRes = R.string.settings_shortcuts_summary,
+        ),
+        SettingsHubEntry(
             route = Routes.SETTINGS_VOICE,
             titleRes = R.string.settings_voice_title,
             descriptionRes = R.string.settings_voice_summary,

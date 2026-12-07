@@ -220,6 +220,25 @@
 
     <!-- Usage dashboard -->
     <string name="settings_usage">使用量</string>
+    <string name="settings_shortcuts_title">キーボードショートカット</string>
+    <string name="settings_shortcuts_summary">チャット用ハードウェアキーボード設定</string>
+    <string name="settings_shortcuts_description">チャット中に使用するハードウェアキーボードのショートカットをカスタマイズします。</string>
+    <string name="settings_shortcuts_action_send">メッセージを送信</string>
+    <string name="settings_shortcuts_action_permission">権限モードを切り替え</string>
+    <string name="settings_shortcuts_action_plan_mode">Plan モードを切り替え</string>
+    <string name="settings_shortcuts_action_model">モデル・設定シートを開く</string>
+    <string name="settings_shortcuts_action_effort">推論強度を循環切り替え</string>
+    <string name="settings_shortcuts_action_effort_decrease">推論強度を下げる</string>
+    <string name="settings_shortcuts_action_effort_increase">推論強度を上げる</string>
+    <string name="settings_shortcuts_action_dictation">音声入力を切り替え</string>
+    <string name="settings_shortcuts_action_scratchlist">スクラッチリストを切り替え</string>
+    <string name="settings_shortcuts_composer_only">入力欄フォーカス時のみ</string>
+    <string name="settings_shortcuts_record">キーを押してください…</string>
+    <string name="settings_shortcuts_unassigned">未割り当て</string>
+    <string name="settings_shortcuts_clear">解除</string>
+    <string name="settings_shortcuts_reset">初期値に戻す</string>
+    <string name="settings_shortcuts_invalid">Ctrl/Cmd または Alt + キー、あるいは Shift + Tab/矢印キーを指定してください。</string>
+    <string name="settings_shortcuts_conflict">すでに「%1$s」に割り当てられています。</string>
     <string name="settings_voice_title">音声</string>
     <string name="settings_voice_summary">音声アシスタント、音声入力、ボイス設定</string>
     <string name="settings_voice_description">ハンズフリーの音声会話やクラウド文字起こしを利用します。</string>

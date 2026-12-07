@@ -61,6 +61,8 @@ import app.hapi.companion.feature.settings.MachinesViewModel
 import app.hapi.companion.feature.settings.SettingsChatScreen
 import app.hapi.companion.feature.settings.SettingsModelsScreen
 import app.hapi.companion.feature.settings.SettingsVoiceAdvancedScreen
+import app.hapi.companion.feature.settings.SettingsShortcutsScreen
+import app.hapi.companion.feature.settings.ShortcutsViewModel
 import app.hapi.companion.feature.settings.SettingsVoiceScreen
 import app.hapi.companion.feature.settings.SettingsVoiceVoicesScreen
 import app.hapi.companion.feature.settings.VoiceSettingsViewModel
@@ -225,6 +227,7 @@ object Routes {
     const val SETTINGS_STORAGE = "settings/storage"
     const val SETTINGS_PASSKEYS = "settings/passkeys"
     const val SETTINGS_CHAT = "settings/chat"
+    const val SETTINGS_SHORTCUTS = "settings/shortcuts"
     const val SETTINGS_VOICE = "settings/voice"
     const val SETTINGS_VOICE_VOICES = "settings/voice/voices"
     const val SETTINGS_VOICE_ADVANCED = "settings/voice/advanced"
@@ -501,6 +504,18 @@ fun HapiNavigation() {
             )
         }
 
+        composable(Routes.SETTINGS_SHORTCUTS) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<ShortcutsViewModelHolder>(
+                key = "settingsShortcuts:${'$'}{hubGraph.hubUrl}",
+                factory = viewModelFactory { ShortcutsViewModelHolder(graph) },
+            )
+            SettingsShortcutsScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
         composable(Routes.SETTINGS_MACHINES) {
             val hubGraph = activeHubGraph ?: return@composable
             val holder = viewModel<MachinesViewModelHolder>(
@@ -638,6 +653,7 @@ fun HapiNavigation() {
                 factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
             )
             val voiceSettings by graph.voicePrefs.settings.collectAsState(initial = app.hapi.companion.feature.settings.VoiceSettings())
+            val chatShortcuts by graph.chatShortcutsPrefs.shortcuts.collectAsState(initial = app.hapi.companion.feature.settings.ChatShortcuts.DEFAULT)
             DisposableEffect(holder) {
                 composedChat.value = ComposedChat(hubGraph.hubUrl, holder.viewModel)
                 onDispose {
@@ -701,6 +717,7 @@ fun HapiNavigation() {
                 dictation = holder.dictation,
                 voiceAssistant = holder.voiceAssistant,
                 voiceInputMode = voiceSettings.voiceMode,
+                chatShortcuts = chatShortcuts,
                 onOpenFiles = { navController.navigate(Routes.files(sessionId)) },
                 onOpenFile = { path, line ->
                     // Chat citations open full mode; the cited line renders as
@@ -1366,6 +1383,15 @@ private class ChatSettingsViewModelHolder(graph: AppGraph) : ViewModel() {
     }
 }
 
+private class ShortcutsViewModelHolder(graph: AppGraph) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val viewModel = ShortcutsViewModel(graph.chatShortcutsPrefs, scope)
+
+    override fun onCleared() {
+        scope.cancel()
+    }
+}
+
 private class ModelCatalogViewModelHolder(hubGraph: HubGraph) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val viewModel = ModelCatalogViewModel(hubGraph.session.api, scope)
@@ -1462,6 +1488,7 @@ private class SettingsViewModelHolder(
             dictationPrefs = graph.dictationPrefs,
             sessionGroupDisplayPrefs = graph.sessionGroupDisplayPrefs,
             voicePrefs = graph.voicePrefs,
+            chatShortcutsPrefs = graph.chatShortcutsPrefs,
         ),
     )
     /** Dictation provider/language rows: app-wide prefs + this hub's providers. */

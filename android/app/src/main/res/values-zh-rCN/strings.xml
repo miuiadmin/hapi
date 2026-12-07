@@ -285,6 +285,25 @@
 
     <!-- Usage dashboard -->
     <string name="settings_usage">Token 用量</string>
+    <string name="settings_shortcuts_title">键盘快捷键</string>
+    <string name="settings_shortcuts_summary">外接键盘聊天快捷键设置</string>
+    <string name="settings_shortcuts_description">自定义对话中使用的硬件键盘快捷键。</string>
+    <string name="settings_shortcuts_action_send">发送消息</string>
+    <string name="settings_shortcuts_action_permission">切换权限模式</string>
+    <string name="settings_shortcuts_action_plan_mode">切换 Plan 模式</string>
+    <string name="settings_shortcuts_action_model">打开模型与配置面板</string>
+    <string name="settings_shortcuts_action_effort">循环切换推理强度</string>
+    <string name="settings_shortcuts_action_effort_decrease">降低推理强度</string>
+    <string name="settings_shortcuts_action_effort_increase">提高推理强度</string>
+    <string name="settings_shortcuts_action_dictation">切换语音输入</string>
+    <string name="settings_shortcuts_action_scratchlist">切换草稿便签</string>
+    <string name="settings_shortcuts_composer_only">仅在输入框聚焦时生效</string>
+    <string name="settings_shortcuts_record">请按下组合键…</string>
+    <string name="settings_shortcuts_unassigned">未设置</string>
+    <string name="settings_shortcuts_clear">清除</string>
+    <string name="settings_shortcuts_reset">恢复默认</string>
+    <string name="settings_shortcuts_invalid">请使用 Ctrl/Cmd 或 Alt 搭配按键，或 Shift + Tab/方向键。</string>
+    <string name="settings_shortcuts_conflict">已被“%1$s”占用。</string>
     <string name="settings_voice_title">语音</string>
     <string name="settings_voice_summary">语音助手、语音输入、音色与密钥</string>
     <string name="settings_voice_description">免手语音对话或使用云端转写进行语音输入。</string>

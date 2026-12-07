@@ -47,6 +47,7 @@ class SettingsBackupGateway(
     private val sessionGroupDisplayPrefs: SessionGroupDisplayPrefs,
     private val nowIso: () -> String = { Instant.now().toString() },
     private val voicePrefs: VoicePrefs = InMemoryVoicePrefs(),
+    private val chatShortcutsPrefs: ChatShortcutsPrefs = InMemoryChatShortcutsPrefs(),
 ) {
     private val prettyJson = Json {
         prettyPrint = true
@@ -65,6 +66,7 @@ class SettingsBackupGateway(
         val dictationProvider = dictationPrefs.providerId.first()
         val dictationLang = dictationPrefs.language.first()
         val voice = voicePrefs.settings.first()
+        val shortcuts = chatShortcutsPrefs.shortcuts.first()
         val groupDisplay = sessionGroupDisplayPrefs.settings(hubUrl).first()
 
         val map = linkedMapOf<String, String>()
@@ -104,6 +106,9 @@ class SettingsBackupGateway(
         voice.elevenLabsVoiceId?.let { map["hapi-voice-elevenlabs"] = it }
         voice.geminiVoiceId?.let { map["hapi-voice-gemini"] = it }
         voice.qwenVoiceId?.let { map["hapi-voice-qwen"] = it }
+        if (shortcuts != ChatShortcuts.DEFAULT) {
+            map["hapi-chat-shortcuts"] = ChatShortcuts.encodeJson(shortcuts)
+        }
         map["hapi-session-list-sort"] = order.sort.storageKey
         map["hapi-session-list-active-first"] = order.activeFirst.toString()
         if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
@@ -211,6 +216,7 @@ class SettingsBackupGateway(
                 qwenVoiceId = settings["hapi-voice-qwen"]?.takeIf { it.isNotBlank() },
             )
         }
+        chatShortcutsPrefs.setShortcuts(ChatShortcuts.decodeJson(settings["hapi-chat-shortcuts"]))
 
         val nextGroups = settings["hapi.groupSettings.v1"]
             ?.let(SessionGroupDisplayPrefs::decode)

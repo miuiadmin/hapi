@@ -279,6 +279,25 @@
 
     <!-- Usage dashboard -->
     <string name="settings_usage">Usage</string>
+    <string name="settings_shortcuts_title">Keyboard shortcuts</string>
+    <string name="settings_shortcuts_summary">Hardware keyboard shortcuts in chat</string>
+    <string name="settings_shortcuts_description">Customize hardware keyboard shortcuts used while chatting.</string>
+    <string name="settings_shortcuts_action_send">Send message</string>
+    <string name="settings_shortcuts_action_permission">Cycle permission mode</string>
+    <string name="settings_shortcuts_action_plan_mode">Toggle plan mode</string>
+    <string name="settings_shortcuts_action_model">Open model &amp; config sheet</string>
+    <string name="settings_shortcuts_action_effort">Cycle reasoning effort</string>
+    <string name="settings_shortcuts_action_effort_decrease">Decrease reasoning effort</string>
+    <string name="settings_shortcuts_action_effort_increase">Increase reasoning effort</string>
+    <string name="settings_shortcuts_action_dictation">Toggle voice input</string>
+    <string name="settings_shortcuts_action_scratchlist">Toggle scratchlist</string>
+    <string name="settings_shortcuts_composer_only">Composer focus only</string>
+    <string name="settings_shortcuts_record">Press shortcut…</string>
+    <string name="settings_shortcuts_unassigned">Unassigned</string>
+    <string name="settings_shortcuts_clear">Clear</string>
+    <string name="settings_shortcuts_reset">Reset to defaults</string>
+    <string name="settings_shortcuts_invalid">Use Ctrl/Cmd or Alt with a key, or Shift + Tab/Arrows.</string>
+    <string name="settings_shortcuts_conflict">Already assigned to “%1$s”.</string>
     <string name="settings_voice_title">Voice</string>
     <string name="settings_voice_summary">Voice assistant, dictation, voices, and keys</string>
     <string name="settings_voice_description">Talk to Hapi hands-free or dictate messages with cloud transcription.</string>

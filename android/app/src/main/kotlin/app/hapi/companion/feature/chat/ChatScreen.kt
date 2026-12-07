@@ -70,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -101,8 +102,12 @@ import app.hapi.companion.feature.chat.composer.DictationState
 import app.hapi.companion.feature.chat.voice.VoiceAssistantController
 import app.hapi.companion.feature.chat.voice.VoiceAssistantState
 import app.hapi.companion.feature.chat.voice.VoiceStatusBar
+import app.hapi.companion.feature.settings.ChatShortcutAction
+import app.hapi.companion.feature.settings.ChatShortcuts
 import app.hapi.companion.feature.settings.VoiceInputMode
 import app.hapi.companion.feature.chat.composer.displayedPermissionMode
+import app.hapi.protocol.catalog.PermissionMode
+import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
@@ -196,6 +201,8 @@ internal fun ChatScreen(
     voiceAssistant: VoiceAssistantController? = null,
     /** Active voice mode (`ASSISTANT` vs `DICTATION`). */
     voiceInputMode: VoiceInputMode = VoiceInputMode.DICTATION,
+    /** Hardware keyboard shortcuts for chat actions. */
+    chatShortcuts: ChatShortcuts = ChatShortcuts.DEFAULT,
     /** Top-bar folder icon → session files browser (B-M4c). */
     onOpenFiles: () -> Unit = {},
     /** Markdown file citations → file viewer (full mode; optional line hint). */
@@ -577,7 +584,66 @@ internal fun ChatScreen(
 
     Box(modifier.fillMaxSize()) {
     Scaffold(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                val chord = ChatShortcuts.shortcutFromComposeKeyEvent(event) ?: return@onPreviewKeyEvent false
+                val action = chatShortcuts.matchingAction(chord) ?: return@onPreviewKeyEvent false
+                when (action) {
+                    ChatShortcutAction.SEND -> {
+                        viewModel.sendMessage()
+                        true
+                    }
+                    ChatShortcutAction.PERMISSION -> {
+                        val modes = PermissionModes.forFlavor(configState.flavor)
+                        if (modes.isNotEmpty()) {
+                            val current = displayedPermissionMode(configState.permissionMode, configState.flavor)
+                                ?: modes.first()
+                            val idx = modes.indexOf(current).coerceAtLeast(0)
+                            viewModel.setPermissionMode(modes[(idx + 1) % modes.size])
+                        }
+                        true
+                    }
+                    ChatShortcutAction.PLAN_MODE -> {
+                        if (PermissionModes.isAllowedForFlavor(PermissionMode.Plan, configState.flavor)) {
+                            val current = displayedPermissionMode(configState.permissionMode, configState.flavor)
+                            val next = if (current == PermissionMode.Plan) PermissionMode.Default else PermissionMode.Plan
+                            viewModel.setPermissionMode(next)
+                        }
+                        true
+                    }
+                    ChatShortcutAction.MODEL -> {
+                        configSheetOpen = true
+                        true
+                    }
+                    ChatShortcutAction.EFFORT -> {
+                        val levels = listOf("low", "medium", "high", "max")
+                        val idx = levels.indexOf(configState.effort)
+                        viewModel.setEffort(levels[(idx + 1) % levels.size])
+                        true
+                    }
+                    ChatShortcutAction.EFFORT_DECREASE -> {
+                        val levels = listOf("low", "medium", "high", "max")
+                        val idx = levels.indexOf(configState.effort).let { if (it <= 0) 0 else it - 1 }
+                        viewModel.setEffort(levels[idx])
+                        true
+                    }
+                    ChatShortcutAction.EFFORT_INCREASE -> {
+                        val levels = listOf("low", "medium", "high", "max")
+                        val idx = levels.indexOf(configState.effort).let { if (it < 0) 0 else (it + 1).coerceAtMost(levels.lastIndex) }
+                        viewModel.setEffort(levels[idx])
+                        true
+                    }
+                    ChatShortcutAction.DICTATION -> {
+                        onDictationToggle()
+                        true
+                    }
+                    ChatShortcutAction.SCRATCHLIST -> {
+                        viewModel.setScratchlistMode(!viewModel.composerScratchlistMode.value)
+                        true
+                    }
+                }
+            },
         topBar = {
             ChatHeader(
                 header = state.header,
