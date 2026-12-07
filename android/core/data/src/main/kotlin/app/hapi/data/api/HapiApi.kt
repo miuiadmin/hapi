@@ -2,6 +2,13 @@ package app.hapi.data.api
 
 import app.hapi.data.store.BotApi
 import app.hapi.protocol.wire.BotDeletedResponse
+import app.hapi.protocol.wire.GeminiTokenResponse
+import app.hapi.protocol.wire.QwenTokenResponse
+import app.hapi.protocol.wire.TranscriptionCredentialStatus
+import app.hapi.protocol.wire.TranscriptionCredentialsUpdate
+import app.hapi.protocol.wire.VoiceBackendResponse
+import app.hapi.protocol.wire.VoiceTokenResponse
+import app.hapi.protocol.wire.VoicesResponse
 import app.hapi.protocol.wire.BotItemCommentRequest
 import app.hapi.protocol.wire.BotItemEventsResponse
 import app.hapi.protocol.wire.BotItemListResponse
@@ -226,7 +233,7 @@ class HapiApi internal constructor(
     private val authClient: OkHttpClient = client,
     internal val callTimeouts: HapiCallTimeouts = HapiCallTimeouts.DEFAULT,
     private val uploadRetryDelayMs: suspend (Long) -> Unit = { delay(it) },
-) : ChatSessionApi, SessionTasksApi, BotApi, ModelCatalogApi {
+) : ChatSessionApi, SessionTasksApi, BotApi, ModelCatalogApi, VoiceApi {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
         hubUrl: String,
@@ -1195,6 +1202,43 @@ class HapiApi internal constructor(
 
     override suspend fun deleteModelCatalog(): ModelCatalogStatusResponse =
         request("DELETE", url("api", "model-catalog").build())
+
+    // ------------------------------------------------------------ voice
+
+    override suspend fun getVoiceBackend(): VoiceBackendResponse =
+        request("GET", url("api", "voice", "backend").build())
+
+    override suspend fun getVoices(): VoicesResponse =
+        request("GET", url("api", "voice", "voices").build())
+
+    override suspend fun getTranscriptionCredentials(): TranscriptionCredentialStatus =
+        request("GET", url("api", "voice", "transcription", "credentials").build())
+
+    override suspend fun updateTranscriptionCredentials(
+        update: TranscriptionCredentialsUpdate,
+    ): TranscriptionCredentialStatus =
+        request(
+            "PUT",
+            url("api", "voice", "transcription", "credentials").build(),
+            update.toJsonObject().toJsonBody(),
+        )
+
+    override suspend fun postVoiceToken(agentId: String?): VoiceTokenResponse {
+        val body = if (agentId != null) {
+            kotlinx.serialization.json.buildJsonObject {
+                put("agentId", kotlinx.serialization.json.JsonPrimitive(agentId))
+            }
+        } else {
+            kotlinx.serialization.json.buildJsonObject {}
+        }
+        return request("POST", url("api", "voice", "token").build(), body.toJsonBody())
+    }
+
+    override suspend fun postQwenToken(): QwenTokenResponse =
+        request("POST", url("api", "voice", "qwen-token").build(), "{}".toJsonBody())
+
+    override suspend fun postGeminiToken(): GeminiTokenResponse =
+        request("POST", url("api", "voice", "gemini-token").build(), "{}".toJsonBody())
 
     /** `POST /api/machines/:id/list-directory` (RPC-wrapped: check `success`). */
     suspend fun listMachineDirectory(

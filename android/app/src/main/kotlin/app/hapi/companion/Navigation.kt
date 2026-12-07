@@ -46,6 +46,7 @@ import app.hapi.companion.feature.settings.DictationSettingsViewModel
 import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.ChatSettingsViewModel
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
+import app.hapi.companion.feature.settings.AndroidVoicePreviewPlayer
 import app.hapi.companion.feature.settings.MachinesScreen
 import app.hapi.companion.feature.settings.ModelCatalogViewModel
 import app.hapi.companion.feature.settings.DisplayViewModel
@@ -55,6 +56,11 @@ import app.hapi.companion.feature.settings.RenameMachineGateway
 import app.hapi.companion.feature.settings.MachinesViewModel
 import app.hapi.companion.feature.settings.SettingsChatScreen
 import app.hapi.companion.feature.settings.SettingsModelsScreen
+import app.hapi.companion.feature.settings.SettingsVoiceAdvancedScreen
+import app.hapi.companion.feature.settings.SettingsVoiceScreen
+import app.hapi.companion.feature.settings.SettingsVoiceVoicesScreen
+import app.hapi.companion.feature.settings.VoiceSettingsViewModel
+import app.hapi.companion.feature.settings.isOwnerNamespace
 import app.hapi.companion.feature.chat.composer.MediaRecorderDictation
 import app.hapi.companion.feature.files.ApiFilesGateway
 import app.hapi.companion.di.hapiDataStore
@@ -215,6 +221,9 @@ object Routes {
     const val SETTINGS_STORAGE = "settings/storage"
     const val SETTINGS_PASSKEYS = "settings/passkeys"
     const val SETTINGS_CHAT = "settings/chat"
+    const val SETTINGS_VOICE = "settings/voice"
+    const val SETTINGS_VOICE_VOICES = "settings/voice/voices"
+    const val SETTINGS_VOICE_ADVANCED = "settings/voice/advanced"
     const val SETTINGS_MODELS = "settings/models"
     const val SETTINGS_DISPLAY = "settings/display"
     const val SETTINGS_MACHINES = "settings/machines"
@@ -533,6 +542,44 @@ fun HapiNavigation() {
                 factory = viewModelFactory { ModelCatalogViewModelHolder(hubGraph) },
             )
             SettingsModelsScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_VOICE) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<VoiceSettingsViewModelHolder>(
+                key = "settingsVoice:${hubGraph.hubUrl}",
+                factory = viewModelFactory { VoiceSettingsViewModelHolder(graph, hubGraph) },
+            )
+            SettingsVoiceScreen(
+                viewModel = holder.viewModel,
+                onOpenVoices = { navController.navigate(Routes.SETTINGS_VOICE_VOICES) },
+                onOpenAdvanced = { navController.navigate(Routes.SETTINGS_VOICE_ADVANCED) },
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_VOICE_VOICES) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<VoiceSettingsViewModelHolder>(
+                key = "settingsVoice:${hubGraph.hubUrl}",
+                factory = viewModelFactory { VoiceSettingsViewModelHolder(graph, hubGraph) },
+            )
+            SettingsVoiceVoicesScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_VOICE_ADVANCED) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<VoiceSettingsViewModelHolder>(
+                key = "settingsVoice:${hubGraph.hubUrl}",
+                factory = viewModelFactory { VoiceSettingsViewModelHolder(graph, hubGraph) },
+            )
+            SettingsVoiceAdvancedScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
             )
@@ -1287,6 +1334,31 @@ private class ModelCatalogViewModelHolder(hubGraph: HubGraph) : ViewModel() {
     }
 }
 
+private class VoiceSettingsViewModelHolder(graph: AppGraph, hubGraph: HubGraph) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val player = AndroidVoicePreviewPlayer()
+    val viewModel = VoiceSettingsViewModel(
+        voicePrefs = graph.voicePrefs,
+        dictationPrefs = graph.dictationPrefs,
+        voiceApi = hubGraph.session.api,
+        dictationApi = HapiDictationApi(hubGraph.session.api),
+        isOwner = false,
+        scope = scope,
+        previewPlayer = player,
+        resolveIsOwner = {
+            withContext(Dispatchers.IO) {
+                val jwt = hubGraph.session.authenticator.currentJwt() ?: hubGraph.session.ensureFreshToken()
+                isOwnerNamespace(jwt)
+            }
+        },
+    )
+
+    override fun onCleared() {
+        player.stop()
+        scope.cancel()
+    }
+}
+
 private class MachinesViewModelHolder(hubGraph: HubGraph) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1348,6 +1420,7 @@ private class SettingsViewModelHolder(
             sessionExportFormatStore = graph.sessionExportFormatStore,
             dictationPrefs = graph.dictationPrefs,
             sessionGroupDisplayPrefs = graph.sessionGroupDisplayPrefs,
+            voicePrefs = graph.voicePrefs,
         ),
     )
     /** Dictation provider/language rows: app-wide prefs + this hub's providers. */
