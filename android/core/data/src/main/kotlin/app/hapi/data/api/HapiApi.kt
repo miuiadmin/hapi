@@ -11,8 +11,14 @@ import app.hapi.protocol.wire.BotWorkersResponse
 import app.hapi.protocol.wire.CreateBotItemRequest
 import app.hapi.protocol.wire.CreateBotRequest
 import app.hapi.protocol.wire.NeedsYouResponse
+import app.hapi.protocol.wire.AddModelCatalogModelRequest
+import app.hapi.protocol.wire.ModelCallAuditResponse
+import app.hapi.protocol.wire.ModelCatalogStatusResponse
+import app.hapi.protocol.wire.SetModelCatalogModelsShownRequest
 import app.hapi.protocol.wire.UpdateBotItemRequest
 import app.hapi.protocol.wire.UpdateBotRequest
+import app.hapi.protocol.wire.UpdateModelCatalogModelRequest
+import app.hapi.protocol.wire.UpdateModelCatalogSourceRequest
 import app.hapi.protocol.wire.SessionReadStateRequest
 import app.hapi.protocol.wire.SessionReadStateResponse
 import app.hapi.data.auth.HubUrls
@@ -220,7 +226,7 @@ class HapiApi internal constructor(
     private val authClient: OkHttpClient = client,
     internal val callTimeouts: HapiCallTimeouts = HapiCallTimeouts.DEFAULT,
     private val uploadRetryDelayMs: suspend (Long) -> Unit = { delay(it) },
-) : ChatSessionApi, SessionTasksApi, BotApi {
+) : ChatSessionApi, SessionTasksApi, BotApi, ModelCatalogApi {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
         hubUrl: String,
@@ -1137,6 +1143,58 @@ class HapiApi internal constructor(
 
     override suspend fun listBotWorkers(botId: String): BotWorkersResponse =
         request("GET", url("api", "bots", botId, "workers").build())
+
+    // ------------------------------------------------------------ model catalog
+
+    override suspend fun getModelCatalog(): ModelCatalogStatusResponse =
+        request("GET", url("api", "model-catalog").build())
+
+    override suspend fun getModelCatalogCalls(machineId: String): ModelCallAuditResponse =
+        request("GET", url("api", "model-catalog", "calls").addQueryParameter("machineId", machineId).build())
+
+    override suspend fun updateModelCatalogSource(
+        sourceId: String,
+        request: UpdateModelCatalogSourceRequest,
+    ): ModelCatalogStatusResponse =
+        request("PATCH", url("api", "model-catalog", "sources", sourceId).build(), request.toJsonObject().toJsonBody())
+
+    override suspend fun addModelCatalogModel(request: AddModelCatalogModelRequest): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "models").build(), request.toJsonBody())
+
+    override suspend fun updateModelCatalogModel(
+        modelId: String,
+        request: UpdateModelCatalogModelRequest,
+    ): ModelCatalogStatusResponse =
+        request("PATCH", url("api", "model-catalog", "models", modelId).build(), request.toJsonObject().toJsonBody())
+
+    override suspend fun setModelCatalogModelsShown(
+        request: SetModelCatalogModelsShownRequest,
+    ): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "models", "shown").build(), request.toJsonBody())
+
+    override suspend fun discoverModelCatalogSource(sourceId: String): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "sources", sourceId, "discover").build(), "{}".toJsonBody())
+
+    override suspend fun recollectModelCatalogMachine(machineId: String): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "machines", machineId, "collect").build(), "{}".toJsonBody())
+
+    override suspend fun probeModelCatalogMachine(machineId: String): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "machines", machineId, "probe").build(), "{}".toJsonBody())
+
+    override suspend fun deleteModelCatalogSource(sourceId: String): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog", "sources", sourceId).build())
+
+    override suspend fun deleteModelCatalogMachine(machineId: String): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog", "machines", machineId).build())
+
+    override suspend fun acknowledgeModelCatalogUnreadable(): ModelCatalogStatusResponse =
+        request("POST", url("api", "model-catalog", "unreadable", "acknowledge").build(), "{}".toJsonBody())
+
+    override suspend fun deleteModelCatalogModel(modelId: String): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog", "models", modelId).build())
+
+    override suspend fun deleteModelCatalog(): ModelCatalogStatusResponse =
+        request("DELETE", url("api", "model-catalog").build())
 
     /** `POST /api/machines/:id/list-directory` (RPC-wrapped: check `success`). */
     suspend fun listMachineDirectory(

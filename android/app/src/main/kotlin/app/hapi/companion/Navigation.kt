@@ -47,12 +47,14 @@ import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.ChatSettingsViewModel
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.MachinesScreen
+import app.hapi.companion.feature.settings.ModelCatalogViewModel
 import app.hapi.companion.feature.settings.DisplayViewModel
 import app.hapi.companion.feature.settings.SessionListStatusMode
 import app.hapi.companion.feature.settings.SettingsDisplayScreen
 import app.hapi.companion.feature.settings.RenameMachineGateway
 import app.hapi.companion.feature.settings.MachinesViewModel
 import app.hapi.companion.feature.settings.SettingsChatScreen
+import app.hapi.companion.feature.settings.SettingsModelsScreen
 import app.hapi.companion.feature.chat.composer.MediaRecorderDictation
 import app.hapi.companion.feature.files.ApiFilesGateway
 import app.hapi.companion.di.hapiDataStore
@@ -213,6 +215,7 @@ object Routes {
     const val SETTINGS_STORAGE = "settings/storage"
     const val SETTINGS_PASSKEYS = "settings/passkeys"
     const val SETTINGS_CHAT = "settings/chat"
+    const val SETTINGS_MODELS = "settings/models"
     const val SETTINGS_DISPLAY = "settings/display"
     const val SETTINGS_MACHINES = "settings/machines"
 }
@@ -518,6 +521,18 @@ fun HapiNavigation() {
                 factory = viewModelFactory { PasskeysViewModelHolder(hubGraph) },
             )
             PasskeysScreen(
+                viewModel = holder.viewModel,
+                onBack = { navController.popBackStack() },
+            )
+        }
+
+        composable(Routes.SETTINGS_MODELS) {
+            val hubGraph = activeHubGraph ?: return@composable
+            val holder = viewModel<ModelCatalogViewModelHolder>(
+                key = "settingsModels:${hubGraph.hubUrl}",
+                factory = viewModelFactory { ModelCatalogViewModelHolder(hubGraph) },
+            )
+            SettingsModelsScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
             )
@@ -1257,6 +1272,15 @@ private class DisplayViewModelHolder(graph: AppGraph) : ViewModel() {
 private class ChatSettingsViewModelHolder(graph: AppGraph) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val viewModel = ChatSettingsViewModel(graph.chatPrefs, scope)
+
+    override fun onCleared() {
+        scope.cancel()
+    }
+}
+
+private class ModelCatalogViewModelHolder(hubGraph: HubGraph) : ViewModel() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val viewModel = ModelCatalogViewModel(hubGraph.session.api, scope)
 
     override fun onCleared() {
         scope.cancel()

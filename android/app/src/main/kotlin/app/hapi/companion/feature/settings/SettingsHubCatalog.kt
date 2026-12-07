@@ -63,6 +63,12 @@ object SettingsHubCatalog {
             descriptionRes = R.string.settings_category_chat_summary,
         ),
         SettingsHubEntry(
+            route = Routes.SETTINGS_MODELS,
+            titleRes = R.string.settings_models_title,
+            descriptionRes = R.string.settings_models_summary,
+            isVisible = { state -> state.isOwner },
+        ),
+        SettingsHubEntry(
             route = Routes.SETTINGS_USAGE,
             titleRes = R.string.settings_usage,
             descriptionRes = R.string.settings_usage_summary,

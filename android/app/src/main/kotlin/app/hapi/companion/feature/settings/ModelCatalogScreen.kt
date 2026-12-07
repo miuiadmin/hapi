@@ -1,0 +1,1018 @@
+package app.hapi.companion.feature.settings
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiButton
+import app.hapi.companion.ui.components.HapiButtonSize
+import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.ui.components.HapiTextField
+import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.theme.HapiPalette
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.protocol.wire.ModelCallAuditRow
+import app.hapi.protocol.wire.ModelCatalogMachineStatus
+import app.hapi.protocol.wire.ModelCatalogModel
+import app.hapi.protocol.wire.ModelCatalogSourceView
+import app.hapi.protocol.wire.ModelCatalogStatusResponse
+import app.hapi.protocol.wire.ModelCatalogUiKind
+import app.hapi.protocol.wire.classifyModelCatalogState
+import app.hapi.protocol.wire.modelCatalogCallTone
+import app.hapi.protocol.wire.modelCatalogMachinesNotReady
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.launch
+
+@Composable
+fun SettingsModelsScreen(
+    viewModel: ModelCatalogViewModel,
+    onBack: () -> Unit,
+) {
+    val state by viewModel.state.collectAsState()
+
+    LaunchedEffect(state.selectedCallsMachineId) {
+        val id = state.selectedCallsMachineId ?: return@LaunchedEffect
+        if (id !in state.callsByMachine) viewModel.loadCalls(id)
+    }
+
+    SettingsModelsContent(
+        state = state,
+        onBack = onBack,
+        onRetry = { viewModel.refresh(initial = false) },
+        onToggleModelShown = viewModel::toggleModelShown,
+        onToggleManyShown = viewModel::toggleManyShown,
+        onRenameSource = viewModel::renameSource,
+        onSetSourceAddress = viewModel::setSourceAddress,
+        onSetSourceFastModel = viewModel::setSourceFastModel,
+        onSetSourceContext1m = viewModel::setSourceContext1m,
+        onDiscoverSource = viewModel::discoverSource,
+        onDeleteSource = viewModel::deleteSource,
+        onAddModel = viewModel::addModel,
+        onRenameModel = viewModel::renameModel,
+        onDeleteModel = viewModel::deleteModel,
+        onRecollectMachine = viewModel::recollectMachine,
+        onProbeMachine = viewModel::probeMachine,
+        onForgetMachine = viewModel::forgetMachine,
+        onAcknowledgeUnreadable = viewModel::acknowledgeUnreadable,
+        onDisableCatalog = viewModel::disableCatalog,
+        onSelectCallsMachine = viewModel::selectCallsMachine,
+        onRefreshCalls = viewModel::loadCalls,
+    )
+}
+
+private sealed interface ModelsDeleteTarget {
+    data class Source(val source: ModelCatalogSourceView) : ModelsDeleteTarget
+    data class Model(val model: ModelCatalogModel) : ModelsDeleteTarget
+}
+
+private sealed interface SourceEditTarget {
+    data class Rename(val source: ModelCatalogSourceView) : SourceEditTarget
+    data class Address(val source: ModelCatalogSourceView) : SourceEditTarget
+    data class FastModel(val source: ModelCatalogSourceView) : SourceEditTarget
+    data class AddModel(val source: ModelCatalogSourceView) : SourceEditTarget
+}
+
+@Composable
+internal fun SettingsModelsContent(
+    state: ModelCatalogScreenState,
+    onBack: () -> Unit,
+    onRetry: () -> Unit,
+    onToggleModelShown: (String, Boolean) -> Unit,
+    onToggleManyShown: (List<String>, Boolean) -> Unit,
+    onRenameSource: suspend (String, String) -> Unit,
+    onSetSourceAddress: suspend (String, String) -> Unit,
+    onSetSourceFastModel: suspend (String, String?) -> Unit,
+    onSetSourceContext1m: (String, Boolean) -> Unit,
+    onDiscoverSource: (String) -> Unit,
+    onDeleteSource: suspend (String) -> Unit,
+    onAddModel: suspend (String, String, String?) -> Unit,
+    onRenameModel: suspend (String, String?) -> Unit,
+    onDeleteModel: suspend (String) -> Unit,
+    onRecollectMachine: (String) -> Unit,
+    onProbeMachine: (String) -> Unit,
+    onForgetMachine: (String) -> Unit,
+    onAcknowledgeUnreadable: () -> Unit,
+    onDisableCatalog: suspend () -> Unit,
+    onSelectCallsMachine: (String) -> Unit,
+    onRefreshCalls: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val scope = rememberCoroutineScope()
+    val status = state.status
+    val uiKind = classifyModelCatalogState(status)
+    val catalog = status?.catalog
+    val machines = status?.machines.orEmpty()
+
+    var filterText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<ModelsDeleteTarget?>(null) }
+    var sourceEditTarget by remember { mutableStateOf<SourceEditTarget?>(null) }
+    var renameModelTarget by remember { mutableStateOf<ModelCatalogModel?>(null) }
+    var disableConfirmOpen by remember { mutableStateOf(false) }
+
+    SettingsPage(
+        title = stringResource(R.string.settings_models_title),
+        onBack = onBack,
+        description = stringResource(R.string.settings_models_description),
+        modifier = modifier,
+    ) {
+        status?.let { s ->
+            buildStatusSummaryLine(s)?.let { summary ->
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier.testTag("models-status-line"),
+                )
+            }
+        }
+
+        if (state.loading) {
+            SettingsSection(title = null) {
+                Text(
+                    text = stringResource(R.string.settings_models_loading),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier.padding(14.dp),
+                )
+            }
+        }
+
+        if (state.loadError != null) {
+            SettingsSection(title = null) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = state.loadError.ifEmpty { stringResource(R.string.settings_models_load_failed) },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                    )
+                    HapiButton(
+                        label = stringResource(R.string.bots_ledger_retry),
+                        onClick = onRetry,
+                        size = HapiButtonSize.Small,
+                        variant = HapiButtonVariant.Secondary,
+                    )
+                }
+            }
+        }
+
+        when (uiKind) {
+            ModelCatalogUiKind.BROKEN -> {
+                val isMigration = status?.broken == "migration-failed"
+                SettingsSection(title = null) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = stringResource(if (isMigration) R.string.settings_models_broken_migration_title else R.string.settings_models_broken_unreadable_title),
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                        )
+                        Text(
+                            text = stringResource(if (isMigration) R.string.settings_models_broken_migration_body else R.string.settings_models_broken_unreadable_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.hapi.hint,
+                        )
+                    }
+                }
+            }
+            ModelCatalogUiKind.UNREADABLE -> {
+                SettingsSection(title = null) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(R.string.settings_models_unreadable_title), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = tokens.fg)
+                        Text(stringResource(R.string.settings_models_unreadable_body), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
+                        HapiButton(
+                            label = stringResource(R.string.settings_models_unreadable_ack),
+                            onClick = onAcknowledgeUnreadable,
+                            enabled = !state.mutationBusy,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                        )
+                    }
+                }
+            }
+            ModelCatalogUiKind.UNKNOWN -> {
+                SettingsSection(title = null) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.settings_models_unknown_title), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = tokens.fg)
+                        Text(stringResource(R.string.settings_models_unknown_body), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
+                    }
+                }
+            }
+            ModelCatalogUiKind.OFF -> {
+                SettingsSection(title = null) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.settings_models_off_title), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = tokens.fg)
+                        Text(stringResource(R.string.settings_models_off_body), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
+                    }
+                }
+            }
+            ModelCatalogUiKind.EMPTY -> {
+                SettingsSection(title = null) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.settings_models_empty_title), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = tokens.fg)
+                        Text(stringResource(R.string.settings_models_empty_body), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
+                    }
+                }
+            }
+            ModelCatalogUiKind.LIST -> if (catalog != null) {
+                HapiTextField(
+                    value = filterText,
+                    onValueChange = { filterText = it },
+                    placeholder = stringResource(R.string.settings_models_filter_placeholder),
+                    label = stringResource(R.string.settings_models_filter_placeholder),
+                    onDone = {},
+                    onEscape = { filterText = "" },
+                    tag = "models-filter",
+                    enabled = true,
+                )
+
+                state.mutationError?.let { err ->
+                    Text(
+                        text = err.ifEmpty { stringResource(R.string.settings_models_save_failed) },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                    )
+                }
+
+                val q = filterText.trim().lowercase(Locale.ROOT)
+                val modelsBySource = remember(catalog.models, q) {
+                    catalog.models
+                        .filter { m ->
+                            q.isEmpty() ||
+                                m.model.lowercase(Locale.ROOT).contains(q) ||
+                                (m.name?.lowercase(Locale.ROOT)?.contains(q) == true)
+                        }
+                        .groupBy { it.sourceId }
+                }
+
+                catalog.sources.forEach { source ->
+                    val sourceModels = modelsBySource[source.id].orEmpty()
+                    GatewayCardSection(
+                        source = source,
+                        models = sourceModels,
+                        machines = machines,
+                        busy = state.mutationBusy,
+                        discovering = state.discoveringSourceId == source.id,
+                        onRenameSource = { sourceEditTarget = SourceEditTarget.Rename(source) },
+                        onEditAddress = { sourceEditTarget = SourceEditTarget.Address(source) },
+                        onEditFastModel = { sourceEditTarget = SourceEditTarget.FastModel(source) },
+                        onToggleContext1m = { onSetSourceContext1m(source.id, it) },
+                        onDiscover = { onDiscoverSource(source.id) },
+                        onAddModel = { sourceEditTarget = SourceEditTarget.AddModel(source) },
+                        onDeleteSource = { deleteTarget = ModelsDeleteTarget.Source(source) },
+                        onToggleModel = onToggleModelShown,
+                        onToggleMany = { shown -> onToggleManyShown(sourceModels.map { it.id }, shown) },
+                        onRenameModel = { renameModelTarget = it },
+                        onDeleteModel = { deleteTarget = ModelsDeleteTarget.Model(it) },
+                    )
+                }
+            }
+            null -> Unit
+        }
+
+        if (status != null) {
+            MachinesSection(
+                machines = machines,
+                busy = state.machineBusy,
+                error = state.machineError,
+                onRecollect = onRecollectMachine,
+                onProbe = onProbeMachine,
+                onForget = onForgetMachine,
+            )
+        }
+
+        if (catalog != null && machines.isNotEmpty()) {
+            RecentCallsSection(
+                machines = machines,
+                selectedMachineId = state.selectedCallsMachineId,
+                callsState = state.selectedCallsMachineId?.let { state.callsByMachine[it] },
+                onSelectMachine = onSelectCallsMachine,
+                onRefresh = { state.selectedCallsMachineId?.let(onRefreshCalls) },
+            )
+        }
+
+        if (catalog != null) {
+            SettingsSection(title = null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(stringResource(R.string.settings_models_disable_title), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = tokens.fg)
+                        Text(stringResource(R.string.settings_models_disable_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                    }
+                    HapiButton(
+                        label = stringResource(R.string.settings_models_disable_button),
+                        onClick = { disableConfirmOpen = true },
+                        enabled = !state.mutationBusy,
+                        size = HapiButtonSize.Small,
+                        variant = HapiButtonVariant.Destructive,
+                        modifier = Modifier.testTag("models-disable-button"),
+                    )
+                }
+            }
+        }
+    }
+
+    deleteTarget?.let { target ->
+        var busy by remember { mutableStateOf(false) }
+        var err by remember { mutableStateOf<String?>(null) }
+        val failText = stringResource(R.string.settings_models_save_failed)
+        HapiAlertDialog(
+            onDismissRequest = { if (!busy) deleteTarget = null },
+            title = {
+                Text(
+                    stringResource(
+                        when (target) {
+                            is ModelsDeleteTarget.Source -> R.string.settings_models_gateway_delete
+                            is ModelsDeleteTarget.Model -> R.string.settings_models_delete_model_title
+                        },
+                    ),
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        when (target) {
+                            is ModelsDeleteTarget.Source -> stringResource(R.string.settings_models_gateway_delete_body, target.source.name)
+                            is ModelsDeleteTarget.Model -> stringResource(R.string.settings_models_delete_model_body, target.model.name ?: target.model.model)
+                        },
+                    )
+                    err?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600) }
+                }
+            },
+            confirmButton = {
+                HapiDialogConfirmButton(
+                    label = stringResource(R.string.sessions_action_delete),
+                    variant = HapiButtonVariant.Destructive,
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        err = null
+                        scope.launch {
+                            try {
+                                when (target) {
+                                    is ModelsDeleteTarget.Source -> onDeleteSource(target.source.id)
+                                    is ModelsDeleteTarget.Model -> onDeleteModel(target.model.id)
+                                }
+                                deleteTarget = null
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (e: Exception) {
+                                err = e.message?.takeIf { it.isNotBlank() } ?: failText
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                HapiDialogDismissButton(label = stringResource(R.string.home_cancel), enabled = !busy, onClick = { deleteTarget = null })
+            },
+        )
+    }
+
+    sourceEditTarget?.let { target ->
+        SourceEditDialog(
+            target = target,
+            onDismiss = { sourceEditTarget = null },
+            onRenameSource = onRenameSource,
+            onSetAddress = onSetSourceAddress,
+            onSetFastModel = onSetSourceFastModel,
+            onAddModel = onAddModel,
+        )
+    }
+
+    renameModelTarget?.let { model ->
+        var draft by remember(model.id) { mutableStateOf(model.name ?: "") }
+        var busy by remember { mutableStateOf(false) }
+        var err by remember { mutableStateOf<String?>(null) }
+        val failText = stringResource(R.string.settings_models_save_failed)
+        HapiAlertDialog(
+            onDismissRequest = { if (!busy) renameModelTarget = null },
+            title = { Text(stringResource(R.string.settings_models_gateway_rename)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HapiTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        placeholder = model.model,
+                        label = stringResource(R.string.settings_models_gateway_model_name),
+                        onDone = {},
+                        onEscape = { if (!busy) renameModelTarget = null },
+                        tag = "rename-model-input",
+                        enabled = !busy,
+                    )
+                    err?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600) }
+                }
+            },
+            confirmButton = {
+                HapiDialogConfirmButton(
+                    label = stringResource(R.string.settings_save),
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        err = null
+                        scope.launch {
+                            try {
+                                onRenameModel(model.id, draft.trim().takeIf { it.isNotEmpty() })
+                                renameModelTarget = null
+                            } catch (c: CancellationException) {
+                                throw c
+                            } catch (e: Exception) {
+                                err = e.message?.takeIf { it.isNotBlank() } ?: failText
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                HapiDialogDismissButton(label = stringResource(R.string.home_cancel), enabled = !busy, onClick = { renameModelTarget = null })
+            },
+        )
+    }
+
+    if (disableConfirmOpen) {
+        var busy by remember { mutableStateOf(false) }
+        HapiAlertDialog(
+            onDismissRequest = { if (!busy) disableConfirmOpen = false },
+            title = { Text(stringResource(R.string.settings_models_disable_title)) },
+            text = { Text(stringResource(R.string.settings_models_disable_confirm_body)) },
+            confirmButton = {
+                HapiDialogConfirmButton(
+                    label = stringResource(R.string.settings_models_disable_button),
+                    variant = HapiButtonVariant.Destructive,
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                onDisableCatalog()
+                                disableConfirmOpen = false
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                HapiDialogDismissButton(label = stringResource(R.string.home_cancel), enabled = !busy, onClick = { disableConfirmOpen = false })
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GatewayCardSection(
+    source: ModelCatalogSourceView,
+    models: List<ModelCatalogModel>,
+    machines: List<ModelCatalogMachineStatus>,
+    busy: Boolean,
+    discovering: Boolean,
+    onRenameSource: () -> Unit,
+    onEditAddress: () -> Unit,
+    onEditFastModel: () -> Unit,
+    onToggleContext1m: (Boolean) -> Unit,
+    onDiscover: () -> Unit,
+    onAddModel: () -> Unit,
+    onDeleteSource: () -> Unit,
+    onToggleModel: (String, Boolean) -> Unit,
+    onToggleMany: (Boolean) -> Unit,
+    onRenameModel: (ModelCatalogModel) -> Unit,
+    onDeleteModel: (ModelCatalogModel) -> Unit,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val holders = remember(machines, source.id) {
+        machines.filter { it.holds.claude == source.id || source.id in it.holds.dsh }
+    }
+
+    SettingsSection(
+        title = source.name,
+        titleTrailing = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_models_gateway_rename),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.link,
+                    modifier = Modifier.clickable(enabled = !busy) { onRenameSource() },
+                )
+                Text(
+                    text = stringResource(R.string.sessions_action_delete),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                    modifier = Modifier.clickable(enabled = !busy) { onDeleteSource() },
+                )
+            }
+        },
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = source.baseUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = stringResource(R.string.settings_models_gateway_address_edit),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.link,
+                    modifier = Modifier.clickable(enabled = !busy) { onEditAddress() },
+                )
+            }
+
+            // Key holders
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(stringResource(R.string.settings_models_gateway_key_holders), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = MaterialTheme.hapi.hint)
+                if (holders.isEmpty()) {
+                    Text(stringResource(R.string.settings_models_gateway_no_holders), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                } else {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        holders.forEach { m ->
+                            val ok = m.online && m.relayConnected
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (ok) tokens.badgeSuccessBg else tokens.subtleBg,
+                                border = BorderStroke(1.dp, tokens.border),
+                            ) {
+                                Text(
+                                    text = if (ok) "${m.name} ✓" else m.name,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (ok) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            source.claude?.let { claude ->
+                SettingsSwitchRow(
+                    label = stringResource(R.string.settings_models_gateway_context_1m),
+                    checked = claude.context1m,
+                    onCheckedChange = onToggleContext1m,
+                    enabled = !busy,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) { onEditFastModel() }.padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(stringResource(R.string.settings_models_gateway_fast_model), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                    Text(claude.fastModel ?: "—", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+                }
+            }
+
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                HapiButton(
+                    label = stringResource(if (discovering) R.string.settings_models_gateway_discovering else R.string.settings_models_gateway_discover),
+                    onClick = onDiscover,
+                    enabled = !discovering && !busy,
+                    size = HapiButtonSize.Small,
+                    variant = HapiButtonVariant.Outline,
+                    modifier = Modifier.testTag("gateway-discover-${source.id}"),
+                )
+                HapiButton(
+                    label = stringResource(R.string.settings_models_gateway_add_model),
+                    onClick = onAddModel,
+                    enabled = !busy,
+                    size = HapiButtonSize.Small,
+                    variant = HapiButtonVariant.Outline,
+                )
+                if (models.isNotEmpty()) {
+                    HapiButton(
+                        label = stringResource(R.string.settings_models_show_all),
+                        onClick = { onToggleMany(true) },
+                        enabled = !busy,
+                        size = HapiButtonSize.Small,
+                        variant = HapiButtonVariant.Secondary,
+                    )
+                    HapiButton(
+                        label = stringResource(R.string.settings_models_hide_all),
+                        onClick = { onToggleMany(false) },
+                        enabled = !busy,
+                        size = HapiButtonSize.Small,
+                        variant = HapiButtonVariant.Secondary,
+                    )
+                }
+            }
+
+            if (models.isNotEmpty()) {
+                SettingsDivider()
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    models.forEach { model ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().testTag("catalog-model-${model.id}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Checkbox(
+                                checked = model.shownInPicker,
+                                onCheckedChange = { onToggleModel(model.id, it) },
+                                enabled = !busy,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = model.name ?: model.model,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = tokens.fg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (model.missing == true) {
+                                        Text(
+                                            text = stringResource(R.string.settings_models_missing_badge),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = tokens.badgeWarningText,
+                                        )
+                                    }
+                                }
+                                if (model.name != null && model.name != model.model) {
+                                    Text(model.model, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+                                }
+                            }
+                            Text(
+                                text = stringResource(R.string.settings_models_gateway_rename),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.link,
+                                modifier = Modifier.clickable(enabled = !busy) { onRenameModel(model) }.padding(4.dp),
+                            )
+                            Text(
+                                text = stringResource(R.string.sessions_action_delete),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                                modifier = Modifier.clickable(enabled = !busy) { onDeleteModel(model) }.padding(4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MachinesSection(
+    machines: List<ModelCatalogMachineStatus>,
+    busy: MachineBusyAction?,
+    error: Pair<String, String>?,
+    onRecollect: (String) -> Unit,
+    onProbe: (String) -> Unit,
+    onForget: (String) -> Unit,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    SettingsSection(title = stringResource(R.string.settings_models_machines_section)) {
+        if (machines.isEmpty()) {
+            Text(
+                text = stringResource(R.string.settings_models_machines_none),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.padding(14.dp),
+            )
+        } else {
+            machines.forEachIndexed { idx, m ->
+                if (idx > 0) SettingsDivider()
+                val machineBusy = if (busy?.machineId == m.machineId) busy.kind else null
+                val canAsk = m.online && m.capable && m.gone != true
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (m.online) tokens.badgeSuccessText else tokens.border),
+                        )
+                        Text(m.name, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = tokens.fg, modifier = Modifier.weight(1f))
+                        Text(
+                            text = if (m.gone == true) {
+                                stringResource(R.string.settings_models_machine_gone)
+                            } else {
+                                val conn = stringResource(if (m.online) R.string.settings_models_machine_online else R.string.settings_models_machine_offline)
+                                val relay = stringResource(if (m.relayConnected) R.string.settings_models_machine_relay_ok else R.string.settings_models_machine_relay_down)
+                                "$conn · $relay"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (m.relayConnected && m.gone != true) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
+                        )
+                    }
+                    Text("Claude: ${m.claude.status}${m.claude.note?.let { " — $it" }.orEmpty()}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                    Text("DSH: ${m.dsh.status}${m.dsh.note?.let { " — $it" }.orEmpty()}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                    if (error?.first == m.machineId) {
+                        Text(
+                            text = error.second.ifEmpty { stringResource(R.string.settings_models_machine_action_failed) },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                        )
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HapiButton(
+                            label = stringResource(if (machineBusy == MachineBusyAction.Kind.RECOLLECT) R.string.settings_models_machine_recollecting else R.string.settings_models_machine_recollect),
+                            onClick = { onRecollect(m.machineId) },
+                            enabled = canAsk && machineBusy == null,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                            modifier = Modifier.testTag("machine-recollect-${m.machineId}"),
+                        )
+                        HapiButton(
+                            label = stringResource(if (machineBusy == MachineBusyAction.Kind.PROBE) R.string.settings_models_machine_probing else R.string.settings_models_machine_probe),
+                            onClick = { onProbe(m.machineId) },
+                            enabled = canAsk && machineBusy == null,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                        )
+                        if (m.gone == true) {
+                            HapiButton(
+                                label = stringResource(R.string.settings_models_machine_forget),
+                                onClick = { onForget(m.machineId) },
+                                enabled = machineBusy == null,
+                                size = HapiButtonSize.Small,
+                                variant = HapiButtonVariant.Destructive,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentCallsSection(
+    machines: List<ModelCatalogMachineStatus>,
+    selectedMachineId: String?,
+    callsState: ModelCallsAuditState?,
+    onSelectMachine: (String) -> Unit,
+    onRefresh: () -> Unit,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    SettingsSection(
+        title = stringResource(R.string.settings_models_calls_section),
+        titleTrailing = {
+            HapiButton(
+                label = stringResource(R.string.settings_models_calls_refresh),
+                onClick = onRefresh,
+                enabled = callsState?.loading != true,
+                size = HapiButtonSize.Small,
+                variant = HapiButtonVariant.Outline,
+            )
+        },
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (machines.size > 1) {
+                SettingsChoiceGroup(
+                    label = stringResource(R.string.settings_models_machines_section),
+                    options = machines.map { SettingsChoice(value = it.machineId, label = it.name) },
+                    selected = selectedMachineId ?: machines.first().machineId,
+                    onSelect = onSelectMachine,
+                    showLabel = false,
+                )
+            }
+            when {
+                callsState == null || callsState.loading -> {
+                    Text(stringResource(R.string.app_loading), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
+                }
+                callsState.error != null -> {
+                    Text(
+                        text = callsState.error.ifEmpty { stringResource(R.string.settings_models_load_failed) },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                    )
+                }
+                callsState.response != null -> {
+                    val res = callsState.response
+                    Text(
+                        text = pluralStringResource(R.plurals.settings_models_calls_retained, res.retainedDays, res.retainedDays),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                    )
+                    val refused = res.refusedWithoutToken?.total ?: 0L
+                    val limited = res.rateLimited?.total ?: 0L
+                    if (refused > 0L || limited > 0L) {
+                        Text(
+                            text = stringResource(R.string.settings_models_calls_counters, refused, limited),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.badgeWarningText,
+                        )
+                    }
+                    if (res.calls.isEmpty()) {
+                        Text(stringResource(R.string.settings_models_calls_empty), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
+                    } else {
+                        res.calls.take(25).forEach { call ->
+                            CallAuditRowItem(call)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CallAuditRowItem(call: ModelCallAuditRow) {
+    val tokens = MaterialTheme.hapiTokens
+    val tone = modelCatalogCallTone(call)
+    val badgeColor = when (tone) {
+        "ok" -> tokens.badgeSuccessText
+        "error" -> if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600
+        "refused" -> tokens.badgeWarningText
+        else -> MaterialTheme.hapi.hint
+    }
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(formatCallAuditTime(call.at), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+            Text(call.gateway, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = tokens.fg, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                text = call.status?.toString() ?: tone,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold,
+                color = badgeColor,
+            )
+            Text("${call.durationMs}ms", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+        }
+        val subtitle = listOfNotNull(call.model, call.caller?.let { c -> call.provider?.let { p -> "$c → $p" } ?: c }, call.reasonCode).joinToString(" · ")
+        if (subtitle.isNotBlank()) {
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun SourceEditDialog(
+    target: SourceEditTarget,
+    onDismiss: () -> Unit,
+    onRenameSource: suspend (String, String) -> Unit,
+    onSetAddress: suspend (String, String) -> Unit,
+    onSetFastModel: suspend (String, String?) -> Unit,
+    onAddModel: suspend (String, String, String?) -> Unit,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val scope = rememberCoroutineScope()
+    var primary by remember(target) {
+        mutableStateOf(
+            when (target) {
+                is SourceEditTarget.Rename -> target.source.name
+                is SourceEditTarget.Address -> target.source.baseUrl
+                is SourceEditTarget.FastModel -> target.source.claude?.fastModel ?: ""
+                is SourceEditTarget.AddModel -> ""
+            },
+        )
+    }
+    var secondary by remember(target) { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val failText = stringResource(R.string.settings_models_save_failed)
+
+    HapiAlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = {
+            Text(
+                stringResource(
+                    when (target) {
+                        is SourceEditTarget.Rename -> R.string.settings_models_gateway_rename
+                        is SourceEditTarget.Address -> R.string.settings_models_gateway_address_edit
+                        is SourceEditTarget.FastModel -> R.string.settings_models_gateway_fast_model
+                        is SourceEditTarget.AddModel -> R.string.settings_models_gateway_add_model
+                    },
+                ),
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HapiTextField(
+                    value = primary,
+                    onValueChange = { primary = it; error = null },
+                    placeholder = "",
+                    label = stringResource(
+                        when (target) {
+                            is SourceEditTarget.Rename -> R.string.settings_models_gateway_rename
+                            is SourceEditTarget.Address -> R.string.settings_models_gateway_address
+                            is SourceEditTarget.FastModel -> R.string.settings_models_gateway_fast_model
+                            is SourceEditTarget.AddModel -> R.string.settings_models_gateway_model_id
+                        },
+                    ),
+                    onDone = {},
+                    onEscape = { if (!busy) onDismiss() },
+                    tag = "source-edit-primary",
+                    enabled = !busy,
+                )
+                if (target is SourceEditTarget.AddModel) {
+                    HapiTextField(
+                        value = secondary,
+                        onValueChange = { secondary = it },
+                        placeholder = "",
+                        label = stringResource(R.string.settings_models_gateway_model_name),
+                        onDone = {},
+                        onEscape = { if (!busy) onDismiss() },
+                        tag = "source-edit-secondary",
+                        enabled = !busy,
+                    )
+                }
+                error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600) }
+            }
+        },
+        confirmButton = {
+            HapiDialogConfirmButton(
+                label = stringResource(R.string.settings_save),
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    error = null
+                    scope.launch {
+                        try {
+                            when (target) {
+                                is SourceEditTarget.Rename -> onRenameSource(target.source.id, primary)
+                                is SourceEditTarget.Address -> onSetAddress(target.source.id, primary)
+                                is SourceEditTarget.FastModel -> onSetFastModel(target.source.id, primary)
+                                is SourceEditTarget.AddModel -> onAddModel(target.source.id, primary, secondary)
+                            }
+                            onDismiss()
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (e: Exception) {
+                            error = e.message?.takeIf { it.isNotBlank() } ?: failText
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+            )
+        },
+        dismissButton = {
+            HapiDialogDismissButton(label = stringResource(R.string.home_cancel), enabled = !busy, onClick = onDismiss)
+        },
+    )
+}
+
+@Composable
+private fun buildStatusSummaryLine(status: ModelCatalogStatusResponse): String? {
+    val catalog = status.catalog ?: return null
+    val gateways = catalog.sources.size
+    val shown = catalog.models.count { it.shownInPicker }
+    val gPart = pluralStringResource(R.plurals.settings_models_gateway_count, gateways, gateways)
+    val mPart = pluralStringResource(R.plurals.settings_models_shown_count, shown, shown)
+    val notReady = modelCatalogMachinesNotReady(status.machines)
+    val machinePart = when {
+        status.machines.isEmpty() -> stringResource(R.string.settings_models_no_machines)
+        notReady.isEmpty() -> stringResource(R.string.settings_models_machines_synced)
+        else -> stringResource(R.string.settings_models_machines_waiting, notReady.joinToString(", "))
+    }
+    return "$gPart · $mPart · $machinePart"
+}
+
+private fun formatCallAuditTime(at: Long): String =
+    SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date(at))

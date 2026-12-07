@@ -14,7 +14,7 @@ import kotlin.test.assertTrue
 class SettingsHubCatalogTest {
 
     @Test
-    fun `owners see general display chat passkeys usage and storage in catalog order`() {
+    fun `owners see general display chat models passkeys usage and storage in catalog order`() {
         val routes = SettingsHubCatalog.visibleEntries(SettingsHubState(isOwner = true))
             .map { it.route }
 
@@ -24,6 +24,7 @@ class SettingsHubCatalogTest {
                 Routes.SETTINGS_PASSKEYS,
                 Routes.SETTINGS_DISPLAY,
                 Routes.SETTINGS_CHAT,
+                Routes.SETTINGS_MODELS,
                 Routes.SETTINGS_USAGE,
                 Routes.SETTINGS_STORAGE,
             ),
