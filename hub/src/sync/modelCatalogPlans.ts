@@ -503,18 +503,27 @@ function planModelEntry(entry: DshModelEntry): DshModelEntry {
     }
 }
 
-/** A model as the fixed route's plugin takes it: its id and name, and the two limits every route agrees on. */
-function fixedRouteModel(catalog: ModelCatalog, row: ModelCatalogModel): DshModelEntry {
-    // What a machine that runs the model on its own fixed route told dsh about it, else what a route that filed its gateway did.
-    const own = Object.values(catalog.machines).find((machine) => machine.dsh?.ownSourceId === row.sourceId)?.dsh?.ownModels?.find((entry) => entry.id === row.model)
+type FixedRouteModelReport = { sourceId: string; models: readonly DshModelEntry[]; reachable: boolean }
+
+/** Prefer limits a reachable owner reports for this source and model, without changing names or offline fallbacks. */
+function fixedRouteModel(row: ModelCatalogModel, reports: readonly FixedRouteModelReport[]): DshModelEntry {
+    const previous = reports.find((report) => report.sourceId === row.sourceId)?.models.find((entry) => entry.id === row.model)
     const defined = row.dshModel
+    let contextWindow = boundWithin(defined?.contextWindow, MODEL_BOUNDS.contextWindow)
+    let maxTokens = boundWithin(defined?.maxTokens, MODEL_BOUNDS.maxTokens)
+    for (const report of reports) {
+        if (contextWindow !== undefined && maxTokens !== undefined) break
+        if (!report.reachable || report.sourceId !== row.sourceId) continue
+        const own = report.models.find((entry) => entry.id === row.model)
+        if (!own) continue
+        contextWindow ??= boundWithin(own.contextWindow, MODEL_BOUNDS.contextWindow)
+        maxTokens ??= boundWithin(own.maxTokens, MODEL_BOUNDS.maxTokens)
+    }
     return planModelEntry({
         id: row.model,
-        ...(row.name ?? nameWithin(own?.name) ?? nameWithin(defined?.name) ? { name: row.name ?? nameWithin(own?.name) ?? nameWithin(defined?.name)! } : {}),
-        ...(boundWithin(defined?.contextWindow, MODEL_BOUNDS.contextWindow) ?? boundWithin(own?.contextWindow, MODEL_BOUNDS.contextWindow)
-            ? { contextWindow: boundWithin(defined?.contextWindow, MODEL_BOUNDS.contextWindow) ?? boundWithin(own?.contextWindow, MODEL_BOUNDS.contextWindow)! } : {}),
-        ...(boundWithin(defined?.maxTokens, MODEL_BOUNDS.maxTokens) ?? boundWithin(own?.maxTokens, MODEL_BOUNDS.maxTokens)
-            ? { maxTokens: boundWithin(defined?.maxTokens, MODEL_BOUNDS.maxTokens) ?? boundWithin(own?.maxTokens, MODEL_BOUNDS.maxTokens)! } : {}),
+        name: row.name ?? nameWithin(previous?.name) ?? nameWithin(defined?.name),
+        contextWindow: contextWindow ?? boundWithin(previous?.contextWindow, MODEL_BOUNDS.contextWindow),
+        maxTokens: maxTokens ?? boundWithin(previous?.maxTokens, MODEL_BOUNDS.maxTokens),
     })
 }
 
@@ -539,10 +548,15 @@ function fixedRouteModel(catalog: ModelCatalog, row: ModelCatalogModel): DshMode
  * ones, then the rest as far as the plan has room: a plan past the limit is
  * refused whole by the runner, and then no session of the machine starts.
  */
-function fixedRoute(catalog: ModelCatalog, machineId: string, current?: { sourceId: string | null; modelId: string | null }): CatalogFixedRoute | undefined {
+function fixedRoute(catalog: ModelCatalog, machineId: string, online: OnlineLookup, current?: { sourceId: string | null; modelId: string | null }): CatalogFixedRoute | undefined {
     const machine = catalog.machines[machineId]?.dsh
     if (machine?.status !== 'routes' || !machine.ownLlmConfig) return undefined
     const own = heldHere(catalog, machineId, 'dsh')
+    const reports = Object.entries(catalog.machines).flatMap(([id, { dsh }]): FixedRouteModelReport[] =>
+        dsh?.ownSourceId
+            ? [{ sourceId: dsh.ownSourceId, models: dsh.ownModels ?? [], reachable: online(id) }]
+            : [],
+    )
     const listed = new Set<string>()
     const models: CatalogFixedRoute['models'] = []
     for (const source of orderedSources(catalog, machineId, 'dsh')) {
@@ -550,7 +564,7 @@ function fixedRoute(catalog: ModelCatalog, machineId: string, current?: { source
         for (const row of modelsOf(catalog, source.id, 'dsh')) {
             if (listed.has(row.model)) continue
             listed.add(row.model)
-            models.push({ sourceId: source.id, model: fixedRouteModel(catalog, row) })
+            models.push({ sourceId: source.id, model: fixedRouteModel(row, reports) })
         }
     }
     const kept = withinPlanLimit(
@@ -679,7 +693,7 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             MODEL_LAUNCH_LIMITS.routes,
         )
     }
-    let fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId,
+    let fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId, online,
         parsed?.route === DSH_OWN_ROUTE ? { sourceId: input.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
     let elsewhere = [...new Set([...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...(fixed?.models.map((entry) => entry.sourceId) ?? [])])]
     // The token is for as many gateways as a plan may name: past that, the fixed route keeps the models of the gateways that fit.
@@ -945,7 +959,7 @@ export function dshPickerRows(
         // hub (and the one the session is on, even when it was unticked), whether the gateway can be
         // used just now or not — one that cannot is greyed, with the reason.
         // Built with the session's model kept, as the plan is: past the route's limit its row must still be there.
-        const fixed = fixedRoute(catalog, machineId, parsed?.route === DSH_OWN_ROUTE ? { sourceId: current?.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
+        const fixed = fixedRoute(catalog, machineId, online, parsed?.route === DSH_OWN_ROUTE ? { sourceId: current?.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
         const currentFixed = parsed?.route === DSH_OWN_ROUTE ? fixed?.models.find((entry) => entry.model.id === parsed.modelId) : undefined
         for (const entry of fixed?.models ?? []) {
             if (entry !== currentFixed && !catalogRowOf(catalog, entry)?.shownInPicker) continue
@@ -954,7 +968,7 @@ export function dshPickerRows(
             rows.push({
                 modelId: dshModelValue(DSH_OWN_ROUTE, entry.model.id),
                 // Named as the route lists it.
-                name: row ? (fixedRouteModel(catalog, row).name ?? entry.model.id) : entry.model.id,
+                name: entry.model.name ?? entry.model.id,
                 sourceId: entry.sourceId,
                 sourceName: source?.name ?? entry.sourceId,
                 ...withAccess(accessTo(catalog, machineId, entry.sourceId, 'dsh', online), row ?? undefined),
