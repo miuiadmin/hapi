@@ -1,6 +1,7 @@
 package app.hapi.companion
 
 import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
@@ -203,11 +204,16 @@ object Routes {
 
     fun scratchlist(sessionId: String) = "chat/$sessionId/scratchlist"
 
-    /** New-session form (B-M3d); optional machine preselect. */
-    const val NEW_SESSION = "newSession?machineId={machineId}"
+    /** New-session form (B-M3d); optional machine and directory preselect. */
+    const val NEW_SESSION = "newSession?machineId={machineId}&directory={directory}"
 
-    fun newSession(machineId: String? = null) =
-        if (machineId == null) "newSession" else "newSession?machineId=$machineId"
+    fun newSession(machineId: String? = null, directory: String? = null): String {
+        val params = buildList {
+            if (machineId != null) add("machineId=${Uri.encode(machineId)}")
+            if (directory != null) add("directory=${Uri.encode(directory)}")
+        }
+        return if (params.isEmpty()) "newSession" else "newSession?${params.joinToString("&")}"
+    }
 
     /** Nested pairing graph (landing ⇄ scan ⇄ manual share one ViewModel). */
     const val PAIRING = "pairing"
@@ -457,6 +463,9 @@ fun HapiNavigation() {
                 onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
                 onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
                 onNewSession = { navController.navigate(Routes.newSession()) },
+                onNewSessionInGroup = { machineId, directory ->
+                    navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                },
                 onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                 connectionChrome = hubGraph.connectionChrome,
                 runnerSkewChrome = hubGraph.runnerSkewChrome,
@@ -903,16 +912,22 @@ fun HapiNavigation() {
                     nullable = true
                     defaultValue = null
                 },
+                navArgument("directory") {
+                    type = NavType.StringType
+                    nullable = true
+                    defaultValue = null
+                },
             ),
         ) { entry ->
             val hubGraph = activeHubGraph ?: return@composable
             val machineId = entry.arguments?.getString("machineId")
+            val directory = entry.arguments?.getString("directory")
             val formContext = LocalContext.current
             val holder = viewModel<NewSessionViewModelHolder>(
-                key = "newSession:${hubGraph.hubUrl}",
+                key = "newSession:${'$'}{hubGraph.hubUrl}",
                 factory = viewModelFactory {
                     NewSessionViewModelHolder(
-                        hubGraph, graph.newSessionPrefs, machineId,
+                        hubGraph, graph.newSessionPrefs, machineId, directory,
                         newSessionStrings(formContext),
                         importStrings = { flavor -> localImportStrings(formContext, flavor) },
                     )
@@ -1152,6 +1167,7 @@ private class SessionListViewModelHolder : ViewModel() {
             onRefreshFeatures = hubGraph::refreshFeaturesAsync,
             botStore = hubGraph.botStore,
             botAgentAvailability = hubGraph.session.api::getMachineAgentAvailability,
+            fetchScratchlistSessionIds = hubGraph.session.api::getScratchlistSessionIds,
         ).also { model = it }
     }
 
@@ -1577,6 +1593,7 @@ private class NewSessionViewModelHolder(
     hubGraph: HubGraph,
     prefs: NewSessionPrefs,
     initialMachineId: String?,
+    initialDirectory: String?,
     strings: NewSessionStrings,
     importStrings: (LocalImportFlavor) -> LocalImportStrings,
 ) : ViewModel() {
@@ -1588,6 +1605,7 @@ private class NewSessionViewModelHolder(
         prefs = prefs,
         scope = scope,
         initialMachineId = initialMachineId,
+        initialDirectory = initialDirectory,
         strings = strings,
         importStrings = importStrings,
         // Web `refetchSessions` after a history import brought something in.

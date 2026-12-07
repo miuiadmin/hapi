@@ -1,7 +1,18 @@
 package app.hapi.companion.feature.home
 
 import android.graphics.Rect
+import android.os.Build
 import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import android.view.inspector.WindowInspector
+import androidx.annotation.RequiresApi
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.node.RootForTest
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import kotlin.math.roundToInt
 import android.view.MotionEvent
 import android.view.KeyEvent
 import android.accessibilityservice.AccessibilityServiceInfo
@@ -77,6 +88,34 @@ class HomeFilterWindowTest {
 
     private fun pickerPanel(): AccessibilityNodeInfo? = descendants().firstOrNull {
         it.viewIdResourceName == "hapi-date-picker" && it.isVisibleToUser
+    }
+
+    @RequiresApi(29)
+    private fun laidOutDateRow(): Rect? {
+        // Accessibility applies its own transform and can report a shifted
+        // box for a scrollable popup. Read the tagged Compose layout on the
+        // real main loop, without replacing the instrumentation test clock.
+        fun viewTree(view: View): Sequence<View> = sequence {
+            yield(view)
+            if (view is ViewGroup) for (index in 0 until view.childCount) yieldAll(viewTree(view.getChildAt(index)))
+        }
+        fun tagged(node: SemanticsNode): SemanticsNode? =
+            if (node.config.getOrNull(SemanticsProperties.TestTag) == "session-date-filter") node
+            else node.children.firstNotNullOfOrNull(::tagged)
+        var result: Rect? = null
+        instrumentation.runOnMainSync {
+            val node = WindowInspector.getGlobalWindowViews().asSequence().flatMap(::viewTree)
+                .filterIsInstance<RootForTest>()
+                .mapNotNull { tagged(it.semanticsOwner.unmergedRootSemanticsNode) }.firstOrNull()
+            val coordinates = node?.layoutInfo?.coordinates ?: return@runOnMainSync
+            if (!coordinates.isAttached) return@runOnMainSync
+            val origin = coordinates.localToScreen(Offset.Zero)
+            if (origin == Offset.Unspecified) return@runOnMainSync
+            val x = origin.x.roundToInt()
+            val y = origin.y.roundToInt()
+            result = Rect(x, y, x + coordinates.size.width, y + coordinates.size.height)
+        }
+        return result
     }
 
     /** Whether the activity's window itself can be touched again: nothing is open over it. */
@@ -203,7 +242,8 @@ class HomeFilterWindowTest {
             // Read the fitted anchor and the independently available app window
             // before the nested popup takes over the accessibility tree.
             val rowBox = boxAtRest("the tagged date row") {
-                descendants().firstOrNull { it.viewIdResourceName == "session-date-filter" && it.isVisibleToUser }?.let(::boxNow)
+                if (Build.VERSION.SDK_INT >= 29) laidOutDateRow()
+                else descendants().firstOrNull { it.viewIdResourceName == "session-date-filter" && it.isVisibleToUser }?.let(::boxNow)
             }
             val viewport = Rect()
             val visibleViewport = Rect()
@@ -229,9 +269,9 @@ class HomeFilterWindowTest {
             val firstWeekday = today.withDayOfMonth(1).dayOfWeek.value % 7
             val weeks = (firstWeekday + today.lengthOfMonth() + 6) / 7
             assertEquals("as tall as its month", (298 + 34 * (weeks - 5)).toFloat(), dp(frame.height()), 1.5f)
-            // Accessibility exposes the minimum 48dp touch target; the actual
-            // menu row is 36dp and centered in it. On a short window the menu
-            // must flip above the row or, if neither side fits, hug the bottom.
+            // Test against the visual row (36dp), not any extended touch target.
+            // A short window must flip above the row or, if neither side fits,
+            // hug the bottom.
             val margin = px(8f)
             val below = rowBox.centerY() + px(18f) + margin
             val above = rowBox.centerY() - px(18f) - margin - frame.height()
@@ -303,14 +343,17 @@ class HomeFilterWindowTest {
             click(dateRow)
             await("picker open again") { visible(pickStart) }
             SystemClock.sleep(400)
-            // To the right of the menu and above the picker: the list behind, empty here with the machine
-            // filter on. (The finger leaving may land on nothing: the popup it touched is gone by then, and
-            // the release is refused.)
+            val lastPanel = boxAtRest("the picker before the outside touch") { pickerPanel()?.let(::boxNow) }
+            // Hit the open strip to the right of both popups. A short screen
+            // can flip the picker up over the old fixed tap point.
+            val outsideX = visibleViewport.right - px(16f)
+            val outsideY = visibleViewport.centerY()
+            assertTrue("outside both the menu and the picker", outsideX > maxOf(rowBox.right, lastPanel.right))
             val down = SystemClock.uptimeMillis()
-            instrumentation.sendPointerSync(MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, px(206f).toFloat(), px(150f).toFloat(), 0))
+            instrumentation.sendPointerSync(MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, outsideX.toFloat(), outsideY.toFloat(), 0))
             SystemClock.sleep(80)
             runCatching {
-                instrumentation.sendPointerSync(MotionEvent.obtain(down, down + 80, MotionEvent.ACTION_UP, px(206f).toFloat(), px(150f).toFloat(), 0))
+                instrumentation.sendPointerSync(MotionEvent.obtain(down, down + 80, MotionEvent.ACTION_UP, outsideX.toFloat(), outsideY.toFloat(), 0))
             }
             SystemClock.sleep(500)
             await("menu and picker closed by a touch outside") { activityReachable() }

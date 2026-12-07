@@ -1,6 +1,14 @@
 package app.hapi.companion.feature.files
 
+import android.annotation.SuppressLint
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.ui.viewinterop.AndroidView
+import java.io.ByteArrayInputStream
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -247,7 +255,8 @@ private fun PathRow(path: String) {
 private fun ModeToggleRow(state: FileViewerUiState, viewModel: FileViewerViewModel) {
     val hasDiff = state.diff is DiffUiState.Ready
     val isMarkdownFile = (state.content as? FileContentUiState.Text)?.isMarkdown == true
-    if (!hasDiff && !isMarkdownFile && state.focusLine == null) return
+    val isHtmlFile = (state.content as? FileContentUiState.Text)?.isHtml == true
+    if (!hasDiff && !isMarkdownFile && !isHtmlFile && state.focusLine == null) return
 
     Row(
         modifier = Modifier
@@ -269,6 +278,11 @@ private fun ModeToggleRow(state: FileViewerUiState, viewModel: FileViewerViewMod
             if (hasDiff) Text("·", color = MaterialTheme.hapi.hint)
             ModeChip(stringResource(R.string.files_viewer_source), !state.markdownPreview) { viewModel.setMarkdownPreview(false) }
             ModeChip(stringResource(R.string.files_viewer_preview), state.markdownPreview) { viewModel.setMarkdownPreview(true) }
+        }
+        if (isHtmlFile && state.mode == ViewerMode.FILE) {
+            if (hasDiff) Text("·", color = MaterialTheme.hapi.hint)
+            ModeChip(stringResource(R.string.files_viewer_source), !state.htmlPreview) { viewModel.setHtmlPreview(false) }
+            ModeChip(stringResource(R.string.files_viewer_preview), state.htmlPreview) { viewModel.setHtmlPreview(true) }
         }
         state.focusLine?.let { line ->
             Text(
@@ -333,6 +347,11 @@ private fun FileContent(state: FileViewerUiState, imageLoader: ImageLoader) {
                         Markdown(text = content.text, modifier = Modifier.fillMaxWidth())
                     }
                 }
+            } else if (content.isHtml && state.htmlPreview) {
+                HtmlPreviewWebView(
+                    html = content.text,
+                    modifier = Modifier.fillMaxSize(),
+                )
             } else {
                 val chunks = remember(content.text) { splitSourceChunks(content.text, FILE_CHUNK_LINES) }
                 LazyColumn(
@@ -357,6 +376,56 @@ private fun FileContent(state: FileViewerUiState, imageLoader: ImageLoader) {
                 }
             }
     }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun HtmlPreviewWebView(
+    html: String,
+    modifier: Modifier = Modifier,
+) {
+    val webViewHolder = remember { arrayOfNulls<WebView>(1) }
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewHolder[0]?.destroy()
+            webViewHolder[0] = null
+        }
+    }
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            WebView(ctx).apply {
+                setBackgroundColor(android.graphics.Color.WHITE)
+                settings.apply {
+                    javaScriptEnabled = true
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    domStorageEnabled = false
+                    databaseEnabled = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    setSupportZoom(true)
+                    builtInZoomControls = true
+                    displayZoomControls = false
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse? {
+                        val scheme = request?.url?.scheme?.lowercase()
+                        return if (scheme == "data" || scheme == "about") null
+                        else WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                    }
+                }
+                webViewHolder[0] = this
+            }
+        },
+        update = { webView ->
+            webView.loadDataWithBaseURL("https://hapi-preview.invalid/", html, "text/html", "utf-8", null)
+        },
+    )
 }
 
 internal data class SourceChunk(val startLine: Int, val endLine: Int, val text: String)

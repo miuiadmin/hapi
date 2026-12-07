@@ -40,6 +40,7 @@ fun HomeScreen(
     onOpenSession: (sessionId: String) -> Unit,
     /** "+" FAB on the session list → new-session form (B-M3d). */
     onNewSession: (() -> Unit)? = null,
+    onNewSessionInGroup: ((machineId: String?, directory: String) -> Unit)? = null,
     /** Hub menu → settings scaffold (B-M4e). */
     onOpenSettings: (() -> Unit)? = null,
     /** null ⇒ no export entry in the session's menu (tests / previews). */
@@ -111,6 +112,8 @@ fun HomeScreen(
                         onClearDates = viewModel::clearDateRange,
                         onDismissRequest = { viewMenuOpen = false },
                         onReset = viewModel::resetView,
+                        onSetWorkingOnly = viewModel::setWorkingOnly,
+                        onSetScratchlistOnly = viewModel::setScratchlistOnly,
                     )
                 },
             )
@@ -124,6 +127,7 @@ fun HomeScreen(
                 onOpenSession = onOpenSession,
                 modifier = Modifier.fillMaxSize(),
                 sessionExport = sessionExport,
+                onNewSessionInGroup = onNewSessionInGroup,
             )
         }
     }

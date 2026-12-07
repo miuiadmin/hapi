@@ -55,6 +55,7 @@ sealed interface FileContentUiState {
         /** Lowercased extension, fed to the `CodeBlock` highlighter. */
         val language: String?,
         val isMarkdown: Boolean,
+        val isHtml: Boolean = false,
     ) : FileContentUiState
 
     /** Raw image bytes for the Coil pipeline (identity equality is fine here). */
@@ -71,6 +72,8 @@ data class FileViewerUiState(
     val content: FileContentUiState = FileContentUiState.Loading,
     /** Markdown files: render preview instead of source (web default: preview). */
     val markdownPreview: Boolean = true,
+    /** HTML files: render sandboxed preview instead of source (web default: preview). */
+    val htmlPreview: Boolean = true,
     val sizeBytes: Long? = null,
     val modifiedAt: Long? = null,
     /** Requested line from a chat citation; shown as a hint chip (no per-line highlight — see screen note). */
@@ -255,6 +258,12 @@ class FileViewerViewModel(
         scope.launch { onMarkdownPreviewChanged(preview) }
     }
 
+    /** HTML preview/source toggle (web `HtmlFilePreview`). */
+    fun setHtmlPreview(preview: Boolean) {
+        if (stateFlow.value.htmlPreview == preview) return
+        stateFlow.update { it.copy(htmlPreview = preview) }
+    }
+
     // ---------------------------------------------------------------- diff --
 
     private fun loadDiff() {
@@ -355,6 +364,7 @@ class FileViewerViewModel(
                 text = text,
                 language = fileExtension(path),
                 isMarkdown = isMarkdownFile(path),
+                isHtml = isHtmlFile(path),
             ),
             response.size,
             response.modified,
@@ -418,6 +428,12 @@ class FileViewerViewModel(
         fun isMarkdownFile(path: String): Boolean {
             val ext = fileExtension(path)
             return ext == "md" || ext == "mdx"
+        }
+
+        /** Web `isHtmlFile`: html / htm only. */
+        fun isHtmlFile(path: String): Boolean {
+            val ext = fileExtension(path)
+            return ext == "html" || ext == "htm"
         }
 
         /** Raw-byte binary heuristic over at most [BINARY_SAMPLE_BYTES]: NUL or > 10% control bytes (excluding \t \n \r). */

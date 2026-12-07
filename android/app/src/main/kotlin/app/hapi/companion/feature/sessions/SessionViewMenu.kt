@@ -78,6 +78,8 @@ internal fun SessionViewMenu(
     onDismissRequest: () -> Unit,
     onReset: () -> Unit,
     todayEpochDay: Long = LocalDate.now(java.time.ZoneId.systemDefault()).toEpochDay(),
+    onSetWorkingOnly: ((Boolean) -> Unit)? = null,
+    onSetScratchlistOnly: ((Boolean) -> Unit)? = null,
 ) {
     val order = state.order
     HapiMenuHeading(stringResource(R.string.sessions_view_sort))
@@ -116,6 +118,22 @@ internal fun SessionViewMenu(
         modifier = Modifier.testTag("session-unread-only"),
     )
     DateRow(state, onDateRangeChange, onClearDates, onDismissRequest, todayEpochDay)
+    if (onSetWorkingOnly != null) {
+        HapiMenuItem(
+            text = { Text(stringResource(R.string.sessions_view_working_only)) },
+            checked = state.workingOnly,
+            onClick = { onSetWorkingOnly(!state.workingOnly) },
+            modifier = Modifier.testTag("session-working-only"),
+        )
+    }
+    if (onSetScratchlistOnly != null) {
+        HapiMenuItem(
+            text = { Text(stringResource(R.string.sessions_view_scratchlist_only)) },
+            checked = state.scratchlistOnly,
+            onClick = { onSetScratchlistOnly(!state.scratchlistOnly) },
+            modifier = Modifier.testTag("session-scratchlist-only"),
+        )
+    }
     if (state.hasMachineFilters) {
         HapiMenuSeparator()
         HapiMenuHeading(stringResource(R.string.sessions_machine_filter_label))

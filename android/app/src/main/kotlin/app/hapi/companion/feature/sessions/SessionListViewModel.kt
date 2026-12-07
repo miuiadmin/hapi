@@ -227,6 +227,12 @@ data class SessionListUiState(
     val statusFilter: SessionListStatus = SessionListStatus.All,
     /** Transient unread lens; the open session always stays listed. */
     val unreadOnly: Boolean = false,
+    /** Transient working lens (`thinking == true`); the open session always stays listed. */
+    val workingOnly: Boolean = false,
+    /** Transient scratchlist lens (sessions that have scratchlist entries). */
+    val scratchlistOnly: Boolean = false,
+    /** Archivable live non-bot session counts per directory group key. */
+    val archivableGroupCounts: Map<String, Int> = emptyMap(),
     /**
      * Persisted sort key + Active first (ignored while searching). Defaults to
      * the uncustomized order so the toolbar dot never flashes before prefs load.
@@ -255,7 +261,12 @@ data class SessionListUiState(
 ) {
     val hasMachineFilters: Boolean get() = machineFilters.size >= 2
     val hasActiveFilters: Boolean
-        get() = activeMachineFilter != null || dateRange != null || statusFilter != SessionListStatus.All || unreadOnly
+        get() = activeMachineFilter != null ||
+            dateRange != null ||
+            statusFilter != SessionListStatus.All ||
+            unreadOnly ||
+            workingOnly ||
+            scratchlistOnly
 
     /** Filters or a non-default order: the toolbar button carries a dot (web). */
     val isCustomized: Boolean get() = hasActiveFilters || !order.isDefault
@@ -369,10 +380,15 @@ class SessionListViewModel(
     private val botStore: BotStore? = null,
     /** Checks agent availability on a machine for CreateBotDialog. */
     private val botAgentAvailability: (suspend (String) -> AgentAvailabilityResponse)? = null,
+    /** Lists session ids with scratchlist entries (`GET /api/sessions/scratchlist-status`). */
+    private val fetchScratchlistSessionIds: (suspend () -> List<String>)? = null,
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
     private val unreadOnly = MutableStateFlow(false)
+    private val workingOnly = MutableStateFlow(false)
+    private val scratchlistOnly = MutableStateFlow(false)
+    private val scratchlistSessionIds = MutableStateFlow<Set<String>>(emptySet())
     private val searchQuery = MutableStateFlow("")
     private val selectedSessionId = MutableStateFlow<String?>(null)
     private val showUnreadOnly = MutableStateFlow(false)
@@ -676,9 +692,22 @@ class SessionListViewModel(
                 compactRows = compact,
                 showPresenceBadge = badge,
             )
-        }.combine(clockTick) { lenses, _ -> lenses },
+        }.combine(
+            combine(workingOnly, scratchlistOnly, scratchlistSessionIds) { working, scratchOnly, scratchIds ->
+                Triple(working, scratchOnly, scratchIds)
+            },
+        ) { lenses, (working, scratchOnly, scratchIds) ->
+            lenses to Triple(working, scratchOnly, scratchIds)
+        }.combine(clockTick) { pair, _ -> pair },
         orderStore.order,
-    ) { (sessions, machines, lastSeen), selection, chrome, lenses, order ->
+    ) { (sessions, machines, lastSeen), selection, chrome, (lenses, extraFilters), order ->
+        val (workingOnlyFlag, scratchOnlyFlag, scratchIds) = extraFilters
+        val botOwnedIds = (botStore?.bots?.value as? app.hapi.data.store.BotListState.Loaded)
+            ?.bots
+            ?.mapNotNull { it.homeChatSessionId }
+            ?.toSet()
+            .orEmpty()
+        val archivableCounts = buildArchivableGroupCounts(sessions, botOwnedIds)
         buildUiState(
             sessions = sessions,
             machines = machines,
@@ -701,6 +730,9 @@ class SessionListViewModel(
             dateRange = chrome.dateRange,
             statusFilter = selection.statusFilter,
             unreadOnly = selection.unreadOnly,
+            workingOnly = workingOnlyFlag,
+            scratchlistOnly = scratchOnlyFlag,
+            scratchlistIds = scratchIds,
             order = order,
             sessionPreviewLimit = lenses.sessionPreviewLimit,
             detailedStatus = lenses.detailedStatus,
@@ -713,6 +745,9 @@ class SessionListViewModel(
             keepUnreadSessionsVisible = lenses.keepUnreadSessionsVisible,
             compactRows = lenses.compactRows,
             showPresenceBadge = lenses.showPresenceBadge,
+            workingOnly = workingOnlyFlag,
+            scratchlistOnly = scratchOnlyFlag,
+            archivableGroupCounts = archivableCounts,
         )
     }.stateIn(
         scope = scope,
@@ -932,6 +967,22 @@ class SessionListViewModel(
         unreadOnly.value = enabled
     }
 
+    /** Web "Working only" lens (transient). */
+    fun setWorkingOnly(enabled: Boolean) {
+        workingOnly.value = enabled
+    }
+
+    /** Web "Has scratchlist" lens (transient). */
+    fun setScratchlistOnly(enabled: Boolean) {
+        scratchlistOnly.value = enabled
+        if (enabled && fetchScratchlistSessionIds != null) {
+            scope.launch {
+                runCatching { fetchScratchlistSessionIds.invoke() }
+                    .onSuccess { ids -> scratchlistSessionIds.value = ids.toSet() }
+            }
+        }
+    }
+
     /** Persisted sort key (app-wide). */
     fun setSort(sort: SessionListSort) {
         scope.launch { orderStore.setSort(sort) }
@@ -948,6 +999,8 @@ class SessionListViewModel(
         dateRange.value = null
         statusFilter.value = SessionListStatus.All
         unreadOnly.value = false
+        workingOnly.value = false
+        scratchlistOnly.value = false
     }
 
     /**
@@ -1004,6 +1057,64 @@ class SessionListViewModel(
                 _errors.tryEmit(SessionListError.PinFailed(sessionId, error.message))
             }
         }
+    }
+
+    /** `POST /sessions/:id/archive` for every live non-bot session in [groupKey] (web `ProjectGroupRow` Archive all). */
+    fun archiveDirectoryGroup(groupKey: String) {
+        val botOwnedIds = (botStore?.bots?.value as? app.hapi.data.store.BotListState.Loaded)
+            ?.bots
+            ?.mapNotNull { it.homeChatSessionId }
+            ?.toSet()
+            .orEmpty()
+        val targets = sessionStore.sessions.value.filter { summary ->
+            SessionDirectoryGroups.keyOf(summary) == groupKey &&
+                isSessionArchivable(summary) &&
+                summary.id !in botOwnedIds
+        }
+        if (targets.isEmpty()) return
+        scope.launch {
+            var firstFailure: Throwable? = null
+            var succeeded = 0
+            targets.forEach { summary ->
+                try {
+                    sessionStore.archiveSession(summary.id)
+                    succeeded += 1
+                    _archived.tryEmit(ArchivedSession(summary.id, sessionTitle(summary)))
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (error: Exception) {
+                    if (firstFailure == null) firstFailure = error
+                }
+            }
+            val failed = targets.size - succeeded
+            if (failed > 0 && firstFailure != null) {
+                val err = firstFailure as Exception
+                _errors.tryEmit(
+                    SessionListError.ArchiveFailed(
+                        targets.first().id,
+                        formatArchiveError(err),
+                        hubNeverAnswered(err),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun isSessionArchivable(summary: SessionSummary): Boolean =
+        summary.active || summary.metadata?.lifecycleState in setOf("running", "idle")
+
+    private fun buildArchivableGroupCounts(
+        sessions: List<SessionSummary>,
+        botOwnedIds: Set<String>,
+    ): Map<String, Int> {
+        val counts = HashMap<String, Int>()
+        sessions.forEach { summary ->
+            if (isSessionArchivable(summary) && summary.id !in botOwnedIds) {
+                val key = SessionDirectoryGroups.keyOf(summary)
+                counts[key] = (counts[key] ?: 0) + 1
+            }
+        }
+        return counts
     }
 
     /** `POST /sessions/:id/archive` with optimistic removal; failures surface on [errors] (web `formatArchiveError`). */
@@ -1125,6 +1236,9 @@ class SessionListViewModel(
         dateRange: SessionDateRange? = null,
         statusFilter: SessionListStatus = SessionListStatus.All,
         unreadOnly: Boolean = false,
+        workingOnly: Boolean = false,
+        scratchlistOnly: Boolean = false,
+        scratchlistIds: Set<String> = emptySet(),
         order: SessionListOrder = SessionListOrder.Base,
         sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
         detailedStatus: Boolean = false,
@@ -1208,7 +1322,9 @@ class SessionListViewModel(
         val visible = machineScoped.filter { summary ->
             summary.id == selectedSessionId || (
                 statusFilter.includes(summary) &&
-                    (!unreadOnly || LastSeenStore.isUnread(summary, lastSeen))
+                    (!unreadOnly || LastSeenStore.isUnread(summary, lastSeen)) &&
+                    (!workingOnly || summary.thinking) &&
+                    (!scratchlistOnly || summary.id in scratchlistIds)
                 )
         }
 

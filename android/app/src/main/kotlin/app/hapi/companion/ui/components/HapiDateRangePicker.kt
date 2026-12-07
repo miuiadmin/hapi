@@ -379,9 +379,12 @@ internal class DatePickerPositionProvider(
     ): IntOffset {
         val row = anchor() ?: return IntOffset.Zero
         val margin = with(density) { 8.dp.roundToPx() }
+        // The menu's visual row is 36dp even if the anchor includes a larger touch target.
+        val visualHeight = minOf(row.height, with(density) { 36.dp.roundToPx() })
+        val visualTop = row.top + (row.height - visualHeight) / 2
         val position = datePickerPosition(
-            anchorTop = row.top,
-            anchorBottom = row.bottom,
+            anchorTop = visualTop,
+            anchorBottom = visualTop + visualHeight,
             anchorRight = row.right,
             anchorCenter = windowSize.width / 2,
             pickerWidth = popupContentSize.width,
