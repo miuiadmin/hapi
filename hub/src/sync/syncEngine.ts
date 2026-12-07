@@ -3787,8 +3787,17 @@ export class SyncEngine {
     }
 
     private expireInactive(): void {
+        // The database is asked first, without waiting. Held by another process, this tick stands back altogether: a
+        // write of its own would wait on the lock for five seconds, with the whole hub; and asked, the gate knows from
+        // now on (store/writeGate.ts).
+        if (!this.store.writeGate.canWrite()) return
         this.sweepStaleBots()
-        const expired = this.sessionCache.expireInactive()
+        // The database answers again, but the heartbeats that came while it was held — or what waited for it is still
+        // being let through — may be waiting in the write gate, not handled yet. To judge by what was handled last
+        // would let a session that went on pinging through a long lock be declared gone: nothing is let go of as idle
+        // until they have been.
+        const heartbeatsUnhandled = this.store.writeGate.isHolding() || this.store.writeGate.waiting > 0
+        const expired = heartbeatsUnhandled ? [] : this.sessionCache.expireInactive()
         // A session that just went away may be a worker someone waits on; the
         // expiry does not pass through handleRealtimeEvent, so say it here.
         for (const id of expired) {
@@ -3807,11 +3816,13 @@ export class SyncEngine {
             this.markSteerDispatchesUncertain(session)
             this.triggerDedupIfNeeded(session.id)
         }
-        this.machineCache.expireInactive?.()
-        // tiann/hapi#1820: `activeAt` expiry above only catches sessions whose
-        // socket went quiet. Keepalive-only zombies keep `activeAt` fresh
-        // forever, so reconcile their agent-health signal separately.
-        this.sessionCache.reconcileKeepaliveIdle()
+        if (!heartbeatsUnhandled) {
+            this.machineCache.expireInactive?.()
+            // tiann/hapi#1820: `activeAt` expiry above only catches sessions whose
+            // socket went quiet. Keepalive-only zombies keep `activeAt` fresh
+            // forever, so reconcile their agent-health signal separately.
+            this.sessionCache.reconcileKeepaliveIdle()
+        }
         // Piggybacked on the inactivity tick; not a logical part of expireInactive
         // but shares its 5s cadence (avoids a second timer).
         const held = new Set(this.historyActionsInFlight)

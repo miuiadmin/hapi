@@ -9,6 +9,7 @@ import { parseAccessToken } from '../utils/accessToken'
 import { registerCliHandlers, type RpcRegisterEvent } from './handlers/cli'
 import type { MachineAlivePayload } from './handlers/cli/machineHandlers'
 import { registerTerminalHandlers } from './handlers/terminal'
+import { isHandledWhateverTheDatabase } from './handledNow'
 import { RpcRegistry } from './rpcRegistry'
 import { SOCKET_MAX_HTTP_BUFFER_SIZE } from './socketLimits'
 import type { BackgroundTask } from '@hapi/protocol/types'
@@ -138,8 +139,9 @@ export function createSocketServer(deps: SocketServerDeps): {
         next()
     })
     cliNs.on('connection', (socket) => {
-        // Every listener the hub registers from here on is handled through the write gate (store/writeGate.ts).
-        deps.store.writeGate.wrapSocketListeners(socket as CliSocketWithData, 'cli', socket.id)
+        // Every listener the hub registers from here on is handled through the write gate (store/writeGate.ts) — kept
+        // until the database can be written — except what only says what is so, which is handled at once (./handledNow.ts).
+        deps.store.writeGate.wrapSocketListeners(socket as CliSocketWithData, 'cli', socket.id, isHandledWhateverTheDatabase)
         registerCliHandlers(socket as CliSocketWithData, {
             io,
             store: deps.store,
@@ -181,7 +183,7 @@ export function createSocketServer(deps: SocketServerDeps): {
         }
     })
     terminalNs.on('connection', (socket) => {
-        deps.store.writeGate.wrapSocketListeners(socket, 'terminal', socket.id)
+        deps.store.writeGate.wrapSocketListeners(socket, 'terminal', socket.id, isHandledWhateverTheDatabase)
         registerTerminalHandlers(socket, {
             io,
             getSession: (sessionId) => {

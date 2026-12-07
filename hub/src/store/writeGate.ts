@@ -225,6 +225,18 @@ export class WriteGate {
     }
 
     /**
+     * Handles `work` now, whatever the database: for an event whose whole meaning is lost by being kept
+     * (socket/handledNow.ts). Should it write after all and meet the lock, it is kept to be done again, as any event is.
+     */
+    runNow(work: GatedWork): 'ran' | 'queued' {
+        if (!this.enabled) {
+            work.invoke()
+            return 'ran'
+        }
+        return this.perform(work) ? 'ran' : 'queued'
+    }
+
+    /**
      * Runs `fn`, which is not an event to be done again — a periodic task's tick, a frame of a relay socket — and
      * keeps a lock error from going further: the database is asked again from now on, and what `fn` could not do is
      * left to its next tick or its caller. Anything else `fn` throws is thrown on, as it would have been.
@@ -264,9 +276,10 @@ export class WriteGate {
 
     /**
      * Every listener a socket registers from now on is handled through the gate, with the socket as `this` and its
-     * arguments as they came. (The hub's sockets only ever use `on`.)
+     * arguments as they came. (The hub's sockets only ever use `on`.) An event `handledNow` says yes to is handled at
+     * once, lock or no lock (`runNow`); every other waits for the database as before.
      */
-    wrapSocketListeners<S extends { on: (...args: never[]) => unknown }>(socket: S, label: string, key: string): void {
+    wrapSocketListeners<S extends { on: (...args: never[]) => unknown }>(socket: S, label: string, key: string, handledNow?: (event: string) => boolean): void {
         if (!this.enabled) return
         const on = socket.on.bind(socket) as unknown as (event: string, ...listeners: unknown[]) => unknown
         socket.on = ((event: string, ...listeners: unknown[]) => {
@@ -278,7 +291,9 @@ export class WriteGate {
                 })
                 on(event, (...args: unknown[]) => {
                     const work = argsOf(args)
-                    this.run({ name: `${label}:${String(event)}`, key, size: work.size, invoke: work.invoke })
+                    const gated: GatedWork = { name: `${label}:${String(event)}`, key, size: work.size, invoke: work.invoke }
+                    if (handledNow?.(String(event))) this.runNow(gated)
+                    else this.run(gated)
                 })
             }
             return socket
