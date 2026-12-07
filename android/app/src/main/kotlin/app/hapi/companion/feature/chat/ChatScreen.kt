@@ -712,6 +712,8 @@ internal fun ChatScreen(
                         } else {
                             null
                         },
+                        onSyncCodex = if (state.header.canSyncCodex) viewModel::syncCodexFromDesktop else null,
+                        onSyncPi = if (state.header.canSyncPi) viewModel::syncPiFromLocal else null,
                         onRename = { renameDialogOpen = true },
                         onExport = if (sessionExport != null) {
                             { exportDialogOpen = true }
@@ -1247,6 +1249,8 @@ private fun SessionOverflowMenu(
     onToggleVoiceAssistant: (() -> Unit)? = null,
     voiceAssistantActive: Boolean = false,
     onOpenTrace: (() -> Unit)? = null,
+    onSyncCodex: (() -> Unit)? = null,
+    onSyncPi: (() -> Unit)? = null,
     /** null ⇒ hidden (hub has no translation provider and the session is off). */
     onToggleTranslateInput: (() -> Unit)? = null,
     translateInputEnabled: Boolean = false,
@@ -1291,6 +1295,28 @@ private fun SessionOverflowMenu(
                 onClick = {
                     open = false
                     onOpenTrace()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onSyncCodex != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_sync_codex),
+                icon = HapiIcons.Sync,
+                onClick = {
+                    open = false
+                    onSyncCodex()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onSyncPi != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_sync_pi),
+                icon = HapiIcons.Sync,
+                onClick = {
+                    open = false
+                    onSyncPi()
                 },
             )
             HapiActionMenuGap()
@@ -1791,6 +1817,23 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         // Web `dialog.error.default` as the title, the reason under it (`handleToggleTranslateInput`); and the shortcut that did not clear.
         is ChatNotice.TranslateInputFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
         is ChatNotice.ClearConversationFailed -> failedOrThat(R.string.dialog_error_default, notice.detail)
+        is ChatNotice.CodexSynced -> HapiToastWords(
+            title = if (notice.count <= 0L) {
+                context.getString(R.string.chat_sync_no_new)
+            } else {
+                context.getString(R.string.chat_sync_codex_done, notice.count)
+            },
+        )
+        is ChatNotice.PiSynced -> HapiToastWords(
+            title = if (notice.count <= 0L) {
+                context.getString(R.string.chat_sync_no_new)
+            } else {
+                context.getString(R.string.chat_sync_pi_done, notice.count)
+            },
+        )
+        is ChatNotice.SyncFailed -> failedOrThat(R.string.chat_sync_failed, notice.detail)
+        ChatNotice.SyncPiDiverged -> says(R.string.chat_sync_pi_diverged)
+        ChatNotice.SyncPiActive -> says(R.string.chat_sync_pi_active)
         ChatNotice.SendCancelled -> says(R.string.chat_notice_send_cancelled)
         ChatNotice.SendCancelledUnconfirmed -> says(R.string.chat_notice_send_cancelled_unconfirmed)
         ChatNotice.SendCancelBusy -> says(R.string.chat_notice_send_cancel_busy)

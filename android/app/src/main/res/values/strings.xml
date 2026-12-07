@@ -951,6 +951,14 @@
     <string name="chat_park_draft">Park draft to scratchlist</string>
     <string name="chat_composer_add_attachment">Attach file</string>
     <string name="chat_composer_mic">Start dictation</string>
+    <string name="chat_sync_codex">Sync with Codex</string>
+    <string name="chat_sync_pi">Sync with Pi</string>
+    <string name="chat_sync_codex_done">Codex synced (%1$d updates)</string>
+    <string name="chat_sync_pi_done">Pi synced (%1$d updates)</string>
+    <string name="chat_sync_no_new">Already up to date</string>
+    <string name="chat_sync_failed">Sync failed</string>
+    <string name="chat_sync_pi_diverged">Local Pi transcript diverged from HAPI history</string>
+    <string name="chat_sync_pi_active">Stop the active session before syncing</string>
     <string name="chat_open_trace_menu">Open trace</string>
     <string name="chat_open_trace_title">Session open trace</string>
     <string name="chat_open_trace_none">No open trace recorded for this session yet.</string>

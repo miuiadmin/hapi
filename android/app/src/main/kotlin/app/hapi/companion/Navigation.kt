@@ -24,8 +24,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -411,7 +412,9 @@ fun HapiNavigation() {
 
     // The pages, composed under the app's toasts: every page shows into the one strip, drawn over them (web
     // `ToastProvider` + `ToastContainer`), and a toast the hub pushes is heard here, wherever the user is.
-    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val density = LocalDensity.current
+    val windowInfo = LocalWindowInfo.current
+    val screenWidthDp = with(density) { windowInfo.containerSize.width.toDp().value.toInt() }
     val isWideWorkspace = app.hapi.companion.feature.home.isWideWorkspace(screenWidthDp)
     val currentRoute = currentEntry?.destination?.route
     val wideHubUrl = registryState.activeHubUrl
@@ -1290,6 +1293,8 @@ private class ChatViewModelHolder(
         globalConnectionNotice = hubGraph.connectionChrome.notice,
         chatPrefs = DataStoreChatPrefs(appContext.hapiDataStore),
         agentQuotas = hubGraph.session.api::getMachineAgentQuotas,
+        onSyncCodex = hubGraph.session.api::syncCodexSession,
+        onSyncPi = hubGraph.session.api::importPiSessions,
         sharedFeatures = hubGraph.features,
         refreshFeatures = hubGraph::refreshFeatures,
         botStore = hubGraph.botStore,
