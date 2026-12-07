@@ -99,6 +99,7 @@ import app.hapi.companion.feature.chat.composer.ComposerStatus
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
+import app.hapi.companion.feature.chat.trace.SessionOpenTraceDialog
 import app.hapi.companion.feature.chat.voice.VoiceAssistantController
 import app.hapi.companion.feature.chat.voice.VoiceAssistantState
 import app.hapi.companion.feature.chat.voice.VoiceStatusBar
@@ -273,6 +274,7 @@ internal fun ChatScreen(
     // has already let the session go, and the dialog must keep saying what it is deleting.
     var deleteDialogTitle by remember { mutableStateOf<String?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
+    var openTraceDialogOpen by remember { mutableStateOf(false) }
     // Web terminalVisible (SessionChat state): survives rotation, resets on a
     // fresh app entry like the web's per-mount useState.
     var agentTerminalVisible by rememberSaveable { mutableStateOf(false) }
@@ -666,6 +668,7 @@ internal fun ChatScreen(
                 )
                 run {
                     val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
+                    val developerMode by viewModel.developerMode.collectAsState()
                     val hubFeatures by viewModel.hubFeatures.collectAsState()
                     val prAwarenessEnabled = hubFeatures?.githubPrAwareness?.enabled == true
                     val linkedPr = if (prAwarenessEnabled) {
@@ -704,6 +707,11 @@ internal fun ChatScreen(
                         conciseViewEnabled = conciseView,
                         onToggleVoiceAssistant = if (voiceAssistant != null) onToggleVoiceAssistant else null,
                         voiceAssistantActive = voiceAssistantState is VoiceAssistantState.Connecting || voiceAssistantState is VoiceAssistantState.Connected,
+                        onOpenTrace = if (developerMode) {
+                            { openTraceDialogOpen = true }
+                        } else {
+                            null
+                        },
                         onRename = { renameDialogOpen = true },
                         onExport = if (sessionExport != null) {
                             { exportDialogOpen = true }
@@ -1086,6 +1094,13 @@ internal fun ChatScreen(
             onDismiss = { linkPrDialogOpen = false },
         )
     }
+    if (openTraceDialogOpen) {
+        val trace by viewModel.openTrace.collectAsState()
+        SessionOpenTraceDialog(
+            trace = trace,
+            onDismiss = { openTraceDialogOpen = false },
+        )
+    }
     deleteDialogTitle?.let { title ->
         DeleteSessionDialog(
             sessionTitle = title,
@@ -1231,6 +1246,7 @@ private fun SessionOverflowMenu(
     conciseViewEnabled: Boolean = false,
     onToggleVoiceAssistant: (() -> Unit)? = null,
     voiceAssistantActive: Boolean = false,
+    onOpenTrace: (() -> Unit)? = null,
     /** null ⇒ hidden (hub has no translation provider and the session is off). */
     onToggleTranslateInput: (() -> Unit)? = null,
     translateInputEnabled: Boolean = false,
@@ -1264,6 +1280,17 @@ private fun SessionOverflowMenu(
                 onClick = {
                     open = false
                     onToggleVoiceAssistant()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onOpenTrace != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.chat_open_trace_menu),
+                icon = HapiIcons.Settings,
+                onClick = {
+                    open = false
+                    onOpenTrace()
                 },
             )
             HapiActionMenuGap()

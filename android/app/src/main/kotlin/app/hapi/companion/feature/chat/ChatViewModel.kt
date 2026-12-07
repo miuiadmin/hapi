@@ -26,6 +26,9 @@ import app.hapi.companion.feature.chat.composer.ScheduleSend
 import app.hapi.companion.feature.chat.composer.SlashCommands
 import app.hapi.companion.feature.chat.composer.appendTranscript
 import app.hapi.companion.feature.chat.share.ShareTurnSessionInfo
+import app.hapi.companion.feature.chat.trace.OpenTraceLegKind
+import app.hapi.companion.feature.chat.trace.SessionOpenTrace
+import app.hapi.companion.feature.chat.trace.SessionOpenTraceTracker
 import app.hapi.companion.ui.markdown.MarkdownRenderCache
 import app.hapi.data.store.BotApi
 import app.hapi.data.store.BotListState
@@ -1610,6 +1613,12 @@ class ChatViewModel(
     /** Closes the goal-mode banner (its "x"). */
     fun dismissGoalBanner() = goalBannerState.dismiss()
 
+    private val mutableDeveloperMode = MutableStateFlow(false)
+    val developerMode: StateFlow<Boolean> = mutableDeveloperMode.asStateFlow()
+
+    private val openTraceTracker = SessionOpenTraceTracker(nowMs = now)
+    val openTrace: StateFlow<SessionOpenTrace?> = openTraceTracker.trace
+
     /**
      * The stop of this session and what is becoming of it (web `useStopSession`;
      * [StopFlow]). The Stop button starts it; the notice over the
@@ -2277,6 +2286,12 @@ class ChatViewModel(
                     if (preservingHistory) it.setViewMode(MessageViewMode.History) else it.activate()
                 }
             }
+            val initialSnapshot = store.state.value
+            openTraceTracker.beginOpen(
+                sessionId = sessionId,
+                fromCache = initialSnapshot.messages.isNotEmpty(),
+                initialRows = initialSnapshot.messages.size,
+            )
             windowStore.value = store
             // Sends stopped on the wire are settled by what turns up in this window; the copies kept
             // for their edits come back, as the failed rows they became.
@@ -2287,6 +2302,7 @@ class ChatViewModel(
             historyObserver?.cancel()
             historyObserver = uiScope.launch {
                 store.state.collect { window ->
+                    openTraceTracker.markFirstRow(window.messages.size)
                     mutableHistoryPaging.value = mutableHistoryPaging.value.refreshAvailability(window.hasMore)
                     val epoch = window.epoch
                     if (epoch != null) {
@@ -2317,9 +2333,17 @@ class ChatViewModel(
                     .collect { router.route(subscriptionKey, it) }
             }
 
-            launch(workerContext) {
+            val tailSyncJob = launch(workerContext) {
                 if (preservingHistory) return@launch
-                runCatching { store.syncTail() }
+                val syncStart = now()
+                val hadMessages = initialSnapshot.messages.isNotEmpty()
+                val syncResult = runCatching { store.syncTail() }
+                openTraceTracker.recordLeg(
+                    kind = if (hadMessages) OpenTraceLegKind.CATCH_UP else OpenTraceLegKind.LATEST,
+                    startTimestampMs = syncStart,
+                    rows = store.state.value.messages.size,
+                    failed = syncResult.isFailure,
+                )
                 // Now that sends exist, verify optimistic queued rows against
                 // the hub on every chat open (web queued-state reconciliation).
                 runCatching { store.reconcileQueuedState() }
@@ -2332,7 +2356,17 @@ class ChatViewModel(
                 featuresRequested = true
                 launch(workerContext) { loadFeatures() }
             }
-            withContext(workerContext) { loadDetail() }
+            withContext(workerContext) {
+                val detailStart = now()
+                val detailResult = runCatching { loadDetail() }
+                openTraceTracker.recordLeg(
+                    kind = OpenTraceLegKind.DETAIL,
+                    startTimestampMs = detailStart,
+                    failed = detailResult.isFailure,
+                )
+            }
+            tailSyncJob.join()
+            openTraceTracker.finish(store.state.value.messages.size)
             launch(workerContext) { observeAttachmentDrafts() }
         }
 
@@ -3928,6 +3962,7 @@ class ChatViewModel(
             localFeatures.value = loaded
             val available = loaded.inputTranslationAvailable
             mutableInputTranslationAvailable.value = available
+            mutableDeveloperMode.value = loaded.telemetryLevel > 0
             // Sessions without an explicit choice follow the hub default.
             if (available) translateInputByDefault.value = api.getPublicHubSettings().translateInputByDefault
         } catch (cancellation: CancellationException) {

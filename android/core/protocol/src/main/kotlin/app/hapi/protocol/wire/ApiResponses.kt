@@ -911,6 +911,8 @@ data class FeaturesResponse(
     val githubPrAwareness: GithubPrAwarenessFeature? = null,
     /** Estate-overridable PR chip display profile (`pr-chip-display.json`). */
     val prChipDisplay: PrChipDisplayProfile? = null,
+    /** Developer-mode telemetry level (`0` = off, `>0` = on). */
+    val telemetryLevel: Int = 0,
 ) {
     val inputTranslationAvailable: Boolean get() = inputTranslation?.available == true
 }
