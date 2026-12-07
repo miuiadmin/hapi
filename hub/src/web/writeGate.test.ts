@@ -275,6 +275,29 @@ describe('HTTP while another process holds the database', () => {
         expect(engine).not.toBeNull()
     }, 20_000)
 
+    it('a machine renamed while the database is held is told to come back — 503 with Retry-After — not "failed to update machine metadata"', async () => {
+        const { store, other, engine, app } = make(true)
+        engine!.getOrCreateMachine('m-renamed', { host: 'h', platform: 'linux', happyCliVersion: 't' }, null, 'default')
+        const rename = (name: string): Promise<Response> => Promise.resolve(app.request('/api/machines/m-renamed', {
+            method: 'PATCH',
+            headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ displayName: name }),
+        }))
+        expect((await rename('before')).status).toBe(200)
+        other.exec('BEGIN IMMEDIATE')
+        expect(store.writeGate.canWrite()).toBe(false)
+        await until(() => store.writeGate.isPaused())
+        // The store gives the lock error back as it is (store/lockError.ts); the hub's answer for it is the busy one.
+        const during = await timed(rename('during'))
+        expect(during.response.status).toBe(503)
+        expect(during.response.headers.get('Retry-After')).toBe('5')
+        expect(await during.response.json()).toMatchObject({ error: 'database_busy' })
+        expect(during.ms).toBeLessThan(1_500)
+        other.exec('COMMIT')
+        await until(() => store.writeGate.current === 'open')
+        expect((await rename('after')).status).toBe(200)
+    }, 20_000)
+
     it('the gate says so once in a while, not once per request', async () => {
         const { store, other, app } = make()
         const said = spyOn(console, 'warn').mockImplementation(() => {})

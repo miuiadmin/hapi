@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite'
 
 import type { VersionedUpdateResult } from './types'
+import { rethrowIfLockError } from './lockError'
 
 type VersionedUpdateArgs<T> = {
     db: Database
@@ -56,7 +57,11 @@ export function updateVersionedField<T>(args: VersionedUpdateArgs<T>): Versioned
             version: current.version,
             value: args.decode(current.field_value)
         }
-    } catch {
+    } catch (error) {
+        // Not a failure of the update: the database is in another process's hands right now. Given back as it is, so
+        // that the one doing the update knows to wait and do it again — as the write gate does for an event it kept
+        // (store/writeGate.ts), and the hub's routes say with 503.
+        rethrowIfLockError(error)
         return { result: 'error' }
     }
 }

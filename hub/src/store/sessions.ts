@@ -7,6 +7,7 @@ import { preserveSessionTitle } from './sessionTitleLock'
 import type { StoredSession, VersionedUpdateResult } from './types'
 import { safeJsonParse } from './json'
 import { updateVersionedField } from './versionedUpdates'
+import { rethrowIfLockError } from './lockError'
 import { dropCachedToolCallRowsForSession } from './toolCallRowCache'
 import { removeMessageContentSearchForSession } from './messageContentSearch'
 
@@ -689,7 +690,11 @@ export function updateSessionMetadata(
 
             return result
         })()
-    } catch {
+    } catch (error) {
+        // Not a failure of the update: the database is in another process's hands right now. Given back as it is, so
+        // that the one doing the update knows to wait and do it again — as the write gate does for an event it kept
+        // (store/writeGate.ts), and the hub's routes say with 503.
+        rethrowIfLockError(error)
         return { result: 'error' }
     }
 }
@@ -766,7 +771,8 @@ export function setSessionTodos(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -810,7 +816,8 @@ export function replaceSessionTodos(
             namespace
         })
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -842,7 +849,8 @@ export function setSessionTeamState(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -875,7 +883,8 @@ export function setSessionModel(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -908,7 +917,8 @@ export function setSessionModelReasoningEffort(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -941,7 +951,8 @@ export function setSessionServiceTier(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -974,7 +985,8 @@ export function setSessionEffort(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -1006,7 +1018,8 @@ export function setSessionActive(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }
@@ -1053,7 +1066,8 @@ export function touchSessionUpdatedAt(
         })
 
         return result.changes === 1
-    } catch {
+    } catch (error) {
+        rethrowIfLockError(error)
         return false
     }
 }

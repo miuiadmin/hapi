@@ -29,6 +29,13 @@ export const BUSY_TIMEOUT_MS = 5_000
 const HESITATING_BUSY_TIMEOUT_MS = 500
 /** Paused: another process holds the database for long; a statement of the hub's that meets it gives up at once, and its caller hears so. */
 const PAUSED_BUSY_TIMEOUT_MS = 50
+/**
+ * How long a write of work the gate is dispatching may wait for a lock. The database was found writable a moment before —
+ * or the work was kept until it was — so a lock met all the same is one taken in the few microseconds between the asking
+ * and the writing: not to be waited out for the open state's five seconds, with the whole hub. Half a second lets the
+ * short batches of the nightly job go by; what meets a longer one fails, and is done again.
+ */
+const DISPATCH_BUSY_TIMEOUT_MS = 500
 /** The probe's answer is good for this long: it is asked at most two hundred times a second. The shorter, the fewer the events let through into a lock taken a moment after an answer — their writes would be the first to wait on it. */
 const PROBE_CACHE_MS = 5
 /** A lock gone within this long is a batch, not a pause. */
@@ -243,6 +250,7 @@ export class WriteGate {
      */
     guard<T>(name: string, fn: () => T): T | undefined {
         if (!this.enabled) return fn()
+        this.setBusyTimeout(Math.min(this.busyTimeoutMs, DISPATCH_BUSY_TIMEOUT_MS))
         try {
             return fn()
         } catch (error) {
@@ -250,6 +258,8 @@ export class WriteGate {
             this.logOnce(`[STORE] ${name}: ${lockCode(error)} — the database is in another process's hands; left for later`)
             this.lockGotAway()
             return undefined
+        } finally {
+            this.setBusyTimeout(this.timeoutForState())
         }
     }
 
@@ -304,6 +314,7 @@ export class WriteGate {
 
     /** Does the work; a lock error puts it back at the head of the queue, to be done again. Says whether it was done. */
     private perform(work: GatedWork): boolean {
+        this.setBusyTimeout(Math.min(this.busyTimeoutMs, DISPATCH_BUSY_TIMEOUT_MS))
         try {
             work.invoke()
             return true
@@ -314,7 +325,16 @@ export class WriteGate {
             this.lockGotAway(lockCode(error))
             this.enqueue(work, true)
             return false
+        } finally {
+            this.setBusyTimeout(this.timeoutForState())
         }
+    }
+
+    /** The wait the state asks of the connection. */
+    private timeoutForState(): number {
+        if (this.state === 'paused') return PAUSED_BUSY_TIMEOUT_MS
+        if (this.state === 'hesitating') return HESITATING_BUSY_TIMEOUT_MS
+        return BUSY_TIMEOUT_MS
     }
 
     private enqueue(work: GatedWork, atHead = false): void {
