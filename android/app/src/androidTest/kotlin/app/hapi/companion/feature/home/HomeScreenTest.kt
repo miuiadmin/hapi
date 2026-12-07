@@ -247,7 +247,8 @@ class HomeScreenTest {
         // and is gone once nothing differs from the default.
         compose.onNodeWithTag("session-sort-created").performClick()
         waitForChoice("Sort by created") { viewModel.uiState.value.order.sort == SessionListSort.Created }
-        compose.onNodeWithTag("session-view-reset").performClick()
+        // The added filters can put Reset below the fold on a short viewport.
+        compose.onNodeWithTag("session-view-reset").performScrollTo().assertIsDisplayed().performClick()
         waitForChoice("Reset filters") { !viewModel.uiState.value.hasActiveFilters && viewModel.uiState.value.rows.size == 3 }
         waitForChoice("Reset sort") { viewModel.uiState.value.order.isDefault }
         compose.onNodeWithTag("session-view-reset").assertDoesNotExist()
