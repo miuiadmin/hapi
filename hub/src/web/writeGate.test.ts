@@ -5,8 +5,10 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { _resetConfigurationForTests, createConfiguration } from '../configuration'
+import { _resetConfigurationForTests, createConfiguration, getConfiguration } from '../configuration'
+import { RpcRegistry } from '../socket/rpcRegistry'
 import { Store } from '../store'
+import { SyncEngine } from '../sync/syncEngine'
 import { signWebJwt } from './authTokens'
 import type { WebAppEnv } from './middleware/auth'
 import { createWebApp } from './server'
@@ -18,13 +20,17 @@ const JWT_SECRET = new Uint8Array(randomBytes(32))
  * with routes in each of the shapes the hub's routes come in where the database is concerned, on the web's plane
  * (`/api/*`, behind the hub's auth) and outside it.
  */
-function hubOnAFile(): { store: Store; other: Database; dir: string; app: ReturnType<typeof createWebApp> } {
+function hubOnAFile(withEngine = false): { store: Store; other: Database; dir: string; engine: SyncEngine | null; app: ReturnType<typeof createWebApp> } {
     const dir = mkdtempSync(join(tmpdir(), 'hapi-web-gate-'))
     const path = join(dir, 'hub.db')
     const store = new Store(path)
     const other = new Database(path, { create: true, readwrite: true, strict: true })
+    // With the real engine when a test calls the hub's own CLI routes, which need one.
+    const engine = withEngine
+        ? new SyncEngine(store, { of: () => ({ to: () => ({ emit: () => undefined }), adapter: { rooms: { get: () => undefined } } }) } as never, new RpcRegistry(), { broadcast: () => undefined } as never)
+        : null
     const app = createWebApp({
-        getSyncEngine: () => null,
+        getSyncEngine: () => engine,
         getSseManager: () => null,
         getVisibilityTracker: () => null,
         jwtSecret: JWT_SECRET,
@@ -56,7 +62,7 @@ function hubOnAFile(): { store: Store; other: Database; dir: string; app: Return
     app.post('/api/gate/says-locked', (c) => c.json({ error: 'database is locked' }, c.req.query('status') === '500' ? 500 : 409))
     // The same, outside the web's plane: the hub only passes on what comes from elsewhere there.
     app.post('/elsewhere/gate/caught-409', caught((c) => write(c.req.query('n') ?? 'x'), 409))
-    return { store, other, dir, app }
+    return { store, other, dir, engine, app }
 }
 
 type App = ReturnType<typeof createWebApp>
@@ -104,13 +110,14 @@ const written = (store: Store): string[] =>
 
 describe('HTTP while another process holds the database', () => {
     const made: Array<ReturnType<typeof hubOnAFile>> = []
-    const make = (): ReturnType<typeof hubOnAFile> => {
-        const hub = hubOnAFile()
+    const make = (withEngine = false): ReturnType<typeof hubOnAFile> => {
+        const hub = hubOnAFile(withEngine)
         made.push(hub)
         return hub
     }
     afterEach(() => {
         for (const hub of made.splice(0)) {
+            hub.engine?.stop()
             hub.store.close()
             hub.other.close()
             rmSync(hub.dir, { recursive: true, force: true })
@@ -232,6 +239,40 @@ describe('HTTP while another process holds the database', () => {
         expect((await post(app, '/api/gate/caught-409?n=after-2')).status).toBe(200)
         expect(written(store)).toEqual(['after-1', 'after-2'])
         expect(store.writeGate.stats()).toMatchObject({ state: 'open', dropped: 0, redone: 0 })
+    }, 20_000)
+
+    it('on the CLI\'s plane nothing is answered for: what writes and meets the lock is answered as failed — never as done — and nothing is written', async () => {
+        const { store, other, engine, app } = make(true)
+        // The other connection, open on the same file, counts what the hub wrote.
+        // The hub's own route a CLI calls to get a session.
+        const create = (tag: string): Promise<Response> => Promise.resolve(app.request('/cli/sessions', {
+            method: 'POST',
+            headers: { authorization: `Bearer ${getConfiguration().cliApiToken}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ tag, metadata: {} }),
+        }))
+        const sessions = (): number => (other.query('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n
+        // The database is the hub's own: answered as it always was.
+        expect((await create('before-the-lock')).status).toBe(200)
+        expect(sessions()).toBe(1)
+
+        other.exec('BEGIN IMMEDIATE')
+        expect(store.writeGate.canWrite()).toBe(false)
+        await until(() => store.writeGate.isPaused())
+        // The gate does not answer for this plane (the CLI and the runner know their own answers); but the call is not
+        // held, and not said to have gone well: the hub's own words for a lock error nothing caught — 503, and when to come back.
+        const met = await timed(create('met-the-lock'))
+        expect(met.response.status).toBe(503)
+        expect(met.response.headers.get('Retry-After')).toBe('5')
+        expect(await met.response.json()).toMatchObject({ error: 'database_busy' })
+        expect(met.ms).toBeLessThan(1_500)
+        expect(sessions()).toBe(1)
+
+        other.exec('COMMIT')
+        await until(() => store.writeGate.current === 'open')
+        const after = await create('after-the-lock')
+        expect(after.status).toBe(200)
+        expect(sessions()).toBe(2)
+        expect(engine).not.toBeNull()
     }, 20_000)
 
     it('the gate says so once in a while, not once per request', async () => {
