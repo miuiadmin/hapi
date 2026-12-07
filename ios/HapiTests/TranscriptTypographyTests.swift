@@ -290,25 +290,39 @@ final class TranscriptTypographyTests: XCTestCase {
         let (window, view) = try host(driver)
         defer { window.isHidden = true }
         await settle { driver.layouts.contains(0) }
-        let cell = try await browse(view, index: 25)
-        let offset = cell.frame.minY - view.contentOffset.y
+        let indexPath = IndexPath(item: 25, section: 0)
+        let measured = try await browse(view, index: indexPath.item)
+        // `scrollToItem` can initially position against estimated heights. Set
+        // the reading point in the now measured row, not 31pt from an old
+        // estimate that can leave the preceding row at the top on iPad.
+        let offset: CGFloat = -31
+        func top() -> CGFloat { view.contentOffset.y + view.adjustedContentInset.top }
+        view.setContentOffset(CGPoint(x: view.contentOffset.x,
+                                     y: measured.frame.minY - offset - view.adjustedContentInset.top), animated: false)
+        view.layoutIfNeeded()
+        await settle {
+            guard let frame = view.cellForItem(at: indexPath)?.frame else { return false }
+            return abs(frame.minY - top() - offset) < 1 && top() < frame.maxY
+        }
+        let initialFrame = try XCTUnwrap(view.cellForItem(at: indexPath)).frame
+        XCTAssertEqual(initialFrame.minY - top(), offset, accuracy: 1)
         for width: CGFloat in [1024, 768, 507, 320] {
             driver.width = width
             await settle {
-                guard let frame = view.cellForItem(at: IndexPath(item: 25, section: 0))?.frame else { return false }
+                guard let frame = view.cellForItem(at: indexPath)?.frame else { return false }
                 return abs(view.bounds.width - width) < 1
                     && abs(frame.width - HapiReadingLayout.contentWidth(in: width)) < 1
                     && abs(frame.midX - width / 2) < 1
-                    && abs(frame.minY - view.contentOffset.y - offset) < 1
+                    && abs(frame.minY - top() - offset) < 1
             }
-            let frame = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0))).frame
+            let frame = try XCTUnwrap(view.cellForItem(at: indexPath)).frame
             XCTAssertEqual(frame.width, HapiReadingLayout.contentWidth(in: width), accuracy: 1)
             XCTAssertEqual(frame.midX, width / 2, accuracy: 1)
-            XCTAssertEqual(frame.minY - view.contentOffset.y, offset, accuracy: 1)
+            XCTAssertEqual(frame.minY - top(), offset, accuracy: 1)
         }
         driver.weight = .bold
         await settle { driver.typography?.boldText == true }
-        let frame = try XCTUnwrap(view.cellForItem(at: IndexPath(item: 25, section: 0))).frame
-        XCTAssertEqual(frame.minY - view.contentOffset.y, offset, accuracy: 1)
+        let frame = try XCTUnwrap(view.cellForItem(at: indexPath)).frame
+        XCTAssertEqual(frame.minY - top(), offset, accuracy: 1)
     }
 }
