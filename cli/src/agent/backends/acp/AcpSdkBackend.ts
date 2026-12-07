@@ -237,6 +237,9 @@ export class AcpSdkBackend implements AgentBackend {
     private initializeInFlight: Promise<void> | null = null;
     private initializeRetryAbort: AbortController | null = null;
     private transportOpening: Promise<AcpStdioTransport> | null = null;
+    private disconnectInFlight: Promise<boolean> | null = null;
+    /** Detached from requests, but still needed to verify the old process tree. */
+    private unconfirmedAgentExit: { transport: AcpStdioTransport; sessionId: string | null } | null = null;
     private setModeSupported: boolean | undefined = undefined;
     private isProcessingMessage = false;
     private promptRequestInFlight = false;
@@ -372,7 +375,7 @@ export class AcpSdkBackend implements AgentBackend {
             : options.toolCallLifetimeStore;
     }
 
-    async initialize(): Promise<void> {
+    async initialize(options?: { timeoutMs: number; expectedProtocolVersion: number; signal?: AbortSignal }): Promise<void> {
         if (this.transport) return;
         if (this.initializeInFlight) {
             await this.initializeInFlight;
@@ -380,7 +383,10 @@ export class AcpSdkBackend implements AgentBackend {
         }
 
         this.initializeRetryAbort = new AbortController();
-        this.initializeInFlight = this.bootstrapTransport(this.initializeRetryAbort.signal);
+        const signal = options?.signal
+            ? AbortSignal.any([options.signal, this.initializeRetryAbort.signal])
+            : this.initializeRetryAbort.signal;
+        this.initializeInFlight = this.bootstrapTransport(signal, options);
         try {
             await this.initializeInFlight;
         } finally {
@@ -390,7 +396,7 @@ export class AcpSdkBackend implements AgentBackend {
         }
     }
 
-    private async bootstrapTransport(signal: AbortSignal): Promise<void> {
+    private async bootstrapTransport(signal: AbortSignal, preflight?: { timeoutMs: number; expectedProtocolVersion: number }): Promise<void> {
         if (this.transport) return;
 
         this.transportOpening = AcpStdioTransport.create({
@@ -446,9 +452,10 @@ export class AcpSdkBackend implements AgentBackend {
                     name: 'hapi',
                     version: packageJson.version
                 }
-            }),
+            }, preflight ? { timeoutMs: preflight.timeoutMs } : undefined),
             {
                 ...AcpSdkBackend.INIT_RETRY_OPTIONS,
+                ...(preflight ? { maxAttempts: 1 } : {}),
                 signal,
                 onRetry: (error, attempt, nextDelayMs) => {
                     logger.debug(`[ACP] Initialize attempt ${attempt} failed, retrying in ${nextDelayMs}ms`, error);
@@ -458,6 +465,9 @@ export class AcpSdkBackend implements AgentBackend {
 
         if (!isObject(response) || typeof response.protocolVersion !== 'number') {
             throw new Error('Invalid initialize response from ACP agent');
+        }
+        if (preflight && response.protocolVersion !== preflight.expectedProtocolVersion) {
+            throw new Error(`Unsupported ACP protocol version ${response.protocolVersion}`);
         }
 
         this.captureAvailableCommands(null, response);
@@ -536,6 +546,33 @@ export class AcpSdkBackend implements AgentBackend {
     supportsSessionResume(): boolean {
         const sessionCapabilities = this.initializeResult?.agentCapabilities?.sessionCapabilities;
         return isObject(sessionCapabilities) && 'resume' in sessionCapabilities;
+    }
+
+    supportsSessionClose(): boolean {
+        const sessionCapabilities = this.initializeResult?.agentCapabilities?.sessionCapabilities;
+        return isObject(sessionCapabilities) && 'close' in sessionCapabilities;
+    }
+
+    supportsDurableSessionStop(): boolean {
+        return this.supportsSessionClose() && (this.supportsSessionResume() || this.supportsLoadSession());
+    }
+
+    /** Unlike cancel, DSH close drains descendants. Do not wait for the
+     * active prompt: closing is what cancels it and releases the writer. */
+    async closeSessionForStop(sessionId: string): Promise<void> {
+        const transport = this.transport;
+        if (!transport || !this.supportsDurableSessionStop()) throw new Error('ACP agent cannot close and restore its session');
+        await transport.sendRequest('session/close', { sessionId }, { timeoutMs: 4_000 });
+    }
+
+    /** Close an idle session durably without treating it as a user Stop.
+     * DSH flushes the transcript and releases its write lease before replying. */
+    async closeSessionForHandoff(sessionId: string): Promise<void> {
+        if (!this.transport || !this.supportsSessionClose()) {
+            throw new Error('DSH did not advertise durable session/close');
+        }
+        await this.waitForResponseComplete();
+        await this.transport.sendRequest('session/close', { sessionId }, { timeoutMs: 15_000 });
     }
 
     /**
@@ -701,25 +738,28 @@ export class AcpSdkBackend implements AgentBackend {
         return sessionId;
     }
 
-    async loadSession(config: AgentSessionConfig & { sessionId: string }): Promise<string> {
+    async loadSession(
+        config: AgentSessionConfig & { sessionId: string },
+        options?: { timeoutMs?: number; retry?: boolean }
+    ): Promise<string> {
         if (!this.transport) {
             throw new Error('ACP transport not initialized');
         }
 
-        const response = await withRetry(
-            () => this.transport!.sendRequest('session/load', {
-                sessionId: config.sessionId,
-                cwd: config.cwd,
-                mcpServers: config.mcpServers,
-                ...(config.meta ? { _meta: config.meta } : {})
-            }),
-            {
-                ...AcpSdkBackend.INIT_RETRY_OPTIONS,
-                onRetry: (error, attempt, nextDelayMs) => {
-                    logger.debug(`[ACP] session/load attempt ${attempt} failed, retrying in ${nextDelayMs}ms`, error);
-                }
+        const load = () => this.transport!.sendRequest('session/load', {
+            sessionId: config.sessionId,
+            cwd: config.cwd,
+            mcpServers: config.mcpServers,
+            ...(config.meta ? { _meta: config.meta } : {})
+        }, options?.timeoutMs === undefined ? undefined : { timeoutMs: options.timeoutMs });
+        // A timed-out load may still be replaying. Handoff callers can cap
+        // the request and avoid re-sending it; other callers keep their retries.
+        const response = options?.retry === false ? await load() : await withRetry(load, {
+            ...AcpSdkBackend.INIT_RETRY_OPTIONS,
+            onRetry: (error, attempt, nextDelayMs) => {
+                logger.debug(`[ACP] session/load attempt ${attempt} failed, retrying in ${nextDelayMs}ms`, error);
             }
-        );
+        });
 
         const loadedSessionId = isObject(response) ? asString(response.sessionId) : null;
         const sessionId = loadedSessionId ?? config.sessionId;
@@ -1675,15 +1715,39 @@ export class AcpSdkBackend implements AgentBackend {
         });
     }
 
-    async disconnect(options?: { waitForTransport?: boolean }): Promise<void> {
-        if (options?.waitForTransport) {
+    async disconnect(options?: { waitForTransport?: boolean; requireAgentExit?: boolean }): Promise<void> {
+        if (options?.waitForTransport || options?.requireAgentExit) {
             this.initializeRetryAbort?.abort();
             if (!this.transport) {
                 // Wait for process ownership, without waiting for the ACP initialize reply.
                 await this.transportOpening?.catch(() => undefined);
             }
         }
-        if (!this.transport) return;
+        if (!this.disconnectInFlight) {
+            const transport = this.transport;
+            const retiring = options?.requireAgentExit ? this.unconfirmedAgentExit : null;
+            if (!transport && !retiring) return;
+            this.disconnectInFlight = Promise.resolve().then(async () => {
+                if (transport) return this.disconnectTransport(transport);
+                if (!retiring || (await retiring.transport.close()) !== true) return false;
+                this.unconfirmedAgentExit = null;
+                // The first disconnect already saved the open calls and
+                // cleared its timer. Only now is it safe to delete that record.
+                if (retiring.sessionId && !this.transport) {
+                    this.toolCallLifetimeStore?.save(retiring.sessionId, []);
+                }
+                return true;
+            }).finally(() => {
+                this.disconnectInFlight = null;
+            });
+        }
+        const agentEnded = await this.disconnectInFlight;
+        if (options?.requireAgentExit && !agentEnded) {
+            throw new Error('ACP agent exit was not confirmed');
+        }
+    }
+
+    private async disconnectTransport(transport: AcpStdioTransport): Promise<boolean> {
         for (const timer of this.sessionInfoRefreshTimers.values()) {
             clearTimeout(timer);
         }
@@ -1713,15 +1777,19 @@ export class AcpSdkBackend implements AgentBackend {
         this.settlePendingElicitations();
         let agentEnded = false;
         try {
-            agentEnded = (await this.transport.close()) === true;
+            agentEnded = (await transport.close()) === true;
         } finally {
             this.transport = null;
+            if (!agentEnded) {
+                this.unconfirmedAgentExit = { transport, sessionId: recordSessionId };
+            }
             // Delete transition: only once the agent process tree is confirmed
             // gone can no call of this session report any more. Otherwise
             // (kill unverified, close threw, or this process dies first) the
             // record stays for a restore.
             this.settleToolCallLifetimeRecord(recordSessionId, agentEnded);
         }
+        return agentEnded;
     }
 
     /**

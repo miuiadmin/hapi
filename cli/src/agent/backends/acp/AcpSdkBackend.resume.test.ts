@@ -8,12 +8,17 @@ const transportState = vi.hoisted(() => ({
     initializeResponse: {} as Record<string, unknown>,
     resumeResponse: { configOptions: [] } as Record<string, unknown>,
     loadResponse: {} as Record<string, unknown> | null,
-    resumeErrorQueue: [] as Array<Error | null>
+    loadErrorQueue: [] as Error[],
+    resumeErrorQueue: [] as Array<Error | null>,
+    createWait: null as Promise<void> | null,
+    close: vi.fn<() => Promise<boolean>>(),
+    closedTransports: [] as object[]
 }));
 
 vi.mock('./AcpStdioTransport', () => {
     class MockAcpStdioTransport {
         static async create(_options: unknown) {
+            if (transportState.createWait) await transportState.createWait;
             return new MockAcpStdioTransport();
         }
         onNotification = vi.fn();
@@ -37,6 +42,8 @@ vi.mock('./AcpStdioTransport', () => {
                 return transportState.resumeResponse;
             }
             if (method === 'session/load') {
+                const error = transportState.loadErrorQueue.shift();
+                if (error) throw error;
                 // Berry 0.1.x answers session/load with {} (replay then live
                 // attach; no remapped id).
                 return transportState.loadResponse ?? {};
@@ -44,7 +51,11 @@ vi.mock('./AcpStdioTransport', () => {
             return null;
         });
         sendNotification = vi.fn();
-        close = vi.fn(async () => {});
+        isAlive = () => true;
+        close = () => {
+            transportState.closedTransports.push(this);
+            return transportState.close();
+        };
     }
     // Mirrors the real module's indeterminate/timeout markers (the mock
     // replaces the module, so AcpSdkBackend's own imports must resolve to
@@ -75,10 +86,10 @@ function indeterminateError(message = 'ACP process exited (code=1, signal=null)'
     return error
 }
 
-/** A resume timeout the way AcpStdioTransport marks one (timeout ⊂
+/** A request timeout the way AcpStdioTransport marks one (timeout ⊂
  * indeterminate: the outcome is unknown, but the request may still be
  * replaying server-side). */
-function resumeTimeoutError(message = `ACP request 'session/resume' timed out after 600000ms`): Error {
+function requestTimeoutError(message = `ACP request 'session/resume' timed out after 600000ms`): Error {
     const error = indeterminateError(message)
     Object.defineProperty(error, Symbol.for('acp-timeout-mock'), { value: true })
     return error
@@ -91,7 +102,11 @@ describe('AcpSdkBackend.sessionResume', () => {
         transportState.initializeResponse = { protocolVersion: 1, authMethods: [] };
         transportState.resumeResponse = { configOptions: [] };
         transportState.loadResponse = {};
+        transportState.loadErrorQueue = [];
         transportState.resumeErrorQueue = [];
+        transportState.createWait = null;
+        transportState.close.mockReset().mockResolvedValue(true);
+        transportState.closedTransports = [];
     });
 
     it('probes the resume capability independently of loadSession', async () => {
@@ -247,7 +262,7 @@ describe('AcpSdkBackend.sessionResume', () => {
         // The first session/resume timed out mid-replay: the request is
         // still outstanding server-side, so re-sending it would replay the
         // transcript a second (and third) time. One attempt, then surface.
-        transportState.resumeErrorQueue = [resumeTimeoutError()];
+        transportState.resumeErrorQueue = [requestTimeoutError()];
         const backend = new AcpSdkBackend({ command: 'agent', args: ['acp'] });
         await backend.initialize();
 
@@ -359,5 +374,101 @@ describe('AcpSdkBackend.sessionResume', () => {
         });
 
         expect(sessionId).toBe('remapped-9');
+    });
+
+    it('sends a load-only recovery request once with the caller timeout', async () => {
+        const timeout = requestTimeoutError("ACP request 'session/load' timed out after 15000ms");
+        transportState.loadErrorQueue = [timeout];
+        const backend = new AcpSdkBackend({ command: 'agent' });
+        await backend.initialize();
+
+        await expect(backend.loadSession({ sessionId: 'stored', cwd: '/tmp', mcpServers: [] }, {
+            timeoutMs: 15_000,
+            retry: false
+        })).rejects.toBe(timeout);
+        expect(transportState.calls.filter(({ method }) => method === 'session/load')).toHaveLength(1);
+        expect(transportState.optionCalls).toContainEqual({ method: 'session/load', options: { timeoutMs: 15_000 } });
+    });
+
+    it('keeps the default load timeout and retries for existing callers', async () => {
+        transportState.loadErrorQueue = [new Error('transient load failure')];
+        const backend = new AcpSdkBackend({ command: 'agent' });
+        await backend.initialize();
+
+        vi.useFakeTimers();
+        try {
+            const loaded = backend.loadSession({ sessionId: 'stored', cwd: '/tmp', mcpServers: [] });
+            void loaded.catch(() => undefined);
+            await vi.advanceTimersByTimeAsync(1_500);
+            await expect(loaded).resolves.toBe('stored');
+            expect(transportState.calls.filter(({ method }) => method === 'session/load')).toHaveLength(2);
+            expect(transportState.optionCalls.filter(({ method }) => method === 'session/load')).toHaveLength(0);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('joins strict and best-effort shutdown callers and single-flights a later recheck', async () => {
+        const firstClose = Promise.withResolvers<boolean>();
+        const secondClose = Promise.withResolvers<boolean>();
+        transportState.close.mockReturnValueOnce(firstClose.promise).mockReturnValueOnce(secondClose.promise);
+        const backend = new AcpSdkBackend({ command: 'agent' });
+        await backend.initialize();
+
+        const bestEffort = backend.disconnect();
+        const strict = expect(backend.disconnect({ requireAgentExit: true })).rejects.toThrow('exit was not confirmed');
+        await vi.waitFor(() => expect(transportState.close).toHaveBeenCalledTimes(1));
+        firstClose.resolve(false);
+        await Promise.all([expect(bestEffort).resolves.toBeUndefined(), strict]);
+        expect(backend.isTransportAlive()).toBe(false); // detached, even though exit is unknown
+
+        // Ordinary repeated shutdown stays a no-op; only strict callers recheck.
+        await backend.disconnect();
+        expect(transportState.close).toHaveBeenCalledTimes(1);
+
+        const retry = backend.disconnect({ requireAgentExit: true });
+        const concurrent = backend.disconnect({ waitForTransport: true, requireAgentExit: true });
+        const concurrentResult = expect(concurrent).resolves.toBeUndefined();
+        await vi.waitFor(() => expect(transportState.close).toHaveBeenCalledTimes(2));
+        expect(new Set(transportState.closedTransports).size).toBe(1);
+        secondClose.resolve(true);
+        await Promise.all([expect(retry).resolves.toBeUndefined(), concurrentResult]);
+        await expect(backend.disconnect({ requireAgentExit: true })).resolves.toBeUndefined();
+        expect(transportState.close).toHaveBeenCalledTimes(2);
+    });
+
+    it('waits for transport ownership when strict shutdown races initialize', async () => {
+        const opening = Promise.withResolvers<void>();
+        transportState.createWait = opening.promise;
+        transportState.close.mockResolvedValueOnce(false);
+        const backend = new AcpSdkBackend({ command: 'agent' });
+        const initializing = expect(backend.initialize()).rejects.toMatchObject({ name: 'AbortError' });
+        const stopped = expect(backend.disconnect({ requireAgentExit: true })).rejects.toThrow('exit was not confirmed');
+
+        opening.resolve();
+        await Promise.all([initializing, stopped]);
+        expect(transportState.calls).toHaveLength(0);
+        expect(transportState.close).toHaveBeenCalledOnce();
+        await expect(backend.disconnect({ requireAgentExit: true })).resolves.toBeUndefined();
+        expect(new Set(transportState.closedTransports).size).toBe(1);
+    });
+
+    it('retains an unconfirmed transport and tool-call record after close throws', async () => {
+        transportState.close.mockRejectedValueOnce(new Error('tree check failed')).mockResolvedValueOnce(false);
+        const records = { load: vi.fn(() => []), append: vi.fn(), appendClose: vi.fn(), save: vi.fn() };
+        const backend = new AcpSdkBackend({ command: 'agent', toolCallLifetimeStore: records });
+        await backend.initialize();
+        await backend.loadSession({ sessionId: 'stored', cwd: '/tmp', mcpServers: [] });
+        const id = backend.resolveToolCallLifetimeId('open-call', 'start');
+
+        await expect(backend.disconnect({ requireAgentExit: true })).rejects.toThrow('tree check failed');
+        expect(records.save).toHaveBeenCalledOnce();
+        expect(records.save).toHaveBeenCalledWith('stored', [expect.objectContaining({ id })]);
+        await expect(backend.disconnect({ requireAgentExit: true })).rejects.toThrow('exit was not confirmed');
+        expect(records.save).toHaveBeenCalledOnce();
+        await expect(backend.disconnect({ requireAgentExit: true })).resolves.toBeUndefined();
+        expect(records.save).toHaveBeenLastCalledWith('stored', []);
+        expect(transportState.close).toHaveBeenCalledTimes(3);
+        expect(new Set(transportState.closedTransports).size).toBe(1);
     });
 });

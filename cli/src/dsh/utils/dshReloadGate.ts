@@ -1,22 +1,30 @@
 import type { AgentMessage } from '@/agent/types'
 import { DshPluginToolTracker } from './dshPluginTools'
-import { readDshProfileFingerprint, resolveDshHomePatchPath, resolveDshProfileDir } from './dshProfileFingerprint'
+import { readDshLaunchFingerprint } from './dshProfileFingerprint'
 
 export type DshReloadGateOptions = {
     /** Profile directory to fingerprint (default: resolveDshProfileDir()). */
     profileDir?: string
     /** Home-level overlay to fingerprint (default: resolveDshHomePatchPath()). */
     homePatchPath?: string
-    /** Injectable fingerprint reader for tests (default: the real profile). */
-    readFingerprint?: () => Promise<string>
+    /** ACP process spawn directory (default: process.cwd()), not the ACP session directory. */
+    cwd?: string
+    /** Resolve the effective child environment (including composed --patch arguments). */
+    resolveEnv?: () => NodeJS.ProcessEnv
+    /** Injectable fingerprint reader for tests. Null means an installation is in progress. */
+    readFingerprint?: () => Promise<string | null>
     /** Injectable wait for tests (default: setTimeout). */
     wait?: (ms: number) => Promise<void>
+    /** Injectable millisecond clock for the candidate failure backoff. */
+    now?: () => number
 }
 
-/** How long a changed profile has to hold still before it counts as changed
- * (see DshReloadGate.needsReload). */
+/** How long a changed profile has to hold still before it counts as changed. */
 export const PROFILE_SETTLE_MS = 250
 export const PROFILE_SETTLE_ROUNDS = 4
+const CANDIDATE_FAILURE_BACKOFF_MS = 5_000
+const MAX_CANDIDATE_FAILURE_BACKOFF_MS = 60_000
+const MAX_REMEMBERED_CANDIDATES = 64
 
 /**
  * Answers one question for the DSH launcher: must the dsh child be replaced
@@ -42,20 +50,19 @@ export const PROFILE_SETTLE_ROUNDS = 4
  * loop: nothing outside the loop restarts the child.
  */
 export class DshReloadGate {
-    private readonly read: () => Promise<string>
+    private readonly read: () => Promise<string | null>
     private readonly wait: (ms: number) => Promise<void>
+    private readonly now: () => number
     private readonly tools = new DshPluginToolTracker()
-    /** The profile as it was right before the current child started; null
-     * until the first spawn, so before that nothing counts as a change. */
-    private spawnedWith: string | null = null
+    private readonly candidateFailures = new Map<string, { delay: number; retryAt: number }>()
+    /** undefined before the first spawn; null for a spawn during a write. */
+    private spawnedWith: string | null | undefined
     private restartRequested = false
 
     constructor(options: DshReloadGateOptions = {}) {
-        this.read = options.readFingerprint ?? (() => readDshProfileFingerprint(
-            options.profileDir ?? resolveDshProfileDir(),
-            options.homePatchPath ?? resolveDshHomePatchPath()
-        ))
+        this.read = options.readFingerprint ?? (() => readDshLaunchFingerprint(options.resolveEnv?.() ?? process.env, options))
         this.wait = options.wait ?? ((ms) => new Promise((resolve) => { setTimeout(resolve, ms) }))
+        this.now = options.now ?? (() => performance.now())
     }
 
     /**
@@ -64,15 +71,21 @@ export class DshReloadGate {
      * than after the handshake, so a change that lands while the child is
      * starting still counts as a change.
      */
+    capture(): Promise<string | null> {
+        return this.read()
+    }
+
     async armBeforeSpawn(): Promise<void> {
-        this.spawnedWith = await this.read()
+        this.spawnedWith = await this.capture()
     }
 
     /**
      * Call once the newly spawned child is established: whatever the
      * previous child still had in flight must not count as a new change.
      */
-    noteSpawned(): void {
+    noteSpawned(fingerprint = this.spawnedWith): void {
+        this.spawnedWith = fingerprint
+        if (typeof fingerprint === 'string') this.clearCandidateFailure(fingerprint)
         this.tools.reset()
         this.restartRequested = false
     }
@@ -86,23 +99,67 @@ export class DshReloadGate {
         }
     }
 
+    /** Remember a candidate that could not start or restore. Other generations
+     * may still be attempted immediately. */
+    noteCandidateFailure(fingerprint: string): void {
+        const previous = this.candidateFailures.get(fingerprint)
+        const delay = previous ? Math.min(previous.delay * 2, MAX_CANDIDATE_FAILURE_BACKOFF_MS) : CANDIDATE_FAILURE_BACKOFF_MS
+        // Keep the most recently failed generations without growing for the
+        // full lifetime of a session that sees many updates.
+        this.candidateFailures.delete(fingerprint)
+        this.candidateFailures.set(fingerprint, { delay, retryAt: this.now() + delay })
+        if (this.candidateFailures.size > MAX_REMEMBERED_CANDIDATES) {
+            const oldest = this.candidateFailures.keys().next()
+            if (!oldest.done) this.candidateFailures.delete(oldest.value)
+        }
+    }
+
+    /** The catalog can reuse this backoff even when it has no active child. */
+    isCandidateCoolingDown(fingerprint: string): boolean {
+        const failure = this.candidateFailures.get(fingerprint)
+        return failure !== undefined && this.now() < failure.retryAt
+    }
+
+    /** Clear the backoff after success without changing the running child's baseline. */
+    clearCandidateFailure(fingerprint: string): void {
+        this.candidateFailures.delete(fingerprint)
+    }
+
+    /** Stable generation for an independent caller (e.g. catalog), without
+     * requiring a spawned child. The caller applies backoff to its candidate key. */
+    async getStableGeneration(read: () => Promise<string | null> = () => this.capture()): Promise<string | null> {
+        return this.settleGeneration(await read(), read)
+    }
+
+    /** The stable generation to try, or null if the current child should keep serving. */
+    async getCandidate(): Promise<string | null> {
+        if (this.spawnedWith === undefined) return null
+        const current = await this.capture()
+        if (current === null || !this.shouldTry(current)) return null
+        const stable = await this.settleGeneration(current, () => this.capture())
+        return stable !== null && this.shouldTry(stable) ? stable : null
+    }
+
     /** True when the child must be replaced before the next message runs. */
     async needsReload(): Promise<boolean> {
-        if (this.spawnedWith === null) return false
-        if (this.restartRequested) return true
-        let current = await this.read()
-        if (current === this.spawnedWith) return false
-        // The profile is read between two messages, so a difference can be a
-        // file caught mid-write — a sync tool, an editor, a package manager
-        // touching manifest and lockfile one after the other. Wait for it to
-        // hold still and judge it then: a child started from a half-written
-        // profile would only have to be replaced again, or fail to start.
+        return await this.getCandidate() !== null
+    }
+
+    private async settleGeneration(current: string | null, read: () => Promise<string | null>): Promise<string | null> {
+        if (current === null) return null
+        // Follow the actual writer locks, plus a stability check for editors,
+        // file sync and installers that do not use those locks. Return the
+        // exact stable generation: recapturing it could select a partial edit.
         for (let round = 0; round < PROFILE_SETTLE_ROUNDS; round++) {
             await this.wait(PROFILE_SETTLE_MS)
-            const again = await this.read()
-            if (again === current) return again !== this.spawnedWith
+            const again = await read()
+            if (again === null || again === current) return again
             current = again
         }
-        return true
+        return null
+    }
+
+    private shouldTry(fingerprint: string): boolean {
+        return (fingerprint !== this.spawnedWith || this.restartRequested) && !this.isCandidateCoolingDown(fingerprint)
     }
 }

@@ -918,7 +918,11 @@ func reduceTimeline(_ messages: [NormalizedMessage], context: ReducerContext) ->
                         continue
                     }
 
-                    let permission = context.permissionsById[toolCall.id]?.permission
+                    let permissionEntry = context.permissionsById[toolCall.id]
+                    // The native tool_use carries raw DSH input. The correlated
+                    // permission supplies the versioned form and its answer rules.
+                    let requestInput = permissionEntry?.input
+                    let input = isDshNativeQuestion(requestInput) ? requestInput : toolCall.input
 
                     let box = ensureToolBlock(&blocks, &toolBlocksById, id: toolCall.id, seed: ToolBlockSeed(
                         createdAt: msg.createdAt,
@@ -928,12 +932,12 @@ func reduceTimeline(_ messages: [NormalizedMessage], context: ReducerContext) ->
                         localId: msg.localId,
                         meta: msg.meta,
                         name: toolCall.name,
-                        input: toolCall.input,
+                        input: input,
                         description: toolCall.description,
                         nativeTitle: toolCall.nativeTitle,
                         nativeKind: toolCall.nativeKind,
                         progress: toolCall.progress,
-                        permission: permission,
+                        permission: permissionEntry?.permission,
                         agentTimestamp: msg.agentTimestamp
                     ))
 

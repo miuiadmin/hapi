@@ -172,6 +172,12 @@ struct QuestionAnswerFormView: View {
                 .accessibilityFocused($focusedQuestion, equals: index)
                 .accessibilityIdentifier("question-prompt-\(index)")
 
+            if form.supportsQuestionSkip && draft.skipped.contains(index) {
+                Text("Question skipped")
+                    .font(typography.captionFont)
+                    .foregroundStyle(theme.textSecondary)
+            }
+
             if field.multiple || !field.required {
                 Text(verbatim: [field.multiple ? String(localized: "Select all that apply") : nil,
                                 !field.required ? String(localized: "Optional") : nil].compactMap { $0 }.joined(separator: " · "))
@@ -252,10 +258,19 @@ struct QuestionAnswerFormView: View {
                 .accessibilityLabel("Previous question")
                 .accessibilityIdentifier("question-previous")
             }
-            if form.cursorQuestion {
+            if form.cursorQuestion || (form.dshNative && !form.supportsQuestionSkip) {
                 Button("Skip") { submit(.deny) }
                     .accessibilityIdentifier("question-skip")
-            } else if !form.fields[index].options.isEmpty {
+            } else if form.supportsQuestionSkip {
+                Button("Skip") {
+                    guard enabled, !submitting else { return }
+                    textFocused = false
+                    if let action = draft.skip(at: index, in: form) { submit(action) }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityIdentifier("question-skip")
+            }
+            if form.fields[index].allowsTextInput && !form.fields[index].options.isEmpty {
                 let expanded = draft.showsText(at: index, in: form)
                 Button {
                     draft.toggleText(at: index, in: form)
@@ -302,7 +317,7 @@ struct QuestionAnswerFormView: View {
             .font(typography.toolTitleFont)
         }
         .buttonStyle(ChatActionButtonStyle(emphasis: .primary, fillsWidth: fullWidth))
-        .disabled(!enabled || submitting || (last ? draft.submission(in: form) == nil : !draft.isAnswered(at: index, in: form)))
+        .disabled(!enabled || submitting || (last ? !draft.canSubmit(in: form) : !draft.isAnswered(at: index, in: form)))
         .accessibilityIdentifier(last ? "question-submit" : "question-next")
     }
 }

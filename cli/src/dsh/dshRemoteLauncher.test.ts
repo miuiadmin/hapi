@@ -24,7 +24,7 @@ const harness = vi.hoisted(() => ({
     // backend from its replacement apart.
     backend: null as Record<string, ReturnType<typeof vi.fn>> | null,
     backends: [] as Array<Record<string, ReturnType<typeof vi.fn>>>,
-    createCalls: [] as Array<{ env?: Record<string, string | undefined>; opts?: { permissionMode?: string } }>,
+    createCalls: [] as Array<{ env?: Record<string, string | undefined>; opts?: Parameters<typeof import('./utils/dshBackend').createDshBackend>[1] }>,
     newSessionConfig: null as unknown,
     newSessionCalls: [] as unknown[],
     promptSessionIds: [] as string[],
@@ -45,6 +45,8 @@ const harness = vi.hoisted(() => ({
     // inside the post-abort respawn window.
     resumeBlocker: null as null | Promise<void>,
     supportsCancel: true,
+    supportsLoad: false,
+    loadCalls: [] as unknown[],
     // Registered by onSessionClosedByCancel; fired by the cancelPrompt mock
     // on the close path, mirroring the real backend.
     sessionClosedHandler: null as (() => void) | null,
@@ -106,6 +108,7 @@ const harness = vi.hoisted(() => ({
     // sees the failure. `rejecting` says whether a prompt is parked there.
     rejectGate: null as null | Promise<void>,
     rejecting: false,
+    afterPromptWrite: null as null | (() => Promise<void>),
 }))
 
 // Only the backend factory is replaced. The module's other exports stay real
@@ -115,7 +118,7 @@ vi.mock('./utils/dshBackend', async (importOriginal) => {
     const actual = await importOriginal<typeof import('./utils/dshBackend')>()
     return {
         ...actual,
-        createDshBackend: vi.fn((env?: unknown, opts?: { permissionMode?: string }) => {
+        createDshBackend: vi.fn((env?: unknown, opts?: Parameters<typeof actual.createDshBackend>[1]) => {
             harness.createCalls.push({
                 env: env as Record<string, string | undefined> | undefined,
                 opts
@@ -136,14 +139,19 @@ vi.mock('./utils/dshBackend', async (importOriginal) => {
                     if (harness.newSessionError) throw harness.newSessionError
                     return `dsh-session-${harness.newSessionCalls.length}`
                 }),
-                prompt: vi.fn(async (sessionId: string, content: unknown[], onUpdate: (message: unknown) => void, options?: { shouldSend?: () => boolean }) => {
+                prompt: vi.fn(async (sessionId: string, content: unknown[], onUpdate: (message: unknown) => void, options?: { beforeHandlerSwap?: () => Promise<void>; shouldSend?: () => boolean; timing?: { onSent?: () => void } }) => {
                     harness.promptSessionIds.push(sessionId)
                     harness.prompts.push(content)
                     if (harness.promptBlocker) {
                         await harness.promptBlocker
                     }
+                    await options?.beforeHandlerSwap?.()
                     if (options?.shouldSend && !options.shouldSend()) return false
+                    const pendingError = harness.promptErrorQueue[0]
+                    if (isAcpNotDispatchedError(pendingError)) throw harness.promptErrorQueue.shift()
                     harness.promptsSent.push(content)
+                    await harness.afterPromptWrite?.()
+                    options?.timing?.onSent?.()
                     if (harness.promptErrorQueue.length > 0) {
                         const error = harness.promptErrorQueue.shift()
                         for (const extra of harness.promptUpdatesBeforeError.splice(0)) onUpdate(extra)
@@ -167,6 +175,16 @@ vi.mock('./utils/dshBackend', async (importOriginal) => {
                     }
                     harness.sessionClosedHandler?.()
                 }),
+                supportsSessionClose: vi.fn(() => true),
+                supportsDurableSessionStop: vi.fn(() => false),
+                closeSessionForStop: vi.fn(async () => {}),
+                closeSessionForHandoff: vi.fn(async () => {}),
+                supportsLoadSession: vi.fn(() => harness.supportsLoad),
+                loadSession: vi.fn(async (config: unknown) => {
+                    harness.loadCalls.push(config)
+                    return (config as { sessionId: string }).sessionId
+                }),
+                suppressUpdatesDuring: vi.fn(async (operation: () => Promise<unknown>) => operation()),
                 supportsSessionResume: vi.fn(() => harness.supportsResume),
                 resumeSession: vi.fn(async (config: unknown) => {
                     harness.resumeCalls.push(config)
@@ -265,7 +283,7 @@ vi.mock('@/modules/common/permission/AcpPermissionHandler', () => ({
 vi.mock('@/ui/ink/RemoteModeDisplay', () => ({ RemoteModeDisplay: () => null }))
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), warn: vi.fn() } }))
 
-import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport'
+import { ACP_INDETERMINATE_SYMBOL, ACP_NOT_DISPATCHED_SYMBOL, isAcpNotDispatchedError } from '@/agent/backends/acp/AcpStdioTransport'
 import { DshRemoteLauncher } from './dshRemoteLauncher'
 import { delayUnlessAborted, dshTurnFailureHint } from './utils/dshTurnFailure'
 
@@ -297,9 +315,10 @@ function restoreEnv(name: 'HAPI_DSH_PROFILE_DIR' | 'DSH_HOME', value: string | u
 /** The transport's own typed marker for dead-transport failures (process
  *  exit, closed transport, failed stdin write) — what a real dead-child
  *  session/prompt rejection carries. */
-function deadTransportError(message = 'ACP process exited (code=1, signal=null)'): Error {
+function deadTransportError(message = 'ACP process exited (code=1, signal=null)', notDispatched = true): Error {
     const error = new Error(message)
     Object.defineProperty(error, ACP_INDETERMINATE_SYMBOL, { value: true })
+    if (notDispatched) Object.defineProperty(error, ACP_NOT_DISPATCHED_SYMBOL, { value: true })
     return error
 }
 
@@ -325,7 +344,10 @@ function createSession(queue = createQueue(), sessionId: string | null = null) {
         client: {
             rpcHandlerManager: { registerHandler: vi.fn() },
             updateMetadata: vi.fn((fn: (metadata: unknown) => unknown) => fn({})),
-            flushMetadata: vi.fn(async () => true)
+            flushMetadata: vi.fn(async () => true),
+            reserveDshPromptDelivery: vi.fn(async (_ids: string[]) => true),
+            setSteerDeliveryState: vi.fn(async (_ids: string[], _state: 'queued' | 'dispatching') => true),
+            emitSteerIndeterminate: vi.fn()
         },
         queue,
         sessionId,
@@ -360,6 +382,7 @@ function createSessionWithMode(mode?: DshMode) {
 
 describe('DshRemoteLauncher', () => {
     afterEach(() => {
+        vi.unstubAllEnvs()
         harness.backend = null
         harness.backends = []
         harness.createCalls = []
@@ -470,7 +493,8 @@ describe('DshRemoteLauncher', () => {
         expect(harness.resumeCalls).toEqual([{
             sessionId: 'dsh-stored-1',
             cwd: '/tmp/dsh-test',
-            mcpServers: []
+            mcpServers: [],
+            resumeTimeoutMs: 120_000
         }])
         expect(harness.newSessionCalls).toHaveLength(0)
         expect(harness.promptSessionIds).toEqual(['dsh-stored-1'])
@@ -499,7 +523,7 @@ describe('DshRemoteLauncher', () => {
         expect(session.client.flushMetadata).toHaveBeenCalled()
     })
 
-    it('falls back to a fresh session when resume fails and re-pins metadata', async () => {
+    it('surfaces a failed restore instead of silently starting a fresh conversation', async () => {
         harness.supportsResume = true
         harness.resumeError = new Error('session not found on disk')
         const queue = createQueue()
@@ -508,26 +532,24 @@ describe('DshRemoteLauncher', () => {
         const session = createSession(queue, 'dsh-stale-1')
         const launcher = new DshRemoteLauncher(session as never)
 
-        await launcher.launch()
+        await expect(launcher.launch()).rejects.toThrow('session not found on disk')
 
         expect(harness.resumeCalls).toHaveLength(1)
-        expect(harness.newSessionCalls).toHaveLength(1)
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1'])
-        // The fresh id must replace the stale one in metadata.
-        expect(session.onSessionFound).toHaveBeenCalledWith('dsh-session-1')
-        expect(session.client.flushMetadata).toHaveBeenCalled()
-        expect(session.sessionId).toBe('dsh-session-1')
+        expect(harness.newSessionCalls).toHaveLength(0)
+        // The pinned id is kept: recovery retries the same conversation.
+        expect(session.sessionId).toBe('dsh-stale-1')
     })
 
-    it('falls back without probing session/resume when the server does not advertise it', async () => {
+    it('surfaces a restore need when the server advertises neither resume nor load', async () => {
         harness.supportsResume = false
         const session = createSessionWithBatches([['first', {}]], 'dsh-existing-1')
         const launcher = new DshRemoteLauncher(session as never)
 
-        await launcher.launch()
+        await expect(launcher.launch()).rejects.toThrow('This DSH cannot restore the session id of this conversation')
 
         expect(harness.resumeCalls).toEqual([])
-        expect(harness.newSessionCalls).toEqual([{ cwd: '/tmp/dsh-test', mcpServers: [] }])
+        expect(harness.loadCalls).toEqual([])
+        expect(harness.newSessionCalls).toHaveLength(0)
     })
 
     it('pins dshSessionId metadata for a fresh session before the main loop', async () => {
@@ -545,11 +567,12 @@ describe('DshRemoteLauncher', () => {
         expect(session.sessionId).toBe('dsh-session-1')
     })
 
-    it('respawns the ACP session for the next message after a close-based abort', async () => {
+    it('keeps the loop alive and the pinned id when a close-based abort cannot restore the session', async () => {
         // dsh advertises close/list/resume without cancel: abort falls back to
         // session/close, which ends the ACP session but leaves the process
-        // alive. Servers without the resume capability (or a stale stored id,
-        // covered below) must open a fresh session before the next prompt.
+        // alive. A session that cannot be restored is a continuity failure —
+        // surface it, keep the id, and never silently start a blank
+        // conversation for this HAPI row.
         harness.supportsCancel = false
         let releaseFirstPrompt!: () => void
         harness.promptBlocker = new Promise((resolve) => { releaseFirstPrompt = resolve })
@@ -571,14 +594,11 @@ describe('DshRemoteLauncher', () => {
         queue.close()
         await done
 
-        expect(harness.newSessionCalls).toHaveLength(2)
-        expect(harness.newSessionCalls[1]).toEqual({ cwd: '/tmp/dsh-test', mcpServers: [] })
-        // The post-abort message must run on the respawned session id.
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-2'])
-        expect(harness.prompts).toEqual([
-            [{ type: 'text', text: 'first' }],
-            [{ type: 'text', text: 'second' }]
-        ])
+        expect(harness.newSessionCalls).toHaveLength(1)
+        expect(harness.resumeCalls).toHaveLength(0)
+        expect(harness.prompts).toEqual([[{ type: 'text', text: 'first' }]])
+        expect(session.sessionId).toBe('dsh-session-1')
+        expect(sessionEventMessages(session)).toContain('DSH session restart failed: This DSH cannot restore the session id of this conversation')
     })
 
     it('resumes the aborted ACP session so the next message keeps its history', async () => {
@@ -612,7 +632,8 @@ describe('DshRemoteLauncher', () => {
         expect(harness.resumeCalls).toEqual([{
             sessionId: 'dsh-session-1',
             cwd: '/tmp/dsh-test',
-            mcpServers: []
+            mcpServers: [],
+            resumeTimeoutMs: 120_000
         }])
         expect(harness.newSessionCalls).toHaveLength(1)
         // Both turns run on the SAME session: the conversation history carries
@@ -624,10 +645,11 @@ describe('DshRemoteLauncher', () => {
         ])
     })
 
-    it('falls back to a fresh session after an abort when the resume fails', async () => {
-        // The closed session may no longer be on disk (cleaned ~/.dsh, version
-        // migration): the respawn must fall back to session/new instead of
-        // stranding the HAPI session.
+    it('keeps the id and reports failure when the post-abort resume fails', async () => {
+        // The closed session may no longer be restorable (cleaned ~/.dsh,
+        // version migration): that is a continuity failure of this HAPI row.
+        // Keep the pinned id and say so; a hidden session/new would silently
+        // forget the whole conversation.
         harness.supportsCancel = false
         harness.supportsResume = true
         let releaseFirstPrompt!: () => void
@@ -651,20 +673,17 @@ describe('DshRemoteLauncher', () => {
         await done
 
         expect(harness.resumeCalls).toHaveLength(1)
-        expect(harness.newSessionCalls).toHaveLength(2)
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-2'])
-        // The fresh id replaces the unresumable one in metadata.
-        expect(session.onSessionFound).toHaveBeenCalledWith('dsh-session-2')
-        expect(session.sessionId).toBe('dsh-session-2')
+        expect(harness.newSessionCalls).toHaveLength(1)
+        expect(harness.prompts).toEqual([[{ type: 'text', text: 'first' }]])
+        expect(session.sessionId).toBe('dsh-session-1')
+        expect(sessionEventMessages(session)).toContain('DSH session restart failed: session not found on disk')
     })
 
-    it('re-applies the model and effort preferences on the fresh session after an abort', async () => {
-        // The fresh session created by the post-abort fallback starts from
-        // the server default — the closed session's config died with it. The
-        // respawn contract must be mirrored here: re-apply the live model and
-        // reasoning-effort preferences so the next batch does not silently
-        // run on the default while the hub picker still shows the user's
-        // choice.
+    it('re-applies the model and effort preferences when the aborted session is resumed', async () => {
+        // The post-abort recovery resumes the closed session; the live model
+        // and reasoning-effort preferences must be re-applied there so the
+        // next batch does not silently run on the default while the hub
+        // picker still shows the user's choice.
         harness.supportsCancel = false
         harness.supportsResume = true
         harness.modelOption = { id: 'model', category: 'model', currentValue: FLASH }
@@ -679,28 +698,26 @@ describe('DshRemoteLauncher', () => {
         const done = launcher.launch()
         await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
 
-        // Close-path abort ends the ACP session (dsh keeps the process alive).
+        // Close-path abort ends the ACP session (dsh keeps the process alive);
+        // the recovery resumes the same durable id.
         await launcher.kill()
 
-        // The closed session vanishes: the recovery branch falls back to a
-        // FRESH session, which must get both preferences re-applied.
-        harness.resumeError = new Error('session not found on disk')
         queue.push('second', {})
         queue.close()
         await done
 
-        expect(harness.newSessionCalls).toHaveLength(2)
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-2'])
-        // Turn 1's two switches, then the fresh-session re-apply of both —
-        // on the NEW session id.
+        expect(harness.newSessionCalls).toHaveLength(1)
+        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-1'])
+        // Turn 1's two switches, then the resume re-apply of both — on the
+        // SAME session id.
         expect(harness.setConfigOptionCalls.map((call) => call.value)).toEqual([PRO, 'high', PRO, 'high'])
         expect(harness.setConfigOptionCalls[2]).toEqual({
-            sessionId: 'dsh-session-2',
+            sessionId: 'dsh-session-1',
             configId: 'model',
             value: PRO
         })
         expect(harness.setConfigOptionCalls[3]).toEqual({
-            sessionId: 'dsh-session-2',
+            sessionId: 'dsh-session-1',
             configId: 'reasoning_effort',
             value: 'high'
         })
@@ -828,7 +845,8 @@ describe('DshRemoteLauncher', () => {
         expect(harness.resumeCalls).toEqual([{
             sessionId: 'dsh-session-1',
             cwd: '/tmp/dsh-test',
-            mcpServers: []
+            mcpServers: [],
+            resumeTimeoutMs: 120_000
         }])
         expect(harness.newSessionCalls).toHaveLength(1)
         expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-1', 'dsh-session-1'])
@@ -889,8 +907,10 @@ describe('DshRemoteLauncher', () => {
         queue.close()
         await done
 
-        expect(harness.newSessionCalls).toHaveLength(2)
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-2'])
+        expect(harness.resumeCalls).toHaveLength(0)
+        expect(harness.newSessionCalls).toHaveLength(1)
+        expect(harness.promptSessionIds).toEqual(['dsh-session-1'])
+        expect(sessionEventMessages(session)).toContain('DSH session restart failed: This DSH cannot restore the session id of this conversation')
     })
 
     it('discards a follow-up queued before the stop when the prompt finishes before the close', async () => {
@@ -940,7 +960,9 @@ describe('DshRemoteLauncher', () => {
         // AcpPermissionHandler → backend.cancelPrompt and hands the pending
         // close to the launcher synchronously. The loop must park on it even
         // though handleAbort never ran, so the follow-up never targets the
-        // closing session.
+        // closing session. The closed session cannot be restored on this
+        // mock (no resume/load), so the follow-up surfaces that failure
+        // instead of silently continuing on a blank conversation.
         harness.supportsCancel = false
         let releaseFirstPrompt!: () => void
         harness.promptBlocker = new Promise((resolve) => { releaseFirstPrompt = resolve })
@@ -973,19 +995,18 @@ describe('DshRemoteLauncher', () => {
         queue.close()
         await done
 
-        expect(harness.newSessionCalls).toHaveLength(2)
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-2'])
-        expect(harness.prompts).toEqual([
-            [{ type: 'text', text: 'first' }],
-            [{ type: 'text', text: 'second' }]
-        ])
+        expect(harness.newSessionCalls).toHaveLength(1)
+        expect(harness.promptSessionIds).toEqual(['dsh-session-1'])
+        expect(harness.prompts).toEqual([[{ type: 'text', text: 'first' }]])
+        expect(sessionEventMessages(session)).toContain('DSH session restart failed: This DSH cannot restore the session id of this conversation')
     })
 
     it('drops the dequeued message when an abort lands while the session is being recreated', async () => {
-        // During the respawn's session/new request, session.sessionId still
-        // names the closed session; an abort in that window must discard the
-        // already-dequeued batch instead of running it on the fresh session.
+        // During the respawn's session restore, session.sessionId still names
+        // the closed session; an abort in that window must discard the
+        // already-dequeued batch instead of running it after the stop.
         harness.supportsCancel = false
+        harness.supportsResume = true
         let releaseFirstPrompt!: () => void
         harness.promptBlocker = new Promise((resolve) => { releaseFirstPrompt = resolve })
         const queue = createQueue()
@@ -1001,13 +1022,13 @@ describe('DshRemoteLauncher', () => {
         releaseFirstPrompt()
         await killPromise
 
-        // The next message enters the respawn branch; park session/new.
+        // The next message enters the respawn branch; park session/resume.
         let releaseNewSession!: () => void
-        harness.newSessionBlocker = new Promise((resolve) => { releaseNewSession = resolve })
+        harness.resumeBlocker = new Promise((resolve) => { releaseNewSession = resolve })
         queue.push('second', {})
-        await vi.waitFor(() => expect(harness.newSessionCalls).toHaveLength(2))
+        await vi.waitFor(() => expect(harness.resumeCalls).toHaveLength(1))
 
-        // Abort inside the recreation window, then let session/new resolve.
+        // Abort inside the recreation window, then let session/resume resolve.
         const secondKill = launcher.kill()
         await secondKill
         releaseNewSession()
@@ -1017,7 +1038,7 @@ describe('DshRemoteLauncher', () => {
         queue.close()
         await done
 
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-3'])
+        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-1'])
         expect(harness.prompts).toEqual([
             [{ type: 'text', text: 'first' }],
             [{ type: 'text', text: 'third' }]
@@ -1241,10 +1262,11 @@ describe('DshRemoteLauncher', () => {
     })
 
     it('drops the effort preference when the respawn re-apply fails', async () => {
-        // The preference was proven on the dead session, but the fresh one
-        // rejects it (e.g. a model switch): the respawn re-apply drops the
+        // The preference was proven on the dead session, but the replacement
+        // rejects it (e.g. a model switch): the re-apply drops the
         // preference instead of failing the establishment or retrying the
         // stale value on every later respawn, and tells the host.
+        harness.supportsResume = true
         harness.modelOption = null
         harness.modelsMetadata = null
         harness.thoughtLevelOption = { id: 'reasoning_effort', category: 'thought_level', currentValue: '' }
@@ -1546,6 +1568,7 @@ describe('DshRemoteLauncher', () => {
         // queue but cannot discard the already-dequeued batch. The generation
         // snapshot taken before the wait must drop it.
         harness.supportsCancel = false
+        harness.supportsResume = true
         let releaseFirstPrompt!: () => void
         harness.promptBlocker = new Promise((resolve) => { releaseFirstPrompt = resolve })
         let releaseClose!: () => void
@@ -1576,14 +1599,13 @@ describe('DshRemoteLauncher', () => {
         releaseClose()
         await killPromise
 
-        // The aborted 'second' must be dropped; 'third' runs on the
-        // respawned session.
+        // The aborted 'second' must be dropped; 'third' runs on the resumed
+        // session.
         queue.push('third', {})
         queue.close()
         await done
 
-        expect(harness.newSessionCalls).toHaveLength(2)
-        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-2'])
+        expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-1'])
         expect(harness.prompts).toEqual([
             [{ type: 'text', text: 'first' }],
             [{ type: 'text', text: 'third' }]
@@ -1629,7 +1651,8 @@ describe('DshRemoteLauncher', () => {
         expect(harness.resumeCalls).toEqual([{
             sessionId: 'dsh-session-1',
             cwd: '/tmp/dsh-test',
-            mcpServers: []
+            mcpServers: [],
+            resumeTimeoutMs: 120_000
         }])
         expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-1', 'dsh-session-1'])
     })
@@ -1640,6 +1663,7 @@ describe('DshRemoteLauncher', () => {
         // that respawn window must discard the already-dequeued batch —
         // the same contract as the mid-prompt and recovery windows.
         harness.promptErrorQueue = [deadTransportError()]
+        harness.supportsResume = true
         harness.initializeErrorQueue = [null, new Error('Failed to spawn dsh: not found')]
         const queue = createQueue()
         queue.push('first', {})
@@ -1650,11 +1674,11 @@ describe('DshRemoteLauncher', () => {
         // Initial establishment + the failed mid-prompt respawn.
         await vi.waitFor(() => expect(harness.backends).toHaveLength(2))
 
-        // 'second' enters the top-of-loop reconnect; park session/new.
+        // 'second' enters the top-of-loop reconnect; park session/resume.
         let releaseNewSession!: () => void
-        harness.newSessionBlocker = new Promise((resolve) => { releaseNewSession = resolve })
+        harness.resumeBlocker = new Promise((resolve) => { releaseNewSession = resolve })
         queue.push('second', {})
-        await vi.waitFor(() => expect(harness.newSessionCalls).toHaveLength(2))
+        await vi.waitFor(() => expect(harness.resumeCalls).toHaveLength(1))
 
         // Abort inside the reconnect window, then let the respawn finish.
         const killPromise = launcher.kill()
@@ -1675,6 +1699,7 @@ describe('DshRemoteLauncher', () => {
         // what tells them from a plain Stop here, and its bump had gone
         // missing — with a kill reading as a Stop, 'second' ran after it.
         harness.promptErrorQueue = [deadTransportError()]
+        harness.supportsResume = true
         harness.initializeErrorQueue = [null, new Error('Failed to spawn dsh: not found')]
         const queue = createQueue()
         queue.push('first', {})
@@ -1685,11 +1710,11 @@ describe('DshRemoteLauncher', () => {
         // Initial establishment + the failed mid-prompt respawn.
         await vi.waitFor(() => expect(harness.backends).toHaveLength(2))
 
-        // 'second' enters the top-of-loop reconnect; park session/new.
+        // 'second' enters the top-of-loop reconnect; park session/resume.
         let releaseNewSession!: () => void
-        harness.newSessionBlocker = new Promise((resolve) => { releaseNewSession = resolve })
+        harness.resumeBlocker = new Promise((resolve) => { releaseNewSession = resolve })
         queue.push('second', {})
-        await vi.waitFor(() => expect(harness.newSessionCalls).toHaveLength(2))
+        await vi.waitFor(() => expect(harness.resumeCalls).toHaveLength(1))
 
         await launcher.kill()
         releaseNewSession()
@@ -1724,10 +1749,9 @@ describe('DshRemoteLauncher', () => {
         queue.push('second', {})
         await vi.waitFor(() => expect(harness.prompts).toHaveLength(2))
 
-        // 'third' enters recovery; the backend dies inside it (resume AND
-        // the fresh session/new both reject).
+        // 'third' enters recovery; the backend dies inside it (the resume
+        // rejects on the closed transport).
         harness.resumeError = deadTransportError('session/resume failed: ACP process exited (code=1)')
-        harness.newSessionError = deadTransportError('session/new failed: ACP process exited (code=1)')
         queue.push('third', {})
         queue.close()
         await done
@@ -1740,8 +1764,134 @@ describe('DshRemoteLauncher', () => {
         ])
         expect(session.sendSessionEvent).toHaveBeenCalledWith({
             type: 'message',
-            message: 'DSH session restart failed: session/new failed: ACP process exited (code=1)'
+            message: 'DSH session restart failed: session/resume failed: ACP process exited (code=1)'
         })
+    })
+
+    it('never acknowledges a batch stopped in the ACP pre-send drain', async () => {
+        let release!: () => void
+        harness.promptBlocker = new Promise<void>(resolve => { release = resolve })
+        const queue = createQueue()
+        const commit = vi.spyOn(queue, 'commitBatch')
+        queue.push('hold before sending', {})
+        const launcher = new DshRemoteLauncher(createSession(queue) as never)
+        const done = launcher.launch()
+        await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
+        expect(commit).not.toHaveBeenCalled()
+        await launcher.kill()
+        release()
+        queue.close()
+        await done
+        expect(commit).not.toHaveBeenCalled()
+        expect(harness.promptsSent).toEqual([])
+    })
+
+    it('drops the stopped batch but dispatches separately queued followups', async () => {
+        let release!: () => void
+        harness.promptBlocker = new Promise<void>(resolve => { release = resolve })
+        const queue = createQueue()
+        const session = createSession(queue)
+        queue.push('stop this batch', {}, 'first')
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+        try {
+            await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
+            queue.push('keep this later batch', {}, 'later')
+            await (launcher as unknown as { handleAbort: () => Promise<void> }).handleAbort()
+            release()
+            await vi.waitFor(() => expect(harness.promptsSent).toEqual([[{ type: 'text', text: 'keep this later batch' }]]))
+            expect(queue.cancelByLocalId('first')).toBe(false)
+            expect(queue.cancelByLocalId('later')).toBe('consumed')
+        } finally {
+            release()
+            queue.close()
+            await done
+        }
+    })
+
+    it('fences Stop and reuse between the actual write and its late acknowledgement', async () => {
+        let acknowledge!: () => void
+        harness.afterPromptWrite = () => new Promise<void>(resolve => { acknowledge = resolve })
+        const queue = createQueue()
+        const commit = vi.spyOn(queue, 'commitBatch')
+        queue.push('one wire request', {}, 'local-prompt')
+        const session = createSession(queue)
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+        await vi.waitFor(() => expect(harness.promptsSent).toHaveLength(1))
+        try {
+            expect(session.client.reserveDshPromptDelivery).toHaveBeenCalledWith(['local-prompt'])
+            expect(commit).not.toHaveBeenCalled()
+            await launcher.kill()
+            expect(queue.cancelByLocalId('local-prompt')).toBe('in-flight')
+            expect(queue.canReuseLocalId('local-prompt')).toBe(false)
+            acknowledge()
+            await vi.waitFor(() => expect(queue.cancelByLocalId('local-prompt')).toBe('consumed'))
+            expect(commit).toHaveBeenCalledTimes(1)
+            expect(harness.promptsSent).toHaveLength(1)
+        } finally {
+            harness.afterPromptWrite = null
+            acknowledge()
+            queue.close()
+            await done
+        }
+    })
+
+    it('preserves the unknown outcome when the wire write has completed but its callback is lost', async () => {
+        harness.supportsResume = true
+        harness.afterPromptWrite = async () => { throw deadTransportError(undefined, false) }
+        const queue = createQueue()
+        const commit = vi.spyOn(queue, 'commitBatch')
+        queue.push('do not repeat the earlier execution', {}, 'uncertain')
+        const session = createSession(queue)
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+        try {
+            await vi.waitFor(() => expect(session.client.emitSteerIndeterminate).toHaveBeenCalledWith(['uncertain']))
+            expect(commit).not.toHaveBeenCalled()
+            expect(queue.cancelByLocalId('uncertain')).toBe('indeterminate')
+            expect(queue.canReuseLocalId('uncertain')).toBe(false)
+            expect(harness.promptsSent).toHaveLength(1)
+            expect(queue.releaseIndeterminateBatchLocalId('uncertain')).toBe(true)
+        } finally {
+            harness.afterPromptWrite = null
+            queue.close()
+            await done
+        }
+        expect(harness.promptsSent).toHaveLength(1)
+    })
+
+    it('closes the DSH tree on Stop and later resumes the same native ID', async () => {
+        harness.supportsResume = true
+        const queue = createQueue()
+        const session = createSession(queue)
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+        try {
+            queue.push('first', {})
+            await vi.waitFor(() => expect(harness.promptsSent).toHaveLength(1))
+            const old = harness.backends[0]
+            old.supportsDurableSessionStop.mockReturnValue(true)
+            await launcher.kill()
+            expect(old.cancelPrompt).not.toHaveBeenCalled()
+            expect(old.closeSessionForStop).toHaveBeenCalledWith('dsh-session-1')
+            expect(old.disconnect).toHaveBeenCalled()
+            queue.push('followup', {})
+            await vi.waitFor(() => expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-1']))
+            expect(harness.newSessionCalls).toHaveLength(1)
+            expect(harness.resumeCalls).toHaveLength(1)
+        } finally {
+            queue.close()
+            await done
+        }
+    })
+
+    it('does not dispatch a prompt when the first session ID was not saved', async () => {
+        const session = createSessionWithBatches([['must not go out', {}]])
+        session.client.flushMetadata.mockResolvedValueOnce(false)
+        const launcher = new DshRemoteLauncher(session as never)
+        await expect(launcher.launch()).rejects.toThrow('DSH session ID was not saved')
+        expect(harness.promptsSent).toEqual([])
     })
 
     it('respawns the ACP backend and retries the same batch when the child process dies', async () => {
@@ -1769,7 +1919,8 @@ describe('DshRemoteLauncher', () => {
         expect(harness.backends[1].resumeSession).toHaveBeenCalledWith({
             sessionId: 'dsh-stored-1',
             cwd: '/tmp/dsh-test',
-            mcpServers: []
+            mcpServers: [],
+            resumeTimeoutMs: 120_000
         })
         // The SAME batch ran against the dead transport and again on the
         // replacement — and the retry's answer reached the hub.
@@ -1886,8 +2037,15 @@ describe('DshRemoteLauncher', () => {
 
         // The message after the reloaded one finds the child up to date.
         expect(harness.backends).toHaveLength(2)
-        expect(harness.backends[0].disconnect).toHaveBeenCalled()
-        expect(harness.backends[1].prompt).toHaveBeenCalledTimes(2)
+        const old = harness.backends[0]!
+        const replacement = harness.backends[1]!
+        expect(old.closeSessionForHandoff).toHaveBeenCalledWith('dsh-stored-1')
+        expect(replacement.initialize.mock.invocationCallOrder[0]).toBeLessThan(old.closeSessionForHandoff.mock.invocationCallOrder[0]!)
+        expect(old.closeSessionForHandoff.mock.invocationCallOrder[0]).toBeLessThan(replacement.resumeSession.mock.invocationCallOrder[0]!)
+        expect(old.disconnect).toHaveBeenCalled()
+        expect(replacement.prompt).toHaveBeenCalledTimes(2)
+        expect(harness.promptSessionIds).toEqual(['dsh-stored-1', 'dsh-stored-1'])
+        expect(harness.newSessionCalls).toHaveLength(0)
         expect(harness.prompts).toEqual([
             [{ type: 'text', text: 'held while reloading' }],
             [{ type: 'text', text: 'and the next one' }]
@@ -1993,24 +2151,53 @@ describe('DshRemoteLauncher', () => {
         expect(harness.backends[1].prompt).toHaveBeenCalledTimes(1)
     })
 
-    it('still runs the message through a plain reconnect when the reload after a profile change fails once', async () => {
-        // First establishment is fine; the reload's initialize fails; the
-        // top-of-loop reconnect then gets its one fresh attempt, and says so
-        // (that one is not a planned replacement).
+    it('keeps the old child when the candidate fails to initialize', async () => {
         harness.initializeErrorQueue = [null, new Error('Failed to spawn dsh: busy')]
         const { profileDir, queue, session, done } = await launchWithProfile()
 
         writeFileSync(join(profileDir, 'cordis.patch.yml'), 'id: llm-pi-ai\n')
         queue.push('hello', {})
         await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
+        expect(harness.backends).toHaveLength(2)
+        expect(harness.backends[0].closeSessionForHandoff).not.toHaveBeenCalled()
+        expect(harness.backends[0].disconnect).not.toHaveBeenCalled()
+        expect(harness.backends[0].prompt).toHaveBeenCalledTimes(1)
+        expect(harness.backends[1].disconnect).toHaveBeenCalledTimes(1)
+        const events = sessionEventMessages(session)
+        expect(events).toContain('DSH reload after a profile change failed: Failed to spawn dsh: busy. Continuing on the previous DSH process.')
+        expect(events).not.toContain('DSH connection lost; reconnecting…')
+        queue.push('next message on the same bad generation', {})
+        await vi.waitFor(() => expect(harness.backends[0].prompt).toHaveBeenCalledTimes(2))
+        expect(harness.backends).toHaveLength(2)
+        writeFileSync(join(profileDir, 'cordis.patch.yml'), 'id: repaired-plugin\n')
+        queue.push('new generation bypasses cooldown', {})
+        await vi.waitFor(() => expect(harness.promptsSent).toHaveLength(3))
+        expect(harness.backends).toHaveLength(3)
         queue.close()
         await done
+    })
 
-        expect(harness.backends).toHaveLength(3)
-        expect(harness.backends[2].prompt).toHaveBeenCalledTimes(1)
-        const events = sessionEventMessages(session)
-        expect(events).toContain('DSH reload after a profile change failed: Failed to spawn dsh: busy')
-        expect(events).toContain('DSH connection lost; reconnecting…')
+    it('never starts an empty session when migration fails, even on the retry', async () => {
+        const { profileDir, queue, session, done } = await launchWithProfile()
+        harness.resumeError = new Error('Unsupported session log version')
+        writeFileSync(join(profileDir, 'cordis.patch.yml'), 'id: llm-pi-ai\n')
+        queue.push('must not run without previous context', {})
+        await vi.waitFor(() => expect(sessionEventMessages(session).some(message => message.includes('Use Send now'))).toBe(true))
+        expect(harness.newSessionCalls).toHaveLength(0)
+        expect(harness.prompts).toEqual([])
+        expect(harness.resumeCalls).toHaveLength(2) // initial attach and one recovery attempt
+        expect(harness.resumeCalls).toEqual(harness.resumeCalls.map(() => expect.objectContaining({ sessionId: 'dsh-stored-1' })))
+        queue.push('do not start a fresh child during cooldown', {})
+        await vi.waitFor(() => expect(sessionEventMessages(session).some(message => message.includes('cooling down'))).toBe(true))
+        expect(harness.resumeCalls).toHaveLength(2)
+
+        harness.resumeError = null
+        writeFileSync(join(profileDir, 'cordis.patch.yml'), 'id: restored-plugin\n')
+        queue.push('run after repair', {})
+        await vi.waitFor(() => expect(harness.promptSessionIds).toEqual(['dsh-stored-1']))
+        expect(harness.newSessionCalls).toHaveLength(0)
+        queue.close()
+        await done
     })
 
     it('does not run a message that was held through a reload when a stop lands', async () => {
@@ -2126,7 +2313,8 @@ describe('DshRemoteLauncher', () => {
         expect(harness.backends[2].resumeSession).toHaveBeenCalledWith({
             sessionId: 'dsh-stored-1',
             cwd: '/tmp/dsh-test',
-            mcpServers: []
+            mcpServers: [],
+            resumeTimeoutMs: 120_000
         })
     })
 
@@ -2191,7 +2379,10 @@ describe('DshRemoteLauncher', () => {
         expect([...lines]).not.toContain('Turn truncated: context limit reached')
     })
 
-    it('mounts the hapi MCP bridge servers on the ACP session', async () => {
+    it('mounts the other MCP tools without a second ask tool on official DSH', async () => {
+        vi.stubEnv('HAPI_DSH_NATIVE_QUESTIONS', undefined)
+        vi.stubEnv('HAPI_DSH_ACP_COMMAND', undefined)
+        vi.stubEnv('HAPI_DSH_ACP_ARGS_JSON', undefined)
         const { buildHapiMcpBridge } = await import('@/codex/utils/buildHapiMcpBridge')
         const stop = vi.fn()
         vi.mocked(buildHapiMcpBridge).mockResolvedValueOnce({
@@ -2208,7 +2399,11 @@ describe('DshRemoteLauncher', () => {
         expect(buildHapiMcpBridge).toHaveBeenCalledWith(session.client, {
             enableChangeTitle: false,
             skillLookup: { workingDirectory: '/tmp/dsh-test', flavor: 'dsh' },
-            askUserTool: { escalate: expect.any(Function) }
+        })
+        expect(harness.createCalls[0].opts?.questionBridge).toEqual({
+            patchPath: expect.stringMatching(/hapi-dsh-questions-.*[\\/]patch\.yml$/),
+            url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/question$/),
+            token: expect.any(String),
         })
         expect(harness.newSessionCalls[0]).toEqual({
             cwd: '/tmp/dsh-test',
@@ -2223,11 +2418,9 @@ describe('DshRemoteLauncher', () => {
         expect(stop).toHaveBeenCalled()
     })
 
-    it('routes the MCP ask_user_question escalation through the permission bridge', async () => {
-        // DSH's ACP profile ships no native ask-user tool; the bridge tool
-        // escalates through the CURRENT permission handler so every client
-        // renders the interactive AskUserQuestion card. The captured
-        // askUserTool callback is what the MCP server invokes.
+    it('retains MCP ask fallback for explicitly configured ACP adapters', async () => {
+        vi.stubEnv('HAPI_DSH_NATIVE_QUESTIONS', undefined)
+        vi.stubEnv('HAPI_DSH_ACP_COMMAND', '/custom/dsh-adapter')
         const { buildHapiMcpBridge } = await import('@/codex/utils/buildHapiMcpBridge')
         let escalate: ((input: unknown) => Promise<unknown>) | undefined
         vi.mocked(buildHapiMcpBridge).mockImplementationOnce(
@@ -2652,6 +2845,7 @@ describe('DshRemoteLauncher', () => {
             queue.push('first', {})
             let waitedOn: AbortSignal | null = null
             const launcher = new DshRemoteLauncher(session as never, {
+                turnRetries: 2,
                 waitBeforeTurnRetry: (ms, signal) => { waitedOn = signal; return delayUnlessAborted(ms, signal) }
             })
             const done = launcher.launch()
@@ -2799,7 +2993,7 @@ describe('DshRemoteLauncher', () => {
                 ['first', {}],
                 ['second', { imageAttachments: [] }]
             ])
-            const launcher = new DshRemoteLauncher(session as never, { waitBeforeTurnRetry: async () => {} })
+            const launcher = new DshRemoteLauncher(session as never, { turnRetries: 2, waitBeforeTurnRetry: async () => {} })
 
             await launcher.launch()
 
@@ -2826,18 +3020,15 @@ describe('DshRemoteLauncher', () => {
             expect(eventsOf(session).some((message) => message.startsWith('DSH prompt failed'))).toBe(false)
         })
 
-        it('still reconnects when the re-sent turn finds the child dead', async () => {
-            harness.promptErrorQueue = [new Error(TRANSIENT), deadTransportError()]
-            const { session } = await run(3)
+        it('reconnects without replaying an already-dispatched batch on transport loss', async () => {
+            harness.promptErrorQueue = [new Error(TRANSIENT), deadTransportError(undefined, false)]
+            harness.supportsResume = true
+            const { session } = await run(2)
 
-            // first attempt, the re-send (child gone), the one retry after the reconnect
-            expect(harness.prompts).toHaveLength(3)
+            expect(harness.promptsSent).toHaveLength(2)
             expect(harness.backends).toHaveLength(2)
-            const events = eventsOf(session)
-            expect(events).toContain(RETRYING(1))
-            expect(events).toContain('DSH connection lost; reconnecting…')
-            expect(events.indexOf(RETRYING(1))).toBeLessThan(events.indexOf('DSH connection lost; reconnecting…'))
-            expect(events.some((message) => message.startsWith('DSH prompt failed'))).toBe(false)
+            expect(eventsOf(session)).toContain(RETRYING(1))
+            expect(eventsOf(session).some(message => message.includes('the message was not sent again'))).toBe(true)
         })
 
         it('tells the hub once that the session is idle after re-sent turns', async () => {

@@ -27,13 +27,15 @@ public struct AskQuestion: Equatable, Sendable {
     public let question: String
     public let options: [AskOption]
     public let multiSelect: Bool
+    public let allowFreeText: Bool
 
-    public init(id: String?, header: String?, question: String, options: [AskOption], multiSelect: Bool) {
+    public init(id: String?, header: String?, question: String, options: [AskOption], multiSelect: Bool, allowFreeText: Bool = true) {
         self.id = id
         self.header = header
         self.question = question
         self.options = options
         self.multiSelect = multiSelect
+        self.allowFreeText = allowFreeText
     }
 
     /// The flat-answers key: stable id when present, else the index (web parity).
@@ -62,6 +64,7 @@ public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [
         return []
     }
     let requestTitle = cursorDialect ? (trimmedString(root["title"]) ?? "") : ""
+    let dshNative = !cursorDialect && isDshNativeQuestion(input)
 
     var questions: [AskQuestion] = []
     for raw in rawQuestions {
@@ -81,7 +84,7 @@ public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [
         } else {
             question = trimmedString(object["question"]) ?? ""
             header = trimmedString(object["header"]) ?? ""
-            multiSelect = object["multiSelect"]?.boolValue == true
+            multiSelect = object["multiSelect"]?.boolValue ?? (dshNative && object["multi_select"]?.boolValue == true)
             questionId = nil
         }
 
@@ -91,10 +94,12 @@ public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [
             let label: String
             if cursorDialect {
                 label = trimmedString(optionObject["label"]) ?? trimmedString(optionObject["id"]) ?? ""
+            } else if dshNative {
+                label = optionObject["label"]?.stringValue ?? ""
             } else {
                 label = trimmedString(optionObject["label"]) ?? ""
             }
-            guard !label.isEmpty else { continue }
+            guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let optionId: String?
             if cursorDialect {
                 let rawId = trimmedString(optionObject["id"]) ?? ""
@@ -116,10 +121,50 @@ public func parseAskUserQuestions(_ input: JSONValue?, cursorDialect: Bool) -> [
             header: effectiveHeader,
             question: question,
             options: options,
-            multiSelect: multiSelect
+            multiSelect: multiSelect,
+            allowFreeText: !dshNative || object["allowFreeText"]?.boolValue != false
         ))
     }
     return questions
+}
+
+/// Explicit provenance for DSH answers. Empty `selected` with no `custom`
+/// is a per-question skip; custom text can equal an advertised option label.
+public struct DshQuestionAnswer: Equatable, Encodable, Sendable {
+    private static let wireKey = "__hapi_dsh_ask_user_v1"
+
+    public let selected: [String]
+    public let custom: String?
+    public var skipped: Bool { selected.isEmpty && custom == nil }
+
+    public init(selected: [String], custom: String? = nil) {
+        self.selected = selected
+        let trimmed = custom?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.custom = trimmed.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// Keep the legacy position map and carry exact labels separately, in a
+    /// string array so even an old Hub can forward the new data unchanged.
+    public static func flatAnswers(_ batch: [String: Self]) -> [String: [String]]? {
+        guard let json = try? JSONEncoder().encode(batch) else { return nil }
+        var flat = batch.mapValues { answer in
+            answer.selected.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } + (answer.custom.map { [$0] } ?? [])
+        }
+        flat[wireKey] = [String(decoding: json, as: UTF8.self)]
+        return flat
+    }
+
+    public static func decodeBatch(_ flat: [String: [String]]) -> [String: Self]? {
+        guard let values = flat[wireKey], values.count == 1,
+              let envelope = try? JSONDecoder().decode([String: JSONValue].self, from: Data(values[0].utf8)) else {
+            return nil
+        }
+        return envelope.compactMapValues { value in
+            guard let entry = value.objectValue else { return nil }
+            return Self(selected: entry["selected"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+                        custom: entry["custom"]?.stringValue)
+        }
+    }
 }
 
 /// Codex wire value. Presentation may localize it; answer serialization must not.

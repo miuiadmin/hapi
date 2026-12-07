@@ -5,6 +5,7 @@ import { traceMessages, type TracedMessage } from '@/chat/tracer'
 import { dedupeAgentEvents, foldApiErrorEvents } from '@/chat/reducerEvents'
 import { collectTitleChanges, ensureToolBlock, getPermissions } from '@/chat/reducerTools'
 import { reduceTimeline } from '@/chat/reducerTimeline'
+import { isObject } from '@hapi/protocol'
 import { isRedundantGoalStatusMessageText } from '@hapi/protocol/messages'
 
 // Calculate context size from usage data
@@ -178,7 +179,8 @@ export function reduceChatBlocks(
 
         // Skip permissions that are older than the oldest message in the current view.
         // These will be shown when the user loads older messages.
-        if (oldestMessageTime !== null && createdAt < oldestMessageTime
+        const nativeDsh = isObject(entry.input) && entry.input.hapiDshQuestionVersion === 1
+        if (!nativeDsh && oldestMessageTime !== null && createdAt < oldestMessageTime
             && id !== options.pendingRequestTargetId
             && entry.permission.id !== options.pendingRequestTargetId) {
             continue

@@ -71,6 +71,11 @@ export class MessageQueue2<T> {
     private readonly consumedReservations = new Set<string>();
     /** localIds dequeued in a deferred-ACK window and not yet settled. */
     private readonly inFlightLocalIds = new Set<string>();
+    /** localIds whose transport dispatch has begun but whose ACK has not run
+     * yet. Survives reset(): a Stop clears the visible queue, not the fact
+     * that the request may already be on the wire. */
+    private readonly dispatchedUnacknowledgedLocalIds = new Set<string>();
+    private readonly indeterminateBatchLocalIds = new Set<string>();
     private deferredAckDepth = 0;
     private nextEnqueueOrder = 0;
     private previousEnqueueOrder = -1;
@@ -405,8 +410,36 @@ export class MessageQueue2<T> {
         return this.queue.some((item) => item.localId === localId)
     }
 
+    /** Reject accidental reuse while an earlier delivery may still be running. */
+    canReuseLocalId(localId: string): boolean {
+        return !this.inFlightLocalIds.has(localId)
+            && !this.dispatchedUnacknowledgedLocalIds.has(localId)
+            && !this.indeterminateBatchLocalIds.has(localId)
+            && !this.consumedReservations.has(localId);
+    }
+
+    /** Only the Hub's explicit unknown-outcome retry may release this guard. */
+    releaseIndeterminateBatchLocalId(localId: string): boolean {
+        return this.indeterminateBatchLocalIds.delete(localId);
+    }
+
+    finishBatchDispatch(batch: Pick<CollectedQueueBatch<T>, 'items'>, indeterminate: boolean): void {
+        for (const { localId } of batch.items) {
+            if (!localId || !this.dispatchedUnacknowledgedLocalIds.delete(localId)) continue;
+            if (indeterminate) this.indeterminateBatchLocalIds.add(localId);
+        }
+    }
+
+    markBatchDispatched(batch: Pick<CollectedQueueBatch<T>, 'items'>): void {
+        for (const item of batch.items) {
+            if (item.localId) this.dispatchedUnacknowledgedLocalIds.add(item.localId)
+        }
+    }
+
     cancelByLocalId(localId: string): boolean | 'in-flight' | 'indeterminate' | 'consumed' {
         if (!localId) return false;
+        if (this.dispatchedUnacknowledgedLocalIds.has(localId)) return 'in-flight';
+        if (this.indeterminateBatchLocalIds.has(localId)) return 'indeterminate';
         const idx = this.queue.findIndex(item => item.localId === localId);
         if (idx !== -1) {
             this.queue.splice(idx, 1);
@@ -604,6 +637,10 @@ export class MessageQueue2<T> {
     private rememberConsumedReservation(localId: string): void {
         this.consumedReservations.delete(localId);
         this.consumedReservations.add(localId);
+        this.trimConsumedReservations();
+    }
+
+    private trimConsumedReservations(): void {
         while (this.consumedReservations.size > 256) {
             const oldest = this.consumedReservations.values().next().value;
             if (oldest === undefined) break;
@@ -629,6 +666,9 @@ export class MessageQueue2<T> {
         logger.debug(`[MessageQueue2] reset() called. Clearing ${this.queue.length} messages`);
         this.queue = [];
         this.inFlightLocalIds.clear();
+        // Intentionally NOT clearing dispatchedUnacknowledgedLocalIds: reset
+        // happens on Stop, which cannot un-write a request already handed to
+        // the transport. Those ids stay guarded until commitBatch/release.
         this.cancelReservations(options?.preserveDispatchingReservations === true);
         this.closed = false;
 
@@ -740,6 +780,10 @@ export class MessageQueue2<T> {
     /** Clear in-flight marks for a deferred batch and emit its hub ACK. */
     commitBatch(batch: Pick<CollectedQueueBatch<T>, 'items'>): void {
         const consumedLocalIds = this.clearInFlightBatch(batch);
+        for (const localId of consumedLocalIds) {
+            // Only callers opting into the dispatch fence change probe behavior.
+            if (this.dispatchedUnacknowledgedLocalIds.delete(localId)) this.rememberConsumedReservation(localId);
+        }
         if (consumedLocalIds.length > 0) {
             this.onBatchConsumed?.(consumedLocalIds);
         }

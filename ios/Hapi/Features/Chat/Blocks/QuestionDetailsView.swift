@@ -35,6 +35,11 @@ struct QuestionDetailsView: View {
                             selected: true, multiple: question.multiple
                         )
                     }
+                    if question.skipped {
+                        Text("Question skipped")
+                            .font(typography.captionFont)
+                            .foregroundStyle(theme.textSecondary)
+                    }
                     if let note = question.note {
                         QuestionAnswerCard(
                             text: note, caption: question.options.isEmpty ? nil : String(localized: "Note"),

@@ -1,5 +1,7 @@
 package app.hapi.protocol.chat
 
+import app.hapi.protocol.wire.intOrNull
+import app.hapi.protocol.wire.objOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -22,6 +24,16 @@ fun isAskUserQuestionToolName(toolName: String): Boolean =
 
 fun isRequestUserInputToolName(toolName: String): Boolean =
     toolName == "request_user_input"
+
+/**
+ * Web `isDshNativeQuestion` (iOS `isDshNativeQuestion` twin): only native DSH
+ * question permissions advertise the versioned answer format — the CLI stamps
+ * `hapiDshQuestionVersion: 1` onto the pending request's `arguments`, while
+ * the raw tool_use input in the transcript carries no marker. The marker is
+ * the number `1` (a JSON string `"1"` or any other number is not it).
+ */
+fun isDshNativeQuestion(input: JsonElement?): Boolean =
+    input.objOrNull?.get("hapiDshQuestionVersion").intOrNull == 1
 
 /**
  * Web `isAsyncRequestUserInput`: a `request_user_input` the agent does not

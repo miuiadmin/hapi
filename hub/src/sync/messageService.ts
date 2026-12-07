@@ -1349,6 +1349,14 @@ export class MessageService {
             this.publisher.emit({ type: 'messages-indeterminate', sessionId, localIds: [message.localId] })
             return { status: 'retry-unavailable', localId: message.localId }
         }
+        const metadata = this.store.sessions.getSession(sessionId)?.metadata as Metadata | null
+        if (metadata?.flavor === 'dsh' && metadata.capabilities?.dshDurableDelivery) {
+            // The DSH wrapper owns confirmation after accepting the forced
+            // retry. Reopening the DB row here could race its first ACP write.
+            const settled = this.store.messages.lookupQueuedMessage(sessionId, message.id)
+            if (settled.status === 'invoked') return { status: 'invoked', message: toDecryptedMessage(settled.message) }
+            return { status: 'retried', localId: message.localId }
+        }
         const requeued = this.store.messages.setMessagesDeliveryState(sessionId, [message.localId], 'queued')
         if (requeued === 0) {
             const settled = this.store.messages.lookupQueuedMessage(sessionId, message.id)

@@ -76,6 +76,14 @@ func filterSilentGoalBlocks(_ blocks: [ChatBlock]) -> [ChatBlock] {
     return filtered
 }
 
+private func collectRenderedToolIds(_ blocks: [ChatBlock], into ids: inout Set<String>) {
+    for block in blocks {
+        guard case .toolCall(let tool) = block else { continue }
+        ids.insert(tool.id)
+        collectRenderedToolIds(tool.children, into: &ids)
+    }
+}
+
 /// Result of `reduceChatBlocks`.
 public struct ReducedChat: Equatable, Sendable {
     public var blocks: [ChatBlock]
@@ -117,22 +125,29 @@ public func reduceChatBlocks(
     var rootResult = reduceTimeline(root, context: reducerContext)
     let hasReadyEvent = rootResult.hasReadyEvent
 
-    // Synthesize a tool card only for a *pending* permission that has no
-    // tool call/result in the transcript, and only when it is not older than
-    // the oldest message in the current window (older ones surface when the
-    // user pages back).
-    let oldestMessageTime: Int? = normalized.map(\.createdAt).min()
+    // Synthesize pending permissions without a card in the window. Native
+    // DSH questions have no deadline: keep them answerable even when their
+    // tool_use is older than the window or was dropped by sidechain tracing.
+    let oldestMessageTime = normalized.map(\.createdAt).min()
+    var renderedToolIds: Set<String>?
 
     for (id, entry) in permissionsById.entriesInOrder {
         if entry.permission.status != .pending { continue }
-        if toolIdsInMessages.contains(id) { continue }
         if rootResult.toolBlocksById[id] != nil { continue }
 
         let createdAt = entry.permission.createdAt
             ?? Int(Date().timeIntervalSince1970 * 1000)
 
-        if let oldestMessageTime, createdAt < oldestMessageTime {
-            continue
+        if isDshNativeQuestion(entry.input) {
+            if renderedToolIds == nil {
+                var ids: Set<String> = []
+                collectRenderedToolIds(rootResult.blocks.materialized, into: &ids)
+                renderedToolIds = ids
+            }
+            if renderedToolIds?.contains(id) == true { continue }
+        } else {
+            if toolIdsInMessages.contains(id) { continue }
+            if let oldestMessageTime, createdAt < oldestMessageTime { continue }
         }
 
         ensureToolBlock(&rootResult.blocks, &rootResult.toolBlocksById, id: id, seed: ToolBlockSeed(

@@ -1220,7 +1220,16 @@ web says it: a toast over the top of the page (web `lib/toast-context.tsx`,
     (`allowFreeText`), and choosing it sets a single choice aside and opens a
     field (88 tall, 12dp corners, on the tool card's ground). It may always
     be skipped — the skip is the answer "no" — and goes back and on with
-    "← Prev" and "Next →".
+    "← Prev" and "Next →". A native DSH question (the pending request's
+    arguments stamped `hapiDshQuestionVersion: 1`) skips just its own step
+    instead: Skip marks the step skipped, moves to the next (or submits on
+    the last), and the batch carries the reversible structured encoding —
+    `__hapi_dsh_ask_user_v1`, a single-element JSON string array of
+    `{index: {selected, custom?}}` beside the legacy flat map, so an older
+    Hub keeps working — while the reducer correlates the request by tool call
+    id, keeps an old-window pending card answerable, and the settled card
+    reads the batch back (exact labels, a custom answer named like an option
+    kept apart, a skipped question said so).
   - A `request_user_input` sets its question plainly, may offer "None of the
     above", and takes a note: "Add a note" appears on the last line once a
     choice is made and opens a labelled field (60 tall, 6dp corners) that

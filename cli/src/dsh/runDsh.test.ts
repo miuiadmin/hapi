@@ -21,7 +21,9 @@ const harness = vi.hoisted(() => {
         emitMessagesConsumed: vi.fn(),
         updateMetadata: vi.fn(),
         onUserMessage: vi.fn(),
-        onCancelQueuedMessage: vi.fn()
+        onCancelQueuedMessage: vi.fn(),
+        onRetryQueuedMessage: vi.fn(),
+        onBeforeReuseLocalId: vi.fn()
     }
     const lifecycleOptions: { stopKeepAlive?: () => void; onBeforeClose?: () => void | Promise<void> } = {}
     const lifecycle = {
@@ -400,6 +402,7 @@ describe('runDsh', () => {
         expect(harness.launcherUpdateCatalogLaunch).toHaveBeenCalledWith({
             overlayPath: launcherOpts.catalogOverlayPath,
             revision: 2,
+            fixedProxy: false,
         })
         const updatedOverlay = readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')
         expect(updatedOverlay).toContain('hapi-cccccccc')
@@ -472,7 +475,7 @@ describe('runDsh', () => {
         expect(mutators.length).toBeGreaterThan(0)
         const next = mutators[0]({ capabilities: { terminal: true }, flavor: 'dsh' })
         expect(next).toEqual({
-            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
+            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true, dshDurableDelivery: true },
             flavor: 'dsh',
         })
     })
@@ -500,7 +503,7 @@ describe('runDsh', () => {
         const mutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
         expect(mutators.length).toBeGreaterThan(0)
         expect(mutators[0]({ capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false }, flavor: 'dsh' })).toEqual({
-            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true },
+            capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true, dshDurableDelivery: true },
             flavor: 'dsh',
         })
 
@@ -516,7 +519,7 @@ describe('runDsh', () => {
         const terminalMutators = harness.session.updateMetadata.mock.calls.map((call) => call[0] as (metadata: Record<string, unknown>) => Record<string, unknown>)
         expect(terminalMutators.length).toBeGreaterThan(0)
         expect(terminalMutators[0]({ capabilities: { terminal: true, modelCatalogLaunch: true, modelRelay: true }, flavor: 'dsh' })).toEqual({
-            capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false },
+            capabilities: { terminal: true, modelCatalogLaunch: false, modelRelay: false, dshDurableDelivery: true },
             flavor: 'dsh',
         })
     })

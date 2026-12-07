@@ -1133,6 +1133,33 @@ describe('MessageService.cancelQueuedMessage race scenarios', () => {
             expect(deliverIo.timeouts).toEqual([2000, 5000])
         })
 
+        it.each([false, true])('preserves the dispatch fence only for a DSH worker that owns its retry settlement (capable=%s)', async (capable) => {
+            const store = makeStore()
+            try {
+                const session = store.sessions.getOrCreateSession('dsh-retry', {
+                    path: '/tmp/dsh-retry', flavor: 'dsh', capabilities: { dshDurableDelivery: capable }
+                }, null, 'default')
+                const localId = 'uncertain-prompt'
+                const row = store.messages.addMessage(session.id, { text: 'test' }, localId)
+                store.messages.markMessagesIndeterminate(session.id, [localId])
+                let calls = 0
+                const publisher = makePublisher()
+                const service = new MessageService(store, makeIo(ack => {
+                    if (++calls === 1) ack(null, [{ removed: false }])
+                    else ack(null, [{ removed: false, accepted: true }])
+                }), publisher as unknown as EventPublisher)
+
+                expect(await service.retryIndeterminateMessage(session.id, row.id)).toEqual({ status: 'retried', localId })
+                expect(calls).toBe(2)
+                expect(store.messages.lookupQueuedMessage(session.id, row.id).status).toBe(capable ? 'dispatching' : 'queued')
+                expect(publisher.events.some(event => event.type === 'messages-requeued')).toBe(!capable)
+                if (capable) {
+                    expect(await service.deliverQueuedMessageNow(session.id, row.id)).toEqual({ status: 'unavailable', localId })
+                    expect(calls).toBe(2)
+                }
+            } finally { store.close() }
+        })
+
         it('reports unconfirmed when it removed the row with no CLI socket in the room', async () => {
             const store = makeStore()
             const { session, msg } = queuedMessage(store, 'no-socket')

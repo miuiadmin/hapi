@@ -57,8 +57,13 @@ struct QuestionAnswerForm: Equatable {
         }
 
         var allowsCustomAnswer: Bool {
-            if case .ask(_, _, false) = self { return true }
+            if case .ask(let question, _, false) = self { return question.allowFreeText }
             return false
+        }
+
+        var allowsTextInput: Bool {
+            if case .request = self { return true }
+            return allowsCustomAnswer
         }
 
         var prefill: String {
@@ -71,12 +76,16 @@ struct QuestionAnswerForm: Equatable {
             return nil
         }
 
-        func values(selected: Set<Int>, text: String) -> [String] {
-            let picked = options.indices.filter(selected.contains).map { index in
+        func selectedValues(_ selected: Set<Int>) -> [String] {
+            options.indices.filter(selected.contains).map { index in
                 let option = options[index]
                 if case .ask(_, _, true) = self { return option.id ?? option.label }
                 return option.label
             }
+        }
+
+        func values(selected: Set<Int>, text: String) -> [String] {
+            let picked = selectedValues(selected)
             if case .request = self {
                 return requestUserInputAnswerValues(selected: picked, note: text)
             }
@@ -98,12 +107,17 @@ struct QuestionAnswerForm: Equatable {
     let fields: [Field]
     let nestedAnswers: Bool
     let cursorQuestion: Bool
+    let dshNative: Bool
+    let supportsQuestionSkip: Bool
 
     init(tool: ChatToolCall) {
         let name = toolPresentationName(tool.name)
         cursorQuestion = isCursorAskQuestionToolName(name)
         nestedAnswers = isRequestUserInputToolName(name)
+        let dsh = isAskUserQuestionToolName(name) && !cursorQuestion && isDshNativeQuestion(tool.input)
+        dshNative = dsh
         if nestedAnswers {
+            supportsQuestionSkip = false
             // One answer slot per stable ID; malformed duplicates must not
             // create two steps that silently overwrite one another on submit.
             var seen: Set<String> = []
@@ -112,6 +126,7 @@ struct QuestionAnswerForm: Equatable {
         } else {
             let cursor = cursorQuestion
             let parsed = parseAskUserQuestions(tool.input, cursorDialect: cursor)
+            supportsQuestionSkip = dsh && !parsed.isEmpty
             let questions = parsed.isEmpty
                 ? [AskQuestion(id: nil, header: nil, question: "", options: [], multiSelect: false)] : parsed
             var seen: Set<String> = []
@@ -132,6 +147,7 @@ struct QuestionAnswerDraft: Equatable {
     private(set) var selections: [Int: Set<Int>] = [:]
     private(set) var texts: [Int: String] = [:]
     private(set) var expanded: [Int: Bool] = [:]
+    private(set) var skipped: Set<Int> = []
 
     func currentPage(in form: QuestionAnswerForm) -> Int {
         min(page, max(0, form.fields.count - 1))
@@ -142,11 +158,12 @@ struct QuestionAnswerDraft: Equatable {
     }
 
     func showsText(at index: Int, in form: QuestionAnswerForm) -> Bool {
-        !form.cursorQuestion && (form.fields[index].options.isEmpty || (expanded[index] ?? !text(at: index, in: form).isEmpty))
+        form.fields[index].allowsTextInput && (form.fields[index].options.isEmpty || (expanded[index] ?? !text(at: index, in: form).isEmpty))
     }
 
     func isAnswered(at index: Int, in form: QuestionAnswerForm) -> Bool {
-        form.fields[index].isAnswered(selected: selections[index] ?? [], text: text(at: index, in: form))
+        (form.supportsQuestionSkip && skipped.contains(index)) ||
+            form.fields[index].isAnswered(selected: selections[index] ?? [], text: text(at: index, in: form))
     }
 
     mutating func toggleText(at index: Int, in form: QuestionAnswerForm) {
@@ -154,7 +171,8 @@ struct QuestionAnswerDraft: Equatable {
     }
 
     mutating func setText(_ text: String, at index: Int, in form: QuestionAnswerForm) {
-        guard form.fields.indices.contains(index) else { return }
+        guard form.fields.indices.contains(index), form.fields[index].allowsTextInput else { return }
+        skipped.remove(index)
         texts[index] = text
         let field = form.fields[index]
         if field.allowsCustomAnswer && !field.multiple && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -165,6 +183,7 @@ struct QuestionAnswerDraft: Equatable {
     mutating func select(_ option: Int, at index: Int, in form: QuestionAnswerForm) {
         guard index == currentPage(in: form), form.fields.indices.contains(index),
               form.fields[index].options.indices.contains(option) else { return }
+        skipped.remove(index)
         let field = form.fields[index]
         if field.isOtherOption(option) {
             selections[index] = [option]
@@ -192,9 +211,42 @@ struct QuestionAnswerDraft: Equatable {
         page = min(index + 1, form.fields.count - 1)
     }
 
+    /// Skip advances locally except on the last page, where the complete
+    /// batch is ready to approve (including an all-skipped batch).
+    mutating func skip(at index: Int, in form: QuestionAnswerForm) -> PermissionAction? {
+        guard form.supportsQuestionSkip, index == currentPage(in: form), form.fields.indices.contains(index) else { return nil }
+        skipped.insert(index)
+        selections.removeValue(forKey: index)
+        texts.removeValue(forKey: index)
+        expanded.removeValue(forKey: index)
+        if index == form.fields.count - 1 { return submission(in: form) }
+        next(in: form)
+        return nil
+    }
+
+    func canSubmit(in form: QuestionAnswerForm) -> Bool {
+        !form.fields.isEmpty && form.fields.indices.allSatisfy { isAnswered(at: $0, in: form) }
+    }
+
     func submission(in form: QuestionAnswerForm) -> PermissionAction? {
-        guard !form.fields.isEmpty, form.fields.indices.allSatisfy({ isAnswered(at: $0, in: form) }) else { return nil }
+        guard canSubmit(in: form) else { return nil }
+        if form.supportsQuestionSkip {
+            var batch: [String: DshQuestionAnswer] = [:]
+            for (index, field) in form.fields.enumerated() {
+                let answer = skipped.contains(index) ? DshQuestionAnswer(selected: []) : DshQuestionAnswer(
+                    selected: field.selectedValues(selections[index] ?? []),
+                    custom: field.allowsCustomAnswer ? text(at: index, in: form) : nil
+                )
+                batch[field.key] = answer
+            }
+            return DshQuestionAnswer.flatAnswers(batch).map(PermissionAction.flatAnswers)
+        }
         var answers: [String: [String]] = [:]
+        // Web also attaches an empty batch when rendering its free-text fallback.
+        if form.dshNative {
+            guard let empty = DshQuestionAnswer.flatAnswers([:]) else { return nil }
+            answers = empty
+        }
         for (index, field) in form.fields.enumerated() {
             answers[field.key] = field.values(selected: selections[index] ?? [], text: text(at: index, in: form))
         }
@@ -246,6 +298,7 @@ enum QuestionCardState: Equatable {
         else if tool.state == .error { self = .failed }
         else if tool.permission?.status == .denied || tool.permission?.status == .canceled { self = .canceled }
         else if details.hasAnswers { self = .answered }
+        else if details.questions.contains(where: \.skipped) { self = .skipped }
         else if override == .alreadyHandled { self = .handled }
         else if tool.permission?.status == .pending { self = override == .resolving ? .submitting : .answering }
         else if tool.permission != nil || tool.state == .completed { self = .handled }
@@ -254,6 +307,7 @@ enum QuestionCardState: Equatable {
 }
 
 func questionAnswerSummary(_ question: QuestionDetail) -> String? {
+    if question.skipped { return String(localized: "Question skipped") }
     let choices = question.options.filter(\.selected).map {
         $0.isOther ? String(localized: "None of the above") : QuestionOptionTitle($0.label).text
     }

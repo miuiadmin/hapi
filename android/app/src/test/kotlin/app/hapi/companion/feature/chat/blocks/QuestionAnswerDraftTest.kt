@@ -190,6 +190,104 @@ class QuestionAnswerDraftTest {
         assertEquals(draft, QuestionAnswerDraft.Saver.restore(saved))
     }
 
+    // ---------------------------------------------- native DSH questions --
+
+    /** The pending request's arguments carry the CLI's `hapiDshQuestionVersion: 1` stamp. */
+    private val dshTwoQuestions = tool(
+        "ask_user_question",
+        """{"hapiDshQuestionVersion":1,"questions":[""" +
+            """{"question":"First?","options":[{"label":" Blue "},{"label":"Production"}]},""" +
+            """{"question":"Second?","multi_select":true,"options":[{"label":" One "},{"label":"Two"}]}]}""",
+    )
+
+    @Test fun nativeQuestionsKeepTheirLabelsAsSentAndReadTheSnakeCaseFlag() {
+        val form = QuestionAnswerForm(dshTwoQuestions)
+        assertTrue(form.dshNative)
+        val first = form.fields[0]
+        assertEquals(listOf(" Blue ", "Production"), first.options.map { it.label })
+        assertFalse(first.multiple)
+        assertTrue(form.fields[1].multiple, "multi_select is the DSH native dialect's flag")
+        assertEquals(" One ", form.fields[1].options[0].label, "a native label is not trimmed")
+        assertFalse(QuestionAnswerForm(twoQuestions).dshNative)
+    }
+
+    /** Web `skip`/`submit`: one question may be skipped while the rest are answered, with the answer's exact shape. */
+    @Test fun dshNativeSkipsOneQuestionAndEncodesTheCustomAnswerReversibly() {
+        val form = QuestionAnswerForm(dshTwoQuestions)
+        // Question 0: "Other" chosen with a custom answer named like an option.
+        var draft = QuestionAnswerDraft().toggleOther(0, form).withText("Production", 0, form).next(form)
+        assertEquals(1, draft.currentPage(form))
+        // Question 1 (the last): Skip submits the batch with it empty.
+        draft = draft.skipCurrent(form)
+        assertEquals(1, draft.currentPage(form), "the last step does not advance")
+        assertTrue(draft.isAnswered(1, form), "a skipped step counts as answered")
+
+        val action = draft.submission(form) as PermissionAction.FlatAnswers
+        assertEquals(
+            linkedMapOf(
+                "0" to listOf("Production"),
+                "1" to emptyList(),
+                "__hapi_dsh_ask_user_v1" to listOf("""{"0":{"selected":[],"custom":"Production"},"1":{"selected":[]}}"""),
+            ),
+            action.answers,
+        )
+    }
+
+    /** The flat map carries trimmed labels where the structured batch keeps them as sent (web `computeAnswersForQuestion`). */
+    @Test fun dshNativeFlatAnswersTrimPaddedLabelsAndStructuredOnesDoNot() {
+        val form = QuestionAnswerForm(dshTwoQuestions)
+        val draft = QuestionAnswerDraft().select(0, 0, form) // " Blue " chosen on question 0
+            .next(form).select(0, 1, form).select(1, 1, form) // One and Two on question 1
+        val action = draft.submission(form) as PermissionAction.FlatAnswers
+
+        assertEquals(listOf("Blue"), action.answers["0"])
+        assertEquals(listOf("One", "Two"), action.answers["1"])
+        assertEquals(
+            listOf("""{"0":{"selected":[" Blue "]},"1":{"selected":[" One ","Two"]}}"""),
+            action.answers["__hapi_dsh_ask_user_v1"] ?: error("the structured batch must ride the reserved key"),
+        )
+    }
+
+    /** Web: answering a skipped question — a choice, "Other", or typing — un-skips it. */
+    @Test fun dshNativeAnswersClearTheSkip() {
+        val form = QuestionAnswerForm(dshTwoQuestions)
+        val skipped = QuestionAnswerDraft().skipCurrent(form).previous(form)
+        assertTrue(skipped.isAnswered(0, form))
+
+        val chosen = skipped.select(1, 0, form).next(form).skipCurrent(form)
+        assertEquals(
+            PermissionAction.FlatAnswers(
+                linkedMapOf(
+                    "0" to listOf("Production"),
+                    "1" to emptyList(),
+                    "__hapi_dsh_ask_user_v1" to listOf("""{"0":{"selected":["Production"]},"1":{"selected":[]}}"""),
+                ),
+            ),
+            chosen.submission(form),
+        )
+
+        val typed = skipped.toggleOther(0, form).withText("typed", 0, form).next(form).skipCurrent(form)
+        assertEquals(
+            listOf("""{"0":{"selected":[],"custom":"typed"},"1":{"selected":[]}}"""),
+            (typed.submission(form) as PermissionAction.FlatAnswers).answers["__hapi_dsh_ask_user_v1"],
+        )
+    }
+
+    /** A non-native card never grows the marker, and skipCurrent stays a no-op there. */
+    @Test fun plainCardsSubmitWithoutTheMarker() {
+        val form = QuestionAnswerForm(twoQuestions)
+        val action = QuestionAnswerDraft().select(0, 0, form).next(form).select(0, 1, form).submission(form)
+        assertEquals(PermissionAction.FlatAnswers(mapOf("0" to listOf("staging"), "1" to listOf("lint"))), action)
+        assertEquals(QuestionAnswerDraft(), QuestionAnswerDraft().skipCurrent(form), "skipCurrent is a no-op without the marker")
+    }
+
+    @Test fun theSaverCarriesTheSkips() {
+        val form = QuestionAnswerForm(dshTwoQuestions)
+        val draft = QuestionAnswerDraft().skipCurrent(form).withText("kept", 1, form)
+        val saved = with(QuestionAnswerDraft.Saver) { androidx.compose.runtime.saveable.SaverScope { true }.save(draft) }!!
+        assertEquals(draft, QuestionAnswerDraft.Saver.restore(saved))
+    }
+
     @Test fun cardStateFollowsPermissionAndAnswers() {
         val pending = twoQuestions
         val details = questionToolDetails(pending)

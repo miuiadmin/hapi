@@ -4,7 +4,7 @@ import type { ChatToolCall } from '@/chat/types'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { MarkdownRenderer } from '@/components/MarkdownRenderer'
-import { isAskUserQuestionToolName, parseAskUserQuestionInput, type AskUserQuestionQuestion } from '@/components/ToolCard/askUserQuestion'
+import { DSH_QUESTION_ANSWERS_KEY, isAskUserQuestionToolName, isDshNativeQuestion, parseAskUserQuestionInput, type AskUserQuestionQuestion } from '@/components/ToolCard/askUserQuestion'
 import { isCursorAskQuestionToolName, parseCursorAskQuestionInput } from '@/components/ToolCard/cursorAskQuestion'
 import {
     AskUserQuestionOptionRow,
@@ -67,6 +67,7 @@ export function AskUserQuestionFooter(props: {
     const { t } = useTranslation()
     const { haptic } = usePlatform()
     const permission = props.tool.permission
+    const dshNative = isDshNativeQuestion(props.tool.input)
     const useStableQuestionIds = isCursorAskQuestionToolName(props.tool.name)
     const parsed = useMemo(() => (
         useStableQuestionIds
@@ -81,6 +82,7 @@ export function AskUserQuestionFooter(props: {
     const [selectedByQuestion, setSelectedByQuestion] = useState<number[][]>([])
     const [otherSelectedByQuestion, setOtherSelectedByQuestion] = useState<boolean[]>([])
     const [otherTextByQuestion, setOtherTextByQuestion] = useState<string[]>([])
+    const [skippedByQuestion, setSkippedByQuestion] = useState<boolean[]>([])
     const [fallbackText, setFallbackText] = useState('')
 
     const [loading, setLoading] = useState(false)
@@ -89,8 +91,8 @@ export function AskUserQuestionFooter(props: {
     // Mirrors the answer-in-progress fields above so the cleanup below can
     // persist the latest values without depending on them (which would tear
     // down and rebuild the draft-restore effect on every keystroke).
-    const draftStateRef = useRef({ step, selectedByQuestion, otherSelectedByQuestion, otherTextByQuestion, fallbackText })
-    draftStateRef.current = { step, selectedByQuestion, otherSelectedByQuestion, otherTextByQuestion, fallbackText }
+    const draftStateRef = useRef({ step, selectedByQuestion, otherSelectedByQuestion, otherTextByQuestion, skippedByQuestion, fallbackText })
+    draftStateRef.current = { step, selectedByQuestion, otherSelectedByQuestion, otherTextByQuestion, skippedByQuestion, fallbackText }
     // Set once `run` below submits or denies successfully, so an unmount that
     // follows (e.g. a session switch right after answering) can't resurrect
     // the just-cleared draft via the cleanup's own save.
@@ -108,6 +110,7 @@ export function AskUserQuestionFooter(props: {
             selectedByQuestion: draft?.selectedByQuestion ?? questions.map(() => []),
             otherSelectedByQuestion: draft?.otherSelectedByQuestion ?? questions.map(() => false),
             otherTextByQuestion: draft?.otherTextByQuestion ?? questions.map(() => ''),
+            skippedByQuestion: draft?.skippedByQuestion ?? [],
             fallbackText: draft?.fallbackText ?? '',
         }
         // React (StrictMode, dev only) replays this effect as setup → cleanup →
@@ -122,14 +125,18 @@ export function AskUserQuestionFooter(props: {
         setSelectedByQuestion(restored.selectedByQuestion)
         setOtherSelectedByQuestion(restored.otherSelectedByQuestion)
         setOtherTextByQuestion(restored.otherTextByQuestion)
+        setSkippedByQuestion(restored.skippedByQuestion)
         setFallbackText(restored.fallbackText)
         setLoading(false)
         setError(null)
 
+        const persistDraft = () => {
+            if (!submittedRef.current) saveAskUserQuestionDraft(draftKey, draftStateRef.current)
+        }
+        window.addEventListener('pagehide', persistDraft)
         return () => {
-            if (!submittedRef.current) {
-                saveAskUserQuestionDraft(draftKey, draftStateRef.current)
-            }
+            window.removeEventListener('pagehide', persistDraft)
+            persistDraft()
         }
     }, [draftKey])
 
@@ -165,6 +172,7 @@ export function AskUserQuestionFooter(props: {
 
         const question = questions[idx]
         if (!question) return null
+        if (dshNative && skippedByQuestion[idx]) return []
         const answers = computeAnswersForQuestion(
             question,
             selectedByQuestion[idx] ?? [],
@@ -181,7 +189,7 @@ export function AskUserQuestionFooter(props: {
             : String(index)
     )
 
-    const submit = async () => {
+    const submit = async (skipCurrent?: number) => {
         if (loading) return
 
         const answers: Record<string, string[]> = {}
@@ -194,7 +202,7 @@ export function AskUserQuestionFooter(props: {
             answers['0'] = a0
         } else {
             for (let i = 0; i < questions.length; i += 1) {
-                const a = validateQuestion(i)
+                const a = i === skipCurrent ? [] : validateQuestion(i)
                 if (!a) {
                     setError(t('tool.selectOption'))
                     setStep(i)
@@ -208,6 +216,18 @@ export function AskUserQuestionFooter(props: {
             }
         }
 
+        if (dshNative) {
+            const structured = Object.fromEntries(questions.map((question, i) => {
+                if (skippedByQuestion[i] || i === skipCurrent) return [String(i), { selected: [] }]
+                const custom = question.allowFreeText && otherSelectedByQuestion[i] ? otherTextByQuestion[i]?.trim() : ''
+                const selected = (selectedByQuestion[i] ?? []).flatMap(index => {
+                    const option = question.options[index]
+                    return option ? [option.label] : []
+                })
+                return [String(i), { selected, ...(custom ? { custom } : {}) }]
+            }))
+            answers[DSH_QUESTION_ANSWERS_KEY] = [JSON.stringify(structured)]
+        }
         setLoading(true)
         await run(() => props.api.approvePermission(props.sessionId, permission.id, { answers }), 'success')
         setLoading(false)
@@ -217,6 +237,13 @@ export function AskUserQuestionFooter(props: {
     // backend maps the denial to a decline / cancel for the agent.
     const skip = async () => {
         if (loading || props.disabled) return
+        if (dshNative && questions.length > 0) {
+            setSkippedByQuestion(previous => Object.assign(previous.slice(), { [clampedStep]: true }))
+            setError(null)
+            if (clampedStep + 1 < questions.length) setStep(clampedStep + 1)
+            else await submit(clampedStep)
+            return
+        }
         setLoading(true)
         await run(() => props.api.denyPermission(props.sessionId, permission.id), 'success')
         setLoading(false)
@@ -241,6 +268,7 @@ export function AskUserQuestionFooter(props: {
     const toggleOption = (qIdx: number, optIdx: number) => {
         const q = questions[qIdx]
         if (!q) return
+        if (dshNative) setSkippedByQuestion(previous => Object.assign(previous.slice(), { [qIdx]: false }))
         haptic.selection()
 
         setSelectedByQuestion((prevSelected) => {
@@ -269,6 +297,7 @@ export function AskUserQuestionFooter(props: {
     const toggleOther = (qIdx: number) => {
         const q = questions[qIdx]
         if (!q) return
+        if (dshNative) setSkippedByQuestion(previous => Object.assign(previous.slice(), { [qIdx]: false }))
         haptic.selection()
 
         if (!q.multiSelect) {
@@ -293,6 +322,7 @@ export function AskUserQuestionFooter(props: {
     }
 
     const updateOtherText = (qIdx: number, value: string) => {
+        if (dshNative) setSkippedByQuestion(previous => Object.assign(previous.slice(), { [qIdx]: false }))
         setOtherTextByQuestion((prevText) => {
             const nextText = prevText.slice()
             nextText[qIdx] = value
@@ -463,7 +493,7 @@ export function AskUserQuestionFooter(props: {
                             variant="outline"
                             size="sm"
                             disabled={props.disabled || loading}
-                            onClick={submit}
+                            onClick={() => { void submit() }}
                             aria-busy={loading}
                             className={cn(askUserQuestionNavButtonClassName, 'gap-2')}
                         >

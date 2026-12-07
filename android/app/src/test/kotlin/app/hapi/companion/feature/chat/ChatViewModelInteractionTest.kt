@@ -2454,6 +2454,41 @@ class ChatViewModelInteractionTest {
     }
 
     @Test
+    fun `native dsh answers ride the reserved key beside the legacy flat map`() = runTest {
+        // The old Hub forwards string-array records verbatim, so the versioned
+        // batch travels as one more such record — no release needed.
+        val requests = mapOf(
+            "r-dsh" to AgentStateRequest(
+                tool = "ask_user_question",
+                arguments = HapiJson.parseToJsonElement(
+                    """{"hapiDshQuestionVersion":1,"questions":[{"question":"Pick?","options":[{"label":"Alpha"}]}]}""",
+                ),
+            ),
+        )
+        val harness = InteractionHarness(this, detail(flavor = "claude", agentState = AgentState(requests = requests)))
+        harness.viewModel.start()
+
+        harness.viewModel.resolvePermission(
+            "r-dsh",
+            PermissionAction.FlatAnswers(
+                linkedMapOf(
+                    "0" to listOf("Alpha"),
+                    "__hapi_dsh_ask_user_v1" to listOf("""{"0":{"selected":[],"custom":"Alpha"}}"""),
+                ),
+            ),
+        )
+        harness.api.approveCalls.first { it.size == 1 }
+
+        assertEquals(
+            listOf(
+                """{"answers":{"0":["Alpha"],""" +
+                    """"__hapi_dsh_ask_user_v1":["{\"0\":{\"selected\":[],\"custom\":\"Alpha\"}}"]}}""",
+            ),
+            approvedBodies(harness),
+        )
+    }
+
+    @Test
     fun `permission 404 becomes the benign already-handled override`() = runTest {
         val requests = mapOf("r-gone" to bashRequest())
         val harness = InteractionHarness(this, detail(agentState = AgentState(requests = requests)))

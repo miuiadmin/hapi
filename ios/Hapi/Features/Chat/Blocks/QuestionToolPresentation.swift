@@ -17,6 +17,7 @@ struct QuestionDetail: Equatable, Sendable {
     let options: [QuestionOptionDetail]
     let otherAnswers: [String]
     let note: String?
+    var skipped = false
     var hasAnswers: Bool { options.contains { $0.selected } || !otherAnswers.isEmpty || note != nil }
 }
 
@@ -38,6 +39,8 @@ func questionToolDetails(_ tool: ChatToolCall) -> QuestionToolDetails {
     let questions: [QuestionDetail]
     if isAskUserQuestionToolName(name) {
         let cursor = isCursorAskQuestionToolName(name)
+        let dshNative = !cursor && isDshNativeQuestion(tool.input)
+        let dshAnswers = dshNative ? DshQuestionAnswer.decodeBatch(answers) : nil
         let parsed = parseAskUserQuestions(tool.input, cursorDialect: cursor)
         if parsed.isEmpty {
             // The existing malformed-input answer form submits free text as "0".
@@ -47,9 +50,25 @@ func questionToolDetails(_ tool: ChatToolCall) -> QuestionToolDetails {
             )]
         } else {
             questions = parsed.enumerated().map { index, question in
-                let values = (answers[question.answerKey(index: index, useStableIds: cursor)] ?? [])
-                    .map(trimQuestionAnswer).filter { !$0.isEmpty }
-                let optionValues = question.options.map { cursor ? ($0.id ?? $0.label) : $0.label }
+                let key = question.answerKey(index: index, useStableIds: cursor)
+                if let dshAnswers {
+                    // Within a valid batch an absent slot is a skip, not a
+                    // reason to guess its provenance from the legacy values.
+                    let answer = dshAnswers[key] ?? DshQuestionAnswer(selected: [])
+                    return QuestionDetail(
+                        header: question.header, question: question.question, multiple: question.multiSelect,
+                        options: question.options.map { option in
+                            QuestionOptionDetail(label: option.label, description: option.description,
+                                                 selected: answer.selected.contains { $0.utf8.elementsEqual(option.label.utf8) })
+                        },
+                        otherAnswers: answer.custom.map { [$0] } ?? [], note: nil, skipped: answer.skipped
+                    )
+                }
+                let values = (answers[key] ?? []).map(trimQuestionAnswer).filter { !$0.isEmpty }
+                let optionValues = question.options.map { option in
+                    if cursor { return option.id ?? option.label }
+                    return dshNative ? trimQuestionAnswer(option.label) : option.label
+                }
                 return QuestionDetail(
                     header: question.header, question: question.question, multiple: question.multiSelect,
                     options: question.options.enumerated().map { index, option in

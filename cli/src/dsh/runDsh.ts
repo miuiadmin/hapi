@@ -177,7 +177,7 @@ export async function runDsh(opts: {
     // said it. No other write here rebuilds `capabilities`.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan }
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan, dshDurableDelivery: true }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))
@@ -224,6 +224,8 @@ export async function runDsh(opts: {
         )
     })
     session.onCancelQueuedMessage((localId) => queue.cancelByLocalId(localId))
+    session.onRetryQueuedMessage((localId) => queue.releaseIndeterminateBatchLocalId(localId))
+    session.onBeforeReuseLocalId((localId) => queue.canReuseLocalId(localId))
 
     registerSessionConfigRpc({
         rpcHandlerManager: session.rpcHandlerManager,
@@ -237,6 +239,7 @@ export async function runDsh(opts: {
                 launcherRef.current?.updateCatalogLaunch?.({
                     overlayPath,
                     revision: config.launch.catalogRevision,
+                    fixedProxy: Boolean(config.launch.dsh.fixed),
                 })
             }
             if (config.model !== undefined) {
@@ -294,7 +297,7 @@ export async function runDsh(opts: {
         // workspace-write). Mid-session switches stay HAPI-side auto-approval
         // — dsh exposes no runtime mode RPC.
         permissionMode: opts.permissionMode,
-        ...(catalogOverlayPath !== undefined ? { catalogOverlayPath } : {}),
+        ...(catalogOverlayPath !== undefined ? { catalogOverlayPath, catalogFixedProxy: Boolean(initialLaunch?.dsh?.fixed) } : {}),
         ...(initialCatalogRevision !== undefined ? { catalogRevision: initialCatalogRevision } : {}),
         onModelRollback: (model) => {
             currentModel = model ?? undefined

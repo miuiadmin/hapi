@@ -247,6 +247,11 @@ public func isAskUserQuestionToolName(_ toolName: String) -> Bool {
         || toolName == "mcp__hapi__ask_user_question"
 }
 
+/// Only native DSH question permissions advertise the versioned answer format.
+public func isDshNativeQuestion(_ input: JSONValue?) -> Bool {
+    input?.objectValue?["hapiDshQuestionVersion"] == .number(1)
+}
+
 /// Port of `isRequestUserInputToolName` (web ToolCard/requestUserInput.ts).
 public func isRequestUserInputToolName(_ toolName: String) -> Bool {
     toolName == "request_user_input"

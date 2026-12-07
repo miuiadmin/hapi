@@ -934,6 +934,39 @@ struct ChatInteractorTests {
         ])
     }
 
+    @Test func dshQuestionPostsTheVersionedBatchInsideLegacyFlatAnswers() async throws {
+        let input: JSONValue = ["hapiDshQuestionVersion": 1, "questions": [
+            ["question": "Pick", "options": [["label": "  Alpha  "], ["label": "Alpha"]], "multi_select": true],
+            ["question": "Skip this", "allowFreeText": false]
+        ]]
+        let parsed = parseAskUserQuestions(input, cursorDialect: false)
+        #expect(parsed.map(\.multiSelect) == [true, false])
+        #expect(parsed.map(\.allowFreeText) == [true, false])
+        #expect(parsed.first?.options.map(\.label) == ["  Alpha  ", "Alpha"])
+
+        let batch = ["0": DshQuestionAnswer(selected: ["  Alpha  "], custom: " Alpha "),
+                     "1": DshQuestionAnswer(selected: [])]
+        let flat = try #require(DshQuestionAnswer.flatAnswers(batch))
+        let harness = try await ChatInteractionHarness(detail: chatDetail(flavor: "dsh", agentState: AgentState(requests: [
+            "approval-id": .init(tool: "ask_user_question", arguments: input, toolCallId: "native-call"),
+        ])))
+        harness.interactor.resolvePermission(requestId: "approval-id", action: .flatAnswers(flat))
+        #expect(await eventually { await harness.performer.count("POST", pathSuffix: "/approve") == 1 })
+        let paths = await harness.performer.paths("POST", pathSuffix: "/approve")
+        #expect(paths == ["/api/sessions/sess-1/permissions/approval-id/approve"])
+        let bodies = await harness.performer.bodies("POST", pathSuffix: "/approve")
+        let body = try #require(bodies.first)
+        let posted = try JSONDecoder().decode([String: [String: [String]]].self, from: Data(body.utf8))
+        let answers = try #require(posted["answers"])
+        #expect(answers["0"] == ["Alpha", "Alpha"])
+        #expect(answers["1"] == [])
+        let encoded = try #require(answers["__hapi_dsh_ask_user_v1"])
+        #expect(encoded.count == 1)
+        let structured = try JSONDecoder().decode(JSONValue.self, from: Data(try #require(encoded.first).utf8))
+        #expect(structured == ["0": ["selected": ["  Alpha  "], "custom": "Alpha"], "1": ["selected": []]])
+        #expect(DshQuestionAnswer.decodeBatch(answers) == batch)
+    }
+
     @Test func permission404BecomesTheBenignAlreadyHandledOverride() async throws {
         let harness = try await ChatInteractionHarness(
             detail: chatDetail(agentState: AgentState(requests: ["r-gone": bashRequest()]))

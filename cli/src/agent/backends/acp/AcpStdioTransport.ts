@@ -30,6 +30,14 @@ export function isAcpIndeterminateError(error: unknown): boolean {
         && (error as Record<symbol, unknown>)[ACP_INDETERMINATE_SYMBOL] === true;
 }
 
+/** This request never reached a stdin write, not merely an unconfirmed write. */
+export const ACP_NOT_DISPATCHED_SYMBOL = Symbol('acp-not-dispatched');
+
+export function isAcpNotDispatchedError(error: unknown): boolean {
+    return typeof error === 'object' && error !== null
+        && (error as Record<symbol, unknown>)[ACP_NOT_DISPATCHED_SYMBOL] === true;
+}
+
 /** Marks request timeouts (the response never arrived before timeoutMs). Also
  * carries {@link ACP_INDETERMINATE_SYMBOL}: the outcome is unknown server-side,
  * but re-sending the same request is NOT safe for replaying calls (a resume
@@ -349,7 +357,11 @@ export class AcpStdioTransport {
         options?: { timeoutMs?: number; dispatchTimeoutMs?: number }
     ): { dispatched: Promise<void>; completed: Promise<unknown> } {
         if (this.closed || this.exited) {
-            const error = markAcpIndeterminate(this.closeError ?? this.exitError ?? new Error('ACP transport is closed'));
+            const cause = this.closeError ?? this.exitError;
+            // Never mark the shared exit error itself: a different, previously
+            // sent request can still be rejecting with that very same error.
+            const error = markAcpIndeterminate(new Error(cause?.message ?? 'ACP transport is closed', { cause }));
+            Object.defineProperty(error, ACP_NOT_DISPATCHED_SYMBOL, { value: true });
             return { dispatched: Promise.reject(error), completed: Promise.reject(error) };
         }
 
@@ -478,13 +490,22 @@ export class AcpStdioTransport {
         this.writePayload(payload);
     }
 
-    /** Ends the agent process; resolves true once its whole process tree is confirmed gone. */
-    async close(): Promise<boolean> {
-        this.process.stdin.end();
-        const treeGone = await killProcessByChildProcess(this.process);
-        this.releaseAgentCliGuard();
-        this.markClosed(new Error('ACP transport closed'));
-        return treeGone;
+    private closingTree: Promise<boolean> | null = null;
+
+    /** True only when the tracked process tree is confirmed gone. A later call
+     * cannot infer that the old tree is gone from a vanished/reused root PID. */
+    close(): Promise<boolean> {
+        return this.closingTree ??= this.closeTree();
+    }
+
+    private async closeTree(): Promise<boolean> {
+        try {
+            this.process.stdin.end();
+            return await killProcessByChildProcess(this.process);
+        } finally {
+            this.releaseAgentCliGuard();
+            this.markClosed(new Error('ACP transport closed'));
+        }
     }
 
     private formatExitAttribution(code: number | null, signal: NodeJS.Signals | null): string {
