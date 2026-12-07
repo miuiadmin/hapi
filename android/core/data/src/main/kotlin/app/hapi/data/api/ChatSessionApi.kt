@@ -18,6 +18,8 @@ import app.hapi.protocol.wire.ForkConversationResponse
 import app.hapi.protocol.wire.ForkPreviewResponse
 import app.hapi.protocol.wire.GrokReasoningEffortResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
+import app.hapi.protocol.wire.BranchConversationRequest
+import app.hapi.protocol.wire.BranchConversationResponse
 import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.PiModelsResponse
 import app.hapi.protocol.wire.FeaturesResponse
@@ -206,6 +208,12 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
         latestCompleted: Boolean? = null,
         boundary: ForkBoundary? = null,
     ): ForkConversationResponse
+
+    /** `POST /api/sessions/:id/branch` — portable visible-history branch into Claude or Codex. */
+    suspend fun branchConversation(
+        sessionId: String,
+        request: BranchConversationRequest,
+    ): BranchConversationResponse = throw UnsupportedOperationException("branchConversation not wired")
 
     /**
      * `POST /api/sessions/:id/rewind` (`RewindConversationRequestSchema`) —

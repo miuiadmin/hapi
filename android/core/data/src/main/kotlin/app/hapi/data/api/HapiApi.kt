@@ -75,6 +75,8 @@ import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.OpencodeModelsResponse
 import app.hapi.protocol.wire.OpencodeModelVariantsResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
+import app.hapi.protocol.wire.BranchConversationRequest
+import app.hapi.protocol.wire.BranchConversationResponse
 import app.hapi.protocol.wire.ClaudeModelsResponse
 import app.hapi.protocol.wire.PiModelsResponse
 import app.hapi.protocol.wire.DshModelsResponse
@@ -787,6 +789,17 @@ class HapiApi internal constructor(
                 latestCompleted = latestCompleted?.takeIf { it },
                 boundary = boundary,
             ).toJsonBody(),
+        )
+
+    override suspend fun branchConversation(
+        sessionId: String,
+        request: BranchConversationRequest,
+    ): BranchConversationResponse =
+        request(
+            "POST",
+            url("api", "sessions", sessionId, "branch").build(),
+            request.toJsonBody(),
+            tier = CallTimeoutTier.ARCHIVE,
         )
 
     /** `POST /api/sessions/:id/rewind` — truncates at the invoked boundary. */

@@ -120,6 +120,7 @@ internal fun ChatTranscript(
     messageAggregates: Map<String, AggregatedAssistantMeta> = emptyMap(),
     onShowMessageInfo: (VisibleChatBlock) -> Unit = {},
     onShareTurn: (VisibleChatBlock) -> Unit = {},
+    onBranchMessage: ((localId: String?, messageId: String?) -> Unit)? = null,
     /**
      * The message on its way to the agent that the thread shows after its own
      * messages, for as long as the agent has not taken it (web
@@ -496,10 +497,17 @@ internal fun ChatTranscript(
                             // included. A user message always has its own.
                             val showsRow = if (isUserRow) (shareable || hasHistory || userText != null || userTime != null) else (footer != null)
                             if (showsRow) {
+                                val messageAnchorId = blockKey.takeIf { it.isNotBlank() && localId == null }
+                                val branchAction = if (onBranchMessage != null && (localId != null || messageAnchorId != null)) {
+                                    { onBranchMessage(localId, messageAnchorId) }
+                                } else {
+                                    null
+                                }
                                 MessageActionsRow(
                                     alignEnd = isUserRow,
                                     copyText = footer?.copyText ?: userText,
                                     history = { HistoryActionsRow(role = historyRole, localId = localId, blockKey = blockKey) },
+                                    branch = branchAction,
                                     share = if (shareable) ({ onShareTurn(row.block) }) else null,
                                     info = footer?.detailsBlock?.let { details -> { onShowMessageInfo(details) } },
                                     timestamp = (footer?.timestamp ?: userTime)?.let { rememberMessageTimestamp(it) },

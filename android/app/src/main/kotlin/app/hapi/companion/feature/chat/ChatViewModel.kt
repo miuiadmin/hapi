@@ -276,6 +276,8 @@ data class ChatHeaderUi(
     val canSyncCodex: Boolean = false,
     /** True when the session can manually pull updates from local Pi transcripts. */
     val canSyncPi: Boolean = false,
+    /** Machine id hosting the session (gates portable Branch conversation). */
+    val machineId: String? = null,
 )
 
 /**
@@ -3951,6 +3953,37 @@ class ChatViewModel(
      * the stop is not the button's to await. Does nothing while a stop is
      * under way.
      */
+    suspend fun loadBranchModels(agent: String): Result<List<BranchModelOption>> {
+        val machineId = uiState.value.header.machineId ?: return Result.success(emptyList())
+        return runCatching {
+            withContext(workerContext) {
+                if (agent == "codex") {
+                    val res = api.getMachineCodexModels(machineId)
+                    if (!res.success) error(res.error ?: "Failed to load models")
+                    res.models.orEmpty().map { BranchModelOption(id = it.id, label = it.displayName) }
+                } else {
+                    val res = api.getMachineClaudeModels(machineId)
+                    if (!res.success) error(res.error ?: "Failed to load models")
+                    res.availableModels.orEmpty().map {
+                        BranchModelOption(
+                            id = it.value,
+                            label = it.displayName?.takeIf { d -> d.isNotBlank() } ?: it.value,
+                            disabled = it.available == false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun branchConversation(request: app.hapi.protocol.wire.BranchConversationRequest) {
+        val response = withContext(workerContext) {
+            api.branchConversation(sessionId, request)
+        }
+        sessionStore.scheduleRefresh()
+        _events.tryEmit(ChatEvent.SessionSuperseded(response.sessionId))
+    }
+
     fun abortSession() = stopFlow.stop()
 
     fun syncCodexFromDesktop() {
@@ -6423,6 +6456,7 @@ class ChatViewModel(
                 !detail?.metadata?.codexSessionId.isNullOrBlank(),
             canSyncPi = !(detail?.active ?: summary?.active ?: false) &&
                 !detail?.metadata?.piSessionId.isNullOrBlank(),
+            machineId = detail?.metadata?.machineId ?: summary?.metadata?.machineId,
         )
     }
 

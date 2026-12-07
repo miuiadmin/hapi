@@ -275,6 +275,7 @@ internal fun ChatScreen(
     var deleteDialogTitle by remember { mutableStateOf<String?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
     var openTraceDialogOpen by remember { mutableStateOf(false) }
+    var branchPoint by remember { mutableStateOf<Pair<String?, String?>?>(null) }
     // Web terminalVisible (SessionChat state): survives rotation, resets on a
     // fresh app entry like the web's per-mount useState.
     var agentTerminalVisible by rememberSaveable { mutableStateOf(false) }
@@ -714,6 +715,11 @@ internal fun ChatScreen(
                         },
                         onSyncCodex = if (state.header.canSyncCodex) viewModel::syncCodexFromDesktop else null,
                         onSyncPi = if (state.header.canSyncPi) viewModel::syncPiFromLocal else null,
+                        onBranchConversation = if (state.header.machineId != null && !state.header.thinking) {
+                            { branchPoint = null to null }
+                        } else {
+                            null
+                        },
                         onRename = { renameDialogOpen = true },
                         onExport = if (sessionExport != null) {
                             { exportDialogOpen = true }
@@ -969,6 +975,11 @@ internal fun ChatScreen(
                             messageAggregates = state.messageAggregates,
                             onShowMessageInfo = { messageInfoBlock = it },
                             onShareTurn = { shareTurnBlock = it },
+                            onBranchMessage = if (state.header.machineId != null && !state.header.thinking) {
+                                { localId, msgId -> branchPoint = localId to msgId }
+                            } else {
+                                null
+                            },
                             // The message on its way to the agent, after the thread's own messages (web `PendingUserMessages`).
                             waitingRow = waiting.inThread,
                             waitingActions = WaitingRowActions(
@@ -1101,6 +1112,19 @@ internal fun ChatScreen(
         SessionOpenTraceDialog(
             trace = trace,
             onDismiss = { openTraceDialogOpen = false },
+        )
+    }
+    branchPoint?.let { (localId, msgId) ->
+        BranchConversationDialog(
+            sourceAgent = state.header.flavor ?: "claude",
+            messageLocalId = localId,
+            messageId = msgId,
+            loadModels = viewModel::loadBranchModels,
+            onSubmit = { req ->
+                viewModel.branchConversation(req)
+                branchPoint = null
+            },
+            onDismiss = { branchPoint = null },
         )
     }
     deleteDialogTitle?.let { title ->
@@ -1251,6 +1275,7 @@ private fun SessionOverflowMenu(
     onOpenTrace: (() -> Unit)? = null,
     onSyncCodex: (() -> Unit)? = null,
     onSyncPi: (() -> Unit)? = null,
+    onBranchConversation: (() -> Unit)? = null,
     /** null ⇒ hidden (hub has no translation provider and the session is off). */
     onToggleTranslateInput: (() -> Unit)? = null,
     translateInputEnabled: Boolean = false,
@@ -1317,6 +1342,17 @@ private fun SessionOverflowMenu(
                 onClick = {
                     open = false
                     onSyncPi()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (onBranchConversation != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.branch_menu),
+                icon = HapiIcons.Fork,
+                onClick = {
+                    open = false
+                    onBranchConversation()
                 },
             )
             HapiActionMenuGap()
