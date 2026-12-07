@@ -48,6 +48,22 @@ const PAUSE_POLL_LIMIT_MS = 5_000
 const LADDER_RESET_MS = 60_000
 /** A pause shorter than this is not announced: it is counted, and said with the next line. */
 export const ANNOUNCE_PAUSE_MS = 2_000
+/**
+ * A lock that comes back every second or two — a maintenance job's batches, half a second apart — is one thing going on,
+ * and not one of its pauses is long enough to be said. Said of, all the same: a line for every `EPISODE_SAY_MS` the
+ * database was in the other process's hands, of pauses that begin within `EPISODE_GAP_MS` of the last one's end.
+ */
+const EPISODE_GAP_MS = 10_000
+/**
+ * How the first moments of a pause are asked for: often. A lock that comes in batches — a maintenance job's, with half a
+ * second between them — lets go for a moment each time, and what waited goes through in that moment only if the gate
+ * looks then. Asked on the ladder alone (half a second, one, two, four…), a pause outlives the lock by seconds: the
+ * asking may be two or four seconds apart, and land in the next batch each time. The asking costs microseconds; after
+ * `FLAPPING_WINDOW_MS` the ladder goes on from where it was, as it did.
+ */
+const FLAPPING_POLL_MS = 250
+const FLAPPING_WINDOW_MS = ANNOUNCE_PAUSE_MS
+const EPISODE_SAY_MS = 10_000
 /** While a pause lasts, one line at each of these ages. */
 const ANNOUNCE_AT_MS = [60_000, 300_000]
 /** The queue keeps at most this many events in all, and this many of one socket's. */
@@ -131,6 +147,8 @@ export class WriteGate {
     private pauses = 0
     private escapes = 0
     private foundLocked = 0
+    /** The shorter pauses that are one thing going on: none of it as long as nothing is going on. */
+    private episode: { since: number; endedAt: number; pauses: number; heldMs: number; saidMs: number } = { since: 0, endedAt: Number.NEGATIVE_INFINITY, pauses: 0, heldMs: 0, saidMs: 0 }
     private readonly db: Database
     private readonly now: () => number
     private readonly setTimer: (fn: () => void, ms: number) => Timer
@@ -463,6 +481,10 @@ export class WriteGate {
             this.enterPaused()
             return
         }
+        if (this.now() - this.pausedAt < FLAPPING_WINDOW_MS) {
+            this.pollIn(FLAPPING_POLL_MS)
+            return
+        }
         this.pollIn(this.nextAskIn())
         this.ladder += 1
     }
@@ -477,8 +499,8 @@ export class WriteGate {
         this.announced = false
         this.announceTimers.push(this.setTimer(() => this.announce(), ANNOUNCE_PAUSE_MS))
         for (const age of ANNOUNCE_AT_MS) this.announceTimers.push(this.setTimer(() => this.announce(age), age))
-        this.pollIn(this.nextAskIn())
-        this.ladder += 1
+        // Asked for often at first (see FLAPPING_POLL_MS); the ladder goes on from where it is once that is over.
+        this.pollIn(FLAPPING_POLL_MS)
     }
 
     /** How long until the database is asked again while paused: the next step of the ladder, never more than five seconds. */
@@ -524,10 +546,26 @@ export class WriteGate {
             this.shortPauses += 1
             const dropped = this.sinceLastLine()
             if (dropped) this.log(`[STORE] database in another process's hands for ${Math.round(lasted / 1000)} s${dropped}`)
+            this.noteShortPause(lasted)
             return
         }
         this.announced = false
         this.log(`[STORE] database writable again after ${Math.round(lasted / 1000)} s; ${this.replayed} event(s) let through${this.sinceLastLine()}`)
+    }
+
+    /** A shorter pause that is over: one of a series, or one alone. Said of once the series has taken ten seconds in all, and again for every ten more. */
+    private noteShortPause(lasted: number): void {
+        const now = this.now()
+        if (this.episode.since === 0 || now - this.episode.endedAt > EPISODE_GAP_MS) {
+            this.episode = { since: now - lasted, endedAt: now, pauses: 0, heldMs: 0, saidMs: 0 }
+        }
+        this.episode.pauses += 1
+        this.episode.heldMs += lasted
+        this.episode.endedAt = now
+        if (this.episode.heldMs - this.episode.saidMs < EPISODE_SAY_MS) return
+        this.episode.saidMs = this.episode.heldMs
+        const tenths = (ms: number): string => `${(Math.round(ms / 100) / 10).toFixed(1)} s`
+        this.log(`[STORE] the database keeps being taken by another process: ${this.episode.pauses} shorter pause(s), ${tenths(this.episode.heldMs)} in all over the last ${tenths(now - this.episode.since)}; writes wait for each and go on between`)
     }
 
     /** Handles what waited, in the order it came, for as long as the database takes it. */
