@@ -947,6 +947,14 @@
     <string name="chat_park_draft">Отложить черновик в заметки</string>
     <string name="chat_composer_add_attachment">Прикрепить файл</string>
     <string name="chat_composer_mic">Начать диктовку</string>
+    <string name="chat_sync_codex">Синхронизировать с Codex</string>
+    <string name="chat_sync_pi">Синхронизировать с Pi</string>
+    <string name="chat_sync_codex_done">Codex синхронизирован (%1$d обновлений)</string>
+    <string name="chat_sync_pi_done">Pi синхронизирован (%1$d обновлений)</string>
+    <string name="chat_sync_no_new">Уже актуально</string>
+    <string name="chat_sync_failed">Ошибка синхронизации</string>
+    <string name="chat_sync_pi_diverged">Локальный лог Pi расходится с историей HAPI</string>
+    <string name="chat_sync_pi_active">Остановите активную сессию перед синхронизацией</string>
     <string name="chat_open_trace_menu">Трассировка открытия</string>
     <string name="chat_open_trace_title">Трассировка открытия сессии</string>
     <string name="chat_open_trace_none">Для этой сессии трассировка ещё не записана.</string>

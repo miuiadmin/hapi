@@ -272,6 +272,10 @@ data class ChatHeaderUi(
     val translateInput: Boolean = false,
     /** Linked external refs (`metadata.externalRefs`) from detail or list summary. */
     val externalRefs: List<GithubPrExternalRef> = emptyList(),
+    /** True when the session can manually pull updates from local Codex Desktop. */
+    val canSyncCodex: Boolean = false,
+    /** True when the session can manually pull updates from local Pi transcripts. */
+    val canSyncPi: Boolean = false,
 )
 
 /**
@@ -597,6 +601,12 @@ sealed interface ChatNotice {
     /** `/clear` or `/new` did not clear the conversation; the text is back in the composer. */
     data class ClearConversationFailed(val detail: String?) : ChatNotice
 
+    data class CodexSynced(val count: Long) : ChatNotice
+    data class PiSynced(val count: Long) : ChatNotice
+    data class SyncFailed(val detail: String?) : ChatNotice
+    data object SyncPiDiverged : ChatNotice
+    data object SyncPiActive : ChatNotice
+
     // What is said of the session's tasks (web `SessionTaskRow`); each thing is said once, as the web's toasts.
 
     /** Paused, but the prompt already in the queue could not be pulled back; it will still be sent (web `tasks.pausedPromptKept`). */
@@ -907,6 +917,8 @@ class ChatViewModel(
      * (`AgentQuotaStatus`); null ⇒ no chip (tests and previews without it).
      */
     private val agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
+    private val onSyncCodex: (suspend (app.hapi.protocol.wire.CodexDesktopSyncRequest) -> app.hapi.protocol.wire.CodexDesktopScriptResponse)? = null,
+    private val onSyncPi: (suspend (app.hapi.protocol.wire.PiImportSessionsRequest) -> app.hapi.protocol.wire.PiImportSessionsResponse)? = null,
     private val pipelineDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val pipelineIntervalMs: Long = PIPELINE_INTERVAL_MS,
     private val draftSaveDebounceMs: Long = DRAFT_SAVE_DEBOUNCE_MS,
@@ -3941,6 +3953,80 @@ class ChatViewModel(
      */
     fun abortSession() = stopFlow.stop()
 
+    fun syncCodexFromDesktop() {
+        val syncCall = onSyncCodex ?: return
+        scope.launch {
+            val detail = sessionStore.sessionDetail(sessionId).first() ?: return@launch
+            val codexId = detail.metadata?.codexSessionId?.takeIf { it.isNotBlank() } ?: return@launch
+            if (detail.active) return@launch
+            try {
+                val response = syncCall(
+                    app.hapi.protocol.wire.CodexDesktopSyncRequest(
+                        sessionIds = listOf(codexId),
+                        cwd = detail.metadata?.path,
+                        machineId = detail.metadata?.machineId,
+                    ),
+                )
+                if (!response.success) {
+                    notice(ChatNotice.SyncFailed(response.error))
+                    return@launch
+                }
+                withContext(workerContext) {
+                    runCatching { loadDetail() }
+                    runCatching { windowStore.value?.syncTail() }
+                }
+                sessionStore.scheduleRefresh()
+                notice(ChatNotice.CodexSynced((response.syncedCount ?: 1).toLong()))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (error: Exception) {
+                notice(ChatNotice.SyncFailed(error.message))
+            }
+        }
+    }
+
+    fun syncPiFromLocal() {
+        val syncCall = onSyncPi ?: return
+        scope.launch {
+            val detail = sessionStore.sessionDetail(sessionId).first() ?: return@launch
+            val piId = detail.metadata?.piSessionId?.takeIf { it.isNotBlank() } ?: return@launch
+            if (detail.active) return@launch
+            try {
+                val response = syncCall(
+                    app.hapi.protocol.wire.PiImportSessionsRequest(
+                        sessionIds = listOf(piId),
+                        cwd = detail.metadata?.path,
+                        machineId = detail.metadata?.machineId,
+                    ),
+                )
+                val imported = response.results.firstOrNull { it.piSessionId == piId }
+                val err = imported?.error
+                if (err != null) {
+                    when (err.code) {
+                        "transcript_diverged" -> notice(ChatNotice.SyncPiDiverged)
+                        "session_active" -> notice(ChatNotice.SyncPiActive)
+                        else -> notice(ChatNotice.SyncFailed(err.message))
+                    }
+                    return@launch
+                }
+                if (imported == null) {
+                    notice(ChatNotice.SyncFailed(response.error))
+                    return@launch
+                }
+                withContext(workerContext) {
+                    runCatching { loadDetail() }
+                    runCatching { windowStore.value?.syncTail() }
+                }
+                sessionStore.scheduleRefresh()
+                notice(ChatNotice.PiSynced(imported.appended ?: 0L))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (error: Exception) {
+                notice(ChatNotice.SyncFailed(error.message))
+            }
+        }
+    }
+
     /** The notice's "Force stop" — and its "Retry" once the hub could not: the hub is asked to end the session's process now. */
     fun forceStopSession() = stopFlow.force()
 
@@ -6333,6 +6419,10 @@ class ChatViewModel(
             agentPty = detail?.metadata?.startingMode == "pty",
             translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),
             externalRefs = detail?.metadata?.externalRefs ?: summary?.metadata?.externalRefs ?: emptyList(),
+            canSyncCodex = !(detail?.active ?: summary?.active ?: false) &&
+                !detail?.metadata?.codexSessionId.isNullOrBlank(),
+            canSyncPi = !(detail?.active ?: summary?.active ?: false) &&
+                !detail?.metadata?.piSessionId.isNullOrBlank(),
         )
     }
 

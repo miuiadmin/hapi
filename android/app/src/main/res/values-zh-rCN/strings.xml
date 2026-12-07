@@ -950,6 +950,14 @@
     <string name="chat_park_draft">将草稿存入草稿夹</string>
     <string name="chat_composer_add_attachment">添加文件</string>
     <string name="chat_composer_mic">开始语音输入</string>
+    <string name="chat_sync_codex">从 Codex 桌面端同步</string>
+    <string name="chat_sync_pi">从 Pi 同步</string>
+    <string name="chat_sync_codex_done">Codex 已同步（新增 %1$d 条更新）</string>
+    <string name="chat_sync_pi_done">Pi 已同步（追加 %1$d 条更新）</string>
+    <string name="chat_sync_no_new">已是最新内容</string>
+    <string name="chat_sync_failed">同步失败</string>
+    <string name="chat_sync_pi_diverged">本地 Pi 记录与 HAPI 历史出现分叉</string>
+    <string name="chat_sync_pi_active">同步前请先停止当前活跃会话</string>
     <string name="chat_open_trace_menu">打开耗时追踪</string>
     <string name="chat_open_trace_title">会话打开耗时追踪</string>
     <string name="chat_open_trace_none">当前会话尚未记录打开追踪。</string>

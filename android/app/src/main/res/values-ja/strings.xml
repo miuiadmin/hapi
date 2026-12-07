@@ -840,6 +840,14 @@
     <string name="chat_park_draft">下書きをスクラッチリストに退避</string>
     <string name="chat_composer_add_attachment">ファイルを添付</string>
     <string name="chat_composer_mic">音声入力を開始</string>
+    <string name="chat_sync_codex">Codex と同期</string>
+    <string name="chat_sync_pi">Pi と同期</string>
+    <string name="chat_sync_codex_done">Codex を同期しました（%1$d 件）</string>
+    <string name="chat_sync_pi_done">Pi を同期しました（%1$d 件）</string>
+    <string name="chat_sync_no_new">すでに最新です</string>
+    <string name="chat_sync_failed">同期に失敗しました</string>
+    <string name="chat_sync_pi_diverged">ローカルの Pi 履歴が HAPI 履歴と分岐しています</string>
+    <string name="chat_sync_pi_active">同期する前にセッションを停止してください</string>
     <string name="chat_open_trace_menu">オープントレース</string>
     <string name="chat_open_trace_title">セッション開始トレース</string>
     <string name="chat_open_trace_none">このセッションのトレースはまだ記録されていません。</string>
