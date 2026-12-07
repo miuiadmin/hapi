@@ -1001,6 +1001,100 @@ describe('DshRemoteLauncher', () => {
         expect(sessionEventMessages(session)).toContain('DSH session restart failed: This DSH cannot restore the session id of this conversation')
     })
 
+    it('keeps the launcher alive after the Abort RPC reports a failed DSH close', async () => {
+        harness.supportsCancel = false
+        const failure = new Error('DSH refused to close the session')
+        let rejectClose!: (error: Error) => void
+        const closeBlocker = new Promise<void>((_, reject) => { rejectClose = reject })
+        harness.cancelBlocker = closeBlocker
+        void closeBlocker.catch(() => {})
+
+        const queue = createQueue()
+        const onBatchConsumed = vi.fn()
+        queue.onBatchConsumed = onBatchConsumed
+        const session = createSession(queue)
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+        const cleanup = done.catch(() => {})
+        try {
+            await vi.waitFor(() => {
+                expect(session.client.rpcHandlerManager.registerHandler).toHaveBeenCalledWith(RPC_METHODS.Abort, expect.any(Function))
+            })
+            const abort = session.client.rpcHandlerManager.registerHandler.mock.calls.find(c => c[0] === RPC_METHODS.Abort)![1] as () => Promise<void>
+            const failed = expect(abort()).rejects.toBe(failure)
+            await vi.waitFor(() => expect(harness.backend?.cancelPrompt).toHaveBeenCalledWith('dsh-session-1'))
+
+            queue.push('after failed stop', {}, 'next-turn')
+            expect(onBatchConsumed).not.toHaveBeenCalled()
+            rejectClose(failure)
+            await failed
+            await Promise.race([
+                done.then(() => { throw new Error('DSH exited before dispatching the queued turn') }),
+                vi.waitFor(() => expect(onBatchConsumed).toHaveBeenCalledExactlyOnceWith(['next-turn']))
+            ])
+            expect(harness.promptsSent).toEqual([[{ type: 'text', text: 'after failed stop' }]])
+            expect(harness.promptSessionIds).toEqual(['dsh-session-1'])
+            expect(sessionEventMessages(session)).not.toContain('Session aborted')
+            queue.close()
+            await done
+        } finally {
+            rejectClose(failure)
+            queue.close()
+            await cleanup
+        }
+    })
+
+    it('keeps the launcher alive after a permission-abort close rejects', async () => {
+        harness.supportsCancel = false
+        const failure = new Error('DSH refused to close the session')
+        let rejectClose!: (error: Error) => void
+        const closeBlocker = new Promise<void>((_, reject) => { rejectClose = reject })
+        harness.cancelBlocker = closeBlocker
+        void closeBlocker.catch(() => {})
+        let releaseFirst!: () => void
+        harness.promptBlocker = new Promise((resolve) => { releaseFirst = resolve })
+
+        const queue = createQueue()
+        const onBatchConsumed = vi.fn()
+        queue.onBatchConsumed = onBatchConsumed
+        queue.push('first', {})
+        const session = createSession(queue)
+        const launcher = new DshRemoteLauncher(session as never)
+        const done = launcher.launch()
+        const cleanup = done.catch(() => {})
+        try {
+            await vi.waitFor(() => expect(harness.prompts).toHaveLength(1))
+            const cancellation = (harness.backend!.cancelPrompt as unknown as (sessionId: string) => Promise<void>)('dsh-session-1')
+            const failed = expect(cancellation).rejects.toBe(failure)
+            harness.permissionAbortClose!(cancellation)
+            queue.push('follow-up', {}, 'next-turn')
+            releaseFirst()
+
+            // The loop collected the follow-up but has not sent or ACKed it.
+            await vi.waitFor(() => expect(queue.size()).toBe(0))
+            expect(harness.promptsSent).toEqual([[{ type: 'text', text: 'first' }]])
+            expect(onBatchConsumed).not.toHaveBeenCalled()
+            rejectClose(failure)
+            await failed
+            await Promise.race([
+                done.then(() => { throw new Error('DSH exited before dispatching the queued turn') }),
+                vi.waitFor(() => expect(onBatchConsumed).toHaveBeenCalledExactlyOnceWith(['next-turn']))
+            ])
+            expect(harness.promptsSent).toEqual([
+                [{ type: 'text', text: 'first' }],
+                [{ type: 'text', text: 'follow-up' }]
+            ])
+            expect(harness.promptSessionIds).toEqual(['dsh-session-1', 'dsh-session-1'])
+            queue.close()
+            await done
+        } finally {
+            releaseFirst()
+            rejectClose(failure)
+            queue.close()
+            await cleanup
+        }
+    })
+
     it('drops the dequeued message when an abort lands while the session is being recreated', async () => {
         // During the respawn's session restore, session.sessionId still names
         // the closed session; an abort in that window must discard the
