@@ -27,6 +27,10 @@ fun SettingsDisplayScreen(
         onSetSessionPreviewLimit = viewModel::setSessionPreviewLimit,
         onSetShowActiveSessionsOnly = viewModel::setShowActiveSessionsOnly,
         onSetPinInProgressSessions = viewModel::setPinInProgressSessions,
+        onSetPinInProgressMode = viewModel::setPinInProgressMode,
+        onSetKeepUnreadSessionsVisible = viewModel::setKeepUnreadSessionsVisible,
+        onSetCompactRows = viewModel::setCompactRows,
+        onSetShowPresenceBadge = viewModel::setShowPresenceBadge,
         onSetSessionListStatusMode = viewModel::setSessionListStatusMode,
         onSetFontScale = viewModel::setFontScale,
         onSetHeaderMetadata = viewModel::setHeaderMetadata,
@@ -46,6 +50,10 @@ internal fun SettingsDisplayContent(
     onSetFontScale: (AppFontScale) -> Unit,
     onSetHeaderMetadata: (SessionHeaderMetadata) -> Unit,
     onBack: () -> Unit,
+    onSetPinInProgressMode: (PinInProgressMode) -> Unit = { onSetPinInProgressSessions(it != PinInProgressMode.OFF) },
+    onSetKeepUnreadSessionsVisible: (Boolean) -> Unit = {},
+    onSetCompactRows: (Boolean) -> Unit = {},
+    onSetShowPresenceBadge: (Boolean) -> Unit = {},
 ) {
     SettingsPage(
         title = stringResource(R.string.settings_category_display),
@@ -67,11 +75,36 @@ internal fun SettingsDisplayContent(
                 onCheckedChange = onSetShowActiveSessionsOnly,
             )
             SettingsDivider()
-            SwitchRow(
+            SettingsChoiceGroup(
                 label = stringResource(R.string.settings_display_pin_in_progress),
                 description = stringResource(R.string.settings_display_pin_in_progress_description),
-                checked = settings.pinInProgressSessions,
-                onCheckedChange = onSetPinInProgressSessions,
+                options = PinInProgressMode.entries.map {
+                    SettingsChoice(value = it, label = stringResource(pinInProgressModeLabelRes(it)))
+                },
+                selected = settings.pinInProgressMode,
+                onSelect = onSetPinInProgressMode,
+                columns = 3,
+            )
+            SettingsDivider()
+            SwitchRow(
+                label = stringResource(R.string.settings_display_keep_unread),
+                description = stringResource(R.string.settings_display_keep_unread_description),
+                checked = settings.keepUnreadSessionsVisible,
+                onCheckedChange = onSetKeepUnreadSessionsVisible,
+            )
+            SettingsDivider()
+            SwitchRow(
+                label = stringResource(R.string.settings_display_compact_rows),
+                description = stringResource(R.string.settings_display_compact_rows_description),
+                checked = settings.compactRows,
+                onCheckedChange = onSetCompactRows,
+            )
+            SettingsDivider()
+            SwitchRow(
+                label = stringResource(R.string.settings_display_show_presence_badge),
+                description = stringResource(R.string.settings_display_show_presence_badge_description),
+                checked = settings.showPresenceBadge,
+                onCheckedChange = onSetShowPresenceBadge,
             )
             SettingsDivider()
             ChoiceRow(
@@ -236,4 +269,10 @@ private fun <T> ChoiceRow(
 private fun statusModeLabelRes(mode: SessionListStatusMode): Int = when (mode) {
     SessionListStatusMode.STANDARD -> R.string.settings_display_status_standard
     SessionListStatusMode.DETAILED -> R.string.settings_display_status_detailed
+}
+
+private fun pinInProgressModeLabelRes(mode: PinInProgressMode): Int = when (mode) {
+    PinInProgressMode.OFF -> R.string.settings_display_pin_in_progress_off
+    PinInProgressMode.JOBS -> R.string.settings_display_pin_in_progress_jobs
+    PinInProgressMode.ALL -> R.string.settings_display_pin_in_progress_all
 }

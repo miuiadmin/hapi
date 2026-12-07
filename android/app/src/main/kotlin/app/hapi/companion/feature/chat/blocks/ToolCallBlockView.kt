@@ -95,8 +95,13 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
     // Read outside the initializer: the rememberSaveable lambda is not
     // composable, and only the *initial* fold follows the preference anyway.
     val chatSettings = LocalChatSettings.current
-    var expanded by rememberSaveable(block.id, planProposal) {
-        mutableStateOf(planProposal && !chatSettings.toolCardsCollapsed)
+    var expanded by rememberSaveable(block.id, planProposal, chatSettings.toolCardDisplayMode) {
+        mutableStateOf(
+            planProposal && (
+                chatSettings.toolCardDisplayMode == app.hapi.companion.feature.settings.ToolCardDisplayMode.DETAILED ||
+                    !chatSettings.toolCardsCollapsed
+                ),
+        )
     }
 
     val pendingApproval = tool.permission?.takeIf { it.status == "pending" }

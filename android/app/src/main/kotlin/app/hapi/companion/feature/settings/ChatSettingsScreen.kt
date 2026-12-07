@@ -34,6 +34,7 @@ fun SettingsChatScreen(
         onSetToolGroupBackground = viewModel::setToolGroupBackground,
         onSetUserMessageBackground = viewModel::setUserMessageBackground,
         onSetConciseView = viewModel::setConciseView,
+        onSetToolCardDisplayMode = viewModel::setToolCardDisplayMode,
         onBack = onBack,
     )
 }
@@ -50,6 +51,7 @@ internal fun SettingsChatContent(
     onSetUserMessageBackground: (ChatSurfaceColor) -> Unit,
     onSetConciseView: (Boolean) -> Unit,
     onBack: () -> Unit,
+    onSetToolCardDisplayMode: (ToolCardDisplayMode) -> Unit = {},
 ) {
     SettingsPage(
         title = stringResource(R.string.settings_category_chat),
@@ -76,6 +78,16 @@ internal fun SettingsChatContent(
                 onCheckedChange = onSetConciseView,
             )
             SettingsDivider()
+            SettingsChoiceGroup(
+                label = stringResource(R.string.settings_chat_tool_card_display),
+                options = ToolCardDisplayMode.entries.map {
+                    SettingsChoice(value = it, label = stringResource(toolCardDisplayModeLabelRes(it)))
+                },
+                selected = settings.toolCardDisplayMode,
+                onSelect = onSetToolCardDisplayMode,
+                columns = 3,
+            )
+            SettingsDivider()
             SwitchRow(
                 label = stringResource(R.string.settings_chat_reasoning_collapsed),
                 description = stringResource(R.string.settings_chat_reasoning_collapsed_description),
@@ -83,11 +95,12 @@ internal fun SettingsChatContent(
                 onCheckedChange = onSetReasoningCollapsed,
             )
             SettingsDivider()
-            SwitchRow(
+            SettingsSwitchRow(
                 label = stringResource(R.string.settings_chat_tool_cards_collapsed),
                 description = stringResource(R.string.settings_chat_tool_cards_collapsed_description),
                 checked = settings.toolCardsCollapsed,
                 onCheckedChange = onSetToolCardsCollapsed,
+                enabled = settings.toolCardDisplayMode != ToolCardDisplayMode.GROUPED,
             )
         }
 
@@ -172,6 +185,12 @@ private fun swatchColor(option: ChatSurfaceColor, defaultColor: Color): Color = 
 private fun enterBehaviorLabelRes(behavior: ComposerEnterBehavior): Int = when (behavior) {
     ComposerEnterBehavior.SEND -> R.string.settings_chat_enter_send
     ComposerEnterBehavior.NEWLINE -> R.string.settings_chat_enter_newline
+}
+
+private fun toolCardDisplayModeLabelRes(mode: ToolCardDisplayMode): Int = when (mode) {
+    ToolCardDisplayMode.GROUPED -> R.string.settings_chat_tool_card_display_grouped
+    ToolCardDisplayMode.COMPACT -> R.string.settings_chat_tool_card_display_compact
+    ToolCardDisplayMode.DETAILED -> R.string.settings_chat_tool_card_display_detailed
 }
 
 private fun surfaceColorLabelRes(option: ChatSurfaceColor): Int = when (option) {

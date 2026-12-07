@@ -51,7 +51,10 @@ class DataStoreDisplayPrefsTest {
         val expected = DisplaySettings(
             sessionPreviewLimit = 42,
             showActiveSessionsOnly = true,
-            pinInProgressSessions = true,
+            pinInProgressMode = PinInProgressMode.ALL,
+            keepUnreadSessionsVisible = false,
+            compactRows = true,
+            showPresenceBadge = false,
             sessionListStatusMode = SessionListStatusMode.DETAILED,
             headerMetadata = SessionHeaderMetadata(
                 showLabels = false,

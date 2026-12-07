@@ -54,6 +54,17 @@ enum class ChatSurfaceColor(val storageKey: String) {
     }
 }
 
+enum class ToolCardDisplayMode(val storageKey: String) {
+    GROUPED("grouped"),
+    COMPACT("compact"),
+    DETAILED("detailed");
+
+    companion object {
+        fun fromStorageKey(raw: String?): ToolCardDisplayMode =
+            entries.firstOrNull { it.storageKey == raw } ?: GROUPED
+    }
+}
+
 /**
  * Chat settings (P2 web `/settings/chat`, scoped to this roadmap slice: the
  * composer Enter behavior, the two collapse defaults, and the two surface
@@ -96,6 +107,8 @@ data class ChatSettings(
      * switch are the same one.
      */
     val conciseView: Boolean = false,
+    /** How tool cards render in the transcript (`grouped | compact | detailed`, web default `grouped`). */
+    val toolCardDisplayMode: ToolCardDisplayMode = ToolCardDisplayMode.GROUPED,
 )
 
 /**
@@ -146,6 +159,7 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         toolGroupBackground = ChatSurfaceColor.fromStorageKey(prefs[TOOL_GROUP_BACKGROUND_KEY]),
         userMessageBackground = ChatSurfaceColor.fromStorageKey(prefs[USER_MESSAGE_BACKGROUND_KEY]),
         conciseView = prefs[CONCISE_VIEW_KEY] ?: false,
+        toolCardDisplayMode = ToolCardDisplayMode.fromStorageKey(prefs[TOOL_CARD_DISPLAY_MODE_KEY]),
     )
 
     private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, next: ChatSettings) {
@@ -155,6 +169,7 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         prefs[TOOL_GROUP_BACKGROUND_KEY] = next.toolGroupBackground.storageKey
         prefs[USER_MESSAGE_BACKGROUND_KEY] = next.userMessageBackground.storageKey
         prefs[CONCISE_VIEW_KEY] = next.conciseView
+        prefs[TOOL_CARD_DISPLAY_MODE_KEY] = next.toolCardDisplayMode.storageKey
     }
 
     companion object {
@@ -164,5 +179,6 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         val TOOL_GROUP_BACKGROUND_KEY: Preferences.Key<String> = stringPreferencesKey("chat_tool_group_background")
         val USER_MESSAGE_BACKGROUND_KEY: Preferences.Key<String> = stringPreferencesKey("chat_user_message_background")
         val CONCISE_VIEW_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("chat_concise_view")
+        val TOOL_CARD_DISPLAY_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("chat_tool_card_display_mode")
     }
 }

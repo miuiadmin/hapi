@@ -39,9 +39,11 @@ class SessionPreviewFoldTest {
     fun `beyond the limit what must stay visible takes the place of the last rows`() {
         val rows = ('a'..'j').map { row(it.toString()) }
         assertEquals("[a, b, c, d]", ids(SessionPreviewFold.visible(rows, limit = 4, selectedSessionId = null)))
-        // An unread row is cut from the end last: it takes an ordinary row's place.
+        // An unread row is cut from the end last when keepUnread is true.
         val withUnread = rows.map { if (it.id == "e") row("e", unread = true) else it }
         assertEquals("[a, b, c, e]", ids(SessionPreviewFold.visible(withUnread, limit = 4, selectedSessionId = null)))
+        // With keepUnread = false, unread rows beyond the limit do not bump ordinary rows.
+        assertEquals("[a, b, c, d]", ids(SessionPreviewFold.visible(withUnread, limit = 4, selectedSessionId = null, keepUnread = false)))
         // So is the open one.
         assertEquals("[a, b, e, h]", ids(SessionPreviewFold.visible(withUnread, limit = 4, selectedSessionId = "h")))
         // And a session waiting on the operator, read or not.

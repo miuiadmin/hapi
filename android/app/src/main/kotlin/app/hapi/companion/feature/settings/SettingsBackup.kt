@@ -74,7 +74,10 @@ class SettingsBackupGateway(
         map["hapi-font-scale"] = formatFontScale(display.fontScale)
         map["hapi-session-preview-limit"] = display.sessionPreviewLimit.toString()
         map["hapi-show-active-sessions-only"] = display.showActiveSessionsOnly.toString()
-        map["hapi-pin-in-progress-sessions"] = display.pinInProgressSessions.toString()
+        map["hapi-pin-in-progress-sessions"] = display.pinInProgressMode.storageKey
+        map["hapi-keep-unread-sessions-visible"] = display.keepUnreadSessionsVisible.toString()
+        map["hapi-session-list-compact-rows"] = display.compactRows.toString()
+        map["hapi-session-list-show-presence-badge"] = display.showPresenceBadge.toString()
         map["hapi-session-list-status-mode"] = display.sessionListStatusMode.storageKey
         map["hapi-session-header-metadata"] = encodeHeaderMetadata(display.headerMetadata)
         map["hapi-code-wrap"] = codeWrap.toString()
@@ -84,6 +87,7 @@ class SettingsBackupGateway(
         map["hapi-composer-enter-behavior"] = chat.enterBehavior.storageKey
         map["hapi-reasoning-collapsed"] = chat.reasoningCollapsed.toString()
         map["hapi-codex-exploration-collapsed"] = chat.toolCardsCollapsed.toString()
+        map["hapi-tool-card-display-mode"] = chat.toolCardDisplayMode.storageKey
         map["hapi-tool-group-bg"] = exportSurfaceColor(chat.toolGroupBackground)
         map["hapi-user-message-bg"] = exportSurfaceColor(chat.userMessageBackground)
         map["hapi-concise-chat-mode"] = chat.conciseView.toString()
@@ -140,8 +144,15 @@ class SettingsBackupGateway(
                     ?: defaultDisplay.sessionPreviewLimit,
                 showActiveSessionsOnly = settings["hapi-show-active-sessions-only"]?.toBooleanStrictOrNull()
                     ?: defaultDisplay.showActiveSessionsOnly,
-                pinInProgressSessions = settings["hapi-pin-in-progress-sessions"]?.toBooleanStrictOrNull()
-                    ?: defaultDisplay.pinInProgressSessions,
+                pinInProgressMode = settings["hapi-pin-in-progress-sessions"]
+                    ?.let(PinInProgressMode::fromStorageKey)
+                    ?: defaultDisplay.pinInProgressMode,
+                keepUnreadSessionsVisible = settings["hapi-keep-unread-sessions-visible"]?.toBooleanStrictOrNull()
+                    ?: defaultDisplay.keepUnreadSessionsVisible,
+                compactRows = settings["hapi-session-list-compact-rows"]?.toBooleanStrictOrNull()
+                    ?: defaultDisplay.compactRows,
+                showPresenceBadge = settings["hapi-session-list-show-presence-badge"]?.toBooleanStrictOrNull()
+                    ?: defaultDisplay.showPresenceBadge,
                 sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings["hapi-session-list-status-mode"]),
                 headerMetadata = decodeHeaderMetadata(settings["hapi-session-header-metadata"]),
                 fontScale = settings["hapi-font-scale"]?.toFloatOrNull()
@@ -162,6 +173,7 @@ class SettingsBackupGateway(
                 userMessageBackground = parseSurfaceColor(settings["hapi-user-message-bg"]),
                 conciseView = settings["hapi-concise-chat-mode"]?.toBooleanStrictOrNull()
                     ?: defaultChat.conciseView,
+                toolCardDisplayMode = ToolCardDisplayMode.fromStorageKey(settings["hapi-tool-card-display-mode"]),
             )
         }
 
