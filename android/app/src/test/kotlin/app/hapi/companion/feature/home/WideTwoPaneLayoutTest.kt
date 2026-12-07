@@ -33,6 +33,10 @@ class WideTwoPaneLayoutTest {
         assertTrue(isWideWorkspace(1280))
         assertEquals(320.dp, wideSidebarWidth(960))
         assertEquals(360.dp, wideSidebarWidth(1280))
+        assertFalse(isWideFilesPanelAvailable(1199))
+        assertTrue(isWideFilesPanelAvailable(1200))
+        assertEquals(360.dp, wideFilesPanelWidth(1200))
+        assertEquals(420.dp, wideFilesPanelWidth(1440))
     }
 
     @Test

@@ -382,6 +382,8 @@ class SessionListViewModel(
     private val botAgentAvailability: (suspend (String) -> AgentAvailabilityResponse)? = null,
     /** Lists session ids with scratchlist entries (`GET /api/sessions/scratchlist-status`). */
     private val fetchScratchlistSessionIds: (suspend () -> List<String>)? = null,
+    private val onSyncCodex: (suspend (app.hapi.protocol.wire.CodexDesktopSyncRequest) -> app.hapi.protocol.wire.CodexDesktopScriptResponse)? = null,
+    private val onSyncPi: (suspend (app.hapi.protocol.wire.PiImportSessionsRequest) -> app.hapi.protocol.wire.PiImportSessionsResponse)? = null,
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
@@ -441,6 +443,9 @@ class SessionListViewModel(
      * still shows it.
      */
     val archived: SharedFlow<ArchivedSession> = _archived.asSharedFlow()
+
+    private val _notices = MutableSharedFlow<SessionListNotice>(extraBufferCapacity = 4)
+    val notices: SharedFlow<SessionListNotice> = _notices.asSharedFlow()
 
     /** Hub capability `titleSuggestion` (drives the rename dialog's Suggest button). */
     private val _titleSuggestionAvailable = MutableStateFlow(false)
@@ -1200,6 +1205,70 @@ class SessionListViewModel(
         runOnScope(scope) { sessionStore.deleteSession(sessionId) }
     }
 
+    fun syncCodexSession(summary: SessionSummary) {
+        val syncCall = onSyncCodex ?: return
+        val codexId = summary.metadata?.agentSessionId?.takeIf { it.isNotBlank() } ?: return
+        if (summary.active || summary.metadata?.flavor != "codex") return
+        scope.launch {
+            try {
+                val res = syncCall(
+                    app.hapi.protocol.wire.CodexDesktopSyncRequest(
+                        sessionIds = listOf(codexId),
+                        cwd = summary.metadata?.path,
+                        machineId = summary.metadata?.machineId,
+                    ),
+                )
+                if (!res.success) {
+                    _notices.tryEmit(SessionListNotice.SyncFailed(res.error))
+                    return@launch
+                }
+                sessionStore.refresh()
+                _notices.tryEmit(SessionListNotice.CodexSynced((res.syncedCount ?: 1).toLong()))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                _notices.tryEmit(SessionListNotice.SyncFailed(e.message))
+            }
+        }
+    }
+
+    fun syncPiSession(summary: SessionSummary) {
+        val syncCall = onSyncPi ?: return
+        val piId = summary.metadata?.agentSessionId?.takeIf { it.isNotBlank() } ?: return
+        if (summary.active || summary.metadata?.flavor != "pi") return
+        scope.launch {
+            try {
+                val res = syncCall(
+                    app.hapi.protocol.wire.PiImportSessionsRequest(
+                        sessionIds = listOf(piId),
+                        cwd = summary.metadata?.path,
+                        machineId = summary.metadata?.machineId,
+                    ),
+                )
+                val imported = res.results.firstOrNull { it.piSessionId == piId }
+                val err = imported?.error
+                if (err != null) {
+                    when (err.code) {
+                        "transcript_diverged" -> _notices.tryEmit(SessionListNotice.SyncPiDiverged)
+                        "session_active" -> _notices.tryEmit(SessionListNotice.SyncPiActive)
+                        else -> _notices.tryEmit(SessionListNotice.SyncFailed(err.message))
+                    }
+                    return@launch
+                }
+                if (imported == null) {
+                    _notices.tryEmit(SessionListNotice.SyncFailed(res.error))
+                    return@launch
+                }
+                sessionStore.refresh()
+                _notices.tryEmit(SessionListNotice.PiSynced(imported.appended ?: 0L))
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                _notices.tryEmit(SessionListNotice.SyncFailed(e.message))
+            }
+        }
+    }
+
     /**
      * `POST /sessions/:id/reopen` — success emits the (possibly superseding)
      * id on [reopened] so the screen navigates into it; 422 missing-metadata
@@ -1706,6 +1775,14 @@ enum class PinMode(val wire: String) {
 
 /** A session the hub archived, and what its row was called (web `getSessionTitle` at the time). */
 data class ArchivedSession(val id: String, val title: String)
+
+sealed interface SessionListNotice {
+    data class CodexSynced(val count: Long) : SessionListNotice
+    data class PiSynced(val count: Long) : SessionListNotice
+    data object SyncPiDiverged : SessionListNotice
+    data object SyncPiActive : SessionListNotice
+    data class SyncFailed(val detail: String?) : SessionListNotice
+}
 
 sealed interface SessionListError {
     val sessionId: String

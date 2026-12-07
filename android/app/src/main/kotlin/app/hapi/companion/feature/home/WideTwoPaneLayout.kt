@@ -30,10 +30,15 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 
 const val WIDE_WORKSPACE_MIN_WIDTH_DP = 840
+const val WIDE_FILES_PANEL_MIN_WIDTH_DP = 1200
 
 fun isWideWorkspace(screenWidthDp: Int): Boolean = screenWidthDp >= WIDE_WORKSPACE_MIN_WIDTH_DP
 
+fun isWideFilesPanelAvailable(screenWidthDp: Int): Boolean = screenWidthDp >= WIDE_FILES_PANEL_MIN_WIDTH_DP
+
 fun wideSidebarWidth(screenWidthDp: Int): Dp = if (screenWidthDp >= 1200) 360.dp else 320.dp
+
+fun wideFilesPanelWidth(screenWidthDp: Int): Dp = if (screenWidthDp >= 1440) 420.dp else 360.dp
 
 @Composable
 fun WideEmptySessionPane(

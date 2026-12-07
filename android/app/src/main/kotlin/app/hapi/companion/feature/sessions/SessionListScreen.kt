@@ -293,6 +293,28 @@ fun SessionListScreen(
         }
     }
 
+    LaunchedEffect(viewModel, context) {
+        viewModel.notices.collect { notice ->
+            val words = when (notice) {
+                is SessionListNotice.CodexSynced -> HapiToastWords(
+                    title = if (notice.count <= 0L) context.getString(R.string.chat_sync_no_new)
+                    else context.getString(R.string.chat_sync_codex_done, notice.count),
+                )
+                is SessionListNotice.PiSynced -> HapiToastWords(
+                    title = if (notice.count <= 0L) context.getString(R.string.chat_sync_no_new)
+                    else context.getString(R.string.chat_sync_pi_done, notice.count),
+                )
+                SessionListNotice.SyncPiDiverged -> HapiToastWords(title = context.getString(R.string.chat_sync_pi_diverged))
+                SessionListNotice.SyncPiActive -> HapiToastWords(title = context.getString(R.string.chat_sync_pi_active))
+                is SessionListNotice.SyncFailed -> HapiToastWords(
+                    title = context.getString(R.string.chat_sync_failed),
+                    body = notice.detail?.takeIf { it.isNotBlank() } ?: context.getString(R.string.dialog_error_default),
+                )
+            }
+            toasts.show(words)
+        }
+    }
+
     // Reopen may hand back a superseding id — open whatever the hub returned.
     LaunchedEffect(viewModel) {
         viewModel.reopened.collect { sessionId ->
@@ -510,6 +532,34 @@ fun SessionListScreen(
                 },
             )
             HapiActionMenuGap()
+            if (!summary.active && !summary.metadata?.agentSessionId.isNullOrBlank()) {
+                when (summary.metadata?.flavor) {
+                    "codex" -> {
+                        HapiActionMenuItem(
+                            text = stringResource(R.string.chat_sync_codex),
+                            icon = HapiIcons.Sync,
+                            modifier = Modifier.testTag("session-menu-sync-codex"),
+                            onClick = {
+                                viewModel.syncCodexSession(summary)
+                                close()
+                            },
+                        )
+                        HapiActionMenuGap()
+                    }
+                    "pi" -> {
+                        HapiActionMenuItem(
+                            text = stringResource(R.string.chat_sync_pi),
+                            icon = HapiIcons.Sync,
+                            modifier = Modifier.testTag("session-menu-sync-pi"),
+                            onClick = {
+                                viewModel.syncPiSession(summary)
+                                close()
+                            },
+                        )
+                        HapiActionMenuGap()
+                    }
+                }
+            }
             // Web's SessionActionMenu gating: a connected session offers Archive;
             // a disconnected one offers Reopen + Delete (delete is 409 while active).
             if (summary.active) {

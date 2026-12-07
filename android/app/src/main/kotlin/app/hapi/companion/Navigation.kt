@@ -416,6 +416,7 @@ fun HapiNavigation() {
     val windowInfo = LocalWindowInfo.current
     val screenWidthDp = with(density) { windowInfo.containerSize.width.toDp().value.toInt() }
     val isWideWorkspace = app.hapi.companion.feature.home.isWideWorkspace(screenWidthDp)
+    val wideFilesAvailable = app.hapi.companion.feature.home.isWideFilesPanelAvailable(screenWidthDp)
     val currentRoute = currentEntry?.destination?.route
     val wideHubUrl = registryState.activeHubUrl
     val showWideSidebar = isWideWorkspace &&
@@ -424,6 +425,12 @@ fun HapiNavigation() {
         (currentRoute == Routes.HOME || currentRoute == Routes.CHAT)
     val rootStoreOwner = checkNotNull(LocalViewModelStoreOwner.current)
     val openChatId by graph.openChatSessionId.collectAsState()
+    var wideFilesSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(openChatId, wideFilesAvailable, currentRoute) {
+        if (!wideFilesAvailable || currentRoute != Routes.CHAT || wideFilesSessionId != openChatId) {
+            wideFilesSessionId = null
+        }
+    }
 
     AppToasts(navController, activeHubGraph) {
     val renderNavHost: @Composable (Modifier) -> Unit = { navModifier ->
@@ -760,7 +767,13 @@ fun HapiNavigation() {
                 voiceAssistant = holder.voiceAssistant,
                 voiceInputMode = voiceSettings.voiceMode,
                 chatShortcuts = chatShortcuts,
-                onOpenFiles = { navController.navigate(Routes.files(sessionId)) },
+                onOpenFiles = {
+                    if (wideFilesAvailable) {
+                        wideFilesSessionId = if (wideFilesSessionId == sessionId) null else sessionId
+                    } else {
+                        navController.navigate(Routes.files(sessionId))
+                    }
+                },
                 onOpenFile = { path, line ->
                     // Chat citations open full mode; the cited line renders as
                     // a hint chip (no per-line highlight — B-M4c trade-off).
@@ -1131,6 +1144,48 @@ fun HapiNavigation() {
                     .background(MaterialTheme.hapiTokens.divider),
             )
             renderNavHost(Modifier.weight(1f).fillMaxHeight())
+            val panelSessionId = wideFilesSessionId
+            if (wideFilesAvailable && currentRoute == Routes.CHAT && panelSessionId != null && panelSessionId == openChatId) {
+                Box(
+                    Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(MaterialTheme.hapiTokens.divider),
+                )
+                val panelContext = LocalContext.current
+                val panelSortPrefs = remember(wideHubGraph) { DirectorySortPrefs(panelContext.hapiDataStore) }
+                val panelTabPrefs = remember(wideHubGraph) { FilesTabPrefs(panelContext.hapiDataStore) }
+                val panelExpandPrefs = remember(wideHubGraph) { DirectoryExpandPrefs(panelContext.filesDirExpandDataStore) }
+                val panelFilesHolder = viewModel<FilesViewModelHolder>(
+                    viewModelStoreOwner = rootStoreOwner,
+                    key = "filesPanel:${wideHubGraph.hubUrl}:$panelSessionId",
+                    factory = viewModelFactory {
+                        FilesViewModelHolder(
+                            wideHubGraph,
+                            panelSessionId,
+                            filesStrings(panelContext),
+                            panelSortPrefs,
+                            panelTabPrefs,
+                            panelExpandPrefs,
+                        )
+                    },
+                )
+                val chatVm = composedChat.value?.takeIf { it.hubUrl == wideHubGraph.hubUrl }?.viewModel
+                val chatHeader by remember(chatVm) { derivedStateOf { chatVm?.uiState?.value?.header } }
+                Box(Modifier.width(app.hapi.companion.feature.home.wideFilesPanelWidth(screenWidthDp)).fillMaxHeight()) {
+                    FilesScreen(
+                        viewModel = panelFilesHolder.viewModel,
+                        header = chatHeader,
+                        onAddFileToComposer = chatVm?.let { model ->
+                            { path -> model.insertComposerText(path) }
+                        },
+                        onBack = { wideFilesSessionId = null },
+                        onOpenFile = { path, staged ->
+                            navController.navigate(Routes.fileViewer(panelSessionId, path, staged = staged))
+                        },
+                    )
+                }
+            }
         }
     } else {
         renderNavHost(Modifier.fillMaxSize())
@@ -1255,6 +1310,8 @@ private class SessionListViewModelHolder : ViewModel() {
             botStore = hubGraph.botStore,
             botAgentAvailability = hubGraph.session.api::getMachineAgentAvailability,
             fetchScratchlistSessionIds = hubGraph.session.api::getScratchlistSessionIds,
+            onSyncCodex = hubGraph.session.api::syncCodexSession,
+            onSyncPi = hubGraph.session.api::importPiSessions,
         ).also { model = it }
     }
 
