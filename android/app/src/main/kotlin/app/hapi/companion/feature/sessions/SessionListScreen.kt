@@ -49,12 +49,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -64,7 +61,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -89,7 +85,6 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
@@ -146,6 +141,7 @@ import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.TodoProgress
 import app.hapi.protocol.wire.formatCompactElapsed
 import app.hapi.protocol.wire.formatJobQuantity
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -185,8 +181,9 @@ import kotlinx.coroutines.launch
  *   elapsed time, amber and "stale" after 15 minutes without a heartbeat, a
  *   64×4 bar) and the line that names the project and the machine — or, in
  *   a directory, the worktree;
- * - swipe: start→end pin/unpin (project), end→start archive (live) or
- *   delete with confirmation (inactive); the row snaps back;
+ * - no swipe: the left/right swipe affordances (pin, archive, delete) are
+ *   gone — the row is not a card to be brushed aside, and a touch that has
+ *   travelled is not a tap, so a sideways drag opens nothing either;
  * - long-press → the web's action menu, at the finger: mark read (unread rows), mark unread
  *   (watermark parked behind the activity), pin (none/project/global),
  *   rename (dialog), export (stack feature),
@@ -409,13 +406,6 @@ fun SessionListScreen(
                         onGroupLongPress = { key, title, directory, at ->
                             groupMenuAt = at.takeIf { it != Offset.Unspecified }
                             groupMenu = GroupMenuTarget(key = key, title = title, directory = directory)
-                        },
-                        onSwipePin = { row ->
-                            val pinned = row.summary.pinned == true || row.summary.globalPinned == true
-                            viewModel.setPinMode(row.id, if (pinned) PinMode.None else PinMode.Project)
-                        },
-                        onSwipeEnd = { row ->
-                            if (row.summary.active) viewModel.archiveSession(row.id) else deleteRow = row
                         },
                     )
                 }
@@ -793,8 +783,6 @@ internal fun SessionRows(
     onToggleGroup: (String) -> Unit,
     /** A group header long-pressed: its key, the name it shows, the directory it stands for, and where. */
     onGroupLongPress: (key: String, title: String, directory: String, at: Offset) -> Unit = { _, _, _, _ -> },
-    onSwipePin: (SessionRowUi) -> Unit = {},
-    onSwipeEnd: (SessionRowUi) -> Unit = {},
     /** Rows a directory shows before it folds (web `sessionPreviewLimit`). */
     previewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
     /** The open session; no fold hides it. */
@@ -873,8 +861,6 @@ internal fun SessionRows(
                                 prChipDisplay = prChipDisplay,
                                 onOpen = onOpen,
                                 onLongPress = onLongPress,
-                                onSwipePin = onSwipePin,
-                                onSwipeEnd = onSwipeEnd,
                             )
                         }
                     }
@@ -900,12 +886,10 @@ internal fun SessionRows(
                                     BucketLabel(bucket.kind, bucket.rows.size)
                                     // The rows of one bucket touch: no gap between them on the web.
                                     bucket.rows.forEach { row ->
-                                        SwipeableSessionRow(
+                                        SessionRow(
                                             row = row,
                                             onOpen = onOpen,
                                             onLongPress = onLongPress,
-                                            onSwipePin = onSwipePin,
-                                            onSwipeEnd = onSwipeEnd,
                                             inRunningSection = true,
                                             detailedStatus = detailedStatus,
                                             now = now,
@@ -935,12 +919,10 @@ internal fun SessionRows(
                         }
                     }
                     items(section.rows, key = { it.id }, contentType = { ROW }) { row ->
-                        SwipeableSessionRow(
+                        SessionRow(
                             row = row,
                             onOpen = onOpen,
                             onLongPress = onLongPress,
-                            onSwipePin = onSwipePin,
-                            onSwipeEnd = onSwipeEnd,
                             detailedStatus = detailedStatus,
                             now = now,
                             showStoppedTime = showStoppedTime,
@@ -998,9 +980,8 @@ internal fun SessionRows(
                             }
                             items(listOf(row), key = { it.id }, contentType = { ROW }) {
                                 // Directory rows carry no project (their header
-                                // names it); swipe actions live on the rows
-                                // above the directories only.
-                                // `ml-3 pl-1 pb-0.5`: 16px in from the list's edge, 2px under.
+                                // names it). `ml-3 pl-1 pb-0.5`: 16px in from the
+                                // list's edge, 2px under.
                                 Box(Modifier.padding(start = 16.dp, bottom = 2.dp)) {
                                     SessionRow(
                                         row = row,
@@ -1056,20 +1037,16 @@ private fun SessionRowsBlock(
     prChipDisplay: PrChipDisplayProfile?,
     onOpen: (String) -> Unit,
     onLongPress: (SessionRowUi, Offset) -> Unit,
-    onSwipePin: (SessionRowUi) -> Unit,
-    onSwipeEnd: (SessionRowUi) -> Unit,
 ) {
     Column(
         modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         rows.forEach { row ->
-            SwipeableSessionRow(
+            SessionRow(
                 row = row,
                 onOpen = onOpen,
                 onLongPress = onLongPress,
-                onSwipePin = onSwipePin,
-                onSwipeEnd = onSwipeEnd,
                 inRunningSection = true,
                 detailedStatus = detailedStatus,
                 now = now,
@@ -1307,88 +1284,6 @@ private fun BucketLabel(kind: RunningBucket, count: Int) {
     }
 }
 
-/**
- * Swipe start→end toggles the project pin; end→start archives a live
- * session or asks to delete an inactive one (the hub archives live sessions
- * only). The row never dismisses: the action runs and the row snaps back.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SwipeableSessionRow(
-    row: SessionRowUi,
-    onOpen: (String) -> Unit,
-    onLongPress: (SessionRowUi, Offset) -> Unit,
-    onSwipePin: (SessionRowUi) -> Unit,
-    onSwipeEnd: (SessionRowUi) -> Unit,
-    inRunningSection: Boolean = false,
-    detailedStatus: Boolean = false,
-    now: Long,
-    showStoppedTime: Boolean = true,
-    showPrChip: Boolean = false,
-    prChipDisplay: PrChipDisplayProfile? = null,
-) {
-    val currentRow by rememberUpdatedState(row)
-    val state = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd -> onSwipePin(currentRow)
-                SwipeToDismissBoxValue.EndToStart -> onSwipeEnd(currentRow)
-                SwipeToDismissBoxValue.Settled -> Unit
-            }
-            false
-        },
-    )
-    SwipeToDismissBox(
-        state = state,
-        backgroundContent = { SwipeBackground(row, state.dismissDirection) },
-    ) {
-        Surface(color = MaterialTheme.hapiTokens.bg) {
-            SessionRow(
-                row = row,
-                onOpen = onOpen,
-                onLongPress = onLongPress,
-                inRunningSection = inRunningSection,
-                detailedStatus = detailedStatus,
-                now = now,
-                showStoppedTime = showStoppedTime,
-                showPrChip = showPrChip,
-                prChipDisplay = prChipDisplay,
-            )
-        }
-    }
-}
-
-@Composable
-private fun SwipeBackground(row: SessionRowUi, direction: SwipeToDismissBoxValue) {
-    val summary = row.summary
-    val pinned = summary.pinned == true || summary.globalPinned == true
-    val (color, label, icon) = when (direction) {
-        SwipeToDismissBoxValue.StartToEnd -> Triple(
-            Color(0xFFFF9500),
-            stringResource(if (pinned) R.string.sessions_action_unpin else R.string.sessions_action_pin_project),
-            rememberVectorPainter(HapiIcons.PinFilled),
-        )
-        SwipeToDismissBoxValue.EndToStart -> if (summary.active) {
-            Triple(Color(0xFF5856D6), stringResource(R.string.sessions_action_archive), rememberVectorPainter(HapiIcons.Archive))
-        } else {
-            Triple(MaterialTheme.colorScheme.error, stringResource(R.string.sessions_action_delete), rememberVectorPainter(HapiIcons.Trash))
-        }
-        SwipeToDismissBoxValue.Settled -> return
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(color)
-            .padding(horizontal = 20.dp),
-        horizontalArrangement = if (direction == SwipeToDismissBoxValue.StartToEnd) Arrangement.Start else Arrangement.End,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(label, color = Color.White, style = MaterialTheme.typography.labelLarge)
-    }
-}
-
 /** What asks for the operator, as the web's `requestKind` names it: a permission, or an answer. */
 internal enum class RequestKind { Permission, Input }
 
@@ -1467,6 +1362,11 @@ internal fun sessionRowMarks(row: SessionRowUi, detailedStatus: Boolean, inRunni
  * and the line that names the project — or, inside a directory, the
  * worktree's name when there is one. A one-line row is 40px tall: 8 above
  * and below a 24px line.
+ *
+ * What a finger does to it: a tap opens the session, a long press opens the
+ * web's action menu at the finger, and a touch that has travelled past the
+ * tap slop — the list scrolling under it, or a sideways drag — opens
+ * nothing. There is no swipe: the row has no card behind it to reveal.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1505,7 +1405,33 @@ private fun SessionRow(
             .clip(RoundedCornerShape(8.dp))
             .onGloballyPositioned { position = it }
             .pointerInput(row.id) {
-                awaitEachGesture { awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial).let { pressedAt = it.position } }
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    pressedAt = down.position
+                    // A finger that has travelled past the slop, more sideways than up or down, is
+                    // neither the touch that opens the row nor the press that opens its menu: its
+                    // moves are consumed here, in the Initial pass, before anyone else sees them —
+                    // consumption is what cancels the row's tap and its pending long press, without
+                    // touching the row's semantics, so a click from a keyboard or from TalkBack
+                    // always opens. Straight up and down is never consumed: those moves belong to
+                    // the list scrolling under them, and once the scroll has claimed the gesture
+                    // (its moves come back consumed) this hand is off.
+                    var sideways = false
+                    while (!sideways) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        // The finger that went down: where it is now tells whether the touch has
+                        // become a sideways one.
+                        val finger = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!finger.pressed) break
+                        val moved = finger.position - down.position
+                        if (moved.getDistance() > viewConfiguration.touchSlop && abs(moved.x) > abs(moved.y)) {
+                            finger.consume()
+                            sideways = true
+                        } else if (awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }) {
+                            break // the list has taken the gesture: the moves are its to have
+                        }
+                    }
+                }
             }
             .combinedClickable(
                 onClick = { onOpen(row.id) },

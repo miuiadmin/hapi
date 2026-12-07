@@ -1,8 +1,11 @@
 package app.hapi.companion.ui.components
 
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -14,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
@@ -23,27 +27,40 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.dismiss
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapiTokens
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -63,6 +80,15 @@ const val HAPI_TOAST_DURATION_MS: Long = 6_000
 private val ToastMaxWidth = 384.dp
 private val ToastShape = RoundedCornerShape(8.dp)
 
+/** How far a card lifted too little to be dismissed takes to come back (ms). */
+private const val ToastSettleMs = 150
+
+/**
+ * How far up a card has to be lifted to be taken away: a third of itself, but never more than
+ * this, so a tall one (a long body under its title) is no harder to dismiss than a short one.
+ */
+private val ToastLiftAway = 32.dp
+
 /** A word to press in a toast (web `action: { label, onClick }`). */
 class HapiToastAction(val label: String, val onClick: () -> Unit)
 
@@ -77,7 +103,8 @@ class HapiToastAction(val label: String, val onClick: () -> Unit)
  * @property[action] a word to press in it; pressing it closes the toast, then does what
  * it says — unless [actionDismisses] says otherwise.
  * @property[onClick] what a touch on the toast itself does, once it has closed it (the web's
- * goes to the session the toast is about).
+ * goes to the session the toast is about). A finger that has moved on the card is not that
+ * touch: only a deliberate tap opens it.
  */
 class HapiToastWords(
     val title: String,
@@ -116,8 +143,8 @@ fun interface HapiToastTimer {
 /**
  * The toasts that are up, for whoever draws them with [HapiToastHost] (web
  * `ToastProvider`): shown in the order they came, each taken down when its
- * time is up, by its "x", by a touch on it, or by whoever shows one under the
- * same name.
+ * time is up, by a touch on it, by a drag up (the phone's way of closing a
+ * notification), or by whoever shows one under the same name.
  */
 @Stable
 class HapiToastHostState(private val timer: HapiToastTimer = HapiToastTimer.Main) {
@@ -202,11 +229,19 @@ fun HapiToastHost(state: HapiToastHostState, modifier: Modifier = Modifier) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        for (toast in toasts) HapiToast(toast, onDismiss = { state.dismissId(toast.id) })
+        // Keyed by the toast itself: one shown again under the same name takes the other's
+        // place as a whole new toast, dragging nothing of its state with it (a drag left
+        // half-done does not lift the one that replaced it).
+        for (toast in toasts) key(toast) {
+            HapiToast(toast, onDismiss = { state.dismissId(toast.id) })
+        }
     }
 }
 
-/** One toast as the web's container draws it: its card, closed by a touch on it, on its "x", or when its time is up. */
+/**
+ * One toast as the web's container draws it: its card, closed when its time is
+ * up, by a touch on it, by a drag up, or by its word.
+ */
 @Composable
 private fun HapiToast(toast: HapiToastUp, onDismiss: () -> Unit) {
     val words = toast.words
@@ -220,6 +255,8 @@ private fun HapiToast(toast: HapiToastUp, onDismiss: () -> Unit) {
         onDismiss = onDismiss,
         onClick = { onDismiss(); words.onClick() },
         tag = "toast",
+        // A toast of the strip is closed the phone's way: dragged up.
+        dragToDismiss = true,
     )
 }
 
@@ -230,6 +267,15 @@ private fun HapiToast(toast: HapiToastUp, onDismiss: () -> Unit) {
  * word to press at the top right and an "x" to close it after that. A touch
  * anywhere on it closes it, as on the web; [onClick] is what else that touch
  * does, once it has.
+ *
+ * The app's own toasts ([dragToDismiss]) are closed the way a notification
+ * on a phone is, instead of by the web's "x": dragged straight up — the card
+ * follows the finger, and a third of itself lifted (at most 32dp) takes it
+ * away. A finger that moves at all is not the touch that opens it, so a drag that lifts too
+ * little (or sideways, or down) neither opens nor takes it down; the card
+ * comes back. What cannot drag — accessibility — has the standard "dismiss"
+ * action instead of the "x" it cannot see. The banners that share this card
+ * keep the web's way altogether.
  *
  * The word to press is 24 high as on the web, but takes a finger over the
  * card's whole height beside what it says — the web's is 24 high for a mouse.
@@ -253,22 +299,75 @@ internal fun HapiToastCard(
     onClick: () -> Unit,
     tag: String,
     modifier: Modifier = Modifier,
+    /** Whether the finger may take the card away by dragging it up (the app's toasts do; the web's banners do not). */
+    dragToDismiss: Boolean = false,
 ) {
     val tokens = MaterialTheme.hapiTokens
+    // How far the finger has lifted the card (px, negative going up; 0 = in place), and the
+    // job that brings it back when the finger let go without taking it away. The card follows
+    // the finger while it is on it; the whole card is keyed by its toast in [HapiToastHost],
+    // so one shown again under the same name starts back in place.
+    var lifted by remember { mutableFloatStateOf(0f) }
+    var comingBack by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
     Box(
         contentAlignment = Alignment.TopCenter,
         modifier = modifier
             .widthIn(max = ToastMaxWidth)
             .fillMaxWidth()
+            // The card follows the finger: an offset in the placement, so what it covers moves with it.
+            .offset { IntOffset(0, lifted.roundToInt()) }
             .drawWithCache { softShadow(tokens.bg, 8.dp, Color.Black.copy(alpha = 0.10f), blur = 15.dp, offsetY = 10.dp) }
             .clip(ToastShape)
             .background(tokens.bg)
             .border(1.dp, tokens.border, ToastShape)
             // The card itself only closes the toast: no ripple of its own.
             .clickable(interactionSource = null, indication = null, onClick = onClick)
+            .then(
+                if (dragToDismiss) {
+                    // Dragging beats touching: from the touch slop on, the moves are consumed
+                    // here, which is what tells the card's own (and the word's) tap not to
+                    // happen — a finger that has moved, in any direction, no longer opens
+                    // the conversation the toast is about.
+                    Modifier.pointerInput(Unit) {
+                        var travel = Offset.Zero
+                        detectDragGestures(
+                            onDragStart = {
+                                comingBack?.cancel()
+                                travel = Offset(0f, lifted)
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                travel += dragAmount
+                                // Follow an upward drag, but never dismiss a
+                                // mostly horizontal gesture that drifts up.
+                                lifted = if (-travel.y > abs(travel.x)) travel.y else 0f
+                            },
+                            onDragEnd = {
+                                // A third of the card, at most [ToastLiftAway]: a tall one is not
+                                // harder to take away than a short one.
+                                val away = min(size.height / 3f, ToastLiftAway.toPx())
+                                if (-lifted > away) {
+                                    currentOnDismiss()
+                                } else {
+                                    comingBack = settleBack(scope, lifted) { lifted = it }
+                                }
+                            },
+                            onDragCancel = { comingBack = settleBack(scope, lifted) { lifted = it } },
+                        )
+                    }
+                } else {
+                    Modifier
+                },
+            )
             .testTag(tag)
             // Web: the toasts sit in an `aria-live="polite"` strip with `role="status"`.
-            .semantics { liveRegion = LiveRegionMode.Polite },
+            .semantics {
+                liveRegion = LiveRegionMode.Polite
+                // No "x" to see: what cannot drag still has a way to close it.
+                if (dragToDismiss) dismiss { currentOnDismiss(); true }
+            },
     ) {
         // The 1px border is inside the card, so each part's padding is 13 from the card's
         // edge (the web's 12) — each part's own, so that the word to press reaches the
@@ -299,15 +398,26 @@ internal fun HapiToastCard(
             if (actionLabel != null && onAction != null) {
                 ToastWord(actionLabel, onAction, tokens.link, tokens.subtleBg, tag)
             }
-            // Web: the close button is the letter "x" itself, in the hint's colour.
-            Text(
-                text = "x",
-                style = HapiTypography.wholeLines(HapiTypography.caption),
-                color = tokens.hint,
-                modifier = Modifier.padding(vertical = 13.dp).testTag("$tag-close"),
-            )
+            // Web: the close button is the letter "x" itself, in the hint's colour. The app's
+            // toasts have no "x" to aim at: a drag up (or accessibility's dismiss) closes them.
+            if (!dragToDismiss) {
+                Text(
+                    text = "x",
+                    style = HapiTypography.wholeLines(HapiTypography.caption),
+                    color = tokens.hint,
+                    modifier = Modifier.padding(vertical = 13.dp).testTag("$tag-close"),
+                )
+            }
         }
     }
+}
+
+/**
+ * Brings a card back that was lifted too little to be taken away, unless another
+ * drag cancels it first.
+ */
+private fun settleBack(scope: CoroutineScope, from: Float, set: (Float) -> Unit): Job = scope.launch {
+    animate(initialValue = from, targetValue = 0f, animationSpec = tween(ToastSettleMs)) { value, _ -> set(value) }
 }
 
 /**

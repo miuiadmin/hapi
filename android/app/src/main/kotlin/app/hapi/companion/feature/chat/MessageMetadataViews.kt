@@ -58,6 +58,8 @@ internal fun MessageActionsRow(
     info: (() -> Unit)? = null,
     timestamp: String? = null,
     afterEndMargin: Dp = 0.dp,
+    /** Reserved in the same row as the delivered timestamp/actions. */
+    sendStatus: (@Composable () -> Unit)? = null,
 ) {
     val copy = copyText?.takeIf { it.isNotBlank() }?.let { rememberFullTextCopy(it, revertAfterMs = 1_500) }
     val detailsLabel = stringResource(R.string.chat_message_details)
@@ -121,8 +123,8 @@ internal fun MessageActionsRow(
         }
         if (alignEnd) {
             // A user message's row is the mirror image (web `align="end"`):
-            // the time, share, the fork/branch options, copy last.
-            time()
+            // the time (or pending status), share, fork/branch, copy last.
+            if (sendStatus != null) sendStatus() else time()
             shareButton()
             branchButton()
             historyActions()

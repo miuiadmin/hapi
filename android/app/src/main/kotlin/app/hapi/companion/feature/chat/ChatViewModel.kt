@@ -5157,12 +5157,12 @@ class ChatViewModel(
     private fun buildWaiting(window: MessageWindowState, opPending: Boolean, session: SessionLiveState): WaitingModel {
         val rows = buildQueuedRows(window, opPending, session)
         val waiting = rows.filterNot { it.isScheduledLater(now()) }
-        val waitingKeys = waiting.mapTo(HashSet()) { it.waitingKey }
-        // Rows the window holds that are not waiting any more — taken, or failed —
-        // are forgotten as drawn (web `forgetSettledWaiting`).
-        val settled = window.messages.mapTo(HashSet()) { it.localId ?: it.id }
-        settled.removeAll(waitingKeys)
-        val placed = waitingPlacement.place(waiting, session.thinking, settled)
+        // Only a taken or failed row moves to the transcript. A pending row
+        // hidden by an explicit cancel, or moved to a future time, has no
+        // replacement to wait for.
+        val settled = window.messages.asSequence().filterNot { it.isQueuedForInvocation }
+            .mapTo(HashSet()) { it.localId ?: it.id }
+        val placed = waitingPlacement.place(waiting, session.thinking, settled, window.messagesVersion)
         val head = placed?.first
         val threadRow = placed?.let { (row, arrived) ->
             window.messages.firstOrNull { it.localId == row.localId && it.id == row.id }
@@ -5173,6 +5173,7 @@ class ChatViewModel(
         return WaitingModel(
             inThread = threadRow,
             inPanel = rows.filter { it !== head },
+            threadSettlements = waitingPlacement.threadSettlements,
         )
     }
 

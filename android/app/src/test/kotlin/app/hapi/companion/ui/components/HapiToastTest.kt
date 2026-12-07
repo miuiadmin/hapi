@@ -5,12 +5,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
@@ -27,11 +32,18 @@ import kotlin.test.assertTrue
 /**
  * The web's toasts (read off it with `webref/toast-shoot.cjs`, and
  * `lib/toast-context.tsx`, `components/ToastContainer.tsx`): where one stands,
- * how they stack, how long they stay and what takes them down.
+ * how they stack, how long they stay and what takes them down. Where the app
+ * is a phone rather than a desktop it departs from the web on purpose: there
+ * is no "x" to aim at — the toast is dragged up, like a notification.
  *
  * The web's numbers, on a phone 412 wide: a toast at 14 from the left, 16
  * from the top, 384 wide and 50 tall with nothing under its title (66 with a
  * line there), its title at 27 and 29, a second one at 74.
+ *
+ * A drag is measured from the card's centre, or from just inside its bottom
+ * where it has further to go: far enough past the touch slop of this
+ * environment (16dp at 3x, Robolectric's) to be a drag, and — when it is not
+ * to take the toast away — short of the distance that would.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -119,10 +131,8 @@ class HapiToastTest {
         assertEquals(20.dp, title.bottom - title.top)
         // Nothing under it: the web keeps an empty block there, so the toast is 24 within its padding.
         assertEquals(0, up("toast-body"))
-        // The "x", in the line of the title, 13 short of the card's end.
-        val close = box("toast-close")
-        assertEquals(29.dp, close.top)
-        assertEquals(385.dp, close.right)
+        // No "x": a drag up (or accessibility's dismiss) closes a toast of the strip.
+        assertEquals(0, up("toast-close"))
         assertEquals(0, up("toast-action"))
     }
 
@@ -243,7 +253,7 @@ class HapiToastTest {
     }
 
     @Test
-    fun `a touch on it, its x or its word takes it down - and a touch elsewhere on the page does not`() {
+    fun `a deliberate touch on it or its word takes it down - and what the touch did is heard of`() {
         val state = mount()
         var acted = 0
         var touched = 0
@@ -264,12 +274,189 @@ class HapiToastTest {
         compose.waitForIdle()
         assertEquals(0, up("toast"))
         assertEquals(1, touched)
+    }
 
-        // The "x".
-        state.show(HapiToastWords(title = "Sent"))
+    @Test
+    fun `a drag that starts on the word to press neither presses it nor opens anything`() {
+        val state = mount()
+        var acted = 0
+        var touched = 0
+        state.show(HapiToastWords(title = "Sent", action = HapiToastAction("Open") { acted += 1 }, onClick = { touched += 1 }))
         compose.waitForIdle()
-        compose.onNodeWithTag("toast-close", useUnmergedTree = true).performClick()
+
+        // The word takes a finger over the whole height of the card beside what it says —
+        // a drag begun there is still the card's drag, not the word's press.
+        compose.onNodeWithTag("toast-action", useUnmergedTree = true).performTouchInput {
+            // From just inside the card's bottom: a drag far enough up to clear the touch slop
+            // (16dp here) and the dismissal threshold, and still on the screen at the end.
+            val fromBottom = bottomCenter - Offset(0f, 2.dp.toPx())
+            swipe(fromBottom, fromBottom - Offset(0f, 60.dp.toPx()), 250)
+        }
         compose.waitForIdle()
+        assertEquals(0, acted, "the word is not pressed by a drag")
+        assertEquals(0, touched, "nothing is opened either")
+        assertEquals(0, up("toast"), "and the toast is taken away all the same")
+    }
+
+    @Test
+    fun `a touch that has moved is not the touch that opens it - sideways or down`() {
+        val state = mount()
+        var touched = 0
+        state.show(HapiToastWords(title = "Claude needs your input", body = "in session-mc", onClick = { touched += 1 }))
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("toast").performTouchInput { swipe(center, center + Offset(40.dp.toPx(), 0f), 250) }
+        compose.waitForIdle()
+        assertEquals(0, touched, "a drag sideways opens nothing")
+        assertEquals(1, up("toast"), "and takes nothing down")
+        assertEquals(16.dp, box("toast").top, "the card never moved sideways")
+
+        // Enough upward travel to dismiss if direction were ignored, but the
+        // main motion is horizontal. It must not dismiss or navigate.
+        compose.onNodeWithTag("toast").performTouchInput {
+            val start = Offset(center.x, bottom - 3.dp.toPx())
+            swipe(start, start + Offset(92.dp.toPx(), -45.dp.toPx()), 250)
+        }
+        compose.waitForIdle()
+        assertEquals(0, touched)
+        assertEquals(1, up("toast"))
+        assertEquals(16.dp, box("toast").top)
+
+        compose.onNodeWithTag("toast").performTouchInput { swipe(center, center + Offset(0f, 20.dp.toPx()), 250) }
+        compose.waitForIdle()
+        assertEquals(0, touched, "a drag down opens nothing either")
+        assertEquals(1, up("toast"))
+        assertEquals(16.dp, box("toast").top, "the card is held where it was")
+    }
+
+    @Test
+    fun `a drag straight up takes it away, without opening anything`() {
+        val state = mount()
+        var touched = 0
+        state.show(HapiToastWords(title = "Claude needs your input", body = "in session-mc", onClick = { touched += 1 }))
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("toast").performTouchInput {
+            // From just inside the card's bottom: a drag far enough up to clear the touch slop
+            // (16dp here) and the dismissal threshold of the tallest card, still on the screen.
+            val fromBottom = bottomCenter - Offset(0f, 2.dp.toPx())
+            swipe(fromBottom, fromBottom - Offset(0f, 60.dp.toPx()), 250)
+        }
+        compose.waitForIdle()
+        assertEquals(0, touched, "a drag is not a touch")
+        assertEquals(0, up("toast"), "the toast is gone")
+    }
+
+    @Test
+    fun `a drag that lifts too little neither takes it away nor opens it, and the card comes back`() {
+        val state = mount()
+        var touched = 0
+        state.show(HapiToastWords(title = "Claude needs your input", body = "in session-mc", onClick = { touched += 1 }))
+        compose.waitForIdle()
+
+        // Past the touch slop, but under a third of the card lifted.
+        compose.onNodeWithTag("toast").performTouchInput { swipe(center, center - Offset(0f, 26.dp.toPx()), 250) }
+        compose.waitForIdle()
+        assertEquals(0, touched, "a drag that lifted too little still opens nothing")
+        assertEquals(1, up("toast"))
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.waitForIdle()
+        assertEquals(16.dp, box("toast").top, "the card came back to where it stands")
+    }
+
+    @Test
+    fun `dragging one away leaves the other up, on its own time`() {
+        val clock = FakeTimer()
+        val state = mount(clock)
+        state.show(HapiToastWords(title = "Claude needs your input"))
+        state.show(HapiToastWords(title = "Task completed"))
+        compose.waitForIdle()
+        assertEquals(2, up("toast"))
+
+        compose.onAllNodesWithTag("toast", useUnmergedTree = true)[0]
+            .performTouchInput {
+            // From just inside the card's bottom: a drag far enough up to clear the touch slop
+            // (16dp here) and the dismissal threshold of the tallest card, still on the screen.
+            val fromBottom = bottomCenter - Offset(0f, 2.dp.toPx())
+            swipe(fromBottom, fromBottom - Offset(0f, 60.dp.toPx()), 250)
+        }
+        compose.waitForIdle()
+        assertEquals(1, up("toast"), "the second is still up")
+        assertEquals("Task completed", title())
+
+        // The six seconds of the second start when it was shown: the first's going has nothing to do with it.
+        clock.advanceBy(5_999)
+        compose.waitForIdle()
+        assertEquals(1, up("toast"))
+        clock.advanceBy(2)
+        compose.waitForIdle()
+        assertEquals(0, up("toast"))
+    }
+
+    @Test
+    fun `what replaces a toast under the same name starts where it stands - a drag does not carry over`() {
+        val state = mount()
+        state.show(HapiToastWords(title = "Stopping", key = "the stop", durationMs = null))
+        compose.waitForIdle()
+
+        // Lifted, but not enough to be taken away.
+        compose.onNodeWithTag("toast").performTouchInput { swipe(center, center - Offset(0f, 26.dp.toPx()), 250) }
+        compose.waitForIdle()
+        assertEquals(1, up("toast"))
+
+        state.show(HapiToastWords(title = "Stopped", key = "the stop", durationMs = null))
+        compose.waitForIdle()
+        assertEquals(1, up("toast"))
+        assertEquals(16.dp, box("toast").top, "the new one stands in the old one's place, not lifted by its drag")
+        assertEquals("Stopped", title())
+
+        // And it is a deliberate touch's target as ever.
+        compose.onNodeWithTag("toast-title", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        assertEquals(0, up("toast"), "a fresh card is still taken down by a deliberate touch")
+    }
+
+    @Test
+    fun `a toast dragged away stops its own time - one shown again under the name is not taken down by it`() {
+        val clock = FakeTimer()
+        val state = mount(clock)
+        state.show(HapiToastWords(title = "Stopping", key = "the stop"))
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("toast").performTouchInput {
+            // From just inside the card's bottom: a drag far enough up to clear the touch slop
+            // (16dp here) and the dismissal threshold of the tallest card, still on the screen.
+            val fromBottom = bottomCenter - Offset(0f, 2.dp.toPx())
+            swipe(fromBottom, fromBottom - Offset(0f, 60.dp.toPx()), 250)
+        }
+        compose.waitForIdle()
+        assertEquals(0, up("toast"))
+
+        // Its time was up long since: nothing it left behind takes the new one down.
+        clock.advanceBy(60_000)
+        compose.waitForIdle()
+        state.show(HapiToastWords(title = "Stopped", key = "the stop"))
+        compose.waitForIdle()
+        assertEquals(1, up("toast"))
+
+        clock.advanceBy(5_999)
+        compose.waitForIdle()
+        assertEquals(1, up("toast"), "a moment sooner it is still up")
+        clock.advanceBy(2)
+        compose.waitForIdle()
+        assertEquals(0, up("toast"))
+    }
+
+    @Test
+    fun `accessibility can dismiss it without opening anything`() {
+        val state = mount()
+        var touched = 0
+        state.show(HapiToastWords(title = "Claude needs your input", body = "in session-mc", onClick = { touched += 1 }))
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("toast").performSemanticsAction(SemanticsActions.Dismiss)
+        compose.waitForIdle()
+        assertEquals(0, touched, "dismissing is not the touch that opens it")
         assertEquals(0, up("toast"))
     }
 

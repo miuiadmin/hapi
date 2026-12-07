@@ -1,7 +1,5 @@
 package app.hapi.companion.feature.chat
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -17,8 +15,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -30,6 +29,7 @@ import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -43,7 +43,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -79,25 +79,12 @@ import app.hapi.protocol.wire.SessionReadState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 
 private const val HISTORY_KEY = "chat-history-control"
 
-/** The key of the thread's waiting row, which follows the thread's own messages. */
-private fun waitingKey(id: String) = "chat-waiting-$id"
-
-/** What the thread's waiting row can do: the pending panel's callbacks. */
-internal data class WaitingRowActions(
-    val steer: (String) -> Unit = {},
-    val deliverNow: (String) -> Unit = {},
-    val retry: (String) -> Unit = {},
-    val edit: (String) -> Unit = {},
-    val cancel: (String) -> Unit = {},
-)
-
 private data class TranscriptItem(val block: VisibleChatBlock) {
     val id: String get() = block.stableId
+    val key: String get() = block.transcriptKey
 }
 
 /** Positive-order keys preserve the TOP reading anchor, including tall rows
@@ -127,7 +114,7 @@ internal fun ChatTranscript(
      * `PendingUserMessages`): at most one, the first in line while the agent is free.
      */
     waitingRow: ThreadWaitingRow? = null,
-    waitingActions: WaitingRowActions = WaitingRowActions(),
+    onOpenWaitingActions: (() -> Unit)? = null,
 ) {
     val rowState = rememberSaveableStateHolder()
     val stateKeys = remember(state.sessionId) { mutableSetOf<String>() }
@@ -151,16 +138,33 @@ internal fun ChatTranscript(
     var renderedHistoryVersion by remember(state.sessionId) { mutableLongStateOf(-1) }
     var renderedMessagesVersion by remember(state.sessionId) { mutableLongStateOf(-1) }
     val currentRows by rememberUpdatedState(rows)
-    // The waiting row is the list's last item while there is one; the list's checks below count on it.
-    val currentWaiting by rememberUpdatedState(waitingRow)
-    val currentWaitingKey = waitingRow?.let { waitingKey(it.id) }
-    // How the waiting row arrives if it is new (web `playUserBubbleEntrance`):
-    // said once as it first shows, from whether the reader is at the bottom then.
-    val sendEntrance = waitingRow?.let { waiting ->
-        remember(waiting.id) { SendEntrance(arrived = waiting.arrived, following = followsTail) }
+    // If a delivered version reaches composition before the waiting projection,
+    // there is already a row under that key; never insert a second copy.
+    val rowIDs = remember(rows) { rows.mapTo(HashSet()) { it.key } }
+    val pending = waitingRow?.takeUnless { it.presentationKey in rowIDs }
+    val currentWaiting by rememberUpdatedState(pending)
+    val waitingItemKey = pending?.presentationKey
+    val lastItemIndex = rows.size + if (pending != null) 1 else 0
+    val hasTimelineContent = lastItemIndex > 0
+    var entryPositionRequested by remember(state.sessionId, listState) { mutableStateOf(false) }
+    var previousPendingKey by remember(state.sessionId, listState) { mutableStateOf<String?>(null) }
+    var firstViewportReady by remember(state.sessionId, listState) { mutableStateOf(false) }
+    // The list state is owned above this screen and normally exists before the first
+    // page. Its default index (0) isn't the initial viewport for a live chat. Request
+    // the tail in the first content commit, not in an effect reacting to a rendered
+    // layout; that old order visibly painted the oldest rows first on every entry.
+    // Never replace a saved reading position when this screen is restored.
+    SideEffect {
+        val firstContent = hasTimelineContent && !entryPositionRequested
+        val newWaiting = waitingItemKey != null && waitingItemKey != previousPendingKey
+        if ((firstContent || newWaiting) && readingState.followsTail && !isDragged && !listState.isScrollInProgress) {
+            // A new optimistic bubble lands at its final position at once.
+            // An echo or acknowledgement never asks the list to move again.
+            listState.requestScrollToItem(lastItemIndex, Int.MAX_VALUE)
+        }
+        if (firstContent) entryPositionRequested = true
+        previousPendingKey = waitingItemKey
     }
-    val currentEntrance by rememberUpdatedState(sendEntrance)
-    val rowIDs = remember(rows) { rows.mapTo(mutableSetOf()) { it.id } }
     val currentIDs by rememberUpdatedState(rowIDs)
     val currentState by rememberUpdatedState(state)
     val currentJumpToken by rememberUpdatedState(jumpToken)
@@ -168,26 +172,6 @@ internal fun ChatTranscript(
     val reportLayout by rememberUpdatedState(onLayout)
     val reportTail by rememberUpdatedState(onTailDisplayed)
     val isForeground by rememberUpdatedState(foreground)
-    // A row that waits for the tail to say how it arrives, and nothing does in
-    // time (the tail had nothing to move, or the reader is holding the list):
-    // it rises all the same, and is never left unseen.
-    LaunchedEffect(sendEntrance) {
-        val entrance = sendEntrance ?: return@LaunchedEffect
-        if (entrance.mode.value != SendEntranceMode.Hidden) return@LaunchedEffect
-        val settled = withTimeoutOrNull(SendEntrance.PATIENCE_MS) {
-            snapshotFlow { entrance.mode.value }.first { it != SendEntranceMode.Hidden }
-        }
-        if (settled == null) entrance.settle(room = false)
-    }
-    // The list's part of a slide: it was put the row gap short of its bottom
-    // as the tail moved for the row, and settles onto it. Left wherever it is
-    // if the reader takes the list meanwhile.
-    val entranceMode = sendEntrance?.mode?.value
-    LaunchedEffect(sendEntrance, entranceMode, followsTail) {
-        val entrance = sendEntrance ?: return@LaunchedEffect
-        if (!followsTail || entranceMode != SendEntranceMode.Sliding) return@LaunchedEffect
-        entrance.settleList(listState, with(density) { ROW_GAP_DP.dp.toPx() })
-    }
 
     LaunchedEffect(state.sessionId, listState) {
         var lastVersion = -1L
@@ -202,20 +186,13 @@ internal fun ChatTranscript(
             val height = info.viewportEndOffset - info.viewportStartOffset
             // Wait until visible keys occupy their NEW indices. A same-size
             // bounded-window replacement is not identified by count alone.
-            val waiting = currentWaiting != null
-            val matches = info.totalItemsCount == current.size + 1 + (if (waiting) 1 else 0) &&
-                info.visibleItemsInfo.all { item ->
-                    when {
-                        item.index == 0 -> item.key == HISTORY_KEY
-                        waiting && item.index == current.size + 1 -> item.key == currentWaitingKey
-                        else -> current.getOrNull(item.index - 1)?.id == item.key
-                    }
-                }
+            val currentWaitingKey = currentWaiting?.presentationKey
+            val matches = layoutMatchesTranscript(info, current, currentWaitingKey)
             var distance = listState.firstVisibleItemScrollOffset
             for (index in 0 until listState.firstVisibleItemIndex) {
                 // Measured row heights include their role-based top gap.
                 distance += if (index == 0) historyHeight
-                    else heights[current.getOrNull(index - 1)?.id] ?: estimatedHeight
+                    else heights[current.getOrNull(index - 1)?.key] ?: estimatedHeight
                 if (distance > height) break
             }
             val short = !listState.canScrollBackward && !listState.canScrollForward
@@ -226,6 +203,7 @@ internal fun ChatTranscript(
                 matches = matches && renderedHistoryVersion == currentState.historyVersion &&
                     renderedMessagesVersion == currentState.messagesVersion &&
                     height > 0 && info.visibleItemsInfo.isNotEmpty(),
+                hasContent = current.isNotEmpty() || currentWaitingKey != null,
                 short = short,
                 nearTop = !listState.canScrollBackward || distance <= height,
                 atBottom = !listState.canScrollForward,
@@ -240,6 +218,12 @@ internal fun ChatTranscript(
                 lastDisplayedRevision = null
             }
             if (!report.matches) return@collect
+            if (report.hasContent && !firstViewportReady) {
+                // A pre-correction measure must not be reported as painted or
+                // become an anchor for history/read tracking during entry.
+                if (report.following && !report.atBottom) return@collect
+                firstViewportReady = true
+            }
             if (report.scrolling && !report.ownScroll) {
                 readerWasScrolling = true
                 followsTail = false
@@ -292,9 +276,6 @@ internal fun ChatTranscript(
     LaunchedEffect(state.sessionId, listState) {
         snapshotFlow {
             if (!followsTail || isDragged) null else {
-                // A sent message settling in leaves the list the row gap short
-                // of its bottom on purpose; that is not the tail's to correct.
-                if (currentEntrance?.settling == true) null else {
                 val info = listState.layoutInfo
                 // The waiting row, when there is one, is what the tail follows to.
                 val lastIndex = currentRows.size + (if (currentWaiting != null) 1 else 0)
@@ -307,40 +288,11 @@ internal fun ChatTranscript(
                     messagesVersion = currentState.messagesVersion,
                     jumpToken = currentJumpToken,
                 )
-                }
             }
         }.collectLatest { tail ->
             if (tail == null || tail.lastIndex == 0 || tail.viewportHeight == 0 ||
-                tail.itemCount != tail.lastIndex + 1) return@collectLatest
-            val gapPx = with(density) { ROW_GAP_DP.dp.toPx() }
-            // How much of the thread is above the viewport's top edge, as far
-            // as rows have been measured (the web's `scrollHeight - clientHeight`).
-            fun distanceAbove(): Int {
-                val info = listState.layoutInfo
-                var distance = info.beforeContentPadding + listState.firstVisibleItemScrollOffset
-                for (index in 0 until listState.firstVisibleItemIndex) {
-                    distance += if (index == 0) historyHeight
-                        else heights[currentRows.getOrNull(index - 1)?.id] ?: estimatedHeight
-                }
-                return distance
-            }
-            if (!tail.canScrollForward && tail.lastHeight != null) {
-                val entrance = currentEntrance
-                // The last row is in place: nothing for the tail to do. It is also the moment
-                // a row that just arrived knows how it arrives (the tail's correction for it
-                // is cut short by this very look, so it is said here and not after it): with a
-                // row and two gaps of thread above what is shown (web `roomToGlide`), the list
-                // settles by its last gap with the bubble at 96%; otherwise the bubble rises
-                // and fades in.
-                // The row's own height counts the gap above it (its padding).
-                if (entrance?.mode?.value == SendEntranceMode.Hidden && tail.lastHeight > 0) {
-                    val glide = tail.lastHeight.toFloat()
-                    val room = roomToGlide(distanceAbove().toFloat(), glide, gapPx)
-                    entrance.settle(room = room, glidePx = glide)
-                    if (room) entrance.beginSettling(listState, gapPx)
-                }
-                return@collectLatest
-            }
+                tail.itemCount != tail.lastIndex + 1 || (!tail.canScrollForward && tail.lastHeight != null)
+            ) return@collectLatest
             // Geometry notifications can arrive during placement. Queue the
             // correction outside that pass; scrollToItem forces remeasurement.
             withContext(Dispatchers.Main) {
@@ -357,7 +309,7 @@ internal fun ChatTranscript(
         }
     }
     LaunchedEffect(rows) {
-        val live = rows.mapTo(mutableSetOf()) { it.id }
+        val live = rows.mapTo(mutableSetOf()) { it.key }
         heights.keys.retainAll(live)
         // Inspectors own their state; only retained transcript rows need leases here.
         val retained = live
@@ -369,7 +321,18 @@ internal fun ChatTranscript(
     Box(modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().testTag("chat-transcript").layout { measurable, constraints ->
+            modifier = Modifier.fillMaxSize().testTag("chat-transcript").drawWithContent {
+                // If the initial request and the data/viewport measure land in
+                // different passes, only reveal the first real rows once they
+                // match the current content at the intended end (or saved
+                // history position). After entry the latch stays open: never
+                // blink the list on streaming, pagination, or layout changes.
+                if (firstViewportReady || !hasTimelineContent ||
+                    ((!readingState.followsTail || !listState.canScrollForward) &&
+                        renderedHistoryVersion == state.historyVersion && renderedMessagesVersion == state.messagesVersion &&
+                        layoutMatchesTranscript(listState.layoutInfo, rows, waitingItemKey))
+                ) drawContent()
+            }.layout { measurable, constraints ->
                 // A same-key page can still resize rows. Reading the version
                 // here forces a measure/placement pass even for a hidden-only
                 // page; acknowledging composition alone is too early.
@@ -408,8 +371,8 @@ internal fun ChatTranscript(
                     }
                 }
             }
-            itemsIndexed(rows, key = { _, row -> row.id }, contentType = { _, row -> row.block.contentKind }) { index, row ->
-                rowState.SaveableStateProvider(row.id) {
+            itemsIndexed(rows, key = { _, row -> row.key }, contentType = { _, row -> row.block.contentKind }) { index, row ->
+                rowState.SaveableStateProvider(row.key) {
                     // The web stacks the parts of one message with nothing between
                     // them — a tool part brings its own 4px (`py-1`) — and puts
                     // 12px between messages (`happy-thread-messages gap-3`). A
@@ -421,7 +384,7 @@ internal fun ChatTranscript(
                     val rootPad = if (toolOnly) 4.dp else 0.dp
                     val gap = if (index == 0) rootPad else if (starts) 12.dp + rootPad else 0.dp
                     val rowModifier = Modifier
-                        .onSizeChanged { heights[row.id] = it.height }
+                        .onSizeChanged { heights[row.key] = it.height }
                         .padding(
                             top = gap,
                             bottom = if (messages.ends[index] && toolOnly) 4.dp else 0.dp,
@@ -518,37 +481,26 @@ internal fun ChatTranscript(
                     }
                 }
             }
-            waitingRow?.let { waiting ->
-                item(key = waitingKey(waiting.id), contentType = "user-text") {
-                    // Said once, as the row is first drawn: whether it rises into the thread.
-                    val arrived = remember(waiting.id) { waiting.arrived }
-                    WaitingRowEntrance(if (arrived) sendEntrance else null) { bubbleModifier ->
-                        // web `happy-thread-messages gap-3`: 12px under the last message, as
-                        // between any two; a thread with no message yet starts under its own padding.
+            pending?.let { waiting ->
+                item(key = waiting.presentationKey, contentType = waiting.block.contentKind) {
+                    rowState.SaveableStateProvider(waiting.presentationKey) {
                         app.hapi.companion.ui.theme.ReadingColumn(
                             modifier = Modifier
                                 .padding(top = if (rows.isEmpty()) 0.dp else 12.dp)
                                 .testTag("chat-row-waiting"),
                             horizontal = 12.dp,
                         ) {
-                            UserTextBlockView(
-                                block = waiting.block,
-                                modifier = Modifier.fillMaxWidth().testTag("chat-waiting-row"),
-                                bubbleModifier = bubbleModifier,
-                                sendLine = {
-                                    UserSendLine(phase = waiting.phase, surface = SendLineSurface.Bubble) {
-                                        WaitingRowActions(
-                                            row = waiting.row,
-                                            surface = SendLineSurface.Bubble,
-                                            onSteer = waitingActions.steer,
-                                            onDeliverNow = waitingActions.deliverNow,
-                                            onRetry = waitingActions.retry,
-                                            onEdit = waitingActions.edit,
-                                            onCancel = waitingActions.cancel,
-                                        )
-                                    }
-                                },
-                            )
+                            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+                                // The exact delivered bubble and footer footprint. A send
+                                // changes the metadata, not the size or painting of the text.
+                                UserTextBlockView(
+                                    block = waiting.block,
+                                    modifier = Modifier.testTag("chat-waiting-row"),
+                                )
+                                MessageActionsRow(alignEnd = true, sendStatus = {
+                                    WaitingMessageStatus(waiting.phase, onOpenWaitingActions)
+                                })
+                            }
                         }
                     }
                 }
@@ -613,54 +565,50 @@ internal fun JumpToLatestButton(
     }
 }
 
-/**
- * How a message just sent arrives in the thread (web `playUserBubbleEntrance`),
- * played on the bubble itself — it turns about its own centre, as the web's
- * does on `.happy-user-bubble` — over 320ms:
- *
- * - hidden, until the tail has said how it arrives ([SendEntrance] knows);
- * - rising: the bubble rises 20px and fades in, from 97% of its size — a
- *   conversation too short to scroll has nowhere else for it to come from;
- * - settling: the bubble is there at once at 96% of its size while the list
- *   settles its last 12px (web `roomToGlide`; see [listShortfall]);
- * - or simply there: a row that was already waiting when the conversation
- *   opened, or was drawn here before.
- */
+/** A quiet clock in the message metadata row, not a separate cancel control in the bubble. */
 @Composable
-private fun WaitingRowEntrance(entrance: SendEntrance?, content: @Composable (Modifier) -> Unit) {
-    val density = LocalDensity.current
-    val mode = entrance?.mode?.value ?: SendEntranceMode.Shown
-    val rise = remember(entrance) { Animatable(0f) }
-    val scale = remember(entrance) { Animatable(0.96f) }
-    LaunchedEffect(entrance, mode) {
-        when (mode) {
-            SendEntranceMode.Rising -> rise.animateTo(1f, tween(SEND_ENTRANCE_MS, easing = SendEntranceEasing))
-            SendEntranceMode.Sliding -> scale.animateTo(1f, tween(SEND_ENTRANCE_MS, easing = SendEntranceEasing))
-            else -> Unit
+private fun WaitingMessageStatus(phase: SendPhase, onOpenActions: (() -> Unit)?) {
+    val status = stringResource(when (phase) {
+        SendPhase.Failed -> R.string.send_status_failed
+        SendPhase.Sending -> R.string.send_status_sending
+        SendPhase.Waiting -> R.string.pending_row_waiting
+        SendPhase.Parked -> R.string.pending_row_parked
+    })
+    val ink = MaterialTheme.hapiTokens.hint
+    if (onOpenActions != null) {
+        MessageActionButton(
+            onClick = onOpenActions,
+            tag = "chat-waiting-actions",
+            description = "$status · ${stringResource(R.string.pending_title)}",
+        ) {
+            Icon(HapiIcons.QueueClock, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+        }
+    } else {
+        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+            Icon(HapiIcons.QueueClock, contentDescription = status, tint = ink, modifier = Modifier.size(14.dp))
         }
     }
-    val modifier = when (mode) {
-        SendEntranceMode.Shown -> Modifier
-        SendEntranceMode.Hidden -> Modifier.graphicsLayer { alpha = 0f }
-        SendEntranceMode.Rising -> Modifier.graphicsLayer {
-            alpha = rise.value
-            translationY = (1f - rise.value) * with(density) { 20.dp.toPx() }
-            val size = 0.97f + 0.03f * rise.value
-            scaleX = size
-            scaleY = size
-        }
-        SendEntranceMode.Sliding -> Modifier.graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
-        }
-    }
-    content(modifier)
 }
+
+private fun layoutMatchesTranscript(
+    info: LazyListLayoutInfo,
+    rows: List<TranscriptItem>,
+    waitingKey: String?,
+): Boolean = info.totalItemsCount == rows.size + 1 + (if (waitingKey != null) 1 else 0) &&
+    info.viewportSize.height > 0 && info.visibleItemsInfo.isNotEmpty() &&
+    info.visibleItemsInfo.all { item ->
+        when {
+            item.index == 0 -> item.key == HISTORY_KEY
+            waitingKey != null && item.index == rows.size + 1 -> item.key == waitingKey
+            else -> rows.getOrNull(item.index - 1)?.key == item.key
+        }
+    }
 
 private data class LayoutReport(
     val version: Long,
     val readRevision: Long?,
     val matches: Boolean,
+    val hasContent: Boolean,
     val short: Boolean,
     val nearTop: Boolean,
     val atBottom: Boolean,

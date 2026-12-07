@@ -32,7 +32,8 @@ import app.hapi.companion.ui.components.LocalHapiToasts
  * A toast the hub pushes over the sync stream (web `handleToast`: a
  * permission request, an agent waiting for input, a task that finished…) is
  * put into the user's words and shown there; touched, it opens the
- * conversation it is about, as the web's does.
+ * conversation it is about, as the web's does. Dragged up, it goes — the
+ * phone's way of clearing a notification.
  */
 @Composable
 internal fun AppToasts(

@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.chat
 
 import app.hapi.protocol.chat.UserTextBlock
+import app.hapi.protocol.chat.VisibleChatBlock
 
 /** The message the thread shows on its way to the agent, after the thread's own messages (web `PendingUserMessage`). */
 internal data class ThreadWaitingRow(
@@ -17,6 +18,9 @@ internal data class ThreadWaitingRow(
     val arrived: Boolean,
 ) {
     val id: String get() = row.id
+    /** The optimistic row and the hub echo are the same bubble. */
+    val key: String get() = row.waitingKey
+    val presentationKey: String get() = block.transcriptKey
 }
 
 /** Where the messages waiting for the agent are drawn (web `WaitingPlacement`). */
@@ -25,7 +29,38 @@ internal data class WaitingModel(
     val inThread: ThreadWaitingRow?,
     /** In the pending panel, waiting ones first, then the scheduled. */
     val inPanel: List<QueuedRowUi>,
-)
+    /** Window revision in which a previously displayed prompt was taken or failed. */
+    val threadSettlements: Map<String, Long> = emptyMap(),
+) {
+    /** The in-thread row's clock opens its real actions here, not on the bubble. */
+    fun panelRows(open: Boolean): List<QueuedRowUi> =
+        if (open && inThread != null) listOf(inThread.row) + inPanel else inPanel
+}
+
+// Keep the logical prompt's key through optimistic id → server id and through
+// waiting → transcript. The raw id is still used by API and message actions.
+internal val VisibleChatBlock.transcriptKey: String
+    get() = (this as? UserTextBlock)?.localId?.takeIf { it.isNotBlank() }?.let { "user-local:$it" } ?: stableId
+
+/**
+ * Waiting derives from the immediate window; the expensive transcript projection
+ * is sampled. Once taken, keep the previously shown bubble until that same
+ * window revision is being rendered. Neither wait for cancelled rows nor
+ * duplicate a prompt when the transcript catches up before the waiting flow.
+ */
+internal class ThreadWaitingHandoff {
+    private var displayed: ThreadWaitingRow? = null
+
+    fun select(waiting: WaitingModel, renderedVersion: Long, renderedKeys: Set<String>): ThreadWaitingRow? {
+        val previous = displayed
+        if (previous != null && (waiting.threadSettlements[previous.key] ?: 0L) > renderedVersion &&
+            previous.presentationKey !in renderedKeys
+        ) return previous
+        return waiting.inThread?.takeUnless { it.presentationKey in renderedKeys }
+    }
+
+    fun commit(row: ThreadWaitingRow?) { displayed = row }
+}
 
 /** Web `waitingRowKey`: what a row is known by wherever it is drawn. */
 internal val QueuedRowUi.waitingKey: String get() = localId ?: id
@@ -64,6 +99,8 @@ internal class WaitingPlacement {
     private var drawnOnce = false
     private var committed = false
     private val drawn = LinkedHashSet<String>()
+    var threadSettlements: Map<String, Long> = emptyMap()
+        private set
 
     /**
      * Places the waiting rows. [settled] are the keys of rows the window holds
@@ -76,7 +113,18 @@ internal class WaitingPlacement {
         waiting: List<QueuedRowUi>,
         agentBusy: Boolean,
         settled: Set<String> = emptySet(),
+        messagesVersion: Long = 0L,
     ): Pair<QueuedRowUi, Boolean>? {
+        occupant?.takeIf { it in settled }?.let { justSettled ->
+            threadSettlements = (threadSettlements + (justSettled to messagesVersion))
+                .entries.toList().takeLast(DRAWN_KEEP).associate { it.key to it.value }
+        }
+        // If a failed prompt is retried, its original settlement no longer
+        // describes the row now in the queue.
+        if (threadSettlements.isNotEmpty()) {
+            val reopened = waiting.mapNotNullTo(HashSet()) { it.waitingKey.takeIf(threadSettlements::containsKey) }
+            if (reopened.isNotEmpty()) threadSettlements = threadSettlements - reopened
+        }
         if (settled.isNotEmpty()) forget(settled)
 
         // The row shown, if it still waits: once it does not, its time in the thread is over.

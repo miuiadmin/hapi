@@ -133,7 +133,29 @@ class ChatTranscriptTest {
         loadFailed = false, warning = null, tailRevision = 0,
     )
 
-    private fun mount(blocks: List<VisibleChatBlock>, restoration: StateRestorationTester? = null) {
+    @Test fun firstPublishedContentViewportIsAlreadyAtTheTail() {
+        // Navigation owns a zero-position LazyListState before the first page
+        // arrives. Recording only the post-idle viewport misses the old flash.
+        val firstContentKeys = AtomicReference<List<Any>?>(null)
+        mount(emptyList(), observeLayout = { version, keys ->
+            if (version == 1L) firstContentKeys.compareAndSet(null, keys)
+        })
+        val firstPage = rows(0..59)
+        markdown.prepare(firstPage.map { (it as AgentTextBlock).text }.toSet())
+        compose.runOnIdle {
+            state.value = state.value.copy(blocks = firstPage, historyVersion = 1, messagesVersion = 1)
+        }
+        compose.waitUntil(10_000) { firstContentKeys.get() != null }
+        val first = firstContentKeys.get().orEmpty()
+        assertTrue("Wrong first viewport: $first", "message-59" in first && "message-0" !in first)
+        assertEquals(true, viewportReports.get().last())
+    }
+
+    private fun mount(
+        blocks: List<VisibleChatBlock>,
+        restoration: StateRestorationTester? = null,
+        observeLayout: (Long, List<Any>) -> Unit = { _, _ -> },
+    ) {
         markdown.prepare(blocks.mapNotNull { (it as? AgentTextBlock)?.text ?: (it as? AgentReasoningBlock)?.text }.toSet())
         state.value = makeState(blocks)
         val content: @Composable () -> Unit = {
@@ -149,7 +171,10 @@ class ChatTranscriptTest {
                                 viewportReports.set(viewportReports.get() + follows)
                                 needsOlder.set(needs)
                             },
-                            onLayout = { version, _ -> layoutVersion.set(version) },
+                            onLayout = { version, _ ->
+                                observeLayout(version, list.layoutInfo.visibleItemsInfo.map { it.key })
+                                layoutVersion.set(version)
+                            },
                             onRetryHistory = {}, onJumpToLatest = {}, listState = list,
                             modifier = viewportHeight.value?.let { Modifier.height(it) } ?: Modifier,
                         )
@@ -226,9 +251,9 @@ class ChatTranscriptTest {
             .filterIsInstance<ToolGroupBlock>().single()
         assertTrue(!group.defaultOpen)
         mount(rows(0..24) + group + rows(25..79), restoration)
-        // Keep the preceding row outside the content-padding/spacing band.
-        // Exercise a partially visible summary, not an item-boundary ambiguity.
-        browse(26, 20)
+        // The list has 12dp of leading content padding. Use a density-aware
+        // offset past that band, so the preceding row cannot still be visible.
+        browse(26, with(compose.density) { 16.dp.roundToPx() })
         // (The card is titled by what its tools did now; its header is found by its tag.)
         compose.onNodeWithTag("tool-group-header-${group.id}").performClick()
         compose.waitForIdle()

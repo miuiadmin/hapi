@@ -51,6 +51,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -238,9 +239,11 @@ internal fun ChatScreen(
     val composerState by viewModel.composer.collectAsState()
     val pendingSchedule by viewModel.pendingSchedule.collectAsState()
     val codexPlanActions by viewModel.codexPlanActions.collectAsState()
-    // Read once, for the thread and the pending panel alike (web `useWaitingPlacement`): they never disagree about a row.
     val waiting by viewModel.waiting.collectAsState()
-    val queuedRows = waiting.inPanel
+    val threadHandoff = remember(state.sessionId) { ThreadWaitingHandoff() }
+    val renderedKeys = remember(state.blocks) { state.blocks.mapTo(HashSet()) { it.transcriptKey } }
+    val threadWaiting = threadHandoff.select(waiting, state.messagesVersion, renderedKeys)
+    SideEffect { threadHandoff.commit(threadWaiting) }
     val taskList by viewModel.sessionTaskList.collectAsState()
     val taskConfig by viewModel.config.collectAsState()
     val taskHistoryBlind by viewModel.taskHistoryBlind.collectAsState()
@@ -964,7 +967,7 @@ internal fun ChatScreen(
                             onHide = { agentTerminalVisible = false },
                             modifier = Modifier.fillMaxSize(),
                         )
-                        state.blocks.isEmpty() && !state.hasMore -> EmptyChat()
+                        state.blocks.isEmpty() && !state.hasMore && threadWaiting == null -> EmptyChat()
                         else -> ChatTranscript(
                             state = state, paging = historyPaging, jumpToken = jumpToken,
                             jumpingLatest = jumpingLatest,
@@ -982,15 +985,10 @@ internal fun ChatScreen(
                             } else {
                                 null
                             },
-                            // The message on its way to the agent, after the thread's own messages (web `PendingUserMessages`).
-                            waitingRow = waiting.inThread,
-                            waitingActions = WaitingRowActions(
-                                steer = viewModel::steerQueuedMessage,
-                                deliverNow = viewModel::deliverQueuedMessageNow,
-                                retry = viewModel::retryIndeterminateMessage,
-                                edit = viewModel::editQueuedMessage,
-                                cancel = viewModel::cancelQueuedMessage,
-                            ),
+                            waitingRow = threadWaiting,
+                            onOpenWaitingActions = if (threadWaiting != null && threadWaiting.key == waiting.inThread?.key) {
+                                { pendingOpen = true; outlineSheetOpen = false }
+                            } else null,
                         )
                     }
                     if (!state.loadFailed) state.warning?.let { warning ->
@@ -1026,7 +1024,7 @@ internal fun ChatScreen(
     // over the thread and the composer together, from under the header's notices.
     val queuedOperationPending by viewModel.queuedOperationPending.collectAsState()
     PendingPanelHost(
-        rows = queuedRows,
+        rows = waiting.panelRows(pendingOpen),
         // The session's tasks as this chat knows them (web `useSessionTasks`); null where it has no task store.
         tasks = taskList?.let { state ->
             SessionTasksUi(
