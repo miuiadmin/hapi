@@ -602,6 +602,7 @@
     <string name="bots_status_paused">Paused</string>
     <string name="bots_status_failed">Error</string>
     <string name="bots_status_machine_offline">Machine offline</string>
+    <string name="bots_status_archived">Archived</string>
     <string name="bots_row_archive">Archive</string>
     <string name="bots_row_confirm_archive">Confirm?</string>
     <string name="bots_row_archive_title">Archive %1$s?</string>
@@ -611,6 +612,7 @@
     <string name="bots_ledger_archive_failed">The bot could not be archived.</string>
     <string name="bots_ledger_retry">Retry</string>
     <string name="bots_ledger_title">Ledger</string>
+    <string name="bots_ledger_purpose">Purpose</string>
     <string name="bots_ledger_open">Open ledger</string>
     <string name="bots_ledger_close">Close ledger</string>
     <string name="bots_ledger_pause">Pause bot</string>
@@ -618,10 +620,13 @@
     <string name="bots_ledger_pause_hint">Paused: it stops handing out work and its schedules pause too. You can still talk to it here.</string>
     <string name="bots_ledger_pause_failed">The bot could not be paused or resumed.</string>
     <string name="bots_ledger_load_failed">Could not load the ledger.</string>
+    <string name="bots_ledger_refreshing">Refreshing…</string>
+    <string name="bots_ledger_refresh_failed">Could not refresh the ledger. Showing the previous data.</string>
     <string name="bots_ledger_bot_gone">This bot no longer exists.</string>
     <string name="bots_ledger_tab_needs_you">Needs you</string>
     <string name="bots_ledger_tab_in_progress">In progress</string>
     <string name="bots_ledger_tab_done">Done</string>
+    <plurals name="bots_ledger_tab_count"><item quantity="one">%1$d entry</item><item quantity="other">%1$d entries</item></plurals>
     <string name="bots_ledger_needs_you_empty">Nothing needs you right now.</string>
     <string name="bots_ledger_requests">Waiting for your answer</string>
     <string name="bots_ledger_go_answer">Answer</string>
@@ -653,7 +658,7 @@
     <string name="bots_ledger_item_confirm_cancel">Confirm cancel?</string>
     <string name="bots_ledger_item_snooze">Snooze</string>
     <string name="bots_ledger_item_snooze_hour">In an hour</string>
-    <string name="bots_ledger_item_snooze_morning">Tomorrow 9:00</string>
+    <string name="bots_ledger_item_snooze_morning">Tomorrow at %1$s</string>
     <string name="bots_ledger_item_unsnooze">Stop snoozing</string>
     <string name="bots_ledger_item_worker">Worker: %1$s</string>
     <string name="bots_ledger_item_activity">Activity</string>
@@ -661,6 +666,7 @@
     <string name="bots_ledger_item_closed_read_only">This item is closed. To say more, add a new item.</string>
     <string name="bots_ledger_action_error_item">#%1$d %2$s: %3$s</string>
     <string name="bots_ledger_events_empty">No activity yet.</string>
+    <string name="bots_ledger_events_failed">Could not load item activity.</string>
     <string name="bots_ledger_event_created">created the item</string>
     <string name="bots_ledger_event_status">changed the status</string>
     <string name="bots_ledger_event_comment">commented</string>

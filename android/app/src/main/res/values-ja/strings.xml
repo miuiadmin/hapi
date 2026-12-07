@@ -559,6 +559,7 @@
     <string name="bots_status_paused">一時停止</string>
     <string name="bots_status_failed">エラー</string>
     <string name="bots_status_machine_offline">マシンオフライン</string>
+    <string name="bots_status_archived">アーカイブ済み</string>
     <string name="bots_row_archive">アーカイブ</string>
     <string name="bots_row_confirm_archive">確認？</string>
     <string name="bots_row_archive_title">%1$s をアーカイブしますか？</string>
@@ -568,6 +569,7 @@
     <string name="bots_ledger_archive_failed">ボットをアーカイブできませんでした。</string>
     <string name="bots_ledger_retry">再試行</string>
     <string name="bots_ledger_title">台帳</string>
+    <string name="bots_ledger_purpose">目的</string>
     <string name="bots_ledger_open">台帳を開く</string>
     <string name="bots_ledger_close">台帳を閉じる</string>
     <string name="bots_ledger_pause">ボットを一時停止</string>
@@ -575,10 +577,13 @@
     <string name="bots_ledger_pause_hint">一時停止中：新しい作業割り当てとスケジュールを停止しています。会話は続けられます。</string>
     <string name="bots_ledger_pause_failed">ボットを一時停止または再開できませんでした。</string>
     <string name="bots_ledger_load_failed">台帳を読み込めませんでした。</string>
+    <string name="bots_ledger_refreshing">更新中…</string>
+    <string name="bots_ledger_refresh_failed">台帳を更新できませんでした。前回読み込んだデータを表示しています。</string>
     <string name="bots_ledger_bot_gone">このボットは既に存在しません。</string>
     <string name="bots_ledger_tab_needs_you">要対応</string>
     <string name="bots_ledger_tab_in_progress">進行中</string>
     <string name="bots_ledger_tab_done">完了</string>
+    <plurals name="bots_ledger_tab_count"><item quantity="other">%1$d 件</item></plurals>
     <string name="bots_ledger_needs_you_empty">対応が必要な項目はありません。</string>
     <string name="bots_ledger_requests">承認待ち</string>
     <string name="bots_ledger_go_answer">回答</string>
@@ -610,7 +615,7 @@
     <string name="bots_ledger_item_confirm_cancel">中止を確定？</string>
     <string name="bots_ledger_item_snooze">スヌーズ</string>
     <string name="bots_ledger_item_snooze_hour">1 時間後</string>
-    <string name="bots_ledger_item_snooze_morning">明日 9:00</string>
+    <string name="bots_ledger_item_snooze_morning">明日 %1$s</string>
     <string name="bots_ledger_item_unsnooze">スヌーズ解除</string>
     <string name="bots_ledger_item_worker">ワーカー: %1$s</string>
     <string name="bots_ledger_item_activity">履歴</string>
@@ -618,6 +623,7 @@
     <string name="bots_ledger_item_closed_read_only">この項目は終了しています。新しく項目を追加してください。</string>
     <string name="bots_ledger_action_error_item">#%1$d %2$s: %3$s</string>
     <string name="bots_ledger_events_empty">履歴はありません。</string>
+    <string name="bots_ledger_events_failed">項目の履歴を読み込めませんでした。</string>
     <string name="bots_ledger_event_created">項目を作成</string>
     <string name="bots_ledger_event_status">ステータス変更</string>
     <string name="bots_ledger_event_comment">コメント</string>

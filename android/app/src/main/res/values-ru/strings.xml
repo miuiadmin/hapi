@@ -600,6 +600,7 @@
     <string name="bots_status_paused">На паузе</string>
     <string name="bots_status_failed">Ошибка</string>
     <string name="bots_status_machine_offline">Машина офлайн</string>
+    <string name="bots_status_archived">В архиве</string>
     <string name="bots_row_archive">В архив</string>
     <string name="bots_row_confirm_archive">Точно?</string>
     <string name="bots_row_archive_title">Отправить %1$s в архив?</string>
@@ -609,6 +610,7 @@
     <string name="bots_ledger_archive_failed">Не удалось архивировать бота.</string>
     <string name="bots_ledger_retry">Повторить</string>
     <string name="bots_ledger_title">Журнал</string>
+    <string name="bots_ledger_purpose">Назначение</string>
     <string name="bots_ledger_open">Открыть журнал</string>
     <string name="bots_ledger_close">Закрыть журнал</string>
     <string name="bots_ledger_pause">Приостановить</string>
@@ -616,10 +618,13 @@
     <string name="bots_ledger_pause_hint">На паузе: бот не выдаёт задачи и расписания остановлены. Вы всё ещё можете писать ему здесь.</string>
     <string name="bots_ledger_pause_failed">Не удалось поставить на паузу или возобновить.</string>
     <string name="bots_ledger_load_failed">Не удалось загрузить журнал.</string>
+    <string name="bots_ledger_refreshing">Обновление…</string>
+    <string name="bots_ledger_refresh_failed">Не удалось обновить журнал. Показаны предыдущие данные.</string>
     <string name="bots_ledger_bot_gone">Этот бот больше не существует.</string>
     <string name="bots_ledger_tab_needs_you">Ждёт вас</string>
     <string name="bots_ledger_tab_in_progress">В работе</string>
     <string name="bots_ledger_tab_done">Готово</string>
+    <plurals name="bots_ledger_tab_count"><item quantity="one">%1$d запись</item><item quantity="few">%1$d записи</item><item quantity="many">%1$d записей</item><item quantity="other">%1$d записи</item></plurals>
     <string name="bots_ledger_needs_you_empty">Сейчас ничего не требует вашего внимания.</string>
     <string name="bots_ledger_requests">Ожидает ответа</string>
     <string name="bots_ledger_go_answer">Ответить</string>
@@ -651,7 +656,7 @@
     <string name="bots_ledger_item_confirm_cancel">Точно отменить?</string>
     <string name="bots_ledger_item_snooze">Отложить</string>
     <string name="bots_ledger_item_snooze_hour">На час</string>
-    <string name="bots_ledger_item_snooze_morning">Завтра в 9:00</string>
+    <string name="bots_ledger_item_snooze_morning">Завтра в %1$s</string>
     <string name="bots_ledger_item_unsnooze">Снять отсрочку</string>
     <string name="bots_ledger_item_worker">Воркер: %1$s</string>
     <string name="bots_ledger_item_activity">События</string>
@@ -659,6 +664,7 @@
     <string name="bots_ledger_item_closed_read_only">Задача закрыта. Создайте новую, чтобы написать ещё.</string>
     <string name="bots_ledger_action_error_item">#%1$d %2$s: %3$s</string>
     <string name="bots_ledger_events_empty">Событий пока нет.</string>
+    <string name="bots_ledger_events_failed">Не удалось загрузить события задачи.</string>
     <string name="bots_ledger_event_created">создал задачу</string>
     <string name="bots_ledger_event_status">изменил статус</string>
     <string name="bots_ledger_event_comment">прокомментировал</string>

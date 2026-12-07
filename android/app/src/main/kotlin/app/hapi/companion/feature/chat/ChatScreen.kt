@@ -283,9 +283,15 @@ internal fun ChatScreen(
     // fresh app entry like the web's per-mount useState.
     var agentTerminalVisible by rememberSaveable { mutableStateOf(false) }
     var outlineSheetOpen by remember { mutableStateOf(false) }
-    var ledgerSheetOpen by rememberSaveable { mutableStateOf(false) }
-    val homeBot by viewModel.homeBot.collectAsState()
+    val homeBot = viewModel.homeBot.collectAsState().value
+    // An open belongs to this visible destination and its current home bot;
+    // don't save a modal that could reappear when returning to the chat later.
+    var openLedgerBotId by remember(viewModel, homeBot?.id) { mutableStateOf<String?>(null) }
+    // Keep in-flight actions and their busy flags across closing/reopening the sheet.
+    val ledgerVm = remember(viewModel, homeBot?.id) { homeBot?.let(viewModel::createBotLedgerViewModel) }
+    val ledgerSheetOpen = ledgerVm != null && openLedgerBotId == ledgerVm.botId
     val botLedgerTicks by viewModel.botLedgerTicks.collectAsState()
+    LaunchedEffect(ledgerVm, homeBot) { ledgerVm?.seedBot(homeBot) }
     // Web `pendingOpen`: the panel of what waits — messages sent while the agent
     // works, sends scheduled ahead — opens over the conversation from its right
     // edge. Closed every time the session is opened.
@@ -922,7 +928,13 @@ internal fun ChatScreen(
                         BotLedgerBar(
                             bot = bot,
                             active = ledgerSheetOpen,
-                            onToggle = { ledgerSheetOpen = !ledgerSheetOpen },
+                            onToggle = {
+                                if (openLedgerBotId == bot.id) {
+                                    openLedgerBotId = null
+                                } else if (viewModel.homeBot.value?.id == bot.id && ledgerVm?.state?.value?.notFound == false) {
+                                    openLedgerBotId = bot.id
+                                }
+                            },
                         )
                     }
                     // What the hub recorded about the model the session runs on (web `ModelFallbackNotice`):
@@ -1215,25 +1227,20 @@ internal fun ChatScreen(
         )
     }
     if (ledgerSheetOpen) {
-        homeBot?.let { bot ->
-            val ledgerVm = remember(bot.id, viewModel) { viewModel.createBotLedgerViewModel(bot) }
-            LaunchedEffect(ledgerVm, bot) {
-                ledgerVm?.seedBot(bot)
-            }
-            if (ledgerVm != null) {
-                val goneMsg = stringResource(R.string.bots_ledger_bot_gone)
-                BotLedgerSheet(
-                    viewModel = ledgerVm,
-                    ledgerTick = botLedgerTicks[bot.id] ?: 0L,
-                    onDismiss = { ledgerSheetOpen = false },
-                    onOpenSession = onOpenSession,
-                    onBotGone = {
-                        toasts.showNotice(goneMsg)
-                        viewModel.onBotGone()
-                    },
-                )
-            }
-        }
+        val goneMsg = stringResource(R.string.bots_ledger_bot_gone)
+        BotLedgerSheet(
+            viewModel = ledgerVm,
+            ledgerTick = botLedgerTicks[ledgerVm.botId] ?: 0L,
+            onDismiss = { if (openLedgerBotId == ledgerVm.botId) openLedgerBotId = null },
+            onOpenSession = { sessionId ->
+                // The sheet has already closed. Don't push another copy of this chat.
+                if (sessionId != viewModel.sessionId) onOpenSession(sessionId)
+            },
+            onBotGone = {
+                toasts.showNotice(goneMsg)
+                viewModel.onBotGone()
+            },
+        )
     }
 }
 

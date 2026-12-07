@@ -15,7 +15,9 @@ import app.hapi.protocol.wire.OptionalField
 import app.hapi.protocol.wire.UpdateBotItemRequest
 import app.hapi.protocol.wire.UpdateBotRequest
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Gateway for a single bot's ledger operations (`BotApi` + `BotStore`). */
 interface BotLedgerGateway {
@@ -41,45 +44,48 @@ interface BotLedgerGateway {
 class HubBotLedgerGateway(
     private val api: BotApi,
     private val botStore: BotStore? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : BotLedgerGateway {
-    override suspend fun getBot(botId: String): BotSummary = api.getBot(botId).bot
+    // OkHttp awaits the headers asynchronously, but reading and decoding the body can block.
+    override suspend fun getBot(botId: String): BotSummary = withContext(ioDispatcher) { api.getBot(botId).bot }
 
-    override suspend fun updatePaused(botId: String, paused: Boolean): BotSummary =
+    override suspend fun updatePaused(botId: String, paused: Boolean): BotSummary = withContext(ioDispatcher) {
         if (botStore != null) {
             botStore.updateBot(botId, UpdateBotRequest(paused = paused))
         } else {
             api.updateBot(botId, UpdateBotRequest(paused = paused)).bot
         }
+    }
 
-    override suspend fun archiveBot(botId: String) {
+    override suspend fun archiveBot(botId: String): Unit = withContext(ioDispatcher) {
         if (botStore != null) botStore.archiveBot(botId) else api.archiveBot(botId)
     }
 
-    override suspend fun listItems(botId: String): List<BotItem> = api.listBotItems(botId).items
+    override suspend fun listItems(botId: String): List<BotItem> = withContext(ioDispatcher) { api.listBotItems(botId).items }
 
-    override suspend fun createItem(botId: String, request: CreateBotItemRequest) {
+    override suspend fun createItem(botId: String, request: CreateBotItemRequest): Unit = withContext(ioDispatcher) {
         api.createBotItem(botId, request)
         botStore?.scheduleRefresh()
     }
 
-    override suspend fun updateItem(botId: String, itemId: String, request: UpdateBotItemRequest) {
+    override suspend fun updateItem(botId: String, itemId: String, request: UpdateBotItemRequest): Unit = withContext(ioDispatcher) {
         api.updateBotItem(botId, itemId, request)
         botStore?.scheduleRefresh()
     }
 
-    override suspend fun commentItem(botId: String, itemId: String, text: String) {
+    override suspend fun commentItem(botId: String, itemId: String, text: String): Unit = withContext(ioDispatcher) {
         api.commentBotItem(botId, itemId, BotItemCommentRequest(text = text))
         botStore?.scheduleRefresh()
     }
 
     override suspend fun listItemEvents(botId: String, itemId: String): List<BotItemEvent> =
-        api.listBotItemEvents(botId, itemId).events
+        withContext(ioDispatcher) { api.listBotItemEvents(botId, itemId).events }
 
     override suspend fun getNeedsYou(botId: String): List<NeedsYouEntry> =
-        api.getBotNeedsYou(botId).entries
+        withContext(ioDispatcher) { api.getBotNeedsYou(botId).entries }
 
     override suspend fun listWorkers(botId: String): List<BotWorker> =
-        api.listBotWorkers(botId).workers
+        withContext(ioDispatcher) { api.listBotWorkers(botId).workers }
 }
 
 data class LedgerActionErrorUi(
@@ -116,6 +122,7 @@ data class BotLedgerUiState(
     val pauseError: String? = null,
     val archiveBusy: Boolean = false,
     val actionError: LedgerActionErrorUi? = null,
+    val hasLoadedSnapshot: Boolean = false,
 )
 
 class BotLedgerViewModel(
@@ -124,12 +131,28 @@ class BotLedgerViewModel(
     private val scope: CoroutineScope,
     initialBot: BotSummary? = null,
 ) {
-    private val mutableState = MutableStateFlow(BotLedgerUiState(bot = initialBot))
+    private val mutableState = MutableStateFlow(BotLedgerUiState(bot = initialBot?.takeIf { it.id == botId }))
     val state: StateFlow<BotLedgerUiState> = mutableState.asStateFlow()
+
+    // The chat scope and Compose callers can run on different dispatchers. Only
+    // state transitions share this lock; no gateway call runs under it.
+    private val stateLock = Any()
+    private var latestReadId = 0L
+    private var botRevision = 0L
+    private var lastStoreBot = mutableState.value.bot
+    private var confirmedItems = emptyList<BotItem>()
+    private val pendingPatches = mutableMapOf<String, UpdateBotItemRequest>()
+    private val itemEventReads = mutableMapOf<String, Any>()
 
     fun seedBot(summary: BotSummary?) {
         if (summary == null || summary.id != botId) return
-        mutableState.update { cur -> cur.copy(bot = cur.bot ?: summary) }
+        synchronized(stateLock) {
+            // Do not let a repeated list seed overwrite a fresher ledger GET.
+            if (summary == lastStoreBot || !summary.isAtLeastAsNewAs(mutableState.value.bot)) return
+            lastStoreBot = summary
+            botRevision++
+            mutableState.update { it.copy(bot = summary) }
+        }
     }
 
     fun setTab(tab: BotItemTab) {
@@ -157,9 +180,27 @@ class BotLedgerViewModel(
     }
 
     suspend fun refreshNow(showLoading: Boolean = false) {
-        if (showLoading) {
-            mutableState.update { it.copy(loading = true, loadFailed = false, loadError = null) }
+        readSnapshot(synchronized(stateLock) { beginReadLocked(clearError = showLoading) })
+    }
+
+    private data class LedgerRead(val id: Long, val botRevision: Long)
+
+    // Assign the authority before starting I/O. A successful PATCH also starts
+    // its read here, under the same lock as its local commit.
+    private fun beginReadLocked(clearError: Boolean = false): LedgerRead {
+        val read = LedgerRead(++latestReadId, botRevision)
+        mutableState.update {
+            if (clearError) it.copy(loading = true, loadFailed = false, loadError = null)
+            else it.copy(loading = true)
         }
+        return read
+    }
+
+    private inline fun forCurrentRead(read: LedgerRead, commit: () -> Unit) {
+        synchronized(stateLock) { if (read.id == latestReadId) commit() }
+    }
+
+    private suspend fun readSnapshot(read: LedgerRead) {
         try {
             val (bot, needsYou, items, workers) = coroutineScope {
                 val b = async { gateway.getBot(botId) }
@@ -168,28 +209,40 @@ class BotLedgerViewModel(
                 val w = async { gateway.listWorkers(botId) }
                 Quad(b.await(), n.await(), i.await(), w.await())
             }
-            mutableState.update { cur ->
-                cur.copy(
-                    bot = bot,
-                    needsYou = needsYou,
-                    items = items,
-                    workers = workers,
-                    loading = false,
-                    loadFailed = false,
-                    loadError = null,
-                )
+            forCurrentRead(read) {
+                confirmedItems = items
+                val displayItems = itemsWithPendingPatches()
+                mutableState.update { cur ->
+                    // A same-version GET already in flight must not revert a pause
+                    // write or a summary received from the hub's bot list via SSE.
+                    val currentBot = cur.bot
+                    val useReadBot = currentBot == null || bot.updatedAt > currentBot.updatedAt ||
+                        (bot.updatedAt == currentBot.updatedAt && read.botRevision == botRevision)
+                    cur.copy(
+                        bot = if (useReadBot) bot else currentBot,
+                        needsYou = needsYou,
+                        items = displayItems,
+                        workers = workers,
+                        loading = false,
+                        loadFailed = false,
+                        loadError = null,
+                        notFound = false,
+                        hasLoadedSnapshot = true,
+                    )
+                }
             }
         } catch (c: CancellationException) {
+            forCurrentRead(read) { mutableState.update { it.copy(loading = false) } }
             throw c
         } catch (e: Exception) {
-            if (isBotNotFound(e)) {
-                mutableState.update { it.copy(loading = false, notFound = true) }
-            } else {
+            forCurrentRead(read) {
+                val gone = isBotNotFound(e)
                 mutableState.update {
                     it.copy(
                         loading = false,
-                        loadFailed = true,
-                        loadError = e.message?.takeIf { m -> m.isNotBlank() },
+                        loadFailed = !gone,
+                        loadError = if (gone) null else e.message?.takeIf { m -> m.isNotBlank() },
+                        notFound = gone,
                     )
                 }
             }
@@ -197,59 +250,82 @@ class BotLedgerViewModel(
     }
 
     fun loadItemEvents(itemId: String) {
-        mutableState.update { cur ->
-            val prev = cur.eventsByItem[itemId] ?: BotItemEventsUi()
-            cur.copy(eventsByItem = cur.eventsByItem + (itemId to prev.copy(loading = true, failed = false, error = null)))
-        }
         scope.launch {
+            val read = Any()
+            synchronized(stateLock) {
+                itemEventReads[itemId] = read
+                updateItemEvents(itemId) { it.copy(loading = true, failed = false, error = null) }
+            }
             try {
                 val events = gateway.listItemEvents(botId, itemId)
-                mutableState.update { cur ->
-                    cur.copy(eventsByItem = cur.eventsByItem + (itemId to BotItemEventsUi(events = events, loading = false)))
-                }
+                finishItemEventsRead(itemId, read) { BotItemEventsUi(events = events) }
             } catch (c: CancellationException) {
+                finishItemEventsRead(itemId, read) { it.copy(loading = false) }
                 throw c
             } catch (e: Exception) {
-                mutableState.update { cur ->
-                    val prev = cur.eventsByItem[itemId] ?: BotItemEventsUi()
-                    cur.copy(
-                        eventsByItem = cur.eventsByItem + (
-                            itemId to prev.copy(
-                                loading = false,
-                                failed = true,
-                                error = e.message?.takeIf { m -> m.isNotBlank() },
-                            )
-                        ),
-                    )
+                finishItemEventsRead(itemId, read) {
+                    it.copy(loading = false, failed = true, error = e.message?.takeIf { m -> m.isNotBlank() })
                 }
             }
+        }
+    }
+
+    private fun finishItemEventsRead(itemId: String, read: Any, update: (BotItemEventsUi) -> BotItemEventsUi) {
+        synchronized(stateLock) {
+            if (itemEventReads[itemId] !== read) return
+            itemEventReads.remove(itemId)
+            updateItemEvents(itemId, update)
+        }
+    }
+
+    private fun updateItemEvents(itemId: String, update: (BotItemEventsUi) -> BotItemEventsUi) {
+        mutableState.update { cur ->
+            val prev = cur.eventsByItem[itemId] ?: BotItemEventsUi()
+            cur.copy(eventsByItem = cur.eventsByItem + (itemId to update(prev)))
         }
     }
 
     fun togglePaused() {
-        val current = mutableState.value.bot ?: return
-        if (mutableState.value.pauseBusy) return
-        val nextPaused = current.state != "paused"
-        mutableState.update { it.copy(pauseBusy = true, pauseError = null) }
         scope.launch {
+            val nextPaused = synchronized(stateLock) {
+                val cur = mutableState.value
+                val bot = cur.bot ?: return@launch
+                if (cur.pauseBusy) return@launch
+                mutableState.update { it.copy(pauseBusy = true, pauseError = null) }
+                bot.state != "paused"
+            }
             try {
                 val updated = gateway.updatePaused(botId, nextPaused)
-                mutableState.update { it.copy(bot = updated, pauseBusy = false) }
+                synchronized(stateLock) {
+                    botRevision++
+                    mutableState.update { cur ->
+                        if (updated.isAtLeastAsNewAs(cur.bot)) cur.copy(bot = updated) else cur
+                    }
+                }
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                mutableState.update {
-                    it.copy(
-                        pauseBusy = false,
-                        pauseError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
-                    )
-                }
+                mutableState.update { it.copy(pauseError = e.message?.takeIf { m -> m.isNotBlank() } ?: "") }
+            } finally {
+                mutableState.update { it.copy(pauseBusy = false) }
             }
         }
     }
 
-    suspend fun archiveBot() {
-        mutableState.update { it.copy(archiveBusy = true) }
+    private fun BotSummary.isAtLeastAsNewAs(other: BotSummary?): Boolean =
+        other == null || updatedAt >= other.updatedAt
+
+    // Optimism can remove the calling row from composition. It awaits a child
+    // of the chat lifetime, not its own child; losing the waiter cannot lose a
+    // confirmed write. Capture failures so an ordinary parent Job is safe too.
+    private suspend fun <T> inLedgerScope(write: suspend () -> T): T =
+        scope.async { runCatching { write() } }.await().getOrThrow()
+
+    suspend fun archiveBot(): Unit = inLedgerScope {
+        synchronized(stateLock) {
+            if (mutableState.value.archiveBusy) return@inLedgerScope
+            mutableState.update { it.copy(archiveBusy = true) }
+        }
         try {
             gateway.archiveBot(botId)
         } finally {
@@ -257,8 +333,12 @@ class BotLedgerViewModel(
         }
     }
 
-    suspend fun createItem(title: String, detail: String?) {
-        mutableState.update { it.copy(creatingItem = true) }
+    suspend fun createItem(title: String, detail: String?): Unit = inLedgerScope {
+        synchronized(stateLock) {
+            if (mutableState.value.creatingItem) return@inLedgerScope
+            mutableState.update { it.copy(creatingItem = true) }
+        }
+        var created = false
         try {
             gateway.createItem(
                 botId,
@@ -267,64 +347,99 @@ class BotLedgerViewModel(
                     detail = detail?.trim()?.takeIf { it.isNotEmpty() },
                 ),
             )
-            setDraft(NEW_ITEM_TITLE_DRAFT_ID, "")
-            setDraft(NEW_ITEM_DETAIL_DRAFT_ID, "")
-            refreshNow(showLoading = false)
+            created = true
+            refreshNow()
         } finally {
-            mutableState.update { it.copy(creatingItem = false) }
-        }
-    }
-
-    suspend fun patchItem(itemId: String, request: UpdateBotItemRequest): Boolean {
-        val snapshot = mutableState.value.items
-        val targetItem = snapshot.firstOrNull { it.id == itemId }
-        mutableState.update { cur ->
-            val optimistic = cur.items.map { item ->
-                if (item.id != itemId) {
-                    item
-                } else {
-                    item.copy(
-                        status = request.status ?: item.status,
-                        snoozedUntil = when (val s = request.snoozedUntil) {
-                            OptionalField.Absent -> item.snoozedUntil
-                            is OptionalField.Present -> s.value
-                        },
+            // The sheet awaiting this may already be closed. Clear its form
+            // only after the write succeeds, even if reconciliation fails.
+            mutableState.update {
+                if (created) {
+                    it.copy(
+                        creatingItem = false,
+                        addingItem = false,
+                        drafts = it.drafts - NEW_ITEM_TITLE_DRAFT_ID - NEW_ITEM_DETAIL_DRAFT_ID,
                     )
+                } else {
+                    it.copy(creatingItem = false)
                 }
             }
-            cur.copy(items = optimistic, busyItems = cur.busyItems + itemId, actionError = null)
-        }
-        return try {
-            gateway.updateItem(botId, itemId, request)
-            refreshNow(showLoading = false)
-            true
-        } catch (c: CancellationException) {
-            throw c
-        } catch (e: Exception) {
-            mutableState.update { cur ->
-                cur.copy(
-                    items = snapshot,
-                    actionError = LedgerActionErrorUi(
-                        text = e.message?.takeIf { m -> m.isNotBlank() },
-                        itemId = itemId,
-                        number = targetItem?.number,
-                        title = targetItem?.title,
-                    ),
-                )
-            }
-            false
-        } finally {
-            mutableState.update { it.copy(busyItems = it.busyItems - itemId) }
         }
     }
 
-    suspend fun commentItem(itemId: String, text: String): String? {
-        if (itemId in mutableState.value.pendingComments) return null
-        mutableState.update { it.copy(pendingComments = it.pendingComments + itemId) }
-        return try {
+    suspend fun patchItem(itemId: String, request: UpdateBotItemRequest): Boolean = inLedgerScope {
+        val targetItem = synchronized(stateLock) {
+            val cur = mutableState.value
+            if (itemId in cur.busyItems || itemId in cur.pendingComments) return@inLedgerScope false
+            val target = confirmedItems.firstOrNull { it.id == itemId }
+            pendingPatches[itemId] = request
+            val optimistic = itemsWithPendingPatches()
+            mutableState.update {
+                it.copy(items = optimistic, busyItems = it.busyItems + itemId, actionError = null)
+            }
+            target
+        }
+        var failure: LedgerActionErrorUi? = null
+        try {
+            try {
+                gateway.updateItem(botId, itemId, request)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                failure = LedgerActionErrorUi(
+                    text = e.message?.takeIf { it.isNotBlank() },
+                    itemId = itemId,
+                    number = targetItem?.number,
+                    title = targetItem?.title,
+                )
+                return@inLedgerScope false
+            }
+
+            val read = synchronized(stateLock) {
+                // PATCH returns no item. Keep only the fields we optimistically
+                // changed until the server read can reconcile the full snapshot.
+                confirmedItems = confirmedItems.map { if (it.id == itemId) it.withPatch(request) else it }
+                pendingPatches.remove(itemId)
+                beginReadLocked()
+            }
+            readSnapshot(read)
+            true
+        } finally {
+            synchronized(stateLock) {
+                // On failure or transport cancellation drop this overlay only.
+                // This preserves any other patch and any concurrent server read.
+                pendingPatches.remove(itemId)
+                val displayItems = itemsWithPendingPatches()
+                mutableState.update {
+                    it.copy(items = displayItems, busyItems = it.busyItems - itemId, actionError = failure ?: it.actionError)
+                }
+            }
+        }
+    }
+
+    private fun itemsWithPendingPatches(): List<BotItem> =
+        if (pendingPatches.isEmpty()) confirmedItems else confirmedItems.map { item ->
+            pendingPatches[item.id]?.let { item.withPatch(it) } ?: item
+        }
+
+    private fun BotItem.withPatch(request: UpdateBotItemRequest): BotItem = copy(
+        status = request.status ?: status,
+        snoozedUntil = when (val snooze = request.snoozedUntil) {
+            OptionalField.Absent -> snoozedUntil
+            is OptionalField.Present -> snooze.value
+        },
+    )
+
+    suspend fun commentItem(itemId: String, text: String): String? = inLedgerScope {
+        synchronized(stateLock) {
+            val cur = mutableState.value
+            if (itemId in cur.pendingComments) return@inLedgerScope null
+            if (itemId in cur.busyItems) return@inLedgerScope ""
+            mutableState.update { it.copy(pendingComments = it.pendingComments + itemId) }
+        }
+        try {
             gateway.commentItem(botId, itemId, text.trim())
             setDraft(itemId, "")
-            refreshNow(showLoading = false)
+            refreshNow()
             if (itemId in mutableState.value.eventsByItem) loadItemEvents(itemId)
             null
         } catch (c: CancellationException) {

@@ -6,64 +6,91 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import app.hapi.companion.R
-import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
-import app.hapi.companion.ui.components.HapiDialogConfirmButton
-import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.components.HapiIcons
-import app.hapi.companion.ui.components.HapiTextField
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
@@ -95,7 +122,9 @@ import app.hapi.protocol.wire.validateBotItemDetail
 import app.hapi.protocol.wire.validateBotItemTitle
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Phone bar below the chat header (`web/src/components/Bots/BotLedgerBar.tsx`). */
@@ -173,21 +202,18 @@ fun BotLedgerSheet(
 ) {
     val state by viewModel.state.collectAsState()
 
-    LaunchedEffect(viewModel.botId, ledgerTick) {
+    LaunchedEffect(viewModel, ledgerTick) {
         viewModel.refreshNow(showLoading = state.bot == null && state.loading)
     }
 
-    LaunchedEffect(state.notFound) {
+    LaunchedEffect(viewModel, state.notFound) {
         if (state.notFound) {
             onBotGone()
             onDismiss()
         }
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
+    BotLedgerWindow(onDismiss = onDismiss) {
         BotLedgerSheetContent(
             state = state,
             onDismiss = onDismiss,
@@ -235,290 +261,246 @@ internal fun BotLedgerSheetContent(
     val scope = rememberCoroutineScope()
     val bot = state.bot
     val split = remember(state.items, state.needsYou) { splitBotItems(state.items, state.needsYou) }
-    val status = bot?.let(::botDisplayStatus)
-    val pausable = bot != null && bot.state != "creating" && bot.state != "failed" && bot.state != "archived"
+    val workerNames = remember(state.workers) { state.workers.associate { it.sessionId to it.name } }
+    val hasSnapshot = state.hasLoadedSnapshot || state.items.isNotEmpty() ||
+        state.needsYou.isNotEmpty() || state.workers.isNotEmpty()
+    val showBody = hasSnapshot || (!state.loading && !state.loadFailed)
 
-    var archiveConfirmOpen by remember { mutableStateOf(false) }
-    var archiveError by remember { mutableStateOf<String?>(null) }
+    var archiveConfirmOpen by rememberSaveable { mutableStateOf(false) }
+    var archiveError by rememberSaveable { mutableStateOf<String?>(null) }
+    var createError by rememberSaveable { mutableStateOf<String?>(null) }
+    var purposeExpanded by rememberSaveable { mutableStateOf(false) }
+    var workersExpanded by rememberSaveable { mutableStateOf(false) }
+    val needsList = rememberLazyListState()
+    val progressList = rememberLazyListState()
+    val doneList = rememberLazyListState()
+    val workerList = rememberLazyListState()
+    val failedComments = remember { mutableStateMapOf<String, FailedLedgerComment>() }
+    val patchAttempts = remember { mutableStateMapOf<String, LedgerItemAction>() }
+    val commentFailFallback = stringResource(R.string.bots_ledger_comment_failed)
+    val createFailFallback = stringResource(R.string.bots_ledger_item_action_failed)
 
     fun sessionLabel(sessionId: String): String {
         if (bot != null && sessionId == bot.homeChatSessionId) return bot.name
-        return state.workers.firstOrNull { it.sessionId == sessionId }?.name ?: sessionId.take(8)
+        return workerNames[sessionId]?.takeIf { it.isNotBlank() } ?: sessionId.take(8)
+    }
+
+    // A mutation must not be owned by a lazy row. An optimistic status change
+    // can move the item to a different tab before the request returns.
+    fun submitPatch(itemId: String, action: LedgerItemAction) {
+        if (itemId in state.busyItems || itemId in state.pendingComments) return
+        patchAttempts[itemId] = action
+        scope.launch {
+            if (onPatchItem(itemId, action.request())) patchAttempts.remove(itemId)
+        }
+    }
+
+    fun submitComment(itemId: String, text: String) {
+        if (itemId in state.pendingComments || itemId in state.busyItems) return
+        failedComments.remove(itemId)
+        scope.launch {
+            onCommentItem(itemId, text)?.let { error ->
+                failedComments[itemId] = FailedLedgerComment(text, error.ifBlank { commentFailFallback })
+            }
+        }
+    }
+
+    fun setDraft(id: String, text: String) {
+        failedComments.remove(id)
+        if (id == BotLedgerViewModel.NEW_ITEM_TITLE_DRAFT_ID || id == BotLedgerViewModel.NEW_ITEM_DETAIL_DRAFT_ID) {
+            createError = null
+        }
+        onSetDraft(id, text)
+    }
+
+    fun setAddingItem(adding: Boolean) {
+        createError = null
+        onSetAddingItem(adding)
+    }
+
+    fun createItem(title: String, detail: String?) {
+        createError = null
+        scope.launch {
+            try {
+                onCreateItem(title, detail)
+                onSetAddingItem(false)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                createError = e.message?.takeIf { it.isNotBlank() } ?: createFailFallback
+            }
+        }
     }
 
     Surface(
-        modifier = modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-            .testTag("bot-ledger-sheet"),
+        modifier = modifier.fillMaxSize().testTag("bot-ledger-sheet"),
         color = tokens.bg,
         contentColor = tokens.fg,
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Header
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = bot?.name ?: stringResource(R.string.bots_ledger_title),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.fg,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (status != null) {
-                        val toneColor = when (status.tone) {
-                            BotStatusTone.NORMAL -> MaterialTheme.hapi.hint
-                            BotStatusTone.WARNING -> tokens.badgeWarningText
-                            BotStatusTone.DANGER -> if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600
-                        }
-                        Text(
-                            text = stringResource(ledgerStatusLabelRes(status)),
-                            fontSize = 12.sp,
-                            color = toneColor,
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            // These are the remaining *safe* constraints after the window handles
+            // bars/cutout/IME. When short, keep secondary chrome with the scrollable body.
+            val density = LocalDensity.current
+            val fontScale = density.fontScale
+            val compact = maxHeight < 360.dp * fontScale
+            val pauseInMenu = compact || maxWidth < 300.dp * fontScale
+            // Even on a tall phone, editing gets the full space above the keyboard:
+            // keep worker controls reachable at the end of the scroll, not pinned over the form.
+            val inlineWorkers = WindowInsets.ime.getBottom(density) > 0 || maxHeight < 500.dp * fontScale
+            val workerMaxHeight = minOf(200.dp, maxHeight * 0.25f)
+            val feedbackMaxHeight = minOf(144.dp, maxHeight * 0.25f)
+            val listState = when (state.activeTab) {
+                BotItemTab.NEEDS_YOU -> needsList
+                BotItemTab.IN_PROGRESS -> progressList
+                BotItemTab.DONE -> doneList
+            }
+            val failedActionId = state.actionError?.itemId
+            val failedAction = failedActionId?.let { patchAttempts[it] }
+            val retryAction: (() -> Unit)? = if (failedActionId != null && failedAction != null) {
+                { submitPatch(failedActionId, failedAction) }
+            } else {
+                null
+            }
+            val dismissAction = {
+                failedActionId?.let { patchAttempts.remove(it) }
+                onDismissActionError()
+            }
+            val hasFeedback = state.loading || state.loadFailed || state.pauseError != null || state.actionError != null
+
+            Column(Modifier.fillMaxSize()) {
+                LedgerHeader(
+                    bot = bot,
+                    compact = compact,
+                    pauseInMenu = pauseInMenu,
+                    pauseBusy = state.pauseBusy,
+                    archiveBusy = state.archiveBusy,
+                    onDismiss = onDismiss,
+                    onTogglePaused = onTogglePaused,
+                    onArchive = {
+                        archiveError = null
+                        archiveConfirmOpen = true
+                    },
+                )
+                HorizontalDivider(color = tokens.divider)
+                if (showBody) {
+                    LedgerTabs(state.activeTab, state.needsYou.size, split.inProgress.size, split.done.size, onSelectTab)
+                    HorizontalDivider(color = tokens.divider)
+                    if (!compact && hasFeedback) {
+                        LedgerFeedback(
+                            state, onRetry, onTogglePaused, retryAction, dismissAction,
+                            modifier = Modifier
+                                .heightIn(max = feedbackMaxHeight)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
                         )
                     }
                 }
-                if (pausable) {
-                    val isPaused = bot?.state == "paused"
-                    HapiButton(
-                        label = stringResource(if (isPaused) R.string.bots_ledger_resume else R.string.bots_ledger_pause),
-                        onClick = onTogglePaused,
-                        enabled = !state.pauseBusy,
-                        size = HapiButtonSize.Small,
-                        variant = if (isPaused) HapiButtonVariant.Filled else HapiButtonVariant.Outline,
-                        modifier = Modifier.testTag("bot-ledger-pause-button"),
-                    )
-                }
-                if (bot != null && bot.state != "creating") {
-                    IconButton(
-                        onClick = {
-                            archiveError = null
-                            archiveConfirmOpen = true
-                        },
-                        enabled = !state.archiveBusy,
-                        modifier = Modifier.size(32.dp).testTag("bot-ledger-archive-button"),
-                    ) {
-                        Icon(
-                            imageVector = HapiIcons.Archive,
-                            contentDescription = stringResource(R.string.bots_ledger_archive),
-                            tint = MaterialTheme.hapi.hint,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(32.dp).testTag("bot-ledger-close-button"),
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth().testTag("bot-ledger-body"),
+                    state = listState,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(
-                        imageVector = HapiIcons.X,
-                        contentDescription = stringResource(R.string.bots_ledger_close),
-                        tint = MaterialTheme.hapi.hint,
-                        modifier = Modifier.size(16.dp),
+                    if (!showBody) {
+                        item(key = "initial-state") {
+                            LedgerInitialState(
+                                loading = state.loading,
+                                error = state.loadError,
+                                onRetry = onRetry,
+                                modifier = Modifier.heightIn(min = if (compact) 0.dp else 180.dp),
+                            )
+                        }
+                    } else {
+                        if (compact && hasFeedback) {
+                            item(key = "ledger-feedback") {
+                                LedgerFeedback(state, onRetry, onTogglePaused, retryAction, dismissAction)
+                            }
+                        }
+                        val purpose = bot?.purpose.orEmpty().trim()
+                        if (purpose.isNotEmpty()) {
+                            item(key = "bot-purpose") {
+                                LedgerPurpose(purpose, purposeExpanded) { purposeExpanded = !purposeExpanded }
+                            }
+                        }
+                        if (bot?.state == "paused") {
+                            item(key = "paused-hint") {
+                                Text(
+                                    text = stringResource(R.string.bots_ledger_pause_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.hapi.hint,
+                                )
+                            }
+                        }
+                        when (state.activeTab) {
+                            BotItemTab.NEEDS_YOU -> needsYouItems(
+                                entries = state.needsYou,
+                                items = state.items,
+                                botName = bot?.name.orEmpty(),
+                                drafts = state.drafts,
+                                pendingComments = state.pendingComments,
+                                busyItems = state.busyItems,
+                                failedComments = failedComments,
+                                sessionLabel = ::sessionLabel,
+                                onOpenSession = onOpenSession,
+                                onSetDraft = ::setDraft,
+                                onComment = ::submitComment,
+                                onPatchItem = ::submitPatch,
+                            )
+                            BotItemTab.IN_PROGRESS, BotItemTab.DONE -> ledgerItems(
+                                items = if (state.activeTab == BotItemTab.DONE) split.done else split.inProgress,
+                                state = state,
+                                createError = createError,
+                                failedComments = failedComments,
+                                sessionLabel = ::sessionLabel,
+                                onOpenSession = onOpenSession,
+                                onAddingChange = ::setAddingItem,
+                                onSetDraft = ::setDraft,
+                                onCreateItem = ::createItem,
+                                onPatchItem = ::submitPatch,
+                                onCommentItem = ::submitComment,
+                                onExpandItem = onExpandItem,
+                            )
+                        }
+                        if (inlineWorkers) {
+                            item(key = "workers") {
+                                BotWorkersFooter(
+                                    state.workers, workersExpanded, { workersExpanded = !workersExpanded },
+                                    workerMaxHeight, workerList, ::sessionLabel, onOpenSession,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (showBody && !inlineWorkers) {
+                    BotWorkersFooter(
+                        state.workers, workersExpanded, { workersExpanded = !workersExpanded },
+                        workerMaxHeight, workerList, ::sessionLabel, onOpenSession,
                     )
                 }
             }
-
-            if (bot?.state == "paused") {
-                Text(
-                    text = stringResource(R.string.bots_ledger_pause_hint),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.hapi.hint,
-                    modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp),
-                )
-            }
-            if (state.pauseError != null) {
-                Text(
-                    text = state.pauseError.takeIf { it.isNotBlank() } ?: stringResource(R.string.bots_ledger_pause_failed),
-                    fontSize = 12.sp,
-                    color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
-                    modifier = Modifier.padding(horizontal = 12.dp).padding(bottom = 6.dp),
-                )
-            }
-            HorizontalDivider(color = tokens.border)
-
-            // Tabs
-            Row(modifier = Modifier.fillMaxWidth()) {
-                LedgerTabButton(
-                    label = stringResource(R.string.bots_ledger_tab_needs_you),
-                    count = state.needsYou.size,
-                    selected = state.activeTab == BotItemTab.NEEDS_YOU,
-                    badgeUrgent = true,
-                    onClick = { onSelectTab(BotItemTab.NEEDS_YOU) },
-                    modifier = Modifier.weight(1f).testTag("bot-tab-needs-you"),
-                )
-                LedgerTabButton(
-                    label = stringResource(R.string.bots_ledger_tab_in_progress),
-                    count = split.inProgress.size,
-                    selected = state.activeTab == BotItemTab.IN_PROGRESS,
-                    badgeUrgent = false,
-                    onClick = { onSelectTab(BotItemTab.IN_PROGRESS) },
-                    modifier = Modifier.weight(1f).testTag("bot-tab-in-progress"),
-                )
-                LedgerTabButton(
-                    label = stringResource(R.string.bots_ledger_tab_done),
-                    count = split.done.size,
-                    selected = state.activeTab == BotItemTab.DONE,
-                    badgeUrgent = false,
-                    onClick = { onSelectTab(BotItemTab.DONE) },
-                    modifier = Modifier.weight(1f).testTag("bot-tab-done"),
-                )
-            }
-            HorizontalDivider(color = tokens.border)
-
-            // Body
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when {
-                    state.loading -> {
-                        Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                            Text(stringResource(R.string.app_loading), fontSize = 14.sp, color = MaterialTheme.hapi.hint)
-                        }
-                    }
-                    state.loadFailed && state.items.isEmpty() && state.needsYou.isEmpty() -> {
-                        Column(
-                            modifier = Modifier.fillMaxSize().padding(24.dp),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text(
-                                text = state.loadError ?: stringResource(R.string.bots_ledger_load_failed),
-                                fontSize = 13.sp,
-                                color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            HapiButton(
-                                label = stringResource(R.string.bots_ledger_retry),
-                                onClick = onRetry,
-                                size = HapiButtonSize.Small,
-                                variant = HapiButtonVariant.Secondary,
-                            )
-                        }
-                    }
-                    else -> {
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            state.actionError?.let { err ->
-                                val msg = err.text ?: stringResource(R.string.bots_ledger_item_action_failed)
-                                val displayMsg = if (err.number != null && err.title != null) {
-                                    stringResource(R.string.bots_ledger_action_error_item, err.number, err.title, msg)
-                                } else {
-                                    msg
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .background(if (tokens.isDark) HapiPalette.red900.copy(alpha = 0.25f) else HapiPalette.red50)
-                                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                                        .testTag("bot-ledger-action-error"),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = displayMsg,
-                                        fontSize = 12.sp,
-                                        color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        text = "×",
-                                        fontSize = 15.sp,
-                                        color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
-                                        modifier = Modifier.clickable(onClick = onDismissActionError).padding(horizontal = 6.dp),
-                                    )
-                                }
-                            }
-
-                            when (state.activeTab) {
-                                BotItemTab.NEEDS_YOU -> NeedsYouTab(
-                                    entries = state.needsYou,
-                                    items = state.items,
-                                    botName = bot?.name ?: "",
-                                    drafts = state.drafts,
-                                    pendingComments = state.pendingComments,
-                                    busyItems = state.busyItems,
-                                    sessionLabel = ::sessionLabel,
-                                    onOpenSession = onOpenSession,
-                                    onSetDraft = onSetDraft,
-                                    onComment = onCommentItem,
-                                    onPatchItem = onPatchItem,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                BotItemTab.IN_PROGRESS -> ItemsTab(
-                                    items = split.inProgress,
-                                    done = false,
-                                    adding = state.addingItem,
-                                    creatingItem = state.creatingItem,
-                                    drafts = state.drafts,
-                                    eventsByItem = state.eventsByItem,
-                                    pendingComments = state.pendingComments,
-                                    busyItems = state.busyItems,
-                                    sessionLabel = ::sessionLabel,
-                                    onOpenSession = onOpenSession,
-                                    onAddingChange = onSetAddingItem,
-                                    onSetDraft = onSetDraft,
-                                    onCreateItem = onCreateItem,
-                                    onPatchItem = onPatchItem,
-                                    onCommentItem = onCommentItem,
-                                    onExpandItem = onExpandItem,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                BotItemTab.DONE -> ItemsTab(
-                                    items = split.done,
-                                    done = true,
-                                    adding = false,
-                                    creatingItem = false,
-                                    drafts = state.drafts,
-                                    eventsByItem = state.eventsByItem,
-                                    pendingComments = state.pendingComments,
-                                    busyItems = state.busyItems,
-                                    sessionLabel = ::sessionLabel,
-                                    onOpenSession = onOpenSession,
-                                    onAddingChange = {},
-                                    onSetDraft = onSetDraft,
-                                    onCreateItem = onCreateItem,
-                                    onPatchItem = onPatchItem,
-                                    onCommentItem = onCommentItem,
-                                    onExpandItem = onExpandItem,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            BotWorkersFooter(
-                workers = state.workers,
-                sessionLabel = ::sessionLabel,
-                onOpenSession = onOpenSession,
-            )
         }
     }
 
     if (archiveConfirmOpen && bot != null) {
         val failText = stringResource(R.string.bots_ledger_archive_failed)
-        HapiAlertDialog(
+        AlertDialog(
+            modifier = Modifier.testTag("bot-ledger-archive-dialog"),
+            containerColor = tokens.dialogBg,
             onDismissRequest = { if (!state.archiveBusy) archiveConfirmOpen = false },
             title = { Text(stringResource(R.string.bots_row_archive_title, bot.name)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     Text(stringResource(R.string.bots_ledger_archive_desc))
-                    archiveError?.let { msg ->
-                        Text(msg, fontSize = 12.sp, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600)
-                    }
+                    archiveError?.let { LedgerErrorText(it) }
                 }
             },
             confirmButton = {
-                HapiDialogConfirmButton(
-                    label = stringResource(R.string.bots_ledger_archive_confirm),
-                    variant = HapiButtonVariant.Destructive,
+                TextButton(
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("bot-ledger-archive-confirm"),
+                    colors = ButtonDefaults.textButtonColors(contentColor = ledgerErrorColor()),
                     enabled = !state.archiveBusy,
                     onClick = {
                         archiveError = null
@@ -533,15 +515,168 @@ internal fun BotLedgerSheetContent(
                             }
                         }
                     },
-                )
+                ) { Text(stringResource(R.string.bots_ledger_archive_confirm)) }
             },
             dismissButton = {
-                HapiDialogDismissButton(
-                    label = stringResource(R.string.home_cancel),
+                TextButton(
+                    modifier = Modifier.heightIn(min = 48.dp),
                     enabled = !state.archiveBusy,
                     onClick = { archiveConfirmOpen = false },
-                )
+                ) { Text(stringResource(R.string.home_cancel)) }
             },
+        )
+    }
+}
+
+@Composable
+private fun LedgerHeader(
+    bot: BotSummary?,
+    compact: Boolean,
+    pauseInMenu: Boolean,
+    pauseBusy: Boolean,
+    archiveBusy: Boolean,
+    onDismiss: () -> Unit,
+    onTogglePaused: () -> Unit,
+    onArchive: () -> Unit,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val pausable = bot?.state == "active" || bot?.state == "paused"
+    val archivable = bot != null && bot.state != "creating" && bot.state != "archived"
+    val isPaused = bot?.state == "paused"
+    val pauseLabel = stringResource(if (isPaused) R.string.bots_ledger_resume else R.string.bots_ledger_pause)
+    var menuOpen by remember { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxWidth().padding(top = if (compact) 0.dp else 4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f).padding(vertical = if (compact) 4.dp else 0.dp)) {
+                Text(
+                    text = stringResource(R.string.bots_ledger_title),
+                    style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.semantics { heading() },
+                )
+                if (compact && bot != null) LedgerIdentity(bot, compact = true)
+            }
+            if (archivable || (pauseInMenu && pausable)) {
+                Box {
+                    IconButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.size(48.dp).testTag("bot-ledger-more-button"),
+                    ) {
+                        Icon(HapiIcons.MoreVertical, stringResource(R.string.session_more_actions), tint = tokens.fg, modifier = Modifier.size(21.dp))
+                    }
+                    DropdownMenu(
+                        expanded = menuOpen,
+                        onDismissRequest = { menuOpen = false },
+                    ) {
+                        if (pauseInMenu && pausable) {
+                            DropdownMenuItem(
+                                text = { Text(pauseLabel) },
+                                enabled = !pauseBusy && !archiveBusy,
+                                onClick = { menuOpen = false; onTogglePaused() },
+                                modifier = Modifier.testTag("bot-ledger-pause-button"),
+                            )
+                        }
+                        if (archivable) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.bots_ledger_archive), color = ledgerErrorColor()) },
+                                leadingIcon = { Icon(HapiIcons.Archive, null, tint = ledgerErrorColor(), modifier = Modifier.size(20.dp)) },
+                                enabled = !archiveBusy,
+                                onClick = { menuOpen = false; onArchive() },
+                                modifier = Modifier.testTag("bot-ledger-archive-button"),
+                            )
+                        }
+                    }
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(48.dp).testTag("bot-ledger-close-button"),
+            ) {
+                Icon(HapiIcons.X, stringResource(R.string.bots_ledger_close), tint = tokens.fg, modifier = Modifier.size(22.dp))
+            }
+        }
+        if (!compact && bot != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Column(Modifier.weight(1f)) { LedgerIdentity(bot, compact = false) }
+                if (pausable && !pauseInMenu) {
+                    HapiButton(
+                        label = pauseLabel,
+                        onClick = onTogglePaused,
+                        enabled = !pauseBusy && !archiveBusy,
+                        variant = if (isPaused) HapiButtonVariant.Filled else HapiButtonVariant.Outline,
+                        size = HapiButtonSize.Small,
+                        modifier = Modifier.heightIn(min = 48.dp).testTag("bot-ledger-pause-button"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LedgerIdentity(bot: BotSummary, compact: Boolean) {
+    val tokens = MaterialTheme.hapiTokens
+    Text(
+        text = bot.name,
+        style = if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.Medium,
+        color = tokens.fg,
+        maxLines = if (compact) 1 else 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+    val status = botDisplayStatus(bot)
+    val label = status?.let(::ledgerStatusLabelRes) ?: if (bot.state == "archived") R.string.bots_status_archived else return
+    val color = when (status?.tone) {
+        BotStatusTone.WARNING -> tokens.badgeWarningText
+        BotStatusTone.DANGER -> ledgerErrorColor()
+        else -> if (status?.key == BotStatusKey.RUNNING) tokens.badgeSuccessText else MaterialTheme.hapi.hint
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Box(Modifier.size(6.dp).background(color, CircleShape))
+        Text(
+            text = stringResource(label),
+            style = MaterialTheme.typography.bodySmall,
+            color = color,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun LedgerTabs(
+    activeTab: BotItemTab,
+    needsCount: Int,
+    progressCount: Int,
+    doneCount: Int,
+    onSelectTab: (BotItemTab) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min).selectableGroup()) {
+        LedgerTabButton(
+            label = stringResource(R.string.bots_ledger_tab_needs_you), count = needsCount,
+            selected = activeTab == BotItemTab.NEEDS_YOU, badgeUrgent = needsCount > 0,
+            onClick = { onSelectTab(BotItemTab.NEEDS_YOU) },
+            modifier = Modifier.weight(1f).testTag("bot-tab-needs-you"),
+        )
+        LedgerTabButton(
+            label = stringResource(R.string.bots_ledger_tab_in_progress), count = progressCount,
+            selected = activeTab == BotItemTab.IN_PROGRESS, badgeUrgent = false,
+            onClick = { onSelectTab(BotItemTab.IN_PROGRESS) },
+            modifier = Modifier.weight(1f).testTag("bot-tab-in-progress"),
+        )
+        LedgerTabButton(
+            label = stringResource(R.string.bots_ledger_tab_done), count = doneCount,
+            selected = activeTab == BotItemTab.DONE, badgeUrgent = false,
+            onClick = { onSelectTab(BotItemTab.DONE) },
+            modifier = Modifier.weight(1f).testTag("bot-tab-done"),
         )
     }
 }
@@ -556,124 +691,302 @@ private fun LedgerTabButton(
     modifier: Modifier = Modifier,
 ) {
     val tokens = MaterialTheme.hapiTokens
-    Column(
+    val countDescription = pluralStringResource(R.plurals.bots_ledger_tab_count, count, count)
+    Box(
         modifier = modifier
-            .clickable(onClick = onClick)
-            .padding(top = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+            .fillMaxHeight()
+            .heightIn(min = 48.dp)
+            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
+            .semantics { stateDescription = countDescription },
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        Column(
+            modifier = Modifier.align(Alignment.Center).padding(horizontal = 4.dp, vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
                 text = label,
-                fontSize = 12.sp,
+                style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) tokens.link else MaterialTheme.hapi.hint,
-                maxLines = 1,
+                textAlign = TextAlign.Center,
+                color = if (selected) tokens.fg else MaterialTheme.hapi.hint,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            if (count > 0) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(if (badgeUrgent) HapiPalette.red600 else tokens.border)
-                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                ) {
-                    Text(
-                        text = count.toString(),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = if (badgeUrgent) Color.White else tokens.fg,
-                    )
-                }
+            Box(
+                modifier = Modifier
+                    .background(if (badgeUrgent) ledgerErrorBackground() else tokens.subtleBg, CircleShape)
+                    .padding(horizontal = 7.dp, vertical = 1.dp)
+                    .clearAndSetSemantics {},
+            ) {
+                Text(
+                    text = count.toString(), style = MaterialTheme.typography.labelSmall,
+                    color = if (badgeUrgent) ledgerErrorColor() else MaterialTheme.hapi.hint,
+                )
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(2.dp)
-                .background(if (selected) tokens.link else Color.Transparent),
-        )
+        if (selected) {
+            Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth(0.6f).height(3.dp).background(tokens.link, CircleShape))
+        }
     }
 }
 
 @Composable
-private fun NeedsYouTab(
+private fun LedgerInitialState(loading: Boolean, error: String?, onRetry: () -> Unit, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    Column(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
+    ) {
+        if (loading) {
+            CircularProgressIndicator(modifier = Modifier.size(24.dp), color = tokens.link, strokeWidth = 2.dp)
+            Text(stringResource(R.string.app_loading), color = MaterialTheme.hapi.hint)
+        } else {
+            val label = stringResource(R.string.bots_ledger_load_failed)
+            LedgerErrorText(label, Modifier.testTag("bot-ledger-load-error"), textAlign = TextAlign.Center)
+            error?.takeIf { it.isNotBlank() && it != label }?.let {
+                Text(it, textAlign = TextAlign.Center, color = MaterialTheme.hapi.hint, style = MaterialTheme.typography.bodySmall)
+            }
+            LedgerRetry(onRetry, Modifier.testTag("bot-ledger-retry"))
+        }
+    }
+}
+
+@Composable
+private fun LedgerFeedback(
+    state: BotLedgerUiState,
+    onRetry: () -> Unit,
+    onRetryPause: () -> Unit,
+    onRetryAction: (() -> Unit)?,
+    onDismissActionError: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (state.loading) {
+            Row(
+                modifier = Modifier.testTag("bot-ledger-refreshing").semantics { liveRegion = LiveRegionMode.Polite },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(Modifier.size(14.dp), color = tokens.link, strokeWidth = 2.dp)
+                Text(stringResource(R.string.bots_ledger_refreshing), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+            }
+        }
+        if (state.loadFailed) {
+            LedgerNotice(
+                text = stringResource(R.string.bots_ledger_refresh_failed),
+                detail = state.loadError,
+                onRetry = onRetry.takeUnless { state.loading },
+                retryTag = "bot-ledger-retry",
+                modifier = Modifier.testTag("bot-ledger-load-error"),
+            )
+        }
+        state.pauseError?.let { error ->
+            LedgerNotice(
+                text = stringResource(R.string.bots_ledger_pause_failed),
+                detail = error,
+                onRetry = onRetryPause.takeUnless { state.pauseBusy || state.archiveBusy },
+                retryTag = "bot-ledger-pause-retry",
+            )
+        }
+        state.actionError?.let { error ->
+            val msg = error.text?.takeIf { it.isNotBlank() } ?: stringResource(R.string.bots_ledger_item_action_failed)
+            val label = if (error.number != null && error.title != null) {
+                stringResource(R.string.bots_ledger_action_error_item, error.number, error.title, msg)
+            } else {
+                msg
+            }
+            LedgerNotice(
+                text = label,
+                onRetry = onRetryAction,
+                onDismiss = onDismissActionError,
+                retryTag = "bot-ledger-action-retry",
+                modifier = Modifier.testTag("bot-ledger-action-error"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun LedgerNotice(
+    text: String,
+    modifier: Modifier = Modifier,
+    detail: String? = null,
+    onRetry: (() -> Unit)? = null,
+    retryTag: String? = null,
+    onDismiss: (() -> Unit)? = null,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth().background(ledgerErrorBackground(), RoundedCornerShape(10.dp)).padding(start = 12.dp, end = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+            LedgerErrorText(text, maxLines = 3)
+            detail?.takeIf { it.isNotBlank() && it != text }?.let { message ->
+                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (onRetry != null) LedgerRetry(onRetry, retryTag?.let { Modifier.testTag(it) } ?: Modifier)
+        if (onDismiss != null) {
+            IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                Icon(HapiIcons.X, stringResource(R.string.button_dismiss), tint = ledgerErrorColor(), modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun LedgerRetry(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    TextButton(modifier = modifier.heightIn(min = 48.dp), onClick = onClick) {
+        Text(stringResource(R.string.bots_ledger_retry))
+    }
+}
+
+@Composable
+private fun LedgerErrorText(
+    text: String,
+    modifier: Modifier = Modifier,
+    maxLines: Int = Int.MAX_VALUE,
+    textAlign: TextAlign? = null,
+) {
+    Text(
+        text = text,
+        modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodySmall,
+        color = ledgerErrorColor(),
+        maxLines = maxLines,
+        overflow = TextOverflow.Ellipsis,
+        textAlign = textAlign,
+    )
+}
+
+@Composable
+private fun ledgerErrorColor() = if (MaterialTheme.hapiTokens.isDark) HapiPalette.red400 else HapiPalette.red600
+
+@Composable
+private fun ledgerErrorBackground() = if (MaterialTheme.hapiTokens.isDark) HapiPalette.red900.copy(alpha = 0.25f) else HapiPalette.red50
+
+@Composable
+private fun LedgerPurpose(purpose: String, expanded: Boolean, onToggle: () -> Unit) {
+    val tokens = MaterialTheme.hapiTokens
+    var overflows by remember(purpose) { mutableStateOf(false) }
+    val canToggle = expanded || overflows
+    val expandedLabel = ledgerExpandedLabel(expanded)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(tokens.subtleBg)
+            .then(if (canToggle) Modifier.clickable(role = Role.Button, onClick = onToggle)
+                .semantics { stateDescription = expandedLabel } else Modifier)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.bots_ledger_purpose), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = purpose,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { if (!expanded) overflows = it.hasVisualOverflow },
+            )
+        }
+        if (canToggle) LedgerChevron(expanded)
+    }
+}
+
+@Composable
+private fun ledgerExpandedLabel(expanded: Boolean) = stringResource(
+    if (expanded) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed,
+)
+
+@Composable
+private fun LedgerChevron(expanded: Boolean) {
+    Icon(
+        if (expanded) HapiIcons.ChevronDown else HapiIcons.Chevron,
+        contentDescription = null,
+        tint = MaterialTheme.hapi.hint,
+        modifier = Modifier.size(18.dp),
+    )
+}
+
+private fun LazyListScope.needsYouItems(
     entries: List<NeedsYouEntry>,
     items: List<BotItem>,
     botName: String,
     drafts: Map<String, String>,
     pendingComments: Set<String>,
     busyItems: Set<String>,
+    failedComments: Map<String, FailedLedgerComment>,
     sessionLabel: (String) -> String,
     onOpenSession: (String) -> Unit,
     onSetDraft: (String, String) -> Unit,
-    onComment: suspend (String, String) -> String?,
-    onPatchItem: suspend (String, UpdateBotItemRequest) -> Boolean,
-    modifier: Modifier = Modifier,
+    onComment: (String, String) -> Unit,
+    onPatchItem: (String, LedgerItemAction) -> Unit,
 ) {
-    val requests = remember(entries) { entries.filter { it.kind == "request" } }
-    val questions = remember(entries) { entries.filter { it.kind == "question" } }
-    val itemsById = remember(items) { items.associateBy { it.id } }
-
-    if (entries.isEmpty()) {
-        Box(modifier = modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-            Text(stringResource(R.string.bots_ledger_needs_you_empty), fontSize = 14.sp, color = MaterialTheme.hapi.hint)
-        }
+    val requests = entries.filter { it.kind == "request" }
+    val questions = entries.filter { it.kind == "question" && it.itemId != null && it.ask != null }
+    if (requests.isEmpty() && questions.isEmpty()) {
+        item(key = "empty-needs-you") { LedgerEmpty(R.string.bots_ledger_needs_you_empty) }
         return
     }
-
-    LazyColumn(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        if (requests.isNotEmpty()) {
-            item(key = "requests-header") {
-                Text(
-                    text = stringResource(R.string.bots_ledger_requests).uppercase(),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.hapi.hint,
-                )
-            }
-            items(requests, key = { "req-${it.sessionId}-${it.requestId}" }) { req ->
-                RequestEntryCard(
-                    entry = req,
-                    sessionLabel = sessionLabel(req.sessionId.orEmpty()),
-                    onOpenSession = { req.sessionId?.let(onOpenSession) },
-                )
-            }
-        }
-        if (questions.isNotEmpty()) {
-            item(key = "questions-header") {
-                Text(
-                    text = stringResource(R.string.bots_ledger_questions, botName).uppercase(),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.hapi.hint,
-                )
-            }
-            items(questions, key = { "q-${it.itemId}" }) { q ->
-                val itemId = q.itemId ?: return@items
-                val backedItem = itemsById[itemId]
-                QuestionCard(
-                    entry = q,
-                    item = backedItem,
-                    draftText = drafts[itemId] ?: "",
-                    commentPending = itemId in pendingComments,
-                    itemBusy = itemId in busyItems,
-                    sessionLabel = sessionLabel,
-                    onOpenSession = onOpenSession,
-                    onDraftChange = { onSetDraft(itemId, it) },
-                    onComment = { text -> onComment(itemId, text) },
-                    onPatch = { req -> onPatchItem(itemId, req) },
-                )
-            }
+    if (requests.isNotEmpty()) {
+        item(key = "requests-header") { LedgerSectionHeading(stringResource(R.string.bots_ledger_requests)) }
+        items(requests, key = { "request-${it.sessionId}-${it.requestId}" }) { req ->
+            RequestEntryCard(
+                entry = req,
+                sessionLabel = sessionLabel(req.sessionId.orEmpty()),
+                onOpenSession = { req.sessionId?.let(onOpenSession) },
+            )
         }
     }
+    if (questions.isNotEmpty()) {
+        val itemsById = items.associateBy { it.id }
+        item(key = "questions-header") { LedgerSectionHeading(stringResource(R.string.bots_ledger_questions, botName)) }
+        items(questions, key = { "question-${it.itemId}" }) { question ->
+            val itemId = question.itemId ?: return@items
+            QuestionCard(
+                entry = question,
+                item = itemsById[itemId],
+                draftText = drafts[itemId].orEmpty(),
+                busy = itemId in pendingComments || itemId in busyItems,
+                commentError = failedComments[itemId],
+                sessionLabel = sessionLabel,
+                onOpenSession = onOpenSession,
+                onDraftChange = { onSetDraft(itemId, it) },
+                onComment = { text -> onComment(itemId, text) },
+                onPatch = { action -> onPatchItem(itemId, action) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LedgerSectionHeading(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        modifier = modifier.semantics { heading() },
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.hapi.hint,
+    )
+}
+
+@Composable
+private fun LedgerEmpty(message: Int) {
+    Text(
+        text = stringResource(message),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+        textAlign = TextAlign.Center,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.hapi.hint,
+    )
 }
 
 @Composable
@@ -682,11 +995,10 @@ private fun RequestEntryCard(
     sessionLabel: String,
     onOpenSession: () -> Unit,
 ) {
-    val tokens = MaterialTheme.hapiTokens
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = if (tokens.isDark) HapiPalette.red900.copy(alpha = 0.2f) else HapiPalette.red50,
-        border = BorderStroke(1.dp, if (tokens.isDark) HapiPalette.red400.copy(alpha = 0.4f) else HapiPalette.red600.copy(alpha = 0.3f)),
+        shape = RoundedCornerShape(12.dp),
+        color = ledgerErrorBackground(),
+        border = BorderStroke(1.dp, ledgerErrorColor().copy(alpha = 0.25f)),
         modifier = Modifier.fillMaxWidth().testTag("bot-request-card"),
     ) {
         Row(
@@ -694,240 +1006,184 @@ private fun RequestEntryCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(sessionLabel, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = tokens.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(
-                    text = entry.tool.orEmpty(),
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.hapi.hint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(sessionLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                entry.tool?.takeIf { it.isNotBlank() }?.let { tool ->
+                    Text(tool, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
             }
             HapiButton(
                 label = stringResource(R.string.bots_ledger_go_answer),
                 onClick = onOpenSession,
+                enabled = entry.sessionId != null,
                 size = HapiButtonSize.Small,
-                variant = HapiButtonVariant.Destructive,
+                variant = HapiButtonVariant.Outline,
+                modifier = Modifier.heightIn(min = 48.dp),
             )
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QuestionCard(
     entry: NeedsYouEntry,
     item: BotItem?,
     draftText: String,
-    commentPending: Boolean,
-    itemBusy: Boolean,
+    busy: Boolean,
+    commentError: FailedLedgerComment?,
     sessionLabel: (String) -> String,
     onOpenSession: (String) -> Unit,
     onDraftChange: (String) -> Unit,
-    onComment: suspend (String) -> String?,
-    onPatch: suspend (UpdateBotItemRequest) -> Boolean,
+    onComment: (String) -> Unit,
+    onPatch: (LedgerItemAction) -> Unit,
 ) {
     val tokens = MaterialTheme.hapiTokens
-    val scope = rememberCoroutineScope()
     val ask = entry.ask ?: return
     val options = ask.options.orEmpty()
-    val recommended = ask.recommended
-    var showBackground by remember { mutableStateOf(false) }
-    var commentError by remember { mutableStateOf<String?>(null) }
-    val commentFailFallback = stringResource(R.string.bots_ledger_comment_failed)
+    val detail = item?.detail.orEmpty()
+    var showBackground by rememberSaveable { mutableStateOf(false) }
+    val snoozed = item?.let { ledgerItemIsSnoozed(it) } ?: false
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = tokens.secondaryBg,
         border = BorderStroke(1.dp, tokens.border),
         modifier = Modifier.fillMaxWidth().testTag("bot-question-card"),
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("#${entry.number ?: 0}", fontSize = 11.sp, color = MaterialTheme.hapi.hint)
-                Text(
-                    text = entry.title.orEmpty(),
-                    fontSize = 12.sp,
-                    color = tokens.fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                entry.workerSessionId?.let { wid ->
-                    Text(
-                        text = stringResource(R.string.bots_ledger_item_worker, sessionLabel(wid)),
-                        fontSize = 11.sp,
-                        color = tokens.link,
-                        modifier = Modifier.clickable { onOpenSession(wid) },
-                    )
+            ItemMetadata(number = entry.number, status = item?.status ?: "needs_you", updatedAt = entry.updatedAt ?: 0L)
+            entry.title?.takeIf { it.isNotBlank() }?.let { title ->
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            }
+            Text(text = ask.question, style = MaterialTheme.typography.bodyLarge, color = tokens.fg)
+            if (detail.isNotBlank() || entry.workerSessionId != null) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (detail.isNotBlank()) {
+                        LedgerLink(
+                            label = stringResource(if (showBackground) R.string.bots_ledger_question_background_hide else R.string.bots_ledger_question_background),
+                            onClick = { showBackground = !showBackground },
+                        )
+                    }
+                    entry.workerSessionId?.let { wid ->
+                        LedgerWorkerLink(sessionLabel(wid)) { onOpenSession(wid) }
+                    }
                 }
             }
-            Text(text = ask.question, fontSize = 14.sp, color = tokens.fg)
-            if (!item?.detail.isNullOrBlank()) {
-                Text(
-                    text = stringResource(if (showBackground) R.string.bots_ledger_question_background_hide else R.string.bots_ledger_question_background),
-                    fontSize = 12.sp,
-                    color = tokens.link,
-                    modifier = Modifier.clickable { showBackground = !showBackground },
-                )
-                if (showBackground) {
-                    Text(item?.detail.orEmpty(), fontSize = 12.sp, color = MaterialTheme.hapi.hint)
-                }
+            if (showBackground && detail.isNotBlank()) {
+                Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
             }
-            if (options.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    options.forEachIndexed { idx, opt ->
-                        val isRec = recommended == idx
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = tokens.bg,
-                            border = BorderStroke(1.dp, if (isRec) tokens.link else tokens.border),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable(enabled = !commentPending) {
-                                    scope.launch {
-                                        commentError = onComment(opt.label)?.let { it.ifEmpty { commentFailFallback } }
-                                    }
-                                },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(opt.label, fontSize = 13.sp, color = tokens.fg, modifier = Modifier.weight(1f))
-                                if (isRec) {
-                                    Text(
-                                        text = stringResource(R.string.bots_ledger_recommended),
-                                        fontSize = 11.sp,
-                                        color = tokens.link,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                            }
+            options.forEachIndexed { index, option ->
+                val recommended = ask.recommended == index
+                Surface(
+                    onClick = { onComment(option.label) },
+                    enabled = !busy,
+                    shape = RoundedCornerShape(8.dp),
+                    color = tokens.bg,
+                    border = BorderStroke(1.dp, if (recommended) tokens.link else tokens.border),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(option.label, style = MaterialTheme.typography.bodyMedium)
+                        if (recommended) {
+                            Text(
+                                text = stringResource(R.string.bots_ledger_recommended),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.link,
+                                fontWeight = FontWeight.SemiBold,
+                            )
                         }
                     }
                 }
             }
             BotCommentBox(
                 draft = draftText,
-                pending = commentPending,
-                error = commentError,
-                onDraftChange = {
-                    commentError = null
-                    onDraftChange(it)
-                },
-                onSubmit = { text ->
-                    scope.launch {
-                        commentError = onComment(text)?.let { it.ifEmpty { commentFailFallback } }
-                    }
-                },
+                busy = busy,
+                failed = commentError,
+                onDraftChange = onDraftChange,
+                onSubmit = onComment,
             )
-            if (item != null) {
-                BotItemActionsRow(item = item, busy = itemBusy, onPatch = onPatch)
-            }
+            if (item != null) BotItemActionsRow(item, busy, snoozed, onPatch)
         }
     }
 }
 
-@Composable
-private fun ItemsTab(
+private fun LazyListScope.ledgerItems(
     items: List<BotItem>,
-    done: Boolean,
-    adding: Boolean,
-    creatingItem: Boolean,
-    drafts: Map<String, String>,
-    eventsByItem: Map<String, BotItemEventsUi>,
-    pendingComments: Set<String>,
-    busyItems: Set<String>,
+    state: BotLedgerUiState,
+    createError: String?,
+    failedComments: Map<String, FailedLedgerComment>,
     sessionLabel: (String) -> String,
     onOpenSession: (String) -> Unit,
     onAddingChange: (Boolean) -> Unit,
     onSetDraft: (String, String) -> Unit,
-    onCreateItem: suspend (String, String?) -> Unit,
-    onPatchItem: suspend (String, UpdateBotItemRequest) -> Boolean,
-    onCommentItem: suspend (String, String) -> String?,
+    onCreateItem: (String, String?) -> Unit,
+    onPatchItem: (String, LedgerItemAction) -> Unit,
+    onCommentItem: (String, String) -> Unit,
     onExpandItem: (String) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    LazyColumn(
-        modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (!done) {
-            item(key = "new-item-header") {
-                if (adding) {
-                    NewBotItemForm(
-                        title = drafts[BotLedgerViewModel.NEW_ITEM_TITLE_DRAFT_ID] ?: "",
-                        detail = drafts[BotLedgerViewModel.NEW_ITEM_DETAIL_DRAFT_ID] ?: "",
-                        creating = creatingItem,
-                        onTitleChange = { onSetDraft(BotLedgerViewModel.NEW_ITEM_TITLE_DRAFT_ID, it) },
-                        onDetailChange = { onSetDraft(BotLedgerViewModel.NEW_ITEM_DETAIL_DRAFT_ID, it) },
-                        onSubmit = onCreateItem,
-                        onCancel = { onAddingChange(false) },
-                    )
-                } else {
-                    HapiButton(
-                        label = stringResource(R.string.bots_ledger_new_item),
-                        onClick = { onAddingChange(true) },
-                        size = HapiButtonSize.Small,
-                        variant = HapiButtonVariant.Outline,
-                        modifier = Modifier.testTag("bot-new-item-button"),
-                    )
-                }
-            }
-        }
-        if (items.isEmpty()) {
-            item(key = "empty-items") {
-                Text(
-                    text = stringResource(if (done) R.string.bots_ledger_items_empty_done else R.string.bots_ledger_items_empty_in_progress),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.hapi.hint,
-                    modifier = Modifier.padding(vertical = 24.dp),
+    val done = state.activeTab == BotItemTab.DONE
+    if (!done) {
+        item(key = "new-item-header") {
+            if (state.addingItem) {
+                NewBotItemForm(
+                    title = state.drafts[BotLedgerViewModel.NEW_ITEM_TITLE_DRAFT_ID].orEmpty(),
+                    detail = state.drafts[BotLedgerViewModel.NEW_ITEM_DETAIL_DRAFT_ID].orEmpty(),
+                    creating = state.creatingItem,
+                    apiError = createError,
+                    onTitleChange = { onSetDraft(BotLedgerViewModel.NEW_ITEM_TITLE_DRAFT_ID, it) },
+                    onDetailChange = { onSetDraft(BotLedgerViewModel.NEW_ITEM_DETAIL_DRAFT_ID, it) },
+                    onSubmit = onCreateItem,
+                    onCancel = { onAddingChange(false) },
                 )
-            }
-        } else {
-            items(items, key = { it.id }) { item ->
-                BotItemCardView(
-                    item = item,
-                    eventsUi = eventsByItem[item.id],
-                    draftText = drafts[item.id] ?: "",
-                    commentPending = item.id in pendingComments,
-                    itemBusy = item.id in busyItems,
-                    sessionLabel = sessionLabel,
-                    onOpenSession = onOpenSession,
-                    onExpand = { onExpandItem(item.id) },
-                    onDraftChange = { onSetDraft(item.id, it) },
-                    onComment = { text -> onCommentItem(item.id, text) },
-                    onPatch = { req -> onPatchItem(item.id, req) },
+            } else {
+                HapiButton(
+                    label = stringResource(R.string.bots_ledger_new_item),
+                    onClick = { onAddingChange(true) },
+                    size = HapiButtonSize.Small,
+                    variant = HapiButtonVariant.Outline,
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("bot-new-item-button"),
                 )
             }
         }
     }
+    if (items.isEmpty()) {
+        item(key = "empty-items") {
+            LedgerEmpty(if (done) R.string.bots_ledger_items_empty_done else R.string.bots_ledger_items_empty_in_progress)
+        }
+    } else {
+        items(items, key = { "item-${it.id}" }) { item ->
+            BotItemCardView(
+                item = item,
+                eventsUi = state.eventsByItem[item.id],
+                draftText = state.drafts[item.id].orEmpty(),
+                busy = item.id in state.pendingComments || item.id in state.busyItems,
+                commentError = failedComments[item.id],
+                sessionLabel = sessionLabel,
+                onOpenSession = onOpenSession,
+                onExpand = { onExpandItem(item.id) },
+                onDraftChange = { onSetDraft(item.id, it) },
+                onComment = { text -> onCommentItem(item.id, text) },
+                onPatch = { action -> onPatchItem(item.id, action) },
+            )
+        }
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NewBotItemForm(
     title: String,
     detail: String,
     creating: Boolean,
+    apiError: String?,
     onTitleChange: (String) -> Unit,
     onDetailChange: (String) -> Unit,
-    onSubmit: suspend (String, String?) -> Unit,
+    onSubmit: (String, String?) -> Unit,
     onCancel: () -> Unit,
 ) {
     val tokens = MaterialTheme.hapiTokens
-    val scope = rememberCoroutineScope()
-    var errorRes by remember { mutableStateOf<BotItemDraftError?>(null) }
-    var apiError by remember { mutableStateOf<String?>(null) }
-    val failFallback = stringResource(R.string.bots_ledger_item_action_failed)
-
+    var errorRes by rememberSaveable { mutableStateOf<BotItemDraftError?>(null) }
     val resolvedError = apiError ?: when (errorRes) {
         BotItemDraftError.TITLE_REQUIRED -> stringResource(R.string.bots_ledger_error_title_required)
         BotItemDraftError.TITLE_TOO_LONG -> pluralStringResource(R.plurals.bots_ledger_error_title_too_long, BOT_ITEM_TITLE_MAX_LENGTH, BOT_ITEM_TITLE_MAX_LENGTH)
@@ -936,65 +1192,40 @@ private fun NewBotItemForm(
     }
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = tokens.bg,
+        shape = RoundedCornerShape(12.dp),
+        color = tokens.secondaryBg,
         border = BorderStroke(1.dp, tokens.border),
         modifier = Modifier.fillMaxWidth().testTag("bot-new-item-form"),
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            HapiTextField(
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            LedgerSectionHeading(stringResource(R.string.bots_ledger_new_item))
+            LedgerTextField(
                 value = title,
-                onValueChange = {
-                    errorRes = null
-                    apiError = null
-                    onTitleChange(it)
-                },
+                onValueChange = { errorRes = null; onTitleChange(it) },
                 placeholder = stringResource(R.string.bots_ledger_item_title_placeholder),
                 label = stringResource(R.string.bots_ledger_item_title),
-                onDone = {},
-                onEscape = onCancel,
+                singleLine = true,
                 enabled = !creating,
                 tag = "bot-new-item-title",
             )
-            HapiTextField(
+            LedgerTextField(
                 value = detail,
-                onValueChange = {
-                    errorRes = null
-                    apiError = null
-                    onDetailChange(it)
-                },
-                placeholder = stringResource(R.string.bots_ledger_item_detail),
+                onValueChange = { errorRes = null; onDetailChange(it) },
                 label = stringResource(R.string.bots_ledger_item_detail),
-                onDone = {},
-                onEscape = onCancel,
                 enabled = !creating,
                 tag = "bot-new-item-detail",
             )
-            resolvedError?.let { msg ->
-                Text(msg, fontSize = 12.sp, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            resolvedError?.let { LedgerErrorText(it) }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 HapiButton(
-                    label = stringResource(R.string.bots_ledger_item_add),
+                    label = stringResource(if (apiError == null) R.string.bots_ledger_item_add else R.string.bots_ledger_retry),
                     enabled = !creating,
                     size = HapiButtonSize.Small,
-                    modifier = Modifier.testTag("bot-new-item-submit"),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("bot-new-item-submit"),
                     onClick = {
                         val problem = validateBotItemTitle(title) ?: validateBotItemDetail(detail)
-                        if (problem != null) {
-                            errorRes = problem
-                            return@HapiButton
-                        }
-                        scope.launch {
-                            try {
-                                onSubmit(title.trim(), detail.trim().takeIf { it.isNotEmpty() })
-                                onCancel()
-                            } catch (c: CancellationException) {
-                                throw c
-                            } catch (e: Exception) {
-                                apiError = e.message?.takeIf { it.isNotBlank() } ?: failFallback
-                            }
-                        }
+                        errorRes = problem
+                        if (problem == null) onSubmit(title.trim(), detail.trim().takeIf { it.isNotEmpty() })
                     },
                 )
                 HapiButton(
@@ -1002,9 +1233,27 @@ private fun NewBotItemForm(
                     enabled = !creating,
                     size = HapiButtonSize.Small,
                     variant = HapiButtonVariant.Secondary,
+                    modifier = Modifier.heightIn(min = 48.dp),
                     onClick = onCancel,
                 )
             }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ItemMetadata(number: Int?, status: String, updatedAt: Long) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        number?.let {
+            Text("#$it", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.hapi.hint, modifier = Modifier.align(Alignment.CenterVertically))
+        }
+        StatusPill(status)
+        if (updatedAt > 0L) {
+            Text(formatLedgerTime(updatedAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint, modifier = Modifier.align(Alignment.CenterVertically))
         }
     }
 }
@@ -1014,25 +1263,23 @@ private fun BotItemCardView(
     item: BotItem,
     eventsUi: BotItemEventsUi?,
     draftText: String,
-    commentPending: Boolean,
-    itemBusy: Boolean,
+    busy: Boolean,
+    commentError: FailedLedgerComment?,
     sessionLabel: (String) -> String,
     onOpenSession: (String) -> Unit,
     onExpand: () -> Unit,
     onDraftChange: (String) -> Unit,
-    onComment: suspend (String) -> String?,
-    onPatch: suspend (UpdateBotItemRequest) -> Boolean,
+    onComment: (String) -> Unit,
+    onPatch: (LedgerItemAction) -> Unit,
 ) {
     val tokens = MaterialTheme.hapiTokens
-    val scope = rememberCoroutineScope()
-    var expanded by remember(item.id) { mutableStateOf(false) }
-    var commentError by remember { mutableStateOf<String?>(null) }
-    val commentFailFallback = stringResource(R.string.bots_ledger_comment_failed)
+    var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
     val closed = item.status == "done" || item.status == "canceled"
-    val snoozed = isBotItemSnoozed(item)
+    val snoozed = ledgerItemIsSnoozed(item)
+    val expandedLabel = ledgerExpandedLabel(expanded)
 
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = tokens.secondaryBg,
         border = BorderStroke(1.dp, tokens.border),
         modifier = Modifier.fillMaxWidth().testTag("bot-item-card-${item.number}"),
@@ -1041,74 +1288,334 @@ private fun BotItemCardView(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable {
-                        val next = !expanded
-                        expanded = next
-                        if (next && eventsUi == null) onExpand()
+                    .heightIn(min = 48.dp)
+                    .clickable(role = Role.Button) {
+                        expanded = !expanded
+                        if (expanded && eventsUi == null) onExpand()
                     }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .semantics { stateDescription = expandedLabel }
+                    .testTag("bot-item-expand-${item.number}")
+                    .padding(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("#${item.number}", fontSize = 11.sp, color = MaterialTheme.hapi.hint)
-                Text(item.title, fontSize = 14.sp, color = tokens.fg, modifier = Modifier.weight(1f))
-                StatusPill(status = item.status)
-            }
-            val until = item.snoozedUntil
-            if (snoozed && until != null) {
-                Text(
-                    text = stringResource(R.string.bots_ledger_item_snoozed_until, formatLedgerTime(until)),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.hapi.hint,
-                    modifier = Modifier.padding(start = 34.dp, end = 12.dp, bottom = 8.dp),
-                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    ItemMetadata(number = item.number, status = item.status, updatedAt = item.updatedAt)
+                    Text(item.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = tokens.fg)
+                    val until = item.snoozedUntil
+                    if (snoozed && until != null) {
+                        Text(
+                            text = stringResource(R.string.bots_ledger_item_snoozed_until, formatLedgerTime(until)),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.hapi.hint,
+                        )
+                    }
+                }
+                LedgerChevron(expanded)
             }
             if (expanded) {
-                HorizontalDivider(color = tokens.border)
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HorizontalDivider(color = tokens.divider)
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (item.detail.isNotBlank()) {
-                        Text(item.detail, fontSize = 12.sp, color = MaterialTheme.hapi.hint)
+                        Text(item.detail, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
                     }
-                    item.workerSessionId?.let { wid ->
-                        Text(
-                            text = stringResource(R.string.bots_ledger_item_worker, sessionLabel(wid)),
-                            fontSize = 12.sp,
-                            color = tokens.link,
-                            modifier = Modifier.clickable { onOpenSession(wid) },
-                        )
-                    }
-                    BotItemActionsRow(item = item, busy = itemBusy, onPatch = onPatch)
-                    Text(
-                        text = stringResource(R.string.bots_ledger_item_activity).uppercase(),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.hapi.hint,
-                    )
-                    when {
-                        eventsUi == null || eventsUi.loading -> Text(stringResource(R.string.app_loading), fontSize = 12.sp, color = MaterialTheme.hapi.hint)
-                        eventsUi.failed -> Text(eventsUi.error ?: stringResource(R.string.bots_ledger_load_failed), fontSize = 12.sp, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600)
-                        eventsUi.events.isEmpty() -> Text(stringResource(R.string.bots_ledger_events_empty), fontSize = 12.sp, color = MaterialTheme.hapi.hint)
-                        else -> eventsUi.events.sortedBy { it.seq }.forEach { ev ->
-                            BotEventLine(ev)
-                        }
-                    }
+                    item.workerSessionId?.let { wid -> LedgerWorkerLink(sessionLabel(wid)) { onOpenSession(wid) } }
+                    BotItemActionsRow(item, busy, snoozed, onPatch)
+                    LedgerSectionHeading(stringResource(R.string.bots_ledger_item_activity))
+                    ItemActivity(item.id, eventsUi, onExpand)
                     if (closed) {
-                        Text(stringResource(R.string.bots_ledger_item_closed_read_only), fontSize = 11.sp, color = MaterialTheme.hapi.hint)
+                        Text(stringResource(R.string.bots_ledger_item_closed_read_only), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
                     } else {
-                        BotCommentBox(
-                            draft = draftText,
-                            pending = commentPending,
-                            error = commentError,
-                            onDraftChange = {
-                                commentError = null
-                                onDraftChange(it)
-                            },
-                            onSubmit = { text ->
-                                scope.launch {
-                                    commentError = onComment(text)?.let { it.ifEmpty { commentFailFallback } }
-                                }
-                            },
-                        )
+                        BotCommentBox(draftText, busy, commentError, onDraftChange, onComment)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ItemActivity(itemId: String, ui: BotItemEventsUi?, onRetry: () -> Unit) {
+    val events = remember(ui?.events) { ui?.events.orEmpty().sortedBy { it.seq } }
+    if (ui == null || ui.loading) {
+        Text(stringResource(R.string.app_loading), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+    } else if (ui.failed) {
+        LedgerNotice(
+            text = stringResource(R.string.bots_ledger_events_failed),
+            detail = ui.error,
+            onRetry = onRetry,
+            retryTag = "bot-item-events-retry-$itemId",
+        )
+    } else if (events.isEmpty()) {
+        Text(stringResource(R.string.bots_ledger_events_empty), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+    }
+    events.forEach { BotEventLine(it) }
+}
+
+private enum class LedgerItemAction {
+    DONE, CANCEL, UNSNOOZE, SNOOZE_HOUR, SNOOZE_MORNING;
+
+    fun request(): UpdateBotItemRequest = when (this) {
+        DONE -> UpdateBotItemRequest(status = "done")
+        CANCEL -> UpdateBotItemRequest(status = "canceled")
+        UNSNOOZE -> UpdateBotItemRequest(snoozedUntil = OptionalField.Present(null))
+        SNOOZE_HOUR -> UpdateBotItemRequest(snoozedUntil = OptionalField.Present(snoozeOneHourFrom()))
+        SNOOZE_MORNING -> UpdateBotItemRequest(snoozedUntil = OptionalField.Present(tomorrowNineAm()))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BotItemActionsRow(
+    item: BotItem,
+    busy: Boolean,
+    snoozed: Boolean,
+    onPatch: (LedgerItemAction) -> Unit,
+) {
+    if (item.status == "done" || item.status == "canceled") return
+    var armed by remember(item.id) { mutableStateOf<LedgerItemAction?>(null) }
+    var snoozeOpen by remember(item.id) { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            HapiButton(
+                label = stringResource(if (armed == LedgerItemAction.DONE) R.string.bots_ledger_item_confirm_done else R.string.bots_ledger_item_mark_done),
+                enabled = !busy,
+                size = HapiButtonSize.Small,
+                variant = if (armed == LedgerItemAction.DONE) HapiButtonVariant.Destructive else HapiButtonVariant.Outline,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("bot-item-done-${item.id}"),
+                onClick = {
+                    if (armed == LedgerItemAction.DONE) {
+                        armed = null
+                        onPatch(LedgerItemAction.DONE)
+                    } else {
+                        armed = LedgerItemAction.DONE
+                        snoozeOpen = false
+                    }
+                },
+            )
+            HapiButton(
+                label = stringResource(if (armed == LedgerItemAction.CANCEL) R.string.bots_ledger_item_confirm_cancel else R.string.bots_ledger_item_cancel),
+                enabled = !busy,
+                size = HapiButtonSize.Small,
+                variant = if (armed == LedgerItemAction.CANCEL) HapiButtonVariant.Destructive else HapiButtonVariant.Outline,
+                modifier = Modifier.heightIn(min = 48.dp).testTag("bot-item-cancel-${item.id}"),
+                onClick = {
+                    if (armed == LedgerItemAction.CANCEL) {
+                        armed = null
+                        onPatch(LedgerItemAction.CANCEL)
+                    } else {
+                        armed = LedgerItemAction.CANCEL
+                        snoozeOpen = false
+                    }
+                },
+            )
+            HapiButton(
+                label = stringResource(if (snoozed) R.string.bots_ledger_item_unsnooze else R.string.bots_ledger_item_snooze),
+                enabled = !busy,
+                size = HapiButtonSize.Small,
+                variant = HapiButtonVariant.Outline,
+                modifier = Modifier.heightIn(min = 48.dp).testTag(if (snoozed) "bot-item-unsnooze-${item.id}" else "bot-item-snooze-${item.id}"),
+                onClick = {
+                    armed = null
+                    if (snoozed) onPatch(LedgerItemAction.UNSNOOZE) else snoozeOpen = !snoozeOpen
+                },
+            )
+        }
+        if (snoozeOpen && !snoozed) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                HapiButton(
+                    label = stringResource(R.string.bots_ledger_item_snooze_hour),
+                    enabled = !busy,
+                    size = HapiButtonSize.Small,
+                    variant = HapiButtonVariant.Secondary,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = { snoozeOpen = false; onPatch(LedgerItemAction.SNOOZE_HOUR) },
+                )
+                HapiButton(
+                    label = stringResource(R.string.bots_ledger_item_snooze_morning, formatLedgerTimeOfDay(tomorrowNineAm())),
+                    enabled = !busy,
+                    size = HapiButtonSize.Small,
+                    variant = HapiButtonVariant.Secondary,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                    onClick = { snoozeOpen = false; onPatch(LedgerItemAction.SNOOZE_MORNING) },
+                )
+            }
+        }
+    }
+}
+
+private data class FailedLedgerComment(val text: String, val error: String)
+
+@Composable
+private fun BotCommentBox(
+    draft: String,
+    busy: Boolean,
+    failed: FailedLedgerComment?,
+    onDraftChange: (String) -> Unit,
+    onSubmit: (String) -> Unit,
+) {
+    var localError by rememberSaveable { mutableStateOf<BotItemDraftError?>(null) }
+    val validationError = when (localError) {
+        BotItemDraftError.COMMENT_REQUIRED -> stringResource(R.string.bots_ledger_error_comment_required)
+        BotItemDraftError.COMMENT_TOO_LONG -> pluralStringResource(R.plurals.bots_ledger_error_comment_too_long, BOT_ITEM_COMMENT_MAX_LENGTH, BOT_ITEM_COMMENT_MAX_LENGTH)
+        else -> null
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        LedgerTextField(
+            value = draft,
+            onValueChange = { localError = null; onDraftChange(it) },
+            label = stringResource(R.string.bots_ledger_comment_label),
+            placeholder = stringResource(R.string.bots_ledger_comment_placeholder),
+            enabled = !busy,
+            tag = "bot-comment-field",
+        )
+        validationError?.let { LedgerErrorText(it) }
+        if (failed != null) {
+            LedgerNotice(text = failed.error, onRetry = { onSubmit(failed.text) }.takeUnless { busy })
+        }
+        HapiButton(
+            label = stringResource(R.string.bots_ledger_send_comment),
+            enabled = !busy,
+            size = HapiButtonSize.Small,
+            onClick = {
+                val problem = validateBotItemComment(draft)
+                localError = problem
+                if (problem == null) onSubmit(draft.trim())
+            },
+            modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp).testTag("bot-comment-send"),
+        )
+    }
+}
+
+/** The detail and comment fields use Enter for a newline; submission is explicit. */
+@Composable
+private fun LedgerTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    enabled: Boolean,
+    tag: String,
+    placeholder: String? = null,
+    singleLine: Boolean = false,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    Box(Modifier.fillMaxWidth().testTag(tag)) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            label = { Text(label) },
+            placeholder = { placeholder?.let { Text(it) } },
+            enabled = enabled,
+            textStyle = MaterialTheme.typography.bodyLarge,
+            singleLine = singleLine,
+            minLines = if (singleLine) 1 else 2,
+            maxLines = if (singleLine) 1 else 5,
+            keyboardOptions = KeyboardOptions(
+                capitalization = KeyboardCapitalization.Sentences,
+                imeAction = if (singleLine) ImeAction.Next else ImeAction.Default,
+            ),
+            shape = RoundedCornerShape(8.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = tokens.link,
+                focusedLabelColor = tokens.link,
+                unfocusedBorderColor = tokens.border,
+                focusedContainerColor = tokens.bg,
+                unfocusedContainerColor = tokens.bg,
+            ),
+            modifier = Modifier.fillMaxWidth().testTag("$tag-input"),
+        )
+    }
+}
+
+@Composable
+private fun LedgerLink(label: String, onClick: () -> Unit) {
+    val tokens = MaterialTheme.hapiTokens
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .heightIn(min = 48.dp)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = tokens.link, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun LedgerWorkerLink(sessionName: String, onClick: () -> Unit) {
+    LedgerLink(stringResource(R.string.bots_ledger_item_worker, sessionName), onClick)
+}
+
+@Composable
+private fun BotWorkersFooter(
+    workers: List<BotWorker>,
+    open: Boolean,
+    onToggle: () -> Unit,
+    listMaxHeight: Dp,
+    listState: LazyListState,
+    sessionLabel: (String) -> String,
+    onOpenSession: (String) -> Unit,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    val workersLabel = stringResource(R.string.bots_ledger_workers)
+    val waiting = remember(workers) { workers.count { it.pendingRequests > 0 } }
+    val summary = if (waiting > 0) {
+        pluralStringResource(R.plurals.bots_ledger_workers_summary_waiting, workers.size, workers.size, waiting)
+    } else {
+        pluralStringResource(R.plurals.bots_ledger_workers_summary, workers.size, workers.size)
+    }
+    val expandedLabel = ledgerExpandedLabel(open)
+
+    // The fixed footer and space behind the gesture handle are one surface.
+    // Its divider separates the controls from the list, not from the system bar.
+    Column(Modifier.fillMaxWidth().background(tokens.bg)) {
+        HorizontalDivider(color = tokens.divider)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable(role = Role.Button, onClick = onToggle)
+                .semantics { stateDescription = expandedLabel }
+                .testTag("bot-workers-footer")
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(HapiIcons.ToolUsers, contentDescription = null, tint = MaterialTheme.hapi.hint, modifier = Modifier.size(18.dp))
+            Text(
+                text = summary,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = tokens.fg,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            LedgerChevron(open)
+        }
+        if (open) {
+            if (workers.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.bots_ledger_workers_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = listMaxHeight)
+                        .semantics { paneTitle = workersLabel }
+                        .testTag("bot-workers-list"),
+                    state = listState,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    items(workers, key = { it.sessionId }) { worker ->
+                        LedgerWorkerRow(worker, sessionLabel(worker.sessionId)) { onOpenSession(worker.sessionId) }
                     }
                 }
             }
@@ -1118,271 +1625,45 @@ private fun BotItemCardView(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BotItemActionsRow(
-    item: BotItem,
-    busy: Boolean,
-    onPatch: suspend (UpdateBotItemRequest) -> Boolean,
-) {
-    if (item.status == "done" || item.status == "canceled") return
-    val scope = rememberCoroutineScope()
-    val snoozed = isBotItemSnoozed(item)
-    var armedDone by remember(item.id) { mutableStateOf(false) }
-    var armedCancel by remember(item.id) { mutableStateOf(false) }
-    var snoozeOpen by remember(item.id) { mutableStateOf(false) }
-
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            HapiButton(
-                label = stringResource(if (armedDone) R.string.bots_ledger_item_confirm_done else R.string.bots_ledger_item_mark_done),
-                enabled = !busy,
-                size = HapiButtonSize.Small,
-                variant = if (armedDone) HapiButtonVariant.Destructive else HapiButtonVariant.Outline,
-                modifier = Modifier.testTag("bot-item-done-${item.id}"),
-                onClick = {
-                    if (armedDone) {
-                        armedDone = false
-                        scope.launch { onPatch(UpdateBotItemRequest(status = "done")) }
-                    } else {
-                        armedDone = true
-                        armedCancel = false
-                    }
-                },
-            )
-            HapiButton(
-                label = stringResource(if (armedCancel) R.string.bots_ledger_item_confirm_cancel else R.string.bots_ledger_item_cancel),
-                enabled = !busy,
-                size = HapiButtonSize.Small,
-                variant = if (armedCancel) HapiButtonVariant.Destructive else HapiButtonVariant.Outline,
-                modifier = Modifier.testTag("bot-item-cancel-${item.id}"),
-                onClick = {
-                    if (armedCancel) {
-                        armedCancel = false
-                        scope.launch { onPatch(UpdateBotItemRequest(status = "canceled")) }
-                    } else {
-                        armedCancel = true
-                        armedDone = false
-                    }
-                },
-            )
-            if (snoozed) {
-                HapiButton(
-                    label = stringResource(R.string.bots_ledger_item_unsnooze),
-                    enabled = !busy,
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Outline,
-                    modifier = Modifier.testTag("bot-item-unsnooze-${item.id}"),
-                    onClick = { scope.launch { onPatch(UpdateBotItemRequest(snoozedUntil = OptionalField.Present(null))) } },
-                )
-            } else {
-                HapiButton(
-                    label = stringResource(R.string.bots_ledger_item_snooze),
-                    enabled = !busy,
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Outline,
-                    modifier = Modifier.testTag("bot-item-snooze-${item.id}"),
-                    onClick = { snoozeOpen = !snoozeOpen },
-                )
-            }
-        }
-        if (snoozeOpen && !snoozed) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                HapiButton(
-                    label = stringResource(R.string.bots_ledger_item_snooze_hour),
-                    enabled = !busy,
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Secondary,
-                    onClick = {
-                        snoozeOpen = false
-                        scope.launch { onPatch(UpdateBotItemRequest(snoozedUntil = OptionalField.Present(snoozeOneHourFrom()))) }
-                    },
-                )
-                HapiButton(
-                    label = stringResource(R.string.bots_ledger_item_snooze_morning),
-                    enabled = !busy,
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Secondary,
-                    onClick = {
-                        snoozeOpen = false
-                        scope.launch { onPatch(UpdateBotItemRequest(snoozedUntil = OptionalField.Present(tomorrowNineAm()))) }
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun BotCommentBox(
-    draft: String,
-    pending: Boolean,
-    error: String?,
-    onDraftChange: (String) -> Unit,
-    onSubmit: (String) -> Unit,
-) {
+private fun LedgerWorkerRow(worker: BotWorker, sessionLabel: String, onOpenSession: () -> Unit) {
     val tokens = MaterialTheme.hapiTokens
-    var localError by remember { mutableStateOf<BotItemDraftError?>(null) }
-    val resolvedError = error ?: when (localError) {
-        BotItemDraftError.COMMENT_REQUIRED -> stringResource(R.string.bots_ledger_error_comment_required)
-        BotItemDraftError.COMMENT_TOO_LONG -> pluralStringResource(R.plurals.bots_ledger_error_comment_too_long, BOT_ITEM_COMMENT_MAX_LENGTH, BOT_ITEM_COMMENT_MAX_LENGTH)
-        else -> null
-    }
-
-    fun trySend() {
-        val problem = validateBotItemComment(draft)
-        if (problem != null) {
-            localError = problem
-            return
-        }
-        localError = null
-        onSubmit(draft.trim())
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box(modifier = Modifier.weight(1f)) {
-                HapiTextField(
-                    value = draft,
-                    onValueChange = {
-                        localError = null
-                        onDraftChange(it)
-                    },
-                    placeholder = stringResource(R.string.bots_ledger_comment_placeholder),
-                    label = stringResource(R.string.bots_ledger_comment_label),
-                    onDone = { trySend() },
-                    onEscape = {},
-                    enabled = !pending,
-                    tag = "bot-comment-field",
-                )
-            }
-            HapiButton(
-                label = stringResource(R.string.bots_ledger_send_comment),
-                enabled = !pending,
-                size = HapiButtonSize.Small,
-                onClick = { trySend() },
-                modifier = Modifier.testTag("bot-comment-send"),
-            )
-        }
-        resolvedError?.let { msg ->
-            Text(msg, fontSize = 12.sp, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600)
-        }
-    }
-}
-
-@Composable
-private fun BotWorkersFooter(
-    workers: List<BotWorker>,
-    sessionLabel: (String) -> String,
-    onOpenSession: (String) -> Unit,
-) {
-    val tokens = MaterialTheme.hapiTokens
-    var open by remember { mutableStateOf(false) }
-    val waiting = remember(workers) { workers.count { it.pendingRequests > 0 } }
-    val workersLabel = stringResource(R.string.bots_ledger_workers)
-    val summary = if (waiting > 0) {
-        pluralStringResource(R.plurals.bots_ledger_workers_summary_waiting, workers.size, workers.size, waiting)
-    } else {
-        pluralStringResource(R.plurals.bots_ledger_workers_summary, workers.size, workers.size)
-    }
-
-    Column(
+    val activity = botWorkerActivity(worker)
+    val activityLabel = stringResource(
+        when (activity) {
+            BotWorkerActivity.BUSY -> R.string.bots_ledger_worker_busy
+            BotWorkerActivity.IDLE -> R.string.bots_ledger_worker_idle
+            BotWorkerActivity.STOPPED -> R.string.bots_ledger_worker_stopped
+        },
+    )
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .semantics { contentDescription = workersLabel }
-            .testTag("bot-workers-footer"),
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClick = onOpenSession)
+            .testTag("bot-worker-${worker.sessionId}")
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        HorizontalDivider(color = tokens.border)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { open = !open }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                imageVector = if (open) HapiIcons.ChevronDown else HapiIcons.Chevron,
-                contentDescription = null,
-                tint = MaterialTheme.hapi.hint,
-                modifier = Modifier.size(12.dp),
-            )
-            Text(summary, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.hapi.hint, modifier = Modifier.weight(1f))
-            if (waiting > 0) {
-                Box(
-                    modifier = Modifier.clip(CircleShape).background(HapiPalette.red600).padding(horizontal = 5.dp, vertical = 1.dp),
-                ) {
-                    Text(waiting.toString(), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(sessionLabel, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(activityLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                worker.itemNumber?.let { number ->
+                    Text(stringResource(R.string.bots_ledger_worker_item, number), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                }
+                if (worker.pendingRequests > 0) {
+                    Text(
+                        text = pluralStringResource(R.plurals.bots_ledger_worker_pending_requests, worker.pendingRequests, worker.pendingRequests),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ledgerErrorColor(),
+                        fontWeight = FontWeight.Medium,
+                    )
                 }
             }
         }
-        if (open) {
-            if (workers.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.bots_ledger_workers_empty),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.hapi.hint,
-                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
-                )
-            } else {
-                Column(modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp)) {
-                    workers.forEach { w ->
-                        val activity = botWorkerActivity(w)
-                        val dotColor = when (activity) {
-                            BotWorkerActivity.BUSY -> tokens.link
-                            BotWorkerActivity.IDLE -> MaterialTheme.hapi.hint
-                            BotWorkerActivity.STOPPED -> tokens.border
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable { onOpenSession(w.sessionId) }
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-                            Text(sessionLabel(w.sessionId), fontSize = 12.sp, color = tokens.fg, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            w.itemNumber?.let { num ->
-                                Text(stringResource(R.string.bots_ledger_worker_item, num), fontSize = 11.sp, color = MaterialTheme.hapi.hint)
-                            }
-                            Text(
-                                text = stringResource(
-                                    when (activity) {
-                                        BotWorkerActivity.BUSY -> R.string.bots_ledger_worker_busy
-                                        BotWorkerActivity.IDLE -> R.string.bots_ledger_worker_idle
-                                        BotWorkerActivity.STOPPED -> R.string.bots_ledger_worker_stopped
-                                    },
-                                ),
-                                fontSize = 11.sp,
-                                color = MaterialTheme.hapi.hint,
-                            )
-                            if (w.pendingRequests > 0) {
-                                val pendingDesc = pluralStringResource(
-                                    R.plurals.bots_ledger_worker_pending_requests,
-                                    w.pendingRequests,
-                                    w.pendingRequests,
-                                )
-                                Box(
-                                    Modifier
-                                        .clip(CircleShape)
-                                        .background(HapiPalette.red600)
-                                        .padding(horizontal = 5.dp, vertical = 1.dp)
-                                        .semantics { contentDescription = pendingDesc },
-                                ) {
-                                    Text(w.pendingRequests.toString(), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        LedgerChevron(expanded = false)
     }
 }
 
@@ -1393,8 +1674,8 @@ private fun StatusPill(status: String) {
         "working" -> Triple(tokens.subtleBg, tokens.link, R.string.bots_ledger_item_status_working)
         "waiting" -> Triple(tokens.badgeWarningBg, tokens.badgeWarningText, R.string.bots_ledger_item_status_waiting)
         "needs_you" -> Triple(
-            if (tokens.isDark) HapiPalette.red900.copy(alpha = 0.25f) else HapiPalette.red50,
-            if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+            ledgerErrorBackground(),
+            ledgerErrorColor(),
             R.string.bots_ledger_item_status_needs_you,
         )
         "done" -> Triple(tokens.badgeSuccessBg, tokens.badgeSuccessText, R.string.bots_ledger_item_status_done)
@@ -1410,9 +1691,8 @@ private fun StatusPill(status: String) {
     ) {
         Text(
             text = stringResource(labelRes),
-            fontSize = 10.sp,
+            style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium,
-            textDecoration = if (status == "canceled") TextDecoration.LineThrough else null,
             color = fg,
         )
     }
@@ -1439,10 +1719,13 @@ private fun BotEventLine(event: BotItemEvent) {
             else -> R.string.bots_ledger_event_updated
         },
     )
-    Column {
-        Text(stringResource(R.string.bots_ledger_event_head, actor, verb), fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MaterialTheme.hapiTokens.fg)
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(stringResource(R.string.bots_ledger_event_head, actor, verb), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+        if (event.createdAt > 0L) {
+            Text(formatLedgerTime(event.createdAt), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+        }
         if (event.text.isNotBlank()) {
-            Text(event.text, fontSize = 12.sp, color = MaterialTheme.hapi.hint)
+            Text(event.text, style = MaterialTheme.typography.bodyMedium)
         }
     }
 }
@@ -1455,5 +1738,24 @@ private fun ledgerStatusLabelRes(status: BotDisplayStatus): Int = when (status.k
     BotStatusKey.MACHINE_OFFLINE -> R.string.bots_status_machine_offline
 }
 
-private fun formatLedgerTime(epochMs: Long): String =
-    DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(epochMs))
+@Composable
+private fun ledgerItemIsSnoozed(item: BotItem): Boolean {
+    val until = item.snoozedUntil ?: return false
+    var snoozed by remember(until) { mutableStateOf(isBotItemSnoozed(item)) }
+    LaunchedEffect(until) {
+        val remaining = until - System.currentTimeMillis()
+        if (remaining > 0L) delay(remaining)
+        snoozed = false
+    }
+    return snoozed
+}
+
+@Composable
+private fun formatLedgerTime(epochMs: Long): String {
+    val locale = LocalConfiguration.current.locales[0] ?: Locale.getDefault()
+    return DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT, locale).format(Date(epochMs))
+}
+
+@Composable
+private fun formatLedgerTimeOfDay(epochMs: Long): String =
+    android.text.format.DateFormat.getTimeFormat(LocalContext.current).format(Date(epochMs))

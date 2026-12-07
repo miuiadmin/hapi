@@ -606,6 +606,7 @@
     <string name="bots_status_paused">已暂停</string>
     <string name="bots_status_failed">出错</string>
     <string name="bots_status_machine_offline">机器离线</string>
+    <string name="bots_status_archived">已归档</string>
     <string name="bots_row_archive">归档</string>
     <string name="bots_row_confirm_archive">确认？</string>
     <string name="bots_row_archive_title">要归档 %1$s 吗？</string>
@@ -615,6 +616,7 @@
     <string name="bots_ledger_archive_failed">机器人归档失败。</string>
     <string name="bots_ledger_retry">重试</string>
     <string name="bots_ledger_title">账本</string>
+    <string name="bots_ledger_purpose">用途</string>
     <string name="bots_ledger_open">打开账本</string>
     <string name="bots_ledger_close">关闭账本</string>
     <string name="bots_ledger_pause">暂停机器人</string>
@@ -622,10 +624,13 @@
     <string name="bots_ledger_pause_hint">已暂停：停止派活，定时任务也会暂停。你仍可在此对话。</string>
     <string name="bots_ledger_pause_failed">无法暂停或恢复机器人。</string>
     <string name="bots_ledger_load_failed">账本加载失败。</string>
+    <string name="bots_ledger_refreshing">正在刷新…</string>
+    <string name="bots_ledger_refresh_failed">账本刷新失败。仍显示上次加载的数据。</string>
     <string name="bots_ledger_bot_gone">该机器人已不存在。</string>
     <string name="bots_ledger_tab_needs_you">需要你</string>
     <string name="bots_ledger_tab_in_progress">进行中</string>
     <string name="bots_ledger_tab_done">已完成</string>
+    <plurals name="bots_ledger_tab_count"><item quantity="other">%1$d 项</item></plurals>
     <string name="bots_ledger_needs_you_empty">目前没有需要你处理的事项。</string>
     <string name="bots_ledger_requests">等待你的答复</string>
     <string name="bots_ledger_go_answer">去处理</string>
@@ -657,7 +662,7 @@
     <string name="bots_ledger_item_confirm_cancel">确认取消？</string>
     <string name="bots_ledger_item_snooze">稍后提醒</string>
     <string name="bots_ledger_item_snooze_hour">1 小时后</string>
-    <string name="bots_ledger_item_snooze_morning">明天 9:00</string>
+    <string name="bots_ledger_item_snooze_morning">明天 %1$s</string>
     <string name="bots_ledger_item_unsnooze">取消推迟</string>
     <string name="bots_ledger_item_worker">工作会话：%1$s</string>
     <string name="bots_ledger_item_activity">动态</string>
@@ -665,6 +670,7 @@
     <string name="bots_ledger_item_closed_read_only">该事项已关闭。如需补充说明，请新建事项。</string>
     <string name="bots_ledger_action_error_item">#%1$d %2$s：%3$s</string>
     <string name="bots_ledger_events_empty">暂无动态。</string>
+    <string name="bots_ledger_events_failed">事项动态加载失败。</string>
     <string name="bots_ledger_event_created">创建了事项</string>
     <string name="bots_ledger_event_status">变更了状态</string>
     <string name="bots_ledger_event_comment">发表了评论</string>
