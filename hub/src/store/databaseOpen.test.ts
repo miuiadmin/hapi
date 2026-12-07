@@ -146,6 +146,31 @@ describe('opening the database while another process holds it', () => {
     })
 })
 
+// Whether another process holds this database's write lock right now: asked with a begin that does not wait.
+function heldByAnother(dbPath: string): boolean {
+    const probe = new Database(dbPath)
+    probe.exec('PRAGMA busy_timeout = 0')
+    try {
+        probe.exec('BEGIN IMMEDIATE')
+        probe.exec('COMMIT')
+        return false
+    } catch {
+        try { probe.exec('ROLLBACK') } catch { /* nothing began */ }
+        return true
+    } finally {
+        probe.close()
+    }
+}
+
+/** Waits (up to five seconds) until another process holds this database's write lock. */
+async function untilHeldByAnother(dbPath: string): Promise<void> {
+    const deadline = Date.now() + 5_000
+    while (!heldByAnother(dbPath)) {
+        if (Date.now() > deadline) throw new Error('the other process did not take the lock within five seconds')
+        await Bun.sleep(10)
+    }
+}
+
 describe('the hub starting on a database that is being written by another process', () => {
     const dirs: string[] = []
     const scratch = (): string => {
@@ -200,7 +225,8 @@ describe('the hub starting on a database that is being written by another proces
         seeds.exec('PRAGMA journal_mode = WAL; CREATE TABLE t (x INTEGER)')
         seeds.close()
         hold(dbPath, 2_600)
-        await Bun.sleep(350)
+        // From the moment the lock is really held: a fixed moment after the holder was started is not enough on a slow machine.
+        await untilHeldByAnother(dbPath)
         const startedAt = performance.now()
         const db = openWithPatience(
             () => new Database(dbPath, { create: true, readwrite: true, strict: true }),
