@@ -1041,6 +1041,10 @@ private class SessionListViewModelHolder : ViewModel() {
             // (`pinInProgressSessions` in its "working & pending" mode,
             // `sessionPreviewLimit`, and `sessionListStatusMode`).
             pinInProgressSessions = displayPrefs.settings.map { it.pinInProgressSessions }.distinctUntilChanged(),
+            pinInProgressModeFlow = displayPrefs.settings.map { it.pinInProgressMode }.distinctUntilChanged(),
+            keepUnreadSessionsVisibleFlow = displayPrefs.settings.map { it.keepUnreadSessionsVisible }.distinctUntilChanged(),
+            compactRowsFlow = displayPrefs.settings.map { it.compactRows }.distinctUntilChanged(),
+            showPresenceBadgeFlow = displayPrefs.settings.map { it.showPresenceBadge }.distinctUntilChanged(),
             sessionPreviewLimit = displayPrefs.settings.map { it.sessionPreviewLimit }.distinctUntilChanged(),
             detailedStatus = displayPrefs.settings
                 .map { it.sessionListStatusMode == SessionListStatusMode.DETAILED }
@@ -1090,6 +1094,8 @@ private class ChatViewModelHolder(
         agentQuotas = hubGraph.session.api::getMachineAgentQuotas,
         sharedFeatures = hubGraph.features,
         refreshFeatures = hubGraph::refreshFeatures,
+        botStore = hubGraph.botStore,
+        botApi = hubGraph.session.api,
     )
 
     /**

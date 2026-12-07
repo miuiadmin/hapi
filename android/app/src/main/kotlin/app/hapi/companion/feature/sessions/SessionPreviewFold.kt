@@ -16,10 +16,17 @@ object SessionPreviewFold {
      * operator, an unread one, the open one — take the place of the last
      * ordinary ones, cut from the end until the count fits again.
      */
-    fun visible(rows: List<SessionRowUi>, limit: Int, selectedSessionId: String?): List<SessionRowUi> {
+    fun visible(
+        rows: List<SessionRowUi>,
+        limit: Int,
+        selectedSessionId: String?,
+        keepUnread: Boolean = true,
+    ): List<SessionRowUi> {
         if (rows.size <= limit) return rows
         val required = rows.filter { row ->
-            (row.summary.active && row.summary.pendingRequestsCount > 0) || row.unread || row.id == selectedSessionId
+            (row.summary.active && row.summary.pendingRequestsCount > 0) ||
+                (keepUnread && row.unread) ||
+                row.id == selectedSessionId
         }.mapTo(HashSet()) { it.id }
         val visible = rows.filterIndexed { index, row -> index < limit || row.id in required }.toMutableList()
         var index = visible.lastIndex

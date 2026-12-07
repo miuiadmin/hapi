@@ -351,6 +351,9 @@ fun SessionListScreen(
                         activeFirst = state.order.activeFirst,
                         showPrChip = state.githubPrAwarenessEnabled,
                         prChipDisplay = state.prChipDisplay,
+                        keepUnreadSessionsVisible = state.keepUnreadSessionsVisible,
+                        compactRows = state.compactRows,
+                        showPresenceBadge = state.showPresenceBadge,
                         botsHeader = if (showBotsSection) {
                             {
                                 BotsSection(
@@ -702,6 +705,12 @@ internal fun SessionRows(
     showPrChip: Boolean = false,
     /** Hub `prChipDisplay` profile overrides. */
     prChipDisplay: PrChipDisplayProfile? = null,
+    /** Keep unread sessions visible past the folder preview limit (web default `true`). */
+    keepUnreadSessionsVisible: Boolean = true,
+    /** Smaller icon and tighter spacing, no project subtitle line. */
+    compactRows: Boolean = false,
+    /** Show corner presence badge on session icon (web default `true`). */
+    showPresenceBadge: Boolean = true,
     /** Optional top Bots section header rendered above session sections. */
     botsHeader: (@Composable () -> Unit)? = null,
     /** A fixed clock, for specimens; null = the list's own, ticked once a minute. */
@@ -714,6 +723,12 @@ internal fun SessionRows(
     var inProgressCollapsed by rememberSaveable { mutableStateOf(false) }
     var unfolded by rememberSaveable(stateSaver = UnfoldedSaver) { mutableStateOf<Map<String, Int>>(emptyMap()) }
 
+    CompositionLocalProvider(
+        LocalSessionRowDisplayPrefs provides SessionRowDisplayPrefs(
+            compactRows = compactRows,
+            showPresenceBadge = showPresenceBadge,
+        ),
+    ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 6.dp, end = 8.dp, bottom = 8.dp),
@@ -862,11 +877,11 @@ internal fun SessionRows(
                     // tests see the full group); only rendering skips them.
                     if (!section.collapsed) {
                         val limit = unfolded[key] ?: previewLimit
-                        val visible = SessionPreviewFold.visible(rows, limit, selectedSessionId)
+                        val visible = SessionPreviewFold.visible(rows, limit, selectedSessionId, keepUnread = keepUnreadSessionsVisible)
                         val hidden = rows.size - visible.size
                         val currentLimit = minOf(limit, rows.size)
                         val previousLimit = SessionPreviewFold.previous(currentLimit, previewLimit)
-                        val collapseCount = visible.size - SessionPreviewFold.visible(rows, previousLimit, selectedSessionId).size
+                        val collapseCount = visible.size - SessionPreviewFold.visible(rows, previousLimit, selectedSessionId, keepUnread = keepUnreadSessionsVisible).size
                         val canShowFewer = previousLimit < currentLimit && collapseCount > 0
                         val expandCount = minOf(previewLimit, hidden)
                         val showFold = rows.size > previewLimit && (hidden > 0 || canShowFewer)
@@ -913,7 +928,15 @@ internal fun SessionRows(
             }
         }
     }
+    }
 }
+
+private data class SessionRowDisplayPrefs(
+    val compactRows: Boolean = false,
+    val showPresenceBadge: Boolean = true,
+)
+
+private val LocalSessionRowDisplayPrefs = androidx.compose.runtime.compositionLocalOf { SessionRowDisplayPrefs() }
 
 /**
  * The rows of the pinned section: `ml-3 pl-1 py-1 gap-0.5` — 16 in from the
@@ -1356,13 +1379,17 @@ private fun SessionRow(
     showPrChip: Boolean = false,
     prChipDisplay: PrChipDisplayProfile? = null,
 ) {
+    val rowPrefs = LocalSessionRowDisplayPrefs.current
+    val compact = rowPrefs.compactRows
     val summary = row.summary
     val newActivity = stringResource(R.string.sessions_item_new_activity)
     // Where the finger went down on the row, in the window's coordinates: the menu opens there, as the web's does.
     var pressedAt by remember { mutableStateOf(Offset.Unspecified) }
     var position by remember { mutableStateOf<LayoutCoordinates?>(null) }
     // `projectLabel · machineLabel` names a row above the directories; one in a directory, its worktree.
-    val meta = if (inDirectory) {
+    val meta = if (compact) {
+        null
+    } else if (inDirectory) {
         row.worktreeLabel
     } else {
         listOfNotNull(row.projectLabel ?: "Other", row.machine?.let { machineFilterLabel(it) }).joinToString(" · ")
@@ -1386,11 +1413,11 @@ private fun SessionRow(
             )
             // web: for assistive technology, the row says it has new activity (`sr-only`).
             .semantics(mergeDescendants = true) { if (row.unread) stateDescription = newActivity }
-            .padding(start = 10.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+            .padding(start = 10.dp, end = 8.dp, top = if (compact) 6.dp else 8.dp, bottom = if (compact) 6.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AgentIconWithPresence(row)
-        Spacer(modifier = Modifier.width(10.dp))
+        AgentIconWithPresence(row, compact = compact, showPresenceBadge = rowPrefs.showPresenceBadge)
+        Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime, showPrChip, prChipDisplay)
             row.runningJob?.let { AttachedJobLine(it, now) }
@@ -1399,20 +1426,27 @@ private fun SessionRow(
     }
 }
 
-/** The agent's glyph in a 24px box (web `h-6 w-6`), in the foreground color, its presence mark on the corner. */
+/** The agent's glyph in a 24px box (or 16px when [compact]), in the foreground color, its presence mark on the corner. */
 @Composable
-private fun AgentIconWithPresence(row: SessionRowUi) {
-    Box(modifier = Modifier.size(24.dp)) {
+private fun AgentIconWithPresence(
+    row: SessionRowUi,
+    compact: Boolean = false,
+    showPresenceBadge: Boolean = true,
+) {
+    val boxSize = if (compact) 16.dp else 24.dp
+    Box(modifier = Modifier.size(boxSize)) {
         CompositionLocalProvider(LocalContentColor provides MaterialTheme.hapiTokens.fg) {
-            AgentFlavorIcon(row.flavor, modifier = Modifier.size(24.dp))
+            AgentFlavorIcon(row.flavor, modifier = Modifier.size(boxSize))
         }
-        // `-bottom-0.5 -right-0.5`: 2px past the glyph's bottom-right corner.
-        PresenceBadge(
-            row.presence,
-            Modifier
-                .align(Alignment.BottomEnd)
-                .offset(x = 2.dp, y = 2.dp),
-        )
+        if (showPresenceBadge) {
+            // `-bottom-0.5 -right-0.5`: 2px past the glyph's bottom-right corner.
+            PresenceBadge(
+                row.presence,
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 2.dp, y = 2.dp),
+            )
+        }
     }
 }
 

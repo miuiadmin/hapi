@@ -8,6 +8,7 @@ import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
 import app.hapi.companion.feature.settings.DisplaySettings
+import app.hapi.companion.feature.settings.PinInProgressMode
 import app.hapi.protocol.wire.AgentAvailabilityResponse
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.BotSummary
@@ -202,6 +203,14 @@ data class SessionListUiState(
     val showActiveOnly: Boolean = false,
     /** "Pin in-progress sessions" (Display settings; off by default): the In-progress section floats work above the groups. */
     val pinInProgress: Boolean = false,
+    /** Three-state pin-in-progress mode (`off | jobs | all`). */
+    val pinInProgressMode: PinInProgressMode = PinInProgressMode.OFF,
+    /** Keep unread sessions visible beyond the preview limit (web default `true`). */
+    val keepUnreadSessionsVisible: Boolean = true,
+    /** Compact row presentation (smaller icon, tighter padding, no subtitle line). */
+    val compactRows: Boolean = false,
+    /** Show corner presence badge on session avatar (web default `true`). */
+    val showPresenceBadge: Boolean = true,
     /** Directory-grouped layout (web is always grouped; Android keeps flat as the toggle-off state). */
     val grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
     /** Unread sessions on this hub (drives the mark-all-read affordance). */
@@ -270,6 +279,10 @@ private data class LensesSnapshot(
     val showUnreadOnly: Boolean = false,
     val showActiveOnly: Boolean = false,
     val pinInProgress: Boolean = false,
+    val pinInProgressMode: PinInProgressMode = PinInProgressMode.OFF,
+    val keepUnreadSessionsVisible: Boolean = true,
+    val compactRows: Boolean = false,
+    val showPresenceBadge: Boolean = true,
     val grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
     val titleSuggestionAvailable: Boolean = false,
     val sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
@@ -336,6 +349,14 @@ class SessionListViewModel(
     private val showActiveSessionsOnly: Flow<Boolean> = flowOf(false),
     /** "Pin in-progress sessions" of Display settings (web `pinInProgressSessions`, mode "all"). */
     private val pinInProgressSessions: Flow<Boolean> = flowOf(false),
+    /** Full 3-mode pin-in-progress flow (`off | jobs | all`); supersedes [pinInProgressSessions] when provided. */
+    private val pinInProgressModeFlow: Flow<PinInProgressMode>? = null,
+    /** Keep unread sessions visible past preview limit (web default `true`). */
+    private val keepUnreadSessionsVisibleFlow: Flow<Boolean> = flowOf(true),
+    /** Compact rows preference (smaller icon, no subtitle). */
+    private val compactRowsFlow: Flow<Boolean> = flowOf(false),
+    /** Presence badge visibility on session icon. */
+    private val showPresenceBadgeFlow: Flow<Boolean> = flowOf(true),
     /** "Sessions Before Folding" of Display settings (web `sessionPreviewLimit`). */
     private val sessionPreviewLimit: Flow<Int> = flowOf(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT),
     /** "Status: detailed" of Display settings (web `sessionListStatusMode === 'detailed'`). */
@@ -357,6 +378,10 @@ class SessionListViewModel(
     private val showUnreadOnly = MutableStateFlow(false)
     private val showActiveOnly = MutableStateFlow(false)
     private val pinInProgress = MutableStateFlow(false)
+    private val pinInProgressMode = MutableStateFlow(PinInProgressMode.OFF)
+    private val keepUnreadSessionsVisible = MutableStateFlow(true)
+    private val compactRows = MutableStateFlow(false)
+    private val showPresenceBadge = MutableStateFlow(true)
     private val grouped = MutableStateFlow(SessionDisplayPrefs.DEFAULT_GROUPED)
     private val previewLimit = MutableStateFlow(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT)
     private val detailed = MutableStateFlow(false)
@@ -511,7 +536,24 @@ class SessionListViewModel(
         // previews construct without them and keep the defaults.
         // Undispatched, so that a first value is there before anything else
         // sets these (a test's `setPinInProgress`, say) — a later value still wins.
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { pinInProgressSessions.distinctUntilChanged().collect { pinInProgress.value = it } }
+        if (pinInProgressModeFlow != null) {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                pinInProgressModeFlow.distinctUntilChanged().collect { mode ->
+                    pinInProgressMode.value = mode
+                    pinInProgress.value = mode != PinInProgressMode.OFF
+                }
+            }
+        } else {
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                pinInProgressSessions.distinctUntilChanged().collect { enabled ->
+                    pinInProgress.value = enabled
+                    pinInProgressMode.value = if (enabled) PinInProgressMode.ALL else PinInProgressMode.OFF
+                }
+            }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { keepUnreadSessionsVisibleFlow.distinctUntilChanged().collect { keepUnreadSessionsVisible.value = it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { compactRowsFlow.distinctUntilChanged().collect { compactRows.value = it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { showPresenceBadgeFlow.distinctUntilChanged().collect { showPresenceBadge.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { sessionPreviewLimit.distinctUntilChanged().collect { previewLimit.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { detailedStatus.distinctUntilChanged().collect { detailed.value = it } }
         // Only while a running job is on the list (web `listClockTick`): then a job goes stale — or its heartbeat comes back — between events.
@@ -612,13 +654,28 @@ class SessionListViewModel(
             lastRefreshedAt,
             connectionStatus,
         ) { chrome, refreshedAt, status -> chrome.copy(lastRefreshedAt = refreshedAt, connectionStatus = status) },
-        combine(showUnreadOnly, showActiveOnly, pinInProgress, grouped, _titleSuggestionAvailable) {
-                unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion ->
-                LensesSnapshot(unreadOnly, activeOnly, pinning, groupedMode, titleSuggestion)
+        combine(showUnreadOnly, showActiveOnly, pinInProgressMode, grouped, _titleSuggestionAvailable) {
+                unreadOnly, activeOnly, pinMode, groupedMode, titleSuggestion ->
+                LensesSnapshot(
+                    showUnreadOnly = unreadOnly,
+                    showActiveOnly = activeOnly,
+                    pinInProgress = pinMode != PinInProgressMode.OFF,
+                    pinInProgressMode = pinMode,
+                    grouped = groupedMode,
+                    titleSuggestionAvailable = titleSuggestion,
+                )
         }.combine(combine(previewLimit, detailed, features) { limit, isDetailed, hubFeatures ->
             Triple(limit, isDetailed, hubFeatures)
         }) { lenses, (limit, isDetailed, hubFeatures) ->
             lenses.copy(sessionPreviewLimit = limit, detailedStatus = isDetailed, features = hubFeatures)
+        }.combine(combine(keepUnreadSessionsVisible, compactRows, showPresenceBadge) { keepUnread, compact, badge ->
+            Triple(keepUnread, compact, badge)
+        }) { lenses, (keepUnread, compact, badge) ->
+            lenses.copy(
+                keepUnreadSessionsVisible = keepUnread,
+                compactRows = compact,
+                showPresenceBadge = badge,
+            )
         }.combine(clockTick) { lenses, _ -> lenses },
         orderStore.order,
     ) { (sessions, machines, lastSeen), selection, chrome, lenses, order ->
@@ -638,6 +695,7 @@ class SessionListViewModel(
             showUnreadOnly = lenses.showUnreadOnly,
             showActiveOnly = lenses.showActiveOnly,
             pinInProgress = lenses.pinInProgress,
+            pinInProgressMode = lenses.pinInProgressMode,
             grouped = lenses.grouped,
             titleSuggestionAvailable = lenses.titleSuggestionAvailable,
             dateRange = chrome.dateRange,
@@ -652,6 +710,9 @@ class SessionListViewModel(
             selectedSessionId = selection.selectedSessionId,
             githubPrAwarenessEnabled = lenses.features?.githubPrAwareness?.enabled == true,
             prChipDisplay = lenses.features?.prChipDisplay,
+            keepUnreadSessionsVisible = lenses.keepUnreadSessionsVisible,
+            compactRows = lenses.compactRows,
+            showPresenceBadge = lenses.showPresenceBadge,
         )
     }.stateIn(
         scope = scope,
@@ -757,6 +818,7 @@ class SessionListViewModel(
      */
     fun setPinInProgress(enabled: Boolean) {
         pinInProgress.value = enabled
+        pinInProgressMode.value = if (enabled) PinInProgressMode.ALL else PinInProgressMode.OFF
     }
 
     /**
@@ -1057,6 +1119,7 @@ class SessionListViewModel(
         showUnreadOnly: Boolean,
         showActiveOnly: Boolean = false,
         pinInProgress: Boolean = false,
+        pinInProgressMode: PinInProgressMode = if (pinInProgress) PinInProgressMode.ALL else PinInProgressMode.OFF,
         grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
         titleSuggestionAvailable: Boolean = false,
         dateRange: SessionDateRange? = null,
@@ -1214,7 +1277,7 @@ class SessionListViewModel(
             rows = rows,
             sections = buildSessionSections(
                 rows = rows,
-                pinInProgress = pinInProgress,
+                pinInProgressMode = pinInProgressMode,
                 grouped = grouped,
                 isSearching = searchQuery.isNotBlank(),
                 selectedSessionId = selectedSessionId,
@@ -1230,7 +1293,8 @@ class SessionListViewModel(
             searchQuery = searchQuery,
             showUnreadOnly = showUnreadOnly,
             showActiveOnly = showActiveOnly,
-            pinInProgress = pinInProgress,
+            pinInProgress = pinInProgressMode != PinInProgressMode.OFF,
+            pinInProgressMode = pinInProgressMode,
             grouped = grouped,
             unreadCount = sessions.count { LastSeenStore.isUnread(it, lastSeen) },
             titleSuggestionAvailable = titleSuggestionAvailable,
@@ -1255,7 +1319,7 @@ class SessionListViewModel(
      */
     private fun buildSessionSections(
         rows: List<SessionRowUi>,
-        pinInProgress: Boolean,
+        pinInProgressMode: PinInProgressMode,
         grouped: Boolean,
         isSearching: Boolean,
         selectedSessionId: String?,
@@ -1268,7 +1332,7 @@ class SessionListViewModel(
         if (grouped) {
             return buildGroupedSections(
                 rows = rows,
-                pinInProgress = pinInProgress,
+                pinInProgressMode = pinInProgressMode,
                 isSearching = isSearching,
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
@@ -1279,12 +1343,14 @@ class SessionListViewModel(
             )
         }
         val buckets = SessionBuckets.bucketSessionRows(rows, nowMs)
+        val floatedRows = floatedRowsFor(buckets, pinInProgressMode)
         val body = rows.drop(buckets.pinned.size)
         return buildList {
             if (buckets.pinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, buckets.pinned))
-            if (pinInProgress) {
-                inProgressSection(buckets)?.let { add(it) }
-                if (buckets.rest.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RECENT, buckets.rest))
+            if (pinInProgressMode != PinInProgressMode.OFF) {
+                inProgressSection(buckets, pinInProgressMode)?.let { add(it) }
+                val unpinnedRest = body - floatedRows.toSet()
+                if (unpinnedRest.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RECENT, unpinnedRest))
             } else if (body.isNotEmpty()) {
                 // Off, nothing floats and the body is the list itself, in its order.
                 add(SessionSectionUi(SessionSectionKind.RECENT, body))
@@ -1292,13 +1358,23 @@ class SessionListViewModel(
         }
     }
 
-    /** The In-progress section over [buckets]: jobs, then working, then pending — null when nothing floats. */
-    private fun inProgressSection(buckets: SessionBucketsUi): SessionSectionUi? {
-        val parts = listOf(
-            SessionBucketUi(RunningBucket.JOBS, buckets.jobs),
-            SessionBucketUi(RunningBucket.WORKING, buckets.working),
-            SessionBucketUi(RunningBucket.PENDING, buckets.pending),
-        ).filter { it.rows.isNotEmpty() }
+    private fun floatedRowsFor(buckets: SessionBucketsUi, mode: PinInProgressMode): List<SessionRowUi> = when (mode) {
+        PinInProgressMode.OFF -> emptyList()
+        PinInProgressMode.JOBS -> buckets.jobs
+        PinInProgressMode.ALL -> buckets.jobs + buckets.working + buckets.pending
+    }
+
+    /** The In-progress section over [buckets] according to [mode] — null when nothing floats. */
+    private fun inProgressSection(buckets: SessionBucketsUi, mode: PinInProgressMode): SessionSectionUi? {
+        val parts = when (mode) {
+            PinInProgressMode.OFF -> emptyList()
+            PinInProgressMode.JOBS -> listOf(SessionBucketUi(RunningBucket.JOBS, buckets.jobs))
+            PinInProgressMode.ALL -> listOf(
+                SessionBucketUi(RunningBucket.JOBS, buckets.jobs),
+                SessionBucketUi(RunningBucket.WORKING, buckets.working),
+                SessionBucketUi(RunningBucket.PENDING, buckets.pending),
+            )
+        }.filter { it.rows.isNotEmpty() }
         if (parts.isEmpty()) return null
         return SessionSectionUi(
             kind = SessionSectionKind.IN_PROGRESS,
@@ -1315,7 +1391,7 @@ class SessionListViewModel(
      */
     private fun buildGroupedSections(
         rows: List<SessionRowUi>,
-        pinInProgress: Boolean,
+        pinInProgressMode: PinInProgressMode,
         isSearching: Boolean,
         selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean>,
@@ -1325,8 +1401,12 @@ class SessionListViewModel(
         nowMs: () -> Long,
     ): List<SessionSectionUi> {
         val globalPinned = rows.filter { it.summary.globalPinned == true }
-        val buckets = if (pinInProgress) SessionBuckets.bucketSessionRows(rows - globalPinned.toSet(), nowMs) else null
-        val floated = buckets?.let { listOf(it.jobs, it.working, it.pending) }?.flatten().orEmpty()
+        val buckets = if (pinInProgressMode != PinInProgressMode.OFF) {
+            SessionBuckets.bucketSessionRows(rows - globalPinned.toSet(), nowMs)
+        } else {
+            null
+        }
+        val floated = buckets?.let { floatedRowsFor(it, pinInProgressMode) }.orEmpty()
         val remaining = rows - globalPinned.toSet() - floated.toSet()
 
         val groups = if (isSearching) {
@@ -1350,7 +1430,7 @@ class SessionListViewModel(
 
         return buildList {
             if (globalPinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, globalPinned))
-            buckets?.let { inProgressSection(it)?.let { add(it) } }
+            buckets?.let { inProgressSection(it, pinInProgressMode)?.let { add(it) } }
             ordered.forEach { group ->
                 // Multi-machine unfiltered view: disambiguate same-named
                 // directories across machines by suffixing the machine label

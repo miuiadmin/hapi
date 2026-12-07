@@ -1,8 +1,14 @@
 package app.hapi.protocol.wire
 
 import java.text.Normalizer
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 
 const val BOT_NAME_MAX_LENGTH = 40
 const val BOT_PURPOSE_MAX_LENGTH = 500
@@ -121,14 +127,27 @@ data class CreateBotItemRequest(
     val workerSessionId: String? = null,
 )
 
-@Serializable
 data class UpdateBotItemRequest(
     val title: String? = null,
     val detail: String? = null,
     val status: String? = null,
     val snoozedUntil: OptionalField<Long?> = OptionalField.Absent,
     val workerSessionId: OptionalField<String?> = OptionalField.Absent,
-)
+) {
+    fun toJsonObject(): JsonObject = buildJsonObject {
+        title?.let { put("title", JsonPrimitive(it)) }
+        detail?.let { put("detail", JsonPrimitive(it)) }
+        status?.let { put("status", JsonPrimitive(it)) }
+        when (snoozedUntil) {
+            OptionalField.Absent -> Unit
+            is OptionalField.Present -> put("snoozedUntil", snoozedUntil.value?.let(::JsonPrimitive) ?: JsonNull)
+        }
+        when (workerSessionId) {
+            OptionalField.Absent -> Unit
+            is OptionalField.Present -> put("workerSessionId", workerSessionId.value?.let(::JsonPrimitive) ?: JsonNull)
+        }
+    }
+}
 
 @Serializable
 data class BotItemCommentRequest(
@@ -308,4 +327,93 @@ fun buildCreateBotRequest(draft: CreateBotDraft): BuildCreateBotResult {
             permissionMode = draft.permissionMode?.takeIf { it.isNotBlank() },
         ),
     )
+}
+
+// ── Ledger items & workers ───────────────────────────────────────────
+
+enum class BotItemTab {
+    NEEDS_YOU,
+    IN_PROGRESS,
+    DONE,
+}
+
+data class BotItemSplit(
+    val inProgress: List<BotItem>,
+    val done: List<BotItem>,
+)
+
+fun splitBotItems(items: List<BotItem>, needsYou: List<NeedsYouEntry>): BotItemSplit {
+    val questionIds = needsYou
+        .filter { it.kind == "question" && it.itemId != null }
+        .mapNotNull { it.itemId }
+        .toSet()
+    val inProgress = mutableListOf<BotItem>()
+    val done = mutableListOf<BotItem>()
+    for (item in items) {
+        when {
+            item.status == "done" || item.status == "canceled" -> done += item
+            item.status == "needs_you" && item.id in questionIds -> Unit
+            else -> inProgress += item
+        }
+    }
+    inProgress.sortWith(
+        compareBy<BotItem> { it.snoozedUntil != null }
+            .thenByDescending { it.number },
+    )
+    done.sortByDescending { it.number }
+    return BotItemSplit(inProgress = inProgress, done = done)
+}
+
+const val SNOOZE_ONE_HOUR_MS: Long = 60 * 60_000L
+
+fun snoozeOneHourFrom(nowMs: Long = System.currentTimeMillis()): Long = nowMs + SNOOZE_ONE_HOUR_MS
+
+fun isBotItemSnoozed(item: BotItem, nowMs: Long = System.currentTimeMillis()): Boolean =
+    item.snoozedUntil != null && item.snoozedUntil > nowMs
+
+fun tomorrowNineAm(nowMs: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault()): Long =
+    Instant.ofEpochMilli(nowMs)
+        .atZone(zone)
+        .toLocalDate()
+        .plusDays(1)
+        .atTime(9, 0)
+        .atZone(zone)
+        .toInstant()
+        .toEpochMilli()
+
+enum class BotItemDraftError {
+    TITLE_REQUIRED,
+    TITLE_TOO_LONG,
+    DETAIL_TOO_LONG,
+    COMMENT_REQUIRED,
+    COMMENT_TOO_LONG,
+}
+
+fun validateBotItemTitle(title: String): BotItemDraftError? {
+    val trimmed = title.trim()
+    if (trimmed.isEmpty()) return BotItemDraftError.TITLE_REQUIRED
+    if (trimmed.length > BOT_ITEM_TITLE_MAX_LENGTH) return BotItemDraftError.TITLE_TOO_LONG
+    return null
+}
+
+fun validateBotItemDetail(detail: String): BotItemDraftError? =
+    if (detail.length > BOT_ITEM_DETAIL_MAX_LENGTH) BotItemDraftError.DETAIL_TOO_LONG else null
+
+fun validateBotItemComment(text: String): BotItemDraftError? {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return BotItemDraftError.COMMENT_REQUIRED
+    if (trimmed.length > BOT_ITEM_COMMENT_MAX_LENGTH) return BotItemDraftError.COMMENT_TOO_LONG
+    return null
+}
+
+enum class BotWorkerActivity {
+    BUSY,
+    IDLE,
+    STOPPED,
+}
+
+fun botWorkerActivity(worker: BotWorker): BotWorkerActivity = when {
+    !worker.active -> BotWorkerActivity.STOPPED
+    worker.thinking -> BotWorkerActivity.BUSY
+    else -> BotWorkerActivity.IDLE
 }

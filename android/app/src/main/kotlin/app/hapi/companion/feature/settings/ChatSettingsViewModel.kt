@@ -44,6 +44,10 @@ class ChatSettingsViewModel(
         write { it.copy(conciseView = enabled) }
     }
 
+    fun setToolCardDisplayMode(mode: ToolCardDisplayMode) {
+        write { it.copy(toolCardDisplayMode = mode) }
+    }
+
     private fun write(transform: (ChatSettings) -> ChatSettings) {
         scope.launch { prefs.update(transform) }
     }

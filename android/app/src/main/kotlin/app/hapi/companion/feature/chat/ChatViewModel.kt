@@ -27,6 +27,9 @@ import app.hapi.companion.feature.chat.composer.SlashCommands
 import app.hapi.companion.feature.chat.composer.appendTranscript
 import app.hapi.companion.feature.chat.share.ShareTurnSessionInfo
 import app.hapi.companion.ui.markdown.MarkdownRenderCache
+import app.hapi.data.store.BotApi
+import app.hapi.data.store.BotListState
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.SessionTaskStore
 import app.hapi.data.store.SessionTasksState
 import app.hapi.protocol.chat.AgentTextBlock
@@ -109,11 +112,13 @@ import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
+import app.hapi.protocol.wire.BotSummary
 import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.ForceStopRequest
 import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkPreviewResponse
 import app.hapi.protocol.wire.GithubPrExternalRef
+import app.hapi.protocol.wire.botOwningSession
 import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.MachineAgentQuotasResponse
@@ -924,6 +929,9 @@ class ChatViewModel(
     /** Shared hub `/api/features` flow (`githubPrAwareness`, `prChipDisplay`). */
     sharedFeatures: StateFlow<FeaturesResponse?>? = null,
     private val refreshFeatures: (suspend () -> FeaturesResponse)? = null,
+    /** Hub bot store + REST api for BotLedgerBar + BotLedgerSheet on bot home chats. */
+    private val botStore: BotStore? = null,
+    private val botApi: BotApi? = null,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
     // executor. Share its lifetime, but serialize all history/lifecycle state
@@ -944,6 +952,30 @@ class ChatViewModel(
     private val localFeatures = MutableStateFlow<FeaturesResponse?>(null)
     /** Hub `/api/features` (`githubPrAwareness`, `prChipDisplay`) for Link PR + overflow menu. */
     val hubFeatures: StateFlow<FeaturesResponse?> = sharedFeatures ?: localFeatures.asStateFlow()
+
+    val homeBot: StateFlow<BotSummary?> = (botStore?.bots ?: MutableStateFlow(BotListState.Unsupported))
+        .map { state ->
+            val list = (state as? BotListState.Loaded)?.bots.orEmpty()
+            botOwningSession(list, sessionId)
+        }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
+    val botLedgerTicks: StateFlow<Map<String, Long>> =
+        botStore?.ledgerTicks ?: MutableStateFlow(emptyMap())
+
+    fun createBotLedgerViewModel(bot: BotSummary): BotLedgerViewModel? {
+        val apiClient = botApi ?: return null
+        return BotLedgerViewModel(
+            botId = bot.id,
+            gateway = HubBotLedgerGateway(apiClient, botStore),
+            scope = scope,
+            initialBot = bot,
+        )
+    }
+
+    fun onBotGone() {
+        botStore?.refreshNow()
+    }
     private var agentQuotaJob: Job? = null
     private val workerContext = scope.coroutineContext.minusKey(Job)
     private val router = SyncEventRouter(syncTargets)

@@ -1,8 +1,11 @@
 package app.hapi.companion.feature.chat
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import app.hapi.companion.feature.chat.blocks.AgentEventBlockView
 import app.hapi.companion.feature.chat.blocks.AgentReasoningBlockView
 import app.hapi.companion.feature.chat.blocks.AgentTextBlockView
@@ -12,6 +15,7 @@ import app.hapi.companion.feature.chat.blocks.GeneratedImageBlockView
 import app.hapi.companion.feature.chat.blocks.ToolCallBlockView
 import app.hapi.companion.feature.chat.blocks.ToolGroupBlockView
 import app.hapi.companion.feature.chat.blocks.UserTextBlockView
+import app.hapi.companion.feature.settings.ToolCardDisplayMode
 import app.hapi.protocol.chat.AgentEventBlock
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AgentTextBlock
@@ -86,6 +90,14 @@ fun ChatBlockCard(
         is GeneratedImageBlock -> GeneratedImageBlockView(block, modifier)
         is CodexReviewBlock -> CodexReviewBlockView(block, modifier)
         is ToolCallBlock -> ToolCallBlockView(block, basePath, modifier, processSteps)
-        is ToolGroupBlock -> ToolGroupBlockView(block, basePath, modifier)
+        is ToolGroupBlock -> if (LocalChatSettings.current.toolCardDisplayMode == ToolCardDisplayMode.GROUPED) {
+            ToolGroupBlockView(block, basePath, modifier)
+        } else {
+            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                block.tools.forEach { tool ->
+                    ToolCallBlockView(tool, basePath)
+                }
+            }
+        }
     }
 }

@@ -261,6 +261,9 @@ internal fun ChatScreen(
     // fresh app entry like the web's per-mount useState.
     var agentTerminalVisible by rememberSaveable { mutableStateOf(false) }
     var outlineSheetOpen by remember { mutableStateOf(false) }
+    var ledgerSheetOpen by rememberSaveable { mutableStateOf(false) }
+    val homeBot by viewModel.homeBot.collectAsState()
+    val botLedgerTicks by viewModel.botLedgerTicks.collectAsState()
     // Web `pendingOpen`: the panel of what waits — messages sent while the agent
     // works, sends scheduled ahead — opens over the conversation from its right
     // edge. Closed every time the session is opened.
@@ -775,6 +778,13 @@ internal fun ChatScreen(
                     // Metadata-driven via SSE, visible even while the transcript is
                     // still loading (#873).
                     cursorMigrationBanner?.let { CursorMigrationBanner(state = it) }
+                    homeBot?.let { bot ->
+                        BotLedgerBar(
+                            bot = bot,
+                            active = ledgerSheetOpen,
+                            onToggle = { ledgerSheetOpen = !ledgerSheetOpen },
+                        )
+                    }
                     // What the hub recorded about the model the session runs on (web `ModelFallbackNotice`):
                     // a stale plan or a fallback, each with a way to close it for that record.
                     if (modelNotes.shown) {
@@ -1043,6 +1053,27 @@ internal fun ChatScreen(
             info = state.shareTurnInfo,
             onDismiss = { shareTurnBlock = null },
         )
+    }
+    if (ledgerSheetOpen) {
+        homeBot?.let { bot ->
+            val ledgerVm = remember(bot.id, viewModel) { viewModel.createBotLedgerViewModel(bot) }
+            LaunchedEffect(ledgerVm, bot) {
+                ledgerVm?.seedBot(bot)
+            }
+            if (ledgerVm != null) {
+                val goneMsg = stringResource(R.string.bots_ledger_bot_gone)
+                BotLedgerSheet(
+                    viewModel = ledgerVm,
+                    ledgerTick = botLedgerTicks[bot.id] ?: 0L,
+                    onDismiss = { ledgerSheetOpen = false },
+                    onOpenSession = onOpenSession,
+                    onBotGone = {
+                        toasts.showNotice(goneMsg)
+                        viewModel.onBotGone()
+                    },
+                )
+            }
+        }
     }
 }
 

@@ -40,6 +40,9 @@ class ChatSettingsViewModelTest {
             viewModel.setConciseView(true)
             assertTrue(awaitItem().conciseView)
 
+            viewModel.setToolCardDisplayMode(ToolCardDisplayMode.DETAILED)
+            assertEquals(ToolCardDisplayMode.DETAILED, awaitItem().toolCardDisplayMode)
+
             cancelAndIgnoreRemainingEvents()
         }
 
@@ -50,6 +53,7 @@ class ChatSettingsViewModelTest {
         assertEquals(ChatSurfaceColor.SOFT_BLUE, prefs.settings.value.toolGroupBackground)
         assertEquals(ChatSurfaceColor.SOFT_YELLOW, prefs.settings.value.userMessageBackground)
         assertTrue(prefs.settings.value.conciseView)
+        assertEquals(ToolCardDisplayMode.DETAILED, prefs.settings.value.toolCardDisplayMode)
     }
 
     @Test
