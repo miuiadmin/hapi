@@ -975,6 +975,13 @@
     <string name="branch_creating">Branching…</string>
     <string name="branch_models_error">Could not load models</string>
     <string name="branch_create_failed">Failed to create branch</string>
+    <string name="session_summary_label">Session summary</string>
+    <string name="session_summary_status_done">Done</string>
+    <string name="session_summary_status_blocked">Blocked</string>
+    <string name="session_summary_status_needs_review">Needs review</string>
+    <string name="session_summary_status_needs_decision">Needs decision</string>
+    <string name="session_summary_status_failed">Failed</string>
+    <string name="session_summary_status_stalled">Stalled</string>
     <string name="chat_sync_no_new">Already up to date</string>
     <string name="chat_sync_failed">Sync failed</string>
     <string name="chat_sync_pi_diverged">Local Pi transcript diverged from HAPI history</string>

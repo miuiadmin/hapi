@@ -971,6 +971,13 @@
     <string name="branch_creating">Создание…</string>
     <string name="branch_models_error">Не удалось загрузить модели</string>
     <string name="branch_create_failed">Не удалось создать ветку</string>
+    <string name="session_summary_label">Сводка сессии</string>
+    <string name="session_summary_status_done">Готово</string>
+    <string name="session_summary_status_blocked">Заблокирована</string>
+    <string name="session_summary_status_needs_review">Требует проверки</string>
+    <string name="session_summary_status_needs_decision">Требует решения</string>
+    <string name="session_summary_status_failed">Не удалась</string>
+    <string name="session_summary_status_stalled">Застопорилась</string>
     <string name="chat_sync_no_new">Уже актуально</string>
     <string name="chat_sync_failed">Ошибка синхронизации</string>
     <string name="chat_sync_pi_diverged">Локальный лог Pi расходится с историей HAPI</string>

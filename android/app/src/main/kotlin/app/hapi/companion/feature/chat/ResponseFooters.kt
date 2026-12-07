@@ -62,7 +62,7 @@ internal fun buildResponseFooters(
 }
 
 private fun copyablePart(block: VisibleChatBlock): String? = when (block) {
-    is AgentTextBlock -> block.text
+    is AgentTextBlock -> app.hapi.protocol.chat.NotifySummaryParser.stripNotifySummaryFooter(block.text)
     is CliOutputBlock -> block.text
     is CodexReviewBlock -> formatCodexReviewText(block.review)
     else -> null

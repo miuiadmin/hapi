@@ -53,6 +53,8 @@ data class ChatInteractions(
      * delivered under `previewMode=1` is replaced in place with its full body.
      */
     val ensureFullMessage: (blockId: String) -> Unit = {},
+    /** Hub setting `sessionSummaryInChat`: true renders compact status summary footer; false strips it. */
+    val showSessionSummaryInChat: Boolean = false,
 )
 
 /** Dynamic local: override churn invalidates readers only, not the whole tree. */

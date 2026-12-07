@@ -170,6 +170,8 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
     /** `GET /api/hub-settings` — hub-wide settings (input-translation default). */
     suspend fun getPublicHubSettings(): HubSettingsResponse
 
+    suspend fun getHubSettings(): app.hapi.protocol.wire.HubSettings? = null
+
     /** `PATCH /api/sessions/:id {translateInput}` — 400 when enabling without a hub provider. */
     suspend fun setSessionTranslateInput(sessionId: String, enabled: Boolean)
 

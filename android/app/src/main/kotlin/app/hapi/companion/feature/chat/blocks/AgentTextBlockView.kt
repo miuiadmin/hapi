@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
@@ -22,6 +24,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -45,18 +48,107 @@ import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.ui.markdown.Markdown
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AgentTextBlock
+import app.hapi.protocol.chat.NotifySummary
+import app.hapi.protocol.chat.NotifySummaryParser
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.Arrangement
 
-/** Assistant prose: full-width markdown (the shared M2d1 renderer). */
+/** Assistant prose: full-width markdown (strips/renders AGENT_NOTIFY_SUMMARY per hub setting). */
 @Composable
 fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
-    // History actions (fork-current at the latest boundary) render from the
-    // transcript row wrapper, not here — see ChatTranscript.
-    Markdown(text = block.text, modifier = modifier.fillMaxWidth())
+    val showSummary = LocalChatInteractions.current?.showSessionSummaryInChat == true
+    val split = remember(block.text) { NotifySummaryParser.splitNotifySummary(block.text) }
+    val displayMarkdown = remember(block.text, split) {
+        split?.visibleText ?: NotifySummaryParser.stripNotifySummaryFooter(block.text)
+    }
+    val footerSummary = if (showSummary) split?.summary else null
+    Column(modifier = modifier.fillMaxWidth()) {
+        if (displayMarkdown.isNotEmpty() || footerSummary == null) {
+            Markdown(text = displayMarkdown, modifier = Modifier.fillMaxWidth())
+        }
+        footerSummary?.let { summary ->
+            NotifySummaryFooter(summary = summary)
+        }
+    }
+}
+
+@Composable
+internal fun NotifySummaryFooter(summary: NotifySummary, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    val summaryText = summary.summary?.trim().orEmpty()
+    val actionText = summary.action?.trim().orEmpty()
+    val rawStatus = summary.status?.trim()?.lowercase().orEmpty()
+    if (summaryText.isEmpty() && actionText.isEmpty() && rawStatus.isEmpty()) return
+
+    val statusLabel = when (rawStatus) {
+        "done" -> stringResource(R.string.session_summary_status_done)
+        "blocked" -> stringResource(R.string.session_summary_status_blocked)
+        "needs_review" -> stringResource(R.string.session_summary_status_needs_review)
+        "needs_decision" -> stringResource(R.string.session_summary_status_needs_decision)
+        "failed" -> stringResource(R.string.session_summary_status_failed)
+        "stalled" -> stringResource(R.string.session_summary_status_stalled)
+        "" -> stringResource(R.string.session_summary_label)
+        else -> rawStatus.replace('_', ' ').replaceFirstChar { it.uppercase() }
+    }
+    val dotColor = when (rawStatus) {
+        "failed" -> tokens.badgeErrorText
+        "blocked", "needs_review", "needs_decision", "stalled" -> tokens.badgeWarningText
+        else -> MaterialTheme.hapi.hint
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .testTag("notify-summary-footer"),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        HorizontalDivider(color = tokens.divider)
+        Row(
+            modifier = Modifier.padding(top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (rawStatus == "done") {
+                Icon(
+                    imageVector = HapiIcons.Check,
+                    contentDescription = statusLabel,
+                    tint = tokens.badgeSuccessText,
+                    modifier = Modifier.size(16.dp),
+                )
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                    )
+                }
+            }
+            if (summaryText.isNotEmpty()) {
+                Text(
+                    text = summaryText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg,
+                )
+            }
+        }
+        if (actionText.isNotEmpty() && actionText != summaryText) {
+            Text(
+                text = "→ $actionText",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+            )
+        }
+    }
 }
 
 /**

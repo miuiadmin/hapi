@@ -885,7 +885,7 @@ class HapiApi internal constructor(
     // --------------------------------------------------------- hub settings --
 
     /** `GET /api/hub-settings` — owner-only read (403 otherwise). */
-    suspend fun getHubSettings(): HubSettings =
+    override suspend fun getHubSettings(): HubSettings =
         request("GET", url("api", "hub-settings").build())
 
     /** `PUT /api/hub-settings` — owner-only patch; at least one field. */

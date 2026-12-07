@@ -1633,6 +1633,9 @@ class ChatViewModel(
     private val mutableDeveloperMode = MutableStateFlow(false)
     val developerMode: StateFlow<Boolean> = mutableDeveloperMode.asStateFlow()
 
+    private val mutableShowSessionSummaryInChat = MutableStateFlow(false)
+    val showSessionSummaryInChat: StateFlow<Boolean> = mutableShowSessionSummaryInChat.asStateFlow()
+
     private val openTraceTracker = SessionOpenTraceTracker(nowMs = now)
     val openTrace: StateFlow<SessionOpenTrace?> = openTraceTracker.trace
 
@@ -4121,8 +4124,10 @@ class ChatViewModel(
             val available = loaded.inputTranslationAvailable
             mutableInputTranslationAvailable.value = available
             mutableDeveloperMode.value = loaded.telemetryLevel > 0
-            // Sessions without an explicit choice follow the hub default.
+            // Sessions without an explicit choice follow the hub default;
+            // also sync hub-wide sessionSummaryInChat display flag (`GET /api/hub-settings`).
             if (available) translateInputByDefault.value = api.getPublicHubSettings().translateInputByDefault
+            mutableShowSessionSummaryInChat.value = runCatching { api.getHubSettings()?.sessionSummaryInChat }.getOrNull() == true
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {

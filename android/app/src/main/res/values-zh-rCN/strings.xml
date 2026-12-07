@@ -974,6 +974,13 @@
     <string name="branch_creating">创建中…</string>
     <string name="branch_models_error">无法加载模型列表</string>
     <string name="branch_create_failed">创建分支失败</string>
+    <string name="session_summary_label">会话摘要</string>
+    <string name="session_summary_status_done">已完成</string>
+    <string name="session_summary_status_blocked">已阻塞</string>
+    <string name="session_summary_status_needs_review">需要审阅</string>
+    <string name="session_summary_status_needs_decision">需要决策</string>
+    <string name="session_summary_status_failed">失败</string>
+    <string name="session_summary_status_stalled">已停滞</string>
     <string name="chat_sync_no_new">已是最新内容</string>
     <string name="chat_sync_failed">同步失败</string>
     <string name="chat_sync_pi_diverged">本地 Pi 记录与 HAPI 历史出现分叉</string>

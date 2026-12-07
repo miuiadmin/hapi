@@ -546,7 +546,8 @@ internal fun ChatScreen(
         if (granted) launchCamera() else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
     }
 
-    val interactions = remember(state.flavor, state.permissionOverrides, codexPlanActions, state.historyGate, viewModel) {
+    val showSessionSummaryInChat by viewModel.showSessionSummaryInChat.collectAsState()
+    val interactions = remember(state.flavor, state.permissionOverrides, codexPlanActions, state.historyGate, showSessionSummaryInChat, viewModel) {
         ChatInteractions(
             flavor = state.flavor,
             permissionOverrides = state.permissionOverrides,
@@ -565,6 +566,7 @@ internal fun ChatScreen(
             sendResumeFailures = viewModel.sendResumeFailures,
             sendAwaitingCancel = viewModel.sendAwaitingCancel,
             ensureFullMessage = viewModel::ensureFullMessageForBlock,
+            showSessionSummaryInChat = showSessionSummaryInChat,
         )
     }
 
