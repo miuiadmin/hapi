@@ -192,6 +192,10 @@
     <string name="settings_display_compact_rows_description">アイコンを小さくして行間を詰め、プロジェクト行を隠します</string>
     <string name="settings_display_show_presence_badge">アバターの状態バッジ</string>
     <string name="settings_display_show_presence_badge_description">アイコン隅にオンライン状態バッジ（作業中/待機/停止）を表示します</string>
+    <string name="settings_display_eager_loading">先読み読み込み</string>
+    <string name="settings_display_eager_loading_description">実行中のセッションと上位の最近セッションをバックグラウンドで先読みします</string>
+    <string name="settings_display_baseline_mode">ベースラインモード</string>
+    <string name="settings_display_baseline_mode_description">一覧の全セッションを先読みして即座に開けるようにします（通信量が増えます）</string>
     <string name="settings_chat_tool_card_display">ツールカード</string>
     <string name="settings_chat_tool_card_display_grouped">グループ</string>
     <string name="settings_chat_tool_card_display_compact">コンパクト</string>
@@ -274,6 +278,25 @@
 
     <!-- Usage dashboard -->
     <string name="settings_usage">使用量</string>
+    <string name="settings_shortcuts_title">キーボードショートカット</string>
+    <string name="settings_shortcuts_summary">チャット用ハードウェアキーボード設定</string>
+    <string name="settings_shortcuts_description">チャット中に使用するハードウェアキーボードのショートカットをカスタマイズします。</string>
+    <string name="settings_shortcuts_action_send">メッセージを送信</string>
+    <string name="settings_shortcuts_action_permission">権限モードを切り替え</string>
+    <string name="settings_shortcuts_action_plan_mode">Plan モードを切り替え</string>
+    <string name="settings_shortcuts_action_model">モデル・設定シートを開く</string>
+    <string name="settings_shortcuts_action_effort">推論強度を循環切り替え</string>
+    <string name="settings_shortcuts_action_effort_decrease">推論強度を下げる</string>
+    <string name="settings_shortcuts_action_effort_increase">推論強度を上げる</string>
+    <string name="settings_shortcuts_action_dictation">音声入力を切り替え</string>
+    <string name="settings_shortcuts_action_scratchlist">スクラッチリストを切り替え</string>
+    <string name="settings_shortcuts_composer_only">入力欄フォーカス時のみ</string>
+    <string name="settings_shortcuts_record">キーを押してください…</string>
+    <string name="settings_shortcuts_unassigned">未割り当て</string>
+    <string name="settings_shortcuts_clear">解除</string>
+    <string name="settings_shortcuts_reset">初期値に戻す</string>
+    <string name="settings_shortcuts_invalid">Ctrl/Cmd または Alt + キー、あるいは Shift + Tab/矢印キーを指定してください。</string>
+    <string name="settings_shortcuts_conflict">すでに「%1$s」に割り当てられています。</string>
     <string name="settings_voice_title">音声</string>
     <string name="settings_voice_summary">音声アシスタント、音声入力、ボイス設定</string>
     <string name="settings_voice_description">ハンズフリーの音声会話やクラウド文字起こしを利用します。</string>
@@ -926,6 +949,17 @@
     <string name="chat_park_draft">下書きをスクラッチリストに退避</string>
     <string name="chat_composer_add_attachment">ファイルを添付</string>
     <string name="chat_composer_mic">音声入力を開始</string>
+    <string name="chat_voice_assistant_start">音声アシスタント</string>
+    <string name="chat_voice_assistant_stop">音声アシスタントを終了</string>
+    <string name="chat_voice_status_connecting">音声アシスタントに接続中 (%1$s)…</string>
+    <string name="chat_voice_status_connected">音声アシスタント通話中 · %1$s</string>
+    <string name="chat_voice_status_muted">ミュート中 · %1$s</string>
+    <string name="chat_voice_status_mute">ミュート</string>
+    <string name="chat_voice_status_unmute">ミュート解除</string>
+    <string name="chat_voice_status_end">終了</string>
+    <string name="chat_voice_status_elevenlabs_unsupported">Android での音声通話には「設定 → 音声」から Gemini Live または Qwen Realtime を選択してください。</string>
+    <string name="chat_voice_status_no_backend">hub に音声アシスタントバックエンドが設定されていません。</string>
+    <string name="chat_voice_status_failed">音声アシスタントの接続に失敗しました。</string>
     <string name="chat_composer_stop_recording">録音を停止</string>
     <string name="chat_composer_send">送信</string>
     <string name="chat_composer_send_to_scratchlist">スクラッチリストに追加</string>

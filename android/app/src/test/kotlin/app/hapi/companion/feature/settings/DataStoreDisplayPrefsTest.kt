@@ -55,6 +55,8 @@ class DataStoreDisplayPrefsTest {
             keepUnreadSessionsVisible = false,
             compactRows = true,
             showPresenceBadge = false,
+            eagerLoading = true,
+            baselineMode = true,
             sessionListStatusMode = SessionListStatusMode.DETAILED,
             headerMetadata = SessionHeaderMetadata(
                 showLabels = false,

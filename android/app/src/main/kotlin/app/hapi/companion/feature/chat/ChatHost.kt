@@ -41,6 +41,9 @@ import app.hapi.companion.feature.sessions.LocalSessionActionFailures
 import app.hapi.companion.feature.sessions.SessionActionFailure
 import app.hapi.companion.feature.chat.blocks.*
 import app.hapi.companion.feature.chat.composer.DictationController
+import app.hapi.companion.feature.chat.voice.VoiceAssistantController
+import app.hapi.companion.feature.settings.ChatShortcuts
+import app.hapi.companion.feature.settings.VoiceInputMode
 import app.hapi.companion.feature.share.ShareSeedConsumer
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.markdown.LocalMarkdownRenderCache
@@ -71,6 +74,9 @@ internal fun ChatHost(
     onOpenTerminal: (() -> Unit)?,
     /** Agent PTY panel VM; null in tests/previews without a hub graph. */
     agentTerminal: app.hapi.companion.feature.agentterminal.AgentTerminalViewModel? = null,
+    voiceAssistant: VoiceAssistantController? = null,
+    voiceInputMode: VoiceInputMode = VoiceInputMode.DICTATION,
+    chatShortcuts: ChatShortcuts = ChatShortcuts.DEFAULT,
 ) {
     val navigation = rememberNavController()
     val entry by navigation.currentBackStackEntryAsState()
@@ -193,7 +199,11 @@ internal fun ChatHost(
                     composable("thread") {
                         ChatScreen(
                             viewModel, media, onBack, toasts = toasts,
-                            dictation = dictation, onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
+                            dictation = dictation,
+                            voiceAssistant = voiceAssistant,
+                            voiceInputMode = voiceInputMode,
+                            chatShortcuts = chatShortcuts,
+                            onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
                             onOpenSession = { pauseReading(); onOpenSession(it) },
                             onOpenScratchlist = onOpenScratchlist?.let { open -> { pauseReading(); open() } },
                             sessionExport = sessionExport,

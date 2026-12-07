@@ -164,6 +164,10 @@
     <string name="settings_display_compact_rows_description">更小的图标和更紧凑的行间距，隐藏项目副标题行</string>
     <string name="settings_display_show_presence_badge">头像角标在线状态</string>
     <string name="settings_display_show_presence_badge_description">在会话图标的角落显示在线状态徽章（运行中/等待/已停止）</string>
+    <string name="settings_display_eager_loading">积极加载</string>
+    <string name="settings_display_eager_loading_description">自动预取活跃会话及最靠前的几个最近会话，点开更快</string>
+    <string name="settings_display_baseline_mode">基线模式</string>
+    <string name="settings_display_baseline_mode_description">预取列表里的全部会话，点开即现（会增加 hub 请求量）</string>
     <string name="settings_chat_tool_card_display">工具卡片</string>
     <string name="settings_chat_tool_card_display_grouped">分组</string>
     <string name="settings_chat_tool_card_display_compact">紧凑</string>
@@ -281,6 +285,25 @@
 
     <!-- Usage dashboard -->
     <string name="settings_usage">Token 用量</string>
+    <string name="settings_shortcuts_title">键盘快捷键</string>
+    <string name="settings_shortcuts_summary">外接键盘聊天快捷键设置</string>
+    <string name="settings_shortcuts_description">自定义对话中使用的硬件键盘快捷键。</string>
+    <string name="settings_shortcuts_action_send">发送消息</string>
+    <string name="settings_shortcuts_action_permission">切换权限模式</string>
+    <string name="settings_shortcuts_action_plan_mode">切换 Plan 模式</string>
+    <string name="settings_shortcuts_action_model">打开模型与配置面板</string>
+    <string name="settings_shortcuts_action_effort">循环切换推理强度</string>
+    <string name="settings_shortcuts_action_effort_decrease">降低推理强度</string>
+    <string name="settings_shortcuts_action_effort_increase">提高推理强度</string>
+    <string name="settings_shortcuts_action_dictation">切换语音输入</string>
+    <string name="settings_shortcuts_action_scratchlist">切换草稿便签</string>
+    <string name="settings_shortcuts_composer_only">仅在输入框聚焦时生效</string>
+    <string name="settings_shortcuts_record">请按下组合键…</string>
+    <string name="settings_shortcuts_unassigned">未设置</string>
+    <string name="settings_shortcuts_clear">清除</string>
+    <string name="settings_shortcuts_reset">恢复默认</string>
+    <string name="settings_shortcuts_invalid">请使用 Ctrl/Cmd 或 Alt 搭配按键，或 Shift + Tab/方向键。</string>
+    <string name="settings_shortcuts_conflict">已被“%1$s”占用。</string>
     <string name="settings_voice_title">语音</string>
     <string name="settings_voice_summary">语音助手、语音输入、音色与密钥</string>
     <string name="settings_voice_description">免手语音对话或使用云端转写进行语音输入。</string>
@@ -919,6 +942,17 @@
     <string name="chat_park_draft">将草稿存入草稿夹</string>
     <string name="chat_composer_add_attachment">添加文件</string>
     <string name="chat_composer_mic">开始语音输入</string>
+    <string name="chat_voice_assistant_start">语音助手</string>
+    <string name="chat_voice_assistant_stop">结束语音助手</string>
+    <string name="chat_voice_status_connecting">正在连接语音助手（%1$s）…</string>
+    <string name="chat_voice_status_connected">语音助手对话中 · %1$s</string>
+    <string name="chat_voice_status_muted">语音助手已静音 · %1$s</string>
+    <string name="chat_voice_status_mute">静音</string>
+    <string name="chat_voice_status_unmute">取消静音</string>
+    <string name="chat_voice_status_end">挂断</string>
+    <string name="chat_voice_status_elevenlabs_unsupported">安卓端实时语音通话请在“设置 → 语音”中选择 Gemini Live 或 Qwen Realtime。</string>
+    <string name="chat_voice_status_no_backend">hub 尚未配置语音助手后端。</string>
+    <string name="chat_voice_status_failed">语音助手连接失败。</string>
     <string name="chat_composer_stop_recording">停止录音</string>
     <string name="chat_composer_send">发送</string>
     <string name="chat_composer_send_to_scratchlist">存入草稿夹</string>

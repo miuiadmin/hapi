@@ -157,6 +157,10 @@
     <string name="settings_display_compact_rows_description">Меньшие иконки и плотнее строки, без подзаголовка проекта</string>
     <string name="settings_display_show_presence_badge">Значок статуса на иконке</string>
     <string name="settings_display_show_presence_badge_description">Показывать значок статуса (работает/ожидает/остановлена) в углу иконки</string>
+    <string name="settings_display_eager_loading">Упреждающая загрузка</string>
+    <string name="settings_display_eager_loading_description">Фоновая предзагрузка активных и верхних недавних сессий для быстрого открытия</string>
+    <string name="settings_display_baseline_mode">Базовый режим</string>
+    <string name="settings_display_baseline_mode_description">Предзагружать все сессии в списке для мгновенного открытия (больше запросов к хабу)</string>
     <string name="settings_chat_tool_card_display">Карточки инструментов</string>
     <string name="settings_chat_tool_card_display_grouped">Группой</string>
     <string name="settings_chat_tool_card_display_compact">Компактно</string>
@@ -275,6 +279,25 @@
 
     <!-- Usage dashboard -->
     <string name="settings_usage">Использование</string>
+    <string name="settings_shortcuts_title">Сочетания клавиш</string>
+    <string name="settings_shortcuts_summary">Горячие клавиши внешней клавиатуры в чате</string>
+    <string name="settings_shortcuts_description">Настройте сочетания аппаратной клавиатуры для работы в чате.</string>
+    <string name="settings_shortcuts_action_send">Отправить сообщение</string>
+    <string name="settings_shortcuts_action_permission">Переключить режим доступа</string>
+    <string name="settings_shortcuts_action_plan_mode">Переключить режим плана</string>
+    <string name="settings_shortcuts_action_model">Открыть панель модели и настроек</string>
+    <string name="settings_shortcuts_action_effort">Переключить глубину рассуждения</string>
+    <string name="settings_shortcuts_action_effort_decrease">Уменьшить глубину рассуждения</string>
+    <string name="settings_shortcuts_action_effort_increase">Увеличить глубину рассуждения</string>
+    <string name="settings_shortcuts_action_dictation">Переключить голосовой ввод</string>
+    <string name="settings_shortcuts_action_scratchlist">Переключить черновики</string>
+    <string name="settings_shortcuts_composer_only">Только при фокусе на поле ввода</string>
+    <string name="settings_shortcuts_record">Нажмите клавиши…</string>
+    <string name="settings_shortcuts_unassigned">Не назначено</string>
+    <string name="settings_shortcuts_clear">Очистить</string>
+    <string name="settings_shortcuts_reset">Сбросить по умолчанию</string>
+    <string name="settings_shortcuts_invalid">Используйте Ctrl/Cmd или Alt с клавишей, либо Shift + Tab/стрелки.</string>
+    <string name="settings_shortcuts_conflict">Уже назначено для «%1$s».</string>
     <string name="settings_voice_title">Голос</string>
     <string name="settings_voice_summary">Голосовой ассистент, диктовка, голоса и ключи</string>
     <string name="settings_voice_description">Общение с Hapi без рук или облачная диктовка сообщений.</string>
@@ -916,6 +939,17 @@
     <string name="chat_park_draft">Отложить черновик в заметки</string>
     <string name="chat_composer_add_attachment">Прикрепить файл</string>
     <string name="chat_composer_mic">Начать диктовку</string>
+    <string name="chat_voice_assistant_start">Голосовой ассистент</string>
+    <string name="chat_voice_assistant_stop">Завершить голос</string>
+    <string name="chat_voice_status_connecting">Подключение ассистента (%1$s)…</string>
+    <string name="chat_voice_status_connected">Ассистент на связи · %1$s</string>
+    <string name="chat_voice_status_muted">Микрофон выкл. · %1$s</string>
+    <string name="chat_voice_status_mute">Выкл. звук</string>
+    <string name="chat_voice_status_unmute">Вкл. звук</string>
+    <string name="chat_voice_status_end">Завершить</string>
+    <string name="chat_voice_status_elevenlabs_unsupported">Для звонков на Android выберите Gemini Live или Qwen Realtime в Настройках → Голос.</string>
+    <string name="chat_voice_status_no_backend">На хабе не настроен бэкенд голосового ассистента.</string>
+    <string name="chat_voice_status_failed">Не удалось подключить голосового ассистента.</string>
     <string name="chat_composer_stop_recording">Остановить запись</string>
     <string name="chat_composer_send">Отправить</string>
     <string name="chat_composer_send_to_scratchlist">Отправить в заметки</string>

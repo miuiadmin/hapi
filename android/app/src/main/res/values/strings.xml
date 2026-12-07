@@ -158,6 +158,10 @@
     <string name="settings_display_compact_rows_description">Smaller icons and tighter row spacing, no project subtitle line</string>
     <string name="settings_display_show_presence_badge">Presence badge on avatar</string>
     <string name="settings_display_show_presence_badge_description">Presence badge on the session icon corner (working/waiting/stopped)</string>
+    <string name="settings_display_eager_loading">Eager loading</string>
+    <string name="settings_display_eager_loading_description">Prefetch active sessions and the top recent sessions in the background for faster opening</string>
+    <string name="settings_display_baseline_mode">Baseline mode</string>
+    <string name="settings_display_baseline_mode_description">Prefetch every session in the list for instant opening everywhere (uses more hub requests)</string>
     <string name="settings_chat_tool_card_display">Tool cards</string>
     <string name="settings_chat_tool_card_display_grouped">Grouped</string>
     <string name="settings_chat_tool_card_display_compact">Compact</string>
@@ -275,6 +279,25 @@
 
     <!-- Usage dashboard -->
     <string name="settings_usage">Usage</string>
+    <string name="settings_shortcuts_title">Keyboard shortcuts</string>
+    <string name="settings_shortcuts_summary">Hardware keyboard shortcuts in chat</string>
+    <string name="settings_shortcuts_description">Customize hardware keyboard shortcuts used while chatting.</string>
+    <string name="settings_shortcuts_action_send">Send message</string>
+    <string name="settings_shortcuts_action_permission">Cycle permission mode</string>
+    <string name="settings_shortcuts_action_plan_mode">Toggle plan mode</string>
+    <string name="settings_shortcuts_action_model">Open model &amp; config sheet</string>
+    <string name="settings_shortcuts_action_effort">Cycle reasoning effort</string>
+    <string name="settings_shortcuts_action_effort_decrease">Decrease reasoning effort</string>
+    <string name="settings_shortcuts_action_effort_increase">Increase reasoning effort</string>
+    <string name="settings_shortcuts_action_dictation">Toggle voice input</string>
+    <string name="settings_shortcuts_action_scratchlist">Toggle scratchlist</string>
+    <string name="settings_shortcuts_composer_only">Composer focus only</string>
+    <string name="settings_shortcuts_record">Press shortcut…</string>
+    <string name="settings_shortcuts_unassigned">Unassigned</string>
+    <string name="settings_shortcuts_clear">Clear</string>
+    <string name="settings_shortcuts_reset">Reset to defaults</string>
+    <string name="settings_shortcuts_invalid">Use Ctrl/Cmd or Alt with a key, or Shift + Tab/Arrows.</string>
+    <string name="settings_shortcuts_conflict">Already assigned to “%1$s”.</string>
     <string name="settings_voice_title">Voice</string>
     <string name="settings_voice_summary">Voice assistant, dictation, voices, and keys</string>
     <string name="settings_voice_description">Talk to Hapi hands-free or dictate messages with cloud transcription.</string>
@@ -920,6 +943,17 @@
     <string name="chat_park_draft">Park draft to scratchlist</string>
     <string name="chat_composer_add_attachment">Attach file</string>
     <string name="chat_composer_mic">Start dictation</string>
+    <string name="chat_voice_assistant_start">Voice Assistant</string>
+    <string name="chat_voice_assistant_stop">End Voice Assistant</string>
+    <string name="chat_voice_status_connecting">Connecting voice assistant (%1$s)…</string>
+    <string name="chat_voice_status_connected">Voice assistant active · %1$s</string>
+    <string name="chat_voice_status_muted">Voice assistant muted · %1$s</string>
+    <string name="chat_voice_status_mute">Mute</string>
+    <string name="chat_voice_status_unmute">Unmute</string>
+    <string name="chat_voice_status_end">End</string>
+    <string name="chat_voice_status_elevenlabs_unsupported">Select Gemini Live or Qwen Realtime in Settings → Voice for Android voice calls.</string>
+    <string name="chat_voice_status_no_backend">No voice assistant backend configured on the hub.</string>
+    <string name="chat_voice_status_failed">Voice assistant connection failed.</string>
     <string name="chat_composer_stop_recording">Stop recording</string>
     <string name="chat_composer_send">Send</string>
     <string name="chat_composer_send_to_scratchlist">Send to scratchlist</string>

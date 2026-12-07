@@ -47,6 +47,7 @@ class SettingsBackupGateway(
     private val sessionGroupDisplayPrefs: SessionGroupDisplayPrefs,
     private val nowIso: () -> String = { Instant.now().toString() },
     private val voicePrefs: VoicePrefs = InMemoryVoicePrefs(),
+    private val chatShortcutsPrefs: ChatShortcutsPrefs = InMemoryChatShortcutsPrefs(),
 ) {
     private val prettyJson = Json {
         prettyPrint = true
@@ -65,6 +66,7 @@ class SettingsBackupGateway(
         val dictationProvider = dictationPrefs.providerId.first()
         val dictationLang = dictationPrefs.language.first()
         val voice = voicePrefs.settings.first()
+        val shortcuts = chatShortcutsPrefs.shortcuts.first()
         val groupDisplay = sessionGroupDisplayPrefs.settings(hubUrl).first()
 
         val map = linkedMapOf<String, String>()
@@ -80,6 +82,8 @@ class SettingsBackupGateway(
         map["hapi-keep-unread-sessions-visible"] = display.keepUnreadSessionsVisible.toString()
         map["hapi-session-list-compact-rows"] = display.compactRows.toString()
         map["hapi-session-list-show-presence-badge"] = display.showPresenceBadge.toString()
+        map["hapi-session-list-eager-loading"] = display.eagerLoading.toString()
+        map["hapi-session-list-baseline-mode"] = display.baselineMode.toString()
         map["hapi-session-list-status-mode"] = display.sessionListStatusMode.storageKey
         map["hapi-session-header-metadata"] = encodeHeaderMetadata(display.headerMetadata)
         map["hapi-code-wrap"] = codeWrap.toString()
@@ -102,6 +106,9 @@ class SettingsBackupGateway(
         voice.elevenLabsVoiceId?.let { map["hapi-voice-elevenlabs"] = it }
         voice.geminiVoiceId?.let { map["hapi-voice-gemini"] = it }
         voice.qwenVoiceId?.let { map["hapi-voice-qwen"] = it }
+        if (shortcuts != ChatShortcuts.DEFAULT) {
+            map["hapi-chat-shortcuts"] = ChatShortcuts.encodeJson(shortcuts)
+        }
         map["hapi-session-list-sort"] = order.sort.storageKey
         map["hapi-session-list-active-first"] = order.activeFirst.toString()
         if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
@@ -161,6 +168,10 @@ class SettingsBackupGateway(
                     ?: defaultDisplay.compactRows,
                 showPresenceBadge = settings["hapi-session-list-show-presence-badge"]?.toBooleanStrictOrNull()
                     ?: defaultDisplay.showPresenceBadge,
+                eagerLoading = settings["hapi-session-list-eager-loading"]?.toBooleanStrictOrNull()
+                    ?: defaultDisplay.eagerLoading,
+                baselineMode = settings["hapi-session-list-baseline-mode"]?.toBooleanStrictOrNull()
+                    ?: defaultDisplay.baselineMode,
                 sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings["hapi-session-list-status-mode"]),
                 headerMetadata = decodeHeaderMetadata(settings["hapi-session-header-metadata"]),
                 fontScale = settings["hapi-font-scale"]?.toFloatOrNull()
@@ -205,6 +216,7 @@ class SettingsBackupGateway(
                 qwenVoiceId = settings["hapi-voice-qwen"]?.takeIf { it.isNotBlank() },
             )
         }
+        chatShortcutsPrefs.setShortcuts(ChatShortcuts.decodeJson(settings["hapi-chat-shortcuts"]))
 
         val nextGroups = settings["hapi.groupSettings.v1"]
             ?.let(SessionGroupDisplayPrefs::decode)

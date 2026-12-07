@@ -27,6 +27,8 @@ import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.CodeWrapPrefs
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.DataStoreDisplayPrefs
+import app.hapi.companion.feature.settings.ChatShortcutsPrefs
+import app.hapi.companion.feature.settings.DataStoreChatShortcutsPrefs
 import app.hapi.companion.feature.settings.DataStoreVoicePrefs
 import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.VoicePrefs
@@ -163,6 +165,8 @@ class AppGraph(context: Context) {
     val dictationPrefs: DictationPrefs = DataStoreDictationPrefs(appContext.hapiDataStore)
 
     val voicePrefs: VoicePrefs = DataStoreVoicePrefs(appContext.hapiDataStore)
+
+    val chatShortcutsPrefs: ChatShortcutsPrefs = DataStoreChatShortcutsPrefs(appContext.hapiDataStore)
 
     /**
      * Eagerly-cached dictation prefs for non-suspend consumers

@@ -2883,6 +2883,20 @@ class ChatViewModel(
         return accepted
     }
 
+    suspend fun sendVoiceMessage(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val localId = localIdGenerator()
+        val next = SendAttempt(
+            localId = localId,
+            request = SendMessageRequest(text = trimmed, localId = localId),
+            createdAt = now(),
+            repeated = false,
+        )
+        dispatchSend(awaitWindowStore(), next)
+        return next.settled.await()
+    }
+
     /**
      * Scratchlist "Copy into composer" promote (web
      * `handlePromoteToComposer`): the entry text lands in the composer and
