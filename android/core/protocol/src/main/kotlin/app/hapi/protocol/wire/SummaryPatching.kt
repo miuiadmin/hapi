@@ -159,6 +159,7 @@ object SummaryPatching {
             codexImportedAt = metadata.codexImportedAt,
             lastModelError = metadata.lastModelError,
             externalRefs = metadata.externalRefs,
+            supersededBySessionId = metadata.supersededBySessionId,
         )
     }
 

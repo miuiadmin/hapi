@@ -980,6 +980,9 @@ class ChatViewModel(
         botStore?.refreshNow()
     }
     private var agentQuotaJob: Job? = null
+    private var supersessionObserver: Job? = null
+    private var lastObservedSupersession: ObservedSupersession? = null
+    @Volatile private var supersessionRedirectEmitted = false
     private val workerContext = scope.coroutineContext.minusKey(Job)
     private val router = SyncEventRouter(syncTargets)
     private val subscriptionKey = SseSubscriptionKey.Session(sessionId)
@@ -2269,6 +2272,7 @@ class ChatViewModel(
         everStarted = true
         frontReleased = false
         startAgentQuotas()
+        startSupersessionObserver()
         startHistoryThinkingObserver()
 
         // What is said of this session's stopped sends — and what was said of them while this chat
@@ -2393,6 +2397,39 @@ class ChatViewModel(
      * asked, which takes seconds). Asked again from the start when the session moves to
      * another machine or agent.
      */
+    private fun startSupersessionObserver() {
+        supersessionObserver?.cancel()
+        supersessionObserver = scope.launch(workerContext) {
+            sessionStore.sessionDetail(sessionId)
+                .filterNotNull()
+                .collect { detail ->
+                    if (supersessionRedirectEmitted) return@collect
+                    val mergedTarget = FollowSupersedingSession.getMergedSessionRedirectId(sessionId, detail.id)
+                    if (mergedTarget != null) {
+                        supersessionRedirectEmitted = true
+                        carryComposerDraftsTo(mergedTarget)
+                        _events.tryEmit(ChatEvent.SessionSuperseded(mergedTarget))
+                        return@collect
+                    }
+                    val superseder = FollowSupersedingSession.getSupersedingSessionId(
+                        sessionId,
+                        detail.metadata?.supersededBySessionId,
+                    )
+                    val shouldFollow = FollowSupersedingSession.shouldFollowSupersedingSession(
+                        lastObservedSupersession,
+                        sessionId,
+                        superseder,
+                    )
+                    lastObservedSupersession = ObservedSupersession(sessionId, superseder)
+                    if (shouldFollow && superseder != null) {
+                        supersessionRedirectEmitted = true
+                        carryComposerDraftsTo(superseder)
+                        _events.tryEmit(ChatEvent.SessionSuperseded(superseder))
+                    }
+                }
+        }
+    }
+
     private fun startAgentQuotas() {
         agentQuotaJob?.cancel()
         val fetch = agentQuotas ?: return
@@ -2426,6 +2463,8 @@ class ChatViewModel(
         started = false
         agentQuotaJob?.cancel()
         agentQuotaJob = null
+        supersessionObserver?.cancel()
+        supersessionObserver = null
         historyThinkingObserver?.cancel()
         historyThinkingObserver = null
         lastObservedThinking = null
