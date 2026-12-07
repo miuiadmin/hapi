@@ -551,6 +551,48 @@ describe('model catalog plans', () => {
         expect(companyPlan(c, null, 'spawn', nobodyOnline)).toMatchObject({ model: dshModelValue('deepseek-official', 'glm-5.4'), sourceId: HOME })
     })
 
+    it('keeps model limits on the fixed route when an earlier owner only reported other models', () => {
+        const c = withCompany(catalog())
+        c.machines = {
+            'm-former-holder': {
+                name: 'Former holder',
+                collectedAt: 0,
+                dsh: { status: 'managed', ownSourceId: HOME, defaultModelId: null, ownModels: [{ id: 'glm-5.3', maxTokens: 1000 }] },
+            },
+            ...c.machines,
+        }
+        c.machines['m-home']!.dsh!.ownModels!.push({ id: 'glm-5.4', name: 'GLM with limits', contextWindow: 200000, maxTokens: 8192 })
+        const reachable = online('m-home', 'm-company')
+        const plan = companyPlan(c, dshModelValue('deepseek-official', 'glm-5.4'), 'spawn', reachable)
+        expect(plan.launch?.dsh?.fixed?.models.find((entry) => entry.model.id === 'glm-5.4')).toEqual({
+            sourceId: HOME,
+            model: { id: 'glm-5.4', contextWindow: 200000, maxTokens: 8192 },
+        })
+        expect(dshPickerRows(c, 'm-company', reachable).find((entry) => entry.modelId === dshModelValue('deepseek-official', 'glm-5.4'))?.name).toBe('glm-5.4')
+    })
+
+    it('prefers fixed-route limits from a reachable owner while keeping explicit catalog limits first', () => {
+        const c = withCompany(catalog())
+        c.machines = {
+            'm-former-holder': {
+                name: 'Former holder',
+                collectedAt: 0,
+                dsh: { status: 'managed', ownSourceId: HOME, defaultModelId: null, ownModels: [{ id: 'glm-5.4', name: 'Gateway label', contextWindow: 400000, maxTokens: 240000 }] },
+            },
+            ...c.machines,
+        }
+        c.machines['m-home']!.dsh!.ownModels!.push({ id: 'glm-5.4', name: 'Runner label', contextWindow: 200000, maxTokens: 8192 })
+        const reachable = online('m-home', 'm-company')
+        const fixedModel = (who = reachable) => companyPlan(c, null, 'spawn', who).launch?.dsh?.fixed?.models.find((entry) => entry.model.id === 'glm-5.4')?.model
+        expect(fixedModel()).toEqual({ id: 'glm-5.4', name: 'Gateway label', contextWindow: 200000, maxTokens: 8192 })
+        expect(fixedModel(nobodyOnline)).toEqual({ id: 'glm-5.4', name: 'Gateway label', contextWindow: 400000, maxTokens: 240000 })
+        expect(dshPickerRows(c, 'm-company', reachable).find((entry) => entry.modelId === dshModelValue('deepseek-official', 'glm-5.4'))?.name).toBe('Gateway label')
+
+        const row = c.models.find((entry) => entry.sourceId === HOME && entry.model === 'glm-5.4')!
+        row.dshModel = { id: 'glm-5.4', maxTokens: 4096 }
+        expect(fixedModel()).toEqual({ id: 'glm-5.4', name: 'Gateway label', contextWindow: 200000, maxTokens: 4096 })
+    })
+
     it('keeps what goes under the fixed route within what a plan may carry: the session\'s model first, then the ticked ones, then the rest as far as the plan has room', () => {
         const c = withCompany(catalog())
         // A gateway that lists hundreds of models once "discover" is pressed: 600 more, discovered and unticked but for two.
