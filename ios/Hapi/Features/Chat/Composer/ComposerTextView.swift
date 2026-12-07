@@ -166,11 +166,18 @@ struct ComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
-            if !applying { owner.isFocused = true }
+            guard !applying else { return }
+            // UIKit can grant focus before the next SwiftUI render. A queued
+            // updateFocus must not revoke that grant using the old binding.
+            (textView as? NativeTextView)?.wantsFocus = true
+            owner.isFocused = true
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            if !applying { owner.isFocused = false; owner.isComposing = false }
+            guard !applying else { return }
+            (textView as? NativeTextView)?.wantsFocus = false
+            owner.isFocused = false
+            owner.isComposing = false
         }
     }
 }

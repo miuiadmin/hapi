@@ -201,16 +201,21 @@ final class SessionConfigTests: XCTestCase {
         XCTAssertFalse(empty.model.showsEffort)
     }
 
-    func testDshExposesPermissionSettingsWithoutModelOrEffortControls() async throws {
+    func testDshExposesPermissionsAndReasoningEffortButNoSessionModelPicker() async throws {
         let harness = try await SessionConfigTestHarness(flavor: "dsh")
         XCTAssertTrue(harness.model.hasSettings)
         XCTAssertFalse(harness.model.showsModel)
-        XCTAssertFalse(harness.model.showsEffort)
+        XCTAssertTrue(harness.model.showsEffort)
+        XCTAssertEqual(harness.model.config.effortOptions?.map(\.value), [nil, "off", "low", "high", "max"])
         harness.model.selectPermission(.yolo)
-        try await configEventually { await harness.http.posts.count == 1 }
+        try await configEventually { await harness.http.posts.count == 1 && !harness.model.isApplying }
+        harness.model.selectEffort("high")
+        try await configEventually { await harness.http.posts.count == 2 && !harness.model.isApplying }
         let posts = await harness.http.posts
         XCTAssertEqual(posts.first?.path, "/api/sessions/config/permission-mode")
         XCTAssertEqual(posts.first?.body, #"{"mode":"yolo"}"#)
+        XCTAssertEqual(posts.last?.path, "/api/sessions/config/model-reasoning-effort")
+        XCTAssertEqual(posts.last?.body, #"{"modelReasoningEffort":"high"}"#)
     }
 
     func testCapabilitiesAndUnsupportedAgentsRemainCatalogDriven() async throws {

@@ -12,6 +12,7 @@ import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import app.hapi.companion.R
@@ -45,13 +46,9 @@ class TopOfWindowTest {
         compose.runOnUiThread { compose.activity.enableEdgeToEdge() }
     }
 
-    /** Where an inset begins, in px: the top of the status bar or of the cutout, as the window reports them. */
-    private fun insetTop(type: Int): Int {
-        var top = 0
-        compose.runOnUiThread {
-            top = compose.activity.window.decorView.rootWindowInsets?.getInsets(type)?.top ?: 0
-        }
-        return top
+    /** Inset depth in px for the requested status bar or cutout type. */
+    private fun insetTop(type: Int): Int = compose.runOnUiThread {
+        ViewCompat.getRootWindowInsets(compose.activity.window.decorView)?.getInsets(type)?.top ?: 0
     }
 
     private fun px(dp: Int): Float = with(compose.density) { dp.dp.toPx() }

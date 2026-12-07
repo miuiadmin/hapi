@@ -39,6 +39,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -167,7 +168,10 @@ fun HapiDateRangePickerPanel(
         // The tag comes first, so that the node it names is the whole box, its hairline included.
         modifier
             .testTag("hapi-date-picker")
-            .semantics { paneTitle = label }
+            .semantics {
+                paneTitle = label
+                testTagsAsResourceId = true
+            }
             .width(width)
             // `rounded-xl border bg p-3 shadow-xl`: the hairline is part of the box, then the 12px of padding.
             .shadow(16.dp, HapiDatePickerDefaults.Shape, clip = false)
@@ -360,19 +364,10 @@ internal fun datePickerPosition(
 }
 
 /**
- * Places the picker as the web does for an anchor that lives in a popup —
- * [windowOffset] is where that popup was placed from the top-left of the
- * screen's window, in pixels ([LocalPopupWindowOffset]). [anchor] is read
- * when the picker is placed: the anchor's bounds in that popup, or null
- * before it is laid out.
- *
- * What it returns is from the top-left of the screen's window, not of the
- * popup: a popup opened from inside a popup is attached to the application's
- * window (its token is the view's application window token), and is placed
- * like its parent was.
+ * Places a nested picker using the anchor bounds relative to the attached
+ * activity window, after Android has fitted its menu to the display.
  */
 internal class DatePickerPositionProvider(
-    private val windowOffset: () -> IntOffset,
     private val anchor: () -> IntRect?,
     private val density: Density,
 ) : PopupPositionProvider {
@@ -383,14 +378,14 @@ internal class DatePickerPositionProvider(
         popupContentSize: IntSize,
     ): IntOffset {
         val row = anchor() ?: return IntOffset.Zero
-        val offset = windowOffset()
         val margin = with(density) { 8.dp.roundToPx() }
-        val centerY = (row.top + row.bottom) / 2
-        val halfVisual = minOf((row.bottom - row.top) / 2, with(density) { 18.dp.roundToPx() })
+        // The menu's visual row is 36dp even if the anchor includes a larger touch target.
+        val visualHeight = minOf(row.height, with(density) { 36.dp.roundToPx() })
+        val visualTop = row.top + (row.height - visualHeight) / 2
         val position = datePickerPosition(
-            anchorTop = centerY - halfVisual + offset.y,
-            anchorBottom = centerY + halfVisual + offset.y,
-            anchorRight = row.right + offset.x,
+            anchorTop = visualTop,
+            anchorBottom = visualTop + visualHeight,
+            anchorRight = row.right,
             anchorCenter = windowSize.width / 2,
             pickerWidth = popupContentSize.width,
             pickerHeight = popupContentSize.height,
@@ -404,10 +399,9 @@ internal class DatePickerPositionProvider(
 }
 
 /**
- * The panel in a popup of its own, over the popup it is composed in, which
- * was placed at [windowOffset]: 8px under the anchor [anchor] (see
- * [DatePickerPositionProvider]), in front of what is under it and leaving it
- * there.
+ * The panel in a popup of its own, in front of the menu while leaving it
+ * open. [anchor] is the fitted date row in the activity window. The panel
+ * uses the 8dp gap on the side that fits (see [DatePickerPositionProvider]).
  *
  * The range is picked inside: the first day is the start and the list is
  * told that whatever range it had is gone ([onRangeChanged] with a null
@@ -425,7 +419,6 @@ internal class DatePickerPositionProvider(
  */
 @Composable
 fun HapiDateRangePickerPopup(
-    windowOffset: () -> IntOffset,
     anchor: () -> IntRect?,
     currentStart: Long?,
     currentEnd: Long?,
@@ -444,7 +437,7 @@ fun HapiDateRangePickerPopup(
     Popup(
         onDismissRequest = onDismissRequest,
         properties = PopupProperties(focusable = false),
-        popupPositionProvider = remember(windowOffset, anchor, density) { DatePickerPositionProvider(windowOffset, anchor, density) },
+        popupPositionProvider = remember(anchor, density) { DatePickerPositionProvider(anchor, density) },
     ) {
         val scale = rememberIosPopupScale(initialScale = 0.92f)
         HapiDateRangePickerPanel(
