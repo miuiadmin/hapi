@@ -54,6 +54,31 @@ interface Rig {
     close: () => void
 }
 
+/** Whether another process holds the database's write lock right now: asked with a begin that does not wait, and put back as it was. */
+function heldByAnother(db: Database): boolean {
+    const before = (db.query('PRAGMA busy_timeout').get() as { timeout: number }).timeout
+    db.exec('PRAGMA busy_timeout = 0')
+    try {
+        db.exec('BEGIN IMMEDIATE')
+        db.exec('COMMIT')
+        return false
+    } catch {
+        try { db.exec('ROLLBACK') } catch { /* nothing began */ }
+        return true
+    } finally {
+        db.exec(`PRAGMA busy_timeout = ${before}`)
+    }
+}
+
+/** Waits (up to five seconds) until another process holds the database's write lock. */
+async function untilHeldByAnother(db: Database): Promise<void> {
+    const deadline = Date.now() + 5_000
+    while (!heldByAnother(db)) {
+        if (Date.now() > deadline) throw new Error('the other process did not take the lock within five seconds')
+        await Bun.sleep(10)
+    }
+}
+
 const rigs: Rig[] = []
 
 function make(options: { enabled?: boolean } = {}): Rig {
@@ -649,7 +674,9 @@ describe('with another process altogether', () => {
         const handled: string[] = []
         try {
             const holder = Bun.spawn([process.execPath, join(import.meta.dir, 'lockHolder.fixture.ts'), path, '1200'], { stdout: 'ignore', stderr: 'ignore' })
-            await Bun.sleep(350)
+            // From the moment the lock is really held — not a fixed moment after the holder was started, which on a slow
+            // machine (an emulated one, a busy one) is not enough for the other process to have begun.
+            await untilHeldByAnother(hub)
             const startedAt = performance.now()
             const worstGap = { ms: 0 }
             const watchdog = setInterval(() => {
@@ -664,7 +691,8 @@ describe('with another process altogether', () => {
             expect(gate.current).toBe('paused')
             expect(gate.isPaused()).toBe(true)
             expect(handled).toEqual([])
-            await Bun.sleep(900)
+            // The holder lets go 1.2 s after it took the lock; the gate, paused, asks half a second and then one second on, and lets what waited through at the second asking.
+            await Bun.sleep(Math.max(0, 2_400 - (performance.now() - startedAt)))
             clearInterval(watchdog)
             expect(gate.current).toBe('open')
             expect(handled).toEqual(Array.from({ length: 20 }, (_, i) => `e${i}`))
@@ -672,7 +700,7 @@ describe('with another process altogether', () => {
             // The hub's loop was never held up by a wait for a lock (which would have been five seconds).
             expect(worstGap.ms).toBeLessThan(400)
             expect(performance.now() - startedAt).toBeLessThan(4_000)
-            // The pause lasted about 0.8 s: under two seconds, so nothing was said.
+            // The pause lasted about a second and a half: under two seconds, so nothing was said.
             expect(lines).toEqual([])
             expect(gate.stats()).toMatchObject({ shortPauses: 1, pauses: 0, dropped: 0 })
             await holder.exited
