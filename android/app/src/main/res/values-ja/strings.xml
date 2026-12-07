@@ -481,6 +481,9 @@
     <string name="sessions_group_rename">グループ名を変更</string>
     <string name="sessions_view_working_only">稼働中のみ</string>
     <string name="sessions_view_scratchlist_only">スクラッチあり</string>
+    <string name="sessions_wide_empty_title">セッションを選択</string>
+    <string name="sessions_wide_empty_body">サイドバーから会話を選ぶか、新しいセッションを開始します。</string>
+    <string name="sessions_wide_new_session">新しいセッション</string>
     <string name="sessions_group_new">このディレクトリで新規作成</string>
     <string name="sessions_group_copy_path">パスをコピー</string>
     <string name="sessions_group_archive_all">すべてアーカイブ</string>

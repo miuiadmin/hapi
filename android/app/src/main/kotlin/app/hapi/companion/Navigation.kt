@@ -3,7 +3,13 @@ package app.hapi.companion
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
@@ -18,9 +24,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -36,6 +45,7 @@ import app.hapi.companion.di.AppGraph
 import app.hapi.companion.di.HubGraph
 import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.di.viewModelFactory
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.feature.chat.ChatHost
 import app.hapi.companion.feature.chat.ChatViewModel
@@ -401,10 +411,23 @@ fun HapiNavigation() {
 
     // The pages, composed under the app's toasts: every page shows into the one strip, drawn over them (web
     // `ToastProvider` + `ToastContainer`), and a toast the hub pushes is heard here, wherever the user is.
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val isWideWorkspace = app.hapi.companion.feature.home.isWideWorkspace(screenWidthDp)
+    val currentRoute = currentEntry?.destination?.route
+    val wideHubUrl = registryState.activeHubUrl
+    val showWideSidebar = isWideWorkspace &&
+        activeHubGraph != null &&
+        wideHubUrl != null &&
+        (currentRoute == Routes.HOME || currentRoute == Routes.CHAT)
+    val rootStoreOwner = checkNotNull(LocalViewModelStoreOwner.current)
+    val openChatId by graph.openChatSessionId.collectAsState()
+
     AppToasts(navController, activeHubGraph) {
+    val renderNavHost: @Composable (Modifier) -> Unit = { navModifier ->
     NavHost(
         navController = navController,
         startDestination = startDestination,
+        modifier = navModifier,
         enterTransition = { HapiMotion.pushEnter() },
         exitTransition = { HapiMotion.pushExit() },
         popEnterTransition = { HapiMotion.popEnter() },
@@ -444,32 +467,39 @@ fun HapiNavigation() {
             val activeHubUrl = registryState.activeHubUrl ?: return@composable
             val hubGraph = activeHubGraph ?: return@composable
             val scope = rememberCoroutineScope()
-            val holder = viewModel<SessionListViewModelHolder>(
-                key = "sessions",
-                factory = viewModelFactory { SessionListViewModelHolder() },
-            )
-            HomeScreen(
-                viewModel = holder.forHub(
-                    hubGraph,
-                    graph.sessionListOrderPrefs,
-                    graph.displayPrefs,
-                    graph.sessionGroupCollapsePrefs,
-                    graph.sessionGroupDisplayPrefs,
-                ),
-                activeHubUrl = activeHubUrl,
-                pairedHubs = registryState.hubs,
-                onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
-                onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
-                onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
-                onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
-                onNewSession = { navController.navigate(Routes.newSession()) },
-                onNewSessionInGroup = { machineId, directory ->
-                    navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
-                },
-                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
-                connectionChrome = hubGraph.connectionChrome,
-                runnerSkewChrome = hubGraph.runnerSkewChrome,
-            )
+            if (isWideWorkspace) {
+                app.hapi.companion.feature.home.WideEmptySessionPane(
+                    onNewSession = { navController.navigate(Routes.newSession()) },
+                )
+            } else {
+                val holder = viewModel<SessionListViewModelHolder>(
+                    viewModelStoreOwner = rootStoreOwner,
+                    key = "sessions",
+                    factory = viewModelFactory { SessionListViewModelHolder() },
+                )
+                HomeScreen(
+                    viewModel = holder.forHub(
+                        hubGraph,
+                        graph.sessionListOrderPrefs,
+                        graph.displayPrefs,
+                        graph.sessionGroupCollapsePrefs,
+                        graph.sessionGroupDisplayPrefs,
+                    ),
+                    activeHubUrl = activeHubUrl,
+                    pairedHubs = registryState.hubs,
+                    onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
+                    onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
+                    onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
+                    onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
+                    onNewSession = { navController.navigate(Routes.newSession()) },
+                    onNewSessionInGroup = { machineId, directory ->
+                        navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                    },
+                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    connectionChrome = hubGraph.connectionChrome,
+                    runnerSkewChrome = hubGraph.runnerSkewChrome,
+                )
+            }
         }
 
         composable(Routes.SETTINGS) {
@@ -1047,6 +1077,60 @@ fun HapiNavigation() {
                 )
             }
         }
+    }
+    }
+    val wideHubGraph = activeHubGraph
+    if (showWideSidebar && wideHubGraph != null && wideHubUrl != null) {
+        val sidebarScope = rememberCoroutineScope()
+        val sidebarHolder = viewModel<SessionListViewModelHolder>(
+            viewModelStoreOwner = rootStoreOwner,
+            key = "sessions",
+            factory = viewModelFactory { SessionListViewModelHolder() },
+        )
+        val sidebarVm = sidebarHolder.forHub(
+            wideHubGraph,
+            graph.sessionListOrderPrefs,
+            graph.displayPrefs,
+            graph.sessionGroupCollapsePrefs,
+            graph.sessionGroupDisplayPrefs,
+        )
+        LaunchedEffect(sidebarVm, openChatId) {
+            sidebarVm.setSelectedSessionId(openChatId)
+        }
+        Row(Modifier.fillMaxSize()) {
+            Box(Modifier.width(app.hapi.companion.feature.home.wideSidebarWidth(screenWidthDp)).fillMaxHeight()) {
+                HomeScreen(
+                    viewModel = sidebarVm,
+                    activeHubUrl = wideHubUrl,
+                    pairedHubs = registryState.hubs,
+                    onSwitchHub = { hub -> sidebarScope.launch { graph.hubRegistry.setActiveHub(hub) } },
+                    onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
+                    onSignOut = { sidebarScope.launch { graph.signOut(wideHubUrl) } },
+                    onOpenSession = { sessionId ->
+                        navController.navigate(Routes.chat(sessionId)) {
+                            popUpTo(Routes.HOME)
+                            launchSingleTop = true
+                        }
+                    },
+                    onNewSession = { navController.navigate(Routes.newSession()) },
+                    onNewSessionInGroup = { machineId, directory ->
+                        navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                    },
+                    onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                    connectionChrome = wideHubGraph.connectionChrome,
+                    runnerSkewChrome = wideHubGraph.runnerSkewChrome,
+                )
+            }
+            Box(
+                Modifier
+                    .width(1.dp)
+                    .fillMaxHeight()
+                    .background(MaterialTheme.hapiTokens.divider),
+            )
+            renderNavHost(Modifier.weight(1f).fillMaxHeight())
+        }
+    } else {
+        renderNavHost(Modifier.fillMaxSize())
     }
     }
 }
