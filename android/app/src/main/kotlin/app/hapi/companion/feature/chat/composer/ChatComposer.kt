@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.height
@@ -97,6 +98,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
+import app.hapi.companion.feature.settings.ComposerToolbarItemId
+import app.hapi.companion.feature.settings.ComposerToolbarLayoutMode
 import app.hapi.companion.ui.components.HapiActionMenu
 import app.hapi.companion.ui.components.HapiActionMenuGap
 import app.hapi.companion.ui.components.HapiActionMenuHeading
@@ -529,6 +532,72 @@ internal fun ChatComposer(
                             // the row's end, the dictation button (`DictationButton`).
                             // Measured on the web (412px): the 32px buttons sit at
                             // the top of the row, 8px above the card's bottom edge.
+                            val toolbarLayout = LocalChatSettings.current.composerToolbarLayout
+                            val toolbarArrangement = when (toolbarLayout.mode) {
+                                ComposerToolbarLayoutMode.LEFT -> Arrangement.spacedBy(4.dp, Alignment.Start)
+                                ComposerToolbarLayoutMode.CENTER -> Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                                ComposerToolbarLayoutMode.RIGHT -> Arrangement.spacedBy(4.dp, Alignment.End)
+                                ComposerToolbarLayoutMode.SPLIT -> Arrangement.spacedBy(4.dp, Alignment.Start)
+                            }
+                            @Composable
+                            fun RenderToolbarItem(item: ComposerToolbarItemId) {
+                                when (item) {
+                                    ComposerToolbarItemId.ATTACHMENT -> if (onAddAttachment != null) {
+                                        ComposerToolButton(
+                                            iconRes = 0,
+                                            icon = HapiIcons.Attachment,
+                                            contentDescription = stringResource(R.string.chat_composer_add_attachment),
+                                            onClick = onAddAttachment,
+                                            enabled = !hasSchedule,
+                                            touchHeight = 40.dp,
+                                            tag = "composer-attach",
+                                        )
+                                    }
+                                    ComposerToolbarItemId.SETTINGS -> if (onOpenSettings != null) {
+                                        ComposerToolButton(
+                                            iconRes = 0,
+                                            icon = HapiIcons.Settings,
+                                            contentDescription = stringResource(R.string.chat_open_settings),
+                                            onClick = onOpenSettings,
+                                            touchHeight = 40.dp,
+                                            tag = "composer-settings",
+                                        )
+                                    }
+                                    ComposerToolbarItemId.SCRATCHLIST -> if (onToggleScratchlist != null) {
+                                        ScratchlistToggleButton(
+                                            active = state.routesToScratchlist,
+                                            count = scratchlistCount,
+                                            onClick = onToggleScratchlist,
+                                            modifier = Modifier.testTag("composer-scratchlist"),
+                                        )
+                                    }
+                                    ComposerToolbarItemId.SCHEDULE -> {
+                                        val scheduled = hasSchedule
+                                        ComposerToolButton(
+                                            iconRes = 0,
+                                            icon = HapiIcons.Schedule,
+                                            contentDescription = stringResource(R.string.chat_schedule_send),
+                                            onClick = { schedulePickerOpen = !schedulePickerOpen },
+                                            enabled = !state.isSending && attachments.isEmpty(),
+                                            container = if (scheduled) HapiPalette.blue500 else null,
+                                            tint = if (scheduled) Color.White else null,
+                                            touchHeight = 40.dp,
+                                            tag = "composer-schedule",
+                                        )
+                                    }
+                                    ComposerToolbarItemId.ABORT -> ComposerToolButton(
+                                        iconRes = 0,
+                                        icon = if (state.aborting) HapiIcons.AbortSpinner else HapiIcons.Abort,
+                                        contentDescription = stringResource(R.string.chat_composer_abort),
+                                        onClick = onAbort,
+                                        enabled = state.canSteer && !state.isSending && !state.isImportingShare &&
+                                            !state.aborting,
+                                        touchHeight = 40.dp,
+                                        tag = "composer-abort",
+                                        spinning = state.aborting,
+                                    )
+                                }
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -540,83 +609,13 @@ internal fun ChatComposer(
                                 Row(
                                     modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.Top,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = toolbarArrangement,
                                 ) {
-                                    if (onAddAttachment != null) {
-                                        ComposerToolButton(
-                                            // web `AttachmentIcon`: the 18px paperclip.
-                                            iconRes = 0,
-                                            icon = HapiIcons.Attachment,
-                                            contentDescription = stringResource(R.string.chat_composer_add_attachment),
-                                            onClick = onAddAttachment,
-                                            // web: attachments and a schedule are mutually
-                                            // exclusive (`disabled={controlsDisabled || hasSchedule}`).
-                                            enabled = !hasSchedule,
-                                            touchHeight = 40.dp,
-                                            tag = "composer-attach",
-                                        )
+                                    toolbarLayout.visibleLeftItems().forEach { RenderToolbarItem(it) }
+                                    if (toolbarLayout.mode == ComposerToolbarLayoutMode.SPLIT) {
+                                        Spacer(Modifier.weight(1f))
+                                        toolbarLayout.visibleRightItems().forEach { RenderToolbarItem(it) }
                                     }
-                                    // The session's settings (web `composer.settings`):
-                                    // model, effort and permission mode.
-                                    if (onOpenSettings != null) {
-                                        ComposerToolButton(
-                                            // web `SettingsIcon`, 18px.
-                                            iconRes = 0,
-                                            icon = HapiIcons.Settings,
-                                            contentDescription = stringResource(R.string.chat_open_settings),
-                                            onClick = onOpenSettings,
-                                            touchHeight = 40.dp,
-                                            tag = "composer-settings",
-                                        )
-                                    }
-                                    // Scratchlist mode (web `scratchlist.toggleAriaLabel`):
-                                    // on, the next Send parks the draft there.
-                                    if (onToggleScratchlist != null) {
-                                        ScratchlistToggleButton(
-                                            active = state.routesToScratchlist,
-                                            count = scratchlistCount,
-                                            onClick = onToggleScratchlist,
-                                            modifier = Modifier.testTag("composer-scratchlist"),
-                                        )
-                                    }
-                                    // Clock (B-M16b, web ComposerButtons schedule slot):
-                                    // toggles the picker; a pending pick only turns the
-                                    // button blue — clearing is the capsule's ×, never a
-                                    // silent tap. Disabled while sending or with
-                                    // attachments on the tray (web `controlsDisabled ||
-                                    // hasAttachments`).
-                                    val scheduled = hasSchedule
-                                    ComposerToolButton(
-                                        // web `ScheduleIcon`, 18px.
-                                        iconRes = 0,
-                                        icon = HapiIcons.Schedule,
-                                        contentDescription = stringResource(R.string.chat_schedule_send),
-                                        onClick = { schedulePickerOpen = !schedulePickerOpen },
-                                        enabled = !state.isSending && attachments.isEmpty(),
-                                        // web: `bg-blue-500 text-white` once a time is picked.
-                                        container = if (scheduled) HapiPalette.blue500 else null,
-                                        tint = if (scheduled) Color.White else null,
-                                        touchHeight = 40.dp,
-                                        tag = "composer-schedule",
-                                    )
-                                    // web: the abort button is always in the row and dimmed
-                                    // unless a turn is running (`abortDisabled = … ||
-                                    // !threadIsRunning`); the primary block stays a send. While
-                                    // a stop is under way its ring turns and it does nothing (web
-                                    // `isAborting`).
-                                    ComposerToolButton(
-                                        iconRes = 0,
-                                        // web `AbortIcon`: a ring with a filled square, 18px — a turning ring
-                                        // with a quarter of it darker while the stop is under way.
-                                        icon = if (state.aborting) HapiIcons.AbortSpinner else HapiIcons.Abort,
-                                        contentDescription = stringResource(R.string.chat_composer_abort),
-                                        onClick = onAbort,
-                                        enabled = state.canSteer && !state.isSending && !state.isImportingShare &&
-                                            !state.aborting,
-                                        touchHeight = 40.dp,
-                                        tag = "composer-abort",
-                                        spinning = state.aborting,
-                                    )
                                 }
                                 if (dictation != null) {
                                     MicButton(state = dictation, onToggle = onDictationToggle)

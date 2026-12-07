@@ -48,6 +48,14 @@ class ChatSettingsViewModel(
         write { it.copy(toolCardDisplayMode = mode) }
     }
 
+    fun setComposerToolbarLayout(layout: ComposerToolbarLayout) {
+        write { it.copy(composerToolbarLayout = layout) }
+    }
+
+    fun resetComposerToolbarLayout() {
+        write { it.copy(composerToolbarLayout = ComposerToolbarLayout.DEFAULT) }
+    }
+
     private fun write(transform: (ChatSettings) -> ChatSettings) {
         scope.launch { prefs.update(transform) }
     }

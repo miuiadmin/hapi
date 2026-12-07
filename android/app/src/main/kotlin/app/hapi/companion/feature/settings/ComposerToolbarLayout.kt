@@ -1,0 +1,149 @@
+package app.hapi.companion.feature.settings
+
+import app.hapi.protocol.wire.HapiJson
+import kotlinx.serialization.Serializable
+
+/**
+ * Android composer toolbar layout customization (twin of web
+ * `web/src/hooks/useComposerToolbarLayout.ts`, storage key
+ * `hapi-composer-toolbar-layout`).
+ */
+enum class ComposerToolbarItemId(val storageKey: String) {
+    ATTACHMENT("attachment"),
+    SETTINGS("settings"),
+    SCRATCHLIST("scratchlist"),
+    SCHEDULE("schedule"),
+    ABORT("abort");
+
+    companion object {
+        fun fromStorageKey(key: String): ComposerToolbarItemId? =
+            entries.firstOrNull { it.storageKey == key }
+    }
+}
+
+enum class ComposerToolbarLayoutMode(val storageKey: String) {
+    LEFT("left"),
+    CENTER("center"),
+    RIGHT("right"),
+    SPLIT("split");
+
+    companion object {
+        fun fromStorageKey(key: String?): ComposerToolbarLayoutMode =
+            entries.firstOrNull { it.storageKey == key } ?: LEFT
+    }
+}
+
+enum class ComposerToolbarGroup {
+    LEFT,
+    RIGHT,
+    HIDDEN,
+}
+
+@Serializable
+private data class WireComposerToolbarLayout(
+    val mode: String = "left",
+    val left: List<String> = emptyList(),
+    val right: List<String> = emptyList(),
+    val hidden: List<String> = emptyList(),
+)
+
+data class ComposerToolbarLayout(
+    val mode: ComposerToolbarLayoutMode = ComposerToolbarLayoutMode.LEFT,
+    val left: List<ComposerToolbarItemId> = DEFAULT_LEFT,
+    val right: List<ComposerToolbarItemId> = emptyList(),
+    val hidden: List<ComposerToolbarItemId> = emptyList(),
+) {
+    fun groupOf(item: ComposerToolbarItemId): ComposerToolbarGroup = when (item) {
+        in left -> ComposerToolbarGroup.LEFT
+        in right -> ComposerToolbarGroup.RIGHT
+        else -> ComposerToolbarGroup.HIDDEN
+    }
+
+    /** Normalized order of visible items when mode != SPLIT, or left + spacer + right in SPLIT. */
+    fun visibleLeftItems(): List<ComposerToolbarItemId> =
+        if (mode == ComposerToolbarLayoutMode.SPLIT) left else left + right
+
+    fun visibleRightItems(): List<ComposerToolbarItemId> =
+        if (mode == ComposerToolbarLayoutMode.SPLIT) right else emptyList()
+
+    fun moveItem(
+        item: ComposerToolbarItemId,
+        targetGroup: ComposerToolbarGroup,
+        targetIndex: Int = Int.MAX_VALUE,
+    ): ComposerToolbarLayout {
+        val nextLeft = left.filter { it != item }.toMutableList()
+        val nextRight = right.filter { it != item }.toMutableList()
+        val nextHidden = hidden.filter { it != item }.toMutableList()
+        val target = when (targetGroup) {
+            ComposerToolbarGroup.LEFT -> nextLeft
+            ComposerToolbarGroup.RIGHT -> nextRight
+            ComposerToolbarGroup.HIDDEN -> nextHidden
+        }
+        target.add(targetIndex.coerceIn(0, target.size), item)
+        return copy(left = nextLeft, right = nextRight, hidden = nextHidden)
+    }
+
+    fun moveByOffset(item: ComposerToolbarItemId, delta: Int): ComposerToolbarLayout {
+        val group = groupOf(item)
+        val list = when (group) {
+            ComposerToolbarGroup.LEFT -> left
+            ComposerToolbarGroup.RIGHT -> right
+            ComposerToolbarGroup.HIDDEN -> hidden
+        }
+        val idx = list.indexOf(item)
+        if (idx < 0) return this
+        val targetIdx = (idx + delta).coerceIn(0, list.lastIndex)
+        if (targetIdx == idx) return this
+        return moveItem(item, group, targetIdx)
+    }
+
+    fun encodeJson(): String = HapiJson.encodeToString(
+        WireComposerToolbarLayout.serializer(),
+        WireComposerToolbarLayout(
+            mode = mode.storageKey,
+            left = left.map { it.storageKey },
+            right = right.map { it.storageKey },
+            hidden = hidden.map { it.storageKey },
+        ),
+    )
+
+    companion object {
+        val DEFAULT_LEFT = listOf(
+            ComposerToolbarItemId.ATTACHMENT,
+            ComposerToolbarItemId.SETTINGS,
+            ComposerToolbarItemId.SCRATCHLIST,
+            ComposerToolbarItemId.SCHEDULE,
+            ComposerToolbarItemId.ABORT,
+        )
+
+        val DEFAULT = ComposerToolbarLayout()
+
+        fun normalize(
+            mode: ComposerToolbarLayoutMode,
+            rawLeft: List<ComposerToolbarItemId>,
+            rawRight: List<ComposerToolbarItemId>,
+            rawHidden: List<ComposerToolbarItemId>,
+        ): ComposerToolbarLayout {
+            val seen = LinkedHashSet<ComposerToolbarItemId>()
+            val left = rawLeft.filter { seen.add(it) }.toMutableList()
+            val right = rawRight.filter { seen.add(it) }
+            val hidden = rawHidden.filter { seen.add(it) }
+            DEFAULT_LEFT.forEach { id ->
+                if (seen.add(id)) left.add(id)
+            }
+            return ComposerToolbarLayout(mode = mode, left = left, right = right, hidden = hidden)
+        }
+
+        fun decodeJson(raw: String?): ComposerToolbarLayout {
+            if (raw.isNullOrBlank()) return DEFAULT
+            val wire = runCatching { HapiJson.decodeFromString(WireComposerToolbarLayout.serializer(), raw) }
+                .getOrNull() ?: return DEFAULT
+            return normalize(
+                mode = ComposerToolbarLayoutMode.fromStorageKey(wire.mode),
+                rawLeft = wire.left.mapNotNull(ComposerToolbarItemId::fromStorageKey),
+                rawRight = wire.right.mapNotNull(ComposerToolbarItemId::fromStorageKey),
+                rawHidden = wire.hidden.mapNotNull(ComposerToolbarItemId::fromStorageKey),
+            )
+        }
+    }
+}

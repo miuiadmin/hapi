@@ -97,6 +97,9 @@ class SettingsBackupGateway(
         map["hapi-tool-group-bg"] = exportSurfaceColor(chat.toolGroupBackground)
         map["hapi-user-message-bg"] = exportSurfaceColor(chat.userMessageBackground)
         map["hapi-concise-chat-mode"] = chat.conciseView.toString()
+        if (chat.composerToolbarLayout != ComposerToolbarLayout.DEFAULT) {
+            map["hapi-composer-toolbar-layout"] = chat.composerToolbarLayout.encodeJson()
+        }
         map["hapi.sessionExportFormat"] = exportFormat.storageValue
         dictationProvider?.let { map["hapi-transcription-provider"] = it }
         dictationLang?.let { map["hapi-voice-lang"] = it }
@@ -193,6 +196,7 @@ class SettingsBackupGateway(
                 conciseView = settings["hapi-concise-chat-mode"]?.toBooleanStrictOrNull()
                     ?: defaultChat.conciseView,
                 toolCardDisplayMode = ToolCardDisplayMode.fromStorageKey(settings["hapi-tool-card-display-mode"]),
+                composerToolbarLayout = ComposerToolbarLayout.decodeJson(settings["hapi-composer-toolbar-layout"]),
             )
         }
 

@@ -1,14 +1,30 @@
 package app.hapi.companion.feature.settings
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.ChatSurfaces
+import app.hapi.companion.ui.components.HapiButton
+import app.hapi.companion.ui.components.HapiButtonSize
+import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.hapiTokens
 
 /**
@@ -35,6 +51,8 @@ fun SettingsChatScreen(
         onSetUserMessageBackground = viewModel::setUserMessageBackground,
         onSetConciseView = viewModel::setConciseView,
         onSetToolCardDisplayMode = viewModel::setToolCardDisplayMode,
+        onSetComposerToolbarLayout = viewModel::setComposerToolbarLayout,
+        onResetComposerToolbarLayout = viewModel::resetComposerToolbarLayout,
         onBack = onBack,
     )
 }
@@ -52,6 +70,8 @@ internal fun SettingsChatContent(
     onSetConciseView: (Boolean) -> Unit,
     onBack: () -> Unit,
     onSetToolCardDisplayMode: (ToolCardDisplayMode) -> Unit = {},
+    onSetComposerToolbarLayout: (ComposerToolbarLayout) -> Unit = {},
+    onResetComposerToolbarLayout: () -> Unit = {},
 ) {
     SettingsPage(
         title = stringResource(R.string.settings_category_chat),
@@ -104,6 +124,14 @@ internal fun SettingsChatContent(
             )
         }
 
+        SettingsSection(title = stringResource(R.string.settings_section_chat_toolbar)) {
+            ComposerToolbarLayoutSection(
+                layout = settings.composerToolbarLayout,
+                onChange = onSetComposerToolbarLayout,
+                onReset = onResetComposerToolbarLayout,
+            )
+        }
+
         SettingsSection(title = stringResource(R.string.settings_section_chat_colors)) {
             ColorChoiceRow(
                 label = stringResource(R.string.settings_chat_tool_group_background),
@@ -149,6 +177,97 @@ private fun <T> ChoiceRow(
         selected = selected,
         onSelect = onSelect,
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ComposerToolbarLayoutSection(
+    layout: ComposerToolbarLayout,
+    onChange: (ComposerToolbarLayout) -> Unit,
+    onReset: () -> Unit,
+) {
+    SettingsChoiceGroup(
+        label = stringResource(R.string.settings_chat_toolbar_mode),
+        options = listOf(
+            SettingsChoice(ComposerToolbarLayoutMode.LEFT, stringResource(R.string.settings_chat_toolbar_mode_left)),
+            SettingsChoice(ComposerToolbarLayoutMode.CENTER, stringResource(R.string.settings_chat_toolbar_mode_center)),
+            SettingsChoice(ComposerToolbarLayoutMode.RIGHT, stringResource(R.string.settings_chat_toolbar_mode_right)),
+            SettingsChoice(ComposerToolbarLayoutMode.SPLIT, stringResource(R.string.settings_chat_toolbar_mode_split)),
+        ),
+        selected = layout.mode,
+        onSelect = { mode -> onChange(layout.copy(mode = mode)) },
+        columns = 4,
+    )
+    SettingsDivider()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("chat-toolbar-layout-control"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = stringResource(R.string.settings_chat_toolbar_items),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.hapiTokens.fg,
+            )
+            if (layout != ComposerToolbarLayout.DEFAULT) {
+                HapiButton(
+                    label = stringResource(R.string.settings_chat_toolbar_reset),
+                    onClick = onReset,
+                    variant = HapiButtonVariant.Outline,
+                    size = HapiButtonSize.Small,
+                )
+            }
+        }
+        val orderedItems = layout.left + layout.right + layout.hidden
+        orderedItems.forEach { item ->
+            val group = layout.groupOf(item)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(toolbarItemLabelRes(item)),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.hapiTokens.fg,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(
+                        selected = group == ComposerToolbarGroup.LEFT,
+                        onClick = { onChange(layout.moveItem(item, ComposerToolbarGroup.LEFT)) },
+                        label = { Text(stringResource(R.string.settings_chat_toolbar_group_left)) },
+                    )
+                    if (layout.mode == ComposerToolbarLayoutMode.SPLIT) {
+                        FilterChip(
+                            selected = group == ComposerToolbarGroup.RIGHT,
+                            onClick = { onChange(layout.moveItem(item, ComposerToolbarGroup.RIGHT)) },
+                            label = { Text(stringResource(R.string.settings_chat_toolbar_group_right)) },
+                        )
+                    }
+                    FilterChip(
+                        selected = group == ComposerToolbarGroup.HIDDEN,
+                        onClick = { onChange(layout.moveItem(item, ComposerToolbarGroup.HIDDEN)) },
+                        label = { Text(stringResource(R.string.settings_chat_toolbar_group_hidden)) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun toolbarItemLabelRes(item: ComposerToolbarItemId): Int = when (item) {
+    ComposerToolbarItemId.ATTACHMENT -> R.string.settings_chat_toolbar_item_attachment
+    ComposerToolbarItemId.SETTINGS -> R.string.settings_chat_toolbar_item_settings
+    ComposerToolbarItemId.SCRATCHLIST -> R.string.settings_chat_toolbar_item_scratchlist
+    ComposerToolbarItemId.SCHEDULE -> R.string.settings_chat_toolbar_item_schedule
+    ComposerToolbarItemId.ABORT -> R.string.settings_chat_toolbar_item_abort
 }
 
 /**

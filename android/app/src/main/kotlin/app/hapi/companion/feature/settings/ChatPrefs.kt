@@ -109,6 +109,8 @@ data class ChatSettings(
     val conciseView: Boolean = false,
     /** How tool cards render in the transcript (`grouped | compact | detailed`, web default `grouped`). */
     val toolCardDisplayMode: ToolCardDisplayMode = ToolCardDisplayMode.GROUPED,
+    /** Customized composer toolbar button alignment, order, and visibility. */
+    val composerToolbarLayout: ComposerToolbarLayout = ComposerToolbarLayout.DEFAULT,
 )
 
 /**
@@ -160,6 +162,7 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         userMessageBackground = ChatSurfaceColor.fromStorageKey(prefs[USER_MESSAGE_BACKGROUND_KEY]),
         conciseView = prefs[CONCISE_VIEW_KEY] ?: false,
         toolCardDisplayMode = ToolCardDisplayMode.fromStorageKey(prefs[TOOL_CARD_DISPLAY_MODE_KEY]),
+        composerToolbarLayout = ComposerToolbarLayout.decodeJson(prefs[COMPOSER_TOOLBAR_LAYOUT_KEY]),
     )
 
     private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, next: ChatSettings) {
@@ -170,6 +173,7 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         prefs[USER_MESSAGE_BACKGROUND_KEY] = next.userMessageBackground.storageKey
         prefs[CONCISE_VIEW_KEY] = next.conciseView
         prefs[TOOL_CARD_DISPLAY_MODE_KEY] = next.toolCardDisplayMode.storageKey
+        prefs[COMPOSER_TOOLBAR_LAYOUT_KEY] = next.composerToolbarLayout.encodeJson()
     }
 
     companion object {
@@ -180,5 +184,6 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         val USER_MESSAGE_BACKGROUND_KEY: Preferences.Key<String> = stringPreferencesKey("chat_user_message_background")
         val CONCISE_VIEW_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("chat_concise_view")
         val TOOL_CARD_DISPLAY_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("chat_tool_card_display_mode")
+        val COMPOSER_TOOLBAR_LAYOUT_KEY: Preferences.Key<String> = stringPreferencesKey("chat_composer_toolbar_layout")
     }
 }
