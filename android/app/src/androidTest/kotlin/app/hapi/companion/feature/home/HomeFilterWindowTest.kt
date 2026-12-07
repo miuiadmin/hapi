@@ -91,7 +91,7 @@ class HomeFilterWindowTest {
     }
 
     @RequiresApi(29)
-    private fun laidOutDateRow(): Rect? {
+    private fun laidOutTag(tag: String): Rect? {
         // Accessibility applies its own transform and can report a shifted
         // box for a scrollable popup. Read the tagged Compose layout on the
         // real main loop, without replacing the instrumentation test clock.
@@ -100,7 +100,7 @@ class HomeFilterWindowTest {
             if (view is ViewGroup) for (index in 0 until view.childCount) yieldAll(viewTree(view.getChildAt(index)))
         }
         fun tagged(node: SemanticsNode): SemanticsNode? =
-            if (node.config.getOrNull(SemanticsProperties.TestTag) == "session-date-filter") node
+            if (node.config.getOrNull(SemanticsProperties.TestTag) == tag) node
             else node.children.firstNotNullOfOrNull(::tagged)
         var result: Rect? = null
         instrumentation.runOnMainSync {
@@ -242,7 +242,7 @@ class HomeFilterWindowTest {
             // Read the fitted anchor and the independently available app window
             // before the nested popup takes over the accessibility tree.
             val rowBox = boxAtRest("the tagged date row") {
-                if (Build.VERSION.SDK_INT >= 29) laidOutDateRow()
+                if (Build.VERSION.SDK_INT >= 29) laidOutTag("session-date-filter")
                 else descendants().firstOrNull { it.viewIdResourceName == "session-date-filter" && it.isVisibleToUser }?.let(::boxNow)
             }
             val viewport = Rect()
@@ -340,15 +340,22 @@ class HomeFilterWindowTest {
             // ---- a touch outside closes everything too: the picker takes the touches of the whole screen
             click(R.string.sessions_filters)
             await("menu open a third time") { visible(laptop) }
+            val menuBox = boxAtRest("the menu before the outside touch") {
+                if (Build.VERSION.SDK_INT >= 29) laidOutTag("hapi-view-menu") else rowBox
+            }
             click(dateRow)
             await("picker open again") { visible(pickStart) }
             SystemClock.sleep(400)
             val lastPanel = boxAtRest("the picker before the outside touch") { pickerPanel()?.let(::boxNow) }
-            // Hit the open strip to the right of both popups. A short screen
-            // can flip the picker up over the old fixed tap point.
-            val outsideX = visibleViewport.right - px(16f)
-            val outsideY = visibleViewport.centerY()
-            assertTrue("outside both the menu and the picker", outsideX > maxOf(rowBox.right, lastPanel.right))
+            // The emulator may be narrow and either popup can reach the right
+            // edge. Choose a point inside the unobscured app viewport but
+            // outside both measured popup surfaces, regardless of flip side.
+            val pad = px(4f)
+            val xs = listOf(visibleViewport.right - pad, visibleViewport.left + pad, visibleViewport.centerX())
+            val ys = listOf(visibleViewport.top + pad, visibleViewport.bottom - pad, visibleViewport.centerY())
+            val (outsideX, outsideY) = checkNotNull(xs.flatMap { x -> ys.map { y -> x to y } }.firstOrNull { (x, y) ->
+                visibleViewport.contains(x, y) && !menuBox.contains(x, y) && !lastPanel.contains(x, y)
+            }) { "No outside point in $visibleViewport for menu=$menuBox, picker=$lastPanel" }
             val down = SystemClock.uptimeMillis()
             instrumentation.sendPointerSync(MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, outsideX.toFloat(), outsideY.toFloat(), 0))
             SystemClock.sleep(80)

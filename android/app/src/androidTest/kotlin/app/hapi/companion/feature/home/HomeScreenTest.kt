@@ -227,21 +227,29 @@ class HomeScreenTest {
         val sort = compose.onNodeWithText(label(R.string.sessions_view_sort)).fetchSemanticsNode().positionInRoot
         val status = compose.onNodeWithText(label(R.string.sessions_view_status)).fetchSemanticsNode().positionInRoot
         assertTrue("sort comes first: ${sort.y} then ${status.y}", sort.y < status.y)
+        fun waitForChoice(choice: String, condition: () -> Boolean) {
+            try {
+                compose.waitUntil(10_000) { condition() }
+            } catch (timeout: ComposeTimeoutException) {
+                val state = viewModel.uiState.value
+                throw AssertionError("Menu choice $choice did not apply: order=${state.order}, rows=${state.rows.map { it.id }}, filtered=${state.hasActiveFilters}", timeout)
+            }
+        }
         // A choice applies at once and the menu stays open, so several can be combined.
         compose.onNodeWithTag("session-status-archived").performClick()
-        compose.waitUntil(10_000) { viewModel.uiState.value.rows.map { it.id } == listOf("research") }
+        waitForChoice("Archived") { viewModel.uiState.value.rows.map { it.id } == listOf("research") }
         compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
         compose.onNodeWithTag("session-active-first").performClick()
-        compose.waitUntil(10_000) { !viewModel.uiState.value.order.activeFirst && viewModel.uiState.value.isCustomized }
+        waitForChoice("Active first off") { !viewModel.uiState.value.order.activeFirst && viewModel.uiState.value.isCustomized }
         compose.onNodeWithTag("session-active-first").performClick()
-        compose.waitUntil(10_000) { viewModel.uiState.value.order.activeFirst }
+        waitForChoice("Active first on") { viewModel.uiState.value.order.activeFirst }
         // "Reset to default" (web `onReset`) puts the filters and the order back,
         // and is gone once nothing differs from the default.
         compose.onNodeWithTag("session-sort-created").performClick()
-        compose.waitUntil(10_000) { viewModel.uiState.value.order.sort == SessionListSort.Created }
+        waitForChoice("Sort by created") { viewModel.uiState.value.order.sort == SessionListSort.Created }
         compose.onNodeWithTag("session-view-reset").performClick()
-        compose.waitUntil(10_000) { !viewModel.uiState.value.hasActiveFilters && viewModel.uiState.value.rows.size == 3 }
-        compose.waitUntil(10_000) { viewModel.uiState.value.order.isDefault }
+        waitForChoice("Reset filters") { !viewModel.uiState.value.hasActiveFilters && viewModel.uiState.value.rows.size == 3 }
+        waitForChoice("Reset sort") { viewModel.uiState.value.order.isDefault }
         compose.onNodeWithTag("session-view-reset").assertDoesNotExist()
         compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
         compose.onNodeWithContentDescription(label(R.string.sessions_filters))
