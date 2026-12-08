@@ -976,6 +976,7 @@
     <string name="fork_preview_current_tail">A copy of this conversation becomes a new session · The original session is unchanged</string>
     <string name="fork_preview_latest_completed_tail">Copies up to the last completed turn · The reply still running in the source is not included · The original session is unchanged</string>
     <string name="fork_preview_rewind_below">Messages from the rewind point onward are removed · Earlier messages stay</string>
+    <string name="fork_preview_dsh_note">Copies the history up to the previous completed round · The new session keeps the same working directory · Files are not rolled back</string>
     <string name="fork_preview_stale_notice">The conversation changed since this preview. It has been refreshed — confirm again.</string>
     <string name="fork_preview_confirm">Fork</string>
     <string name="fork_preview_rewind_confirm">Rewind here</string>

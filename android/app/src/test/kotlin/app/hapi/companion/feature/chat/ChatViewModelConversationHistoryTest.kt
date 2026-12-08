@@ -3,6 +3,8 @@ package app.hapi.companion.feature.chat
 import app.hapi.data.api.ApiError
 import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.ConversationHistoryCapabilities
+import app.hapi.protocol.wire.Machine
+import app.hapi.protocol.wire.MachineMetadata
 import app.hapi.protocol.wire.DecryptedMessage
 import app.hapi.protocol.wire.ForkConversationResponse
 import app.hapi.protocol.wire.MessagesResponse
@@ -10,6 +12,7 @@ import app.hapi.protocol.wire.OptionalField
 import app.hapi.protocol.wire.RewindConversationResponse
 import app.hapi.protocol.wire.Session
 import app.hapi.protocol.wire.SessionCapabilities
+import app.hapi.protocol.wire.RunnerSkew
 import app.hapi.protocol.wire.SessionMetadata
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -50,6 +53,8 @@ private class HistoryApi : FakeMessagesApi() {
     val rewindCalls = MutableStateFlow<List<Pair<String, String>>>(emptyList())
     val rewindBoundaries = MutableStateFlow<List<app.hapi.protocol.wire.ForkBoundary?>>(emptyList())
     var previewResponses: ArrayDeque<Result<app.hapi.protocol.wire.ForkPreviewResponse>> = ArrayDeque()
+    /** Set to fail the next preview with a specific error (e.g. an old-hub 409 body). */
+    var previewFailure: Exception? = null
     var previewGate: CompletableDeferred<Unit>? = null
     var forkResult: ForkConversationResponse = ForkConversationResponse(sessionId = "sess-fork")
     var forkFailure: Exception? = null
@@ -63,6 +68,7 @@ private class HistoryApi : FakeMessagesApi() {
     ): app.hapi.protocol.wire.ForkPreviewResponse {
         previewCalls.value = previewCalls.value + (intent to messageLocalId)
         previewGate?.await()
+        previewFailure?.let { throw it }
         if (previewResponses.isNotEmpty()) {
             return previewResponses.removeFirst().getOrThrow()
         }
@@ -657,6 +663,316 @@ class ChatViewModelConversationHistoryTest {
         val rejected = h.viewModel.conversationHistory.first { it.previewError != null }
         assertFalse(rejected.previewError?.canRetry == true)
         assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("Cannot preview"), rejected.previewError?.refusal)
+        h.viewModel.stop()
+    }
+
+    // ---------------------------------------------------------------- dsh --
+
+    /** Old-wrapper DSH session: no conversationHistory capability, no points. */
+    private fun dshDetail(active: Boolean = true): Session = Session(
+        id = SESSION_ID,
+        namespace = "default",
+        seq = 3,
+        createdAt = 1,
+        updatedAt = 2,
+        active = active,
+        metadata = SessionMetadata(
+            path = "/repo/app",
+            host = "devbox",
+            flavor = "dsh",
+            machineId = "m-1",
+            dshSessionId = "dsh-native-1",
+        ),
+        metadataVersion = 1,
+        agentState = null,
+        agentStateVersion = 1,
+        thinking = false,
+        thinkingAt = 0,
+        activeTurnStartedAt = null,
+    )
+
+    private fun dshMachine(
+        capabilities: List<String>? = listOf(RunnerSkew.CAPABILITY_DSH_HISTORICAL_FORK),
+    ): Machine = Machine(
+        id = "m-1",
+        namespace = "default",
+        seq = 1,
+        createdAt = 1,
+        updatedAt = 1,
+        active = true,
+        activeAt = 1,
+        metadata = MachineMetadata(
+            host = "devbox",
+            platform = "darwin",
+            happyCliVersion = "1",
+            capabilities = capabilities,
+        ),
+        metadataVersion = 1,
+        runnerState = null,
+        runnerStateVersion = 1,
+    )
+
+    /** Three complete rounds: u-local-2/u-local-3 are anchors, u-local-1 is the first turn. */
+    private fun threeRounds(): MessagesResponse = MessagesResponse(
+        listOf(
+            userRow("u1", "u-local-1", 1_000), agentMessage("a1", 2, 2_000, "one"),
+            userRow("u2", "u-local-2", 3_000), agentMessage("a2", 4, 4_000, "two"),
+            userRow("u3", "u-local-3", 5_000), agentMessage("a3", 6, 6_000, "three"),
+        ),
+        page("latest", hasMore = false),
+    )
+
+    private suspend fun Harness.startWithThreeRounds() {
+        api.tailResponses += threeRounds()
+        viewModel.start()
+        viewModel.uiState.first { it.blocks.isNotEmpty() }
+    }
+
+    @Test
+    fun `dsh session derives the historical gate from the online machine capability`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+
+        val gate = h.viewModel.uiState.first { it.historyGate.enabled }.historyGate
+        assertTrue(gate.dshHistorical)
+        assertFalse(gate.forkCurrent, "historical message fork only: no current fork")
+        assertTrue(gate.forkAtMessage)
+        assertFalse(gate.rewindToMessage, "no rewind for dsh")
+        assertEquals(mapOf("u-local-2" to true, "u-local-3" to true), gate.historyPoints)
+        assertEquals(
+            mapOf("agent-text:a1:0" to "u-local-2", "agent-text:a2:0" to "u-local-3"),
+            gate.assistantForkAnchors,
+        )
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `dsh entries stay hidden while the machine lacks the capability`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine(capabilities = null))
+        h.startWithThreeRounds()
+
+        assertEquals(ChatHistoryGate(), h.viewModel.uiState.first { it.blocks.isNotEmpty() }.historyGate)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `dsh entries stay hidden when the session's machine is absent`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine().copy(id = "m-other"))
+        h.startWithThreeRounds()
+
+        assertEquals(ChatHistoryGate(), h.viewModel.uiState.first { it.blocks.isNotEmpty() }.historyGate)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `archived dsh session keeps the derived entries while the runner is online`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(this, api, dshDetail(active = false))
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+
+        val gate = h.viewModel.uiState.first { it.historyGate.enabled }.historyGate
+        assertTrue(gate.dshHistorical)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `dsh fork at message opens the preview and confirms with the boundary token`() = runTest {
+        val api = HistoryApi()
+        val boundary = app.hapi.protocol.wire.ForkBoundary(
+            mode = "message",
+            messageLocalId = "u-local-2",
+            epoch = 1,
+            tailSeq = 6,
+            nativeTurnId = "6:0f0e0d0c-0b0a-4909-8807-060504030201:digest",
+            sourceActive = true,
+        )
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "message",
+                    boundary = boundary,
+                    keptTail = listOf(userRow("u1", "u-local-1", 1_000), agentMessage("a1", 2, 2_000, "one")),
+                    excluded = listOf(userRow("u2", "u-local-2", 3_000)),
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 2, excluded = 4),
+                ),
+            ),
+        )
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+        val events = mutableListOf<ChatEvent>()
+        h.recordEvents(events)
+
+        h.viewModel.requestForkAtMessage("u-local-2")
+        val opened = h.viewModel.conversationHistory.first { it.preview != null }
+        assertEquals(listOf("message" to "u-local-2"), api.previewCalls.value)
+        assertEquals("message", opened.preview?.view?.kind)
+        assertTrue(opened.dshHistorical, "the preview dialog shows the dsh note")
+
+        h.viewModel.confirmHistoryAction()
+        withTimeout(1_000) { api.forkCalls.first { it.isNotEmpty() } }
+        assertEquals(listOf(SESSION_ID to "u-local-2"), api.forkCalls.value)
+        assertEquals(listOf<app.hapi.protocol.wire.ForkBoundary?>(boundary), api.forkBoundaries.value)
+        assertEquals(listOf<Boolean?>(null), api.forkLatestCompletedFlags.value)
+        h.viewModel.conversationHistory.first { it.preview == null && !it.opPending }
+        assertEquals("sess-fork", events.filterIsInstance<ChatEvent.SessionSuperseded>().singleOrNull()?.sessionId)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `dsh preview 404 closes the flow and hides the entries without the legacy confirm`() = runTest {
+        val api = HistoryApi() // default forkPreview answer: ApiError(404)
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+        h.viewModel.uiState.first { it.historyGate.enabled }
+
+        h.viewModel.requestForkAtMessage("u-local-2")
+        // No legacy token-less confirm dialog and no fork RPC: the entry was a
+        // false positive on this hub and hides for this session visit.
+        h.viewModel.uiState.first { !it.historyGate.enabled }
+        val flow = h.viewModel.conversationHistory.value
+        assertFalse(flow.flowOpen)
+        assertNull(flow.dialog)
+        assertNull(flow.preview)
+        assertTrue(api.forkCalls.value.isEmpty())
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `dsh preview 409 from an old hub without the dsh branch hides the entry`() = runTest {
+        // Old hubs already ship /fork-preview but answer a DSH message fork
+        // with the codex-only guard — same treatment as the 404.
+        val api = HistoryApi()
+        api.previewFailure = ApiError.from(
+            409,
+            """{"error":"Historical fork is not supported for this session"}""",
+        )
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+        h.viewModel.uiState.first { it.historyGate.enabled }
+
+        h.viewModel.requestForkAtMessage("u-local-2")
+        h.viewModel.uiState.first { !it.historyGate.enabled }
+        val flow = h.viewModel.conversationHistory.value
+        assertFalse(flow.flowOpen)
+        assertNull(flow.dialog)
+        assertNull(flow.preview)
+        assertNull(flow.previewError, "no error dialog: the entry itself was the false positive")
+        assertTrue(api.forkCalls.value.isEmpty())
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `archived dsh preview 409 inactive-fork guard hides the entry`() = runTest {
+        val api = HistoryApi()
+        api.previewFailure = ApiError.from(
+            409,
+            """{"error":"Inactive fork requires a Codex session with native history and a machine binding"}""",
+        )
+        val h = historyHarness(this, api, dshDetail(active = false))
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+        h.viewModel.uiState.first { it.historyGate.enabled }
+
+        h.viewModel.requestForkAtMessage("u-local-2")
+        h.viewModel.uiState.first { !it.historyGate.enabled }
+        val flow = h.viewModel.conversationHistory.value
+        assertFalse(flow.flowOpen)
+        assertNull(flow.dialog)
+        assertNull(flow.previewError)
+        assertTrue(api.forkCalls.value.isEmpty())
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `dsh confirm 409 from an old hub closes the flow and hides the entry`() = runTest {
+        val api = HistoryApi()
+        val boundary = app.hapi.protocol.wire.ForkBoundary(
+            mode = "message",
+            messageLocalId = "u-local-2",
+            epoch = 1,
+            tailSeq = 6,
+            nativeTurnId = "6:0f0e0d0c-0b0a-4909-8807-060504030201:digest",
+            sourceActive = true,
+        )
+        api.previewResponses.addLast(
+            Result.success(
+                app.hapi.protocol.wire.ForkPreviewResponse(
+                    mode = "message",
+                    boundary = boundary,
+                    keptTail = listOf(userRow("u1", "u-local-1", 1_000), agentMessage("a1", 2, 2_000, "one")),
+                    excluded = listOf(userRow("u2", "u-local-2", 3_000)),
+                    counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 2, excluded = 4),
+                ),
+            ),
+        )
+        api.forkFailure = ApiError.from(
+            409,
+            """{"error":"Historical fork is not supported for this session"}""",
+        )
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+
+        h.viewModel.requestForkAtMessage("u-local-2")
+        h.viewModel.conversationHistory.first { it.preview != null }
+
+        h.viewModel.confirmHistoryAction()
+        withTimeout(1_000) { api.forkCalls.first { it.isNotEmpty() } }
+        // The confirm's old-hub refusal closes the dialog and hides the entry
+        // instead of surfacing as an in-dialog refusal.
+        h.viewModel.uiState.first { !it.historyGate.enabled }
+        val flow = h.viewModel.conversationHistory.value
+        assertFalse(flow.flowOpen)
+        assertNull(flow.preview)
+        assertNull(flow.refusal)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `any other dsh 409 stays visible and keeps the entry`() = runTest {
+        val api = HistoryApi()
+        api.previewFailure = ApiError.from(
+            409,
+            """{"error":"The source runner must be online and support DSH historical fork"}""",
+        )
+        val h = historyHarness(this, api, dshDetail())
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+        h.viewModel.uiState.first { it.historyGate.enabled }
+
+        h.viewModel.requestForkAtMessage("u-local-2")
+        // A new hub's 409 answers a condition the operator can act on: it
+        // shows as the dismiss-only error dialog and the entry survives.
+        h.viewModel.conversationHistory.first { it.previewError != null }
+        assertNull(h.viewModel.conversationHistory.value.dialog)
+        assertTrue(h.viewModel.uiState.value.historyGate.enabled)
+        h.viewModel.dismissHistoryDialog()
+        h.viewModel.conversationHistory.first { !it.flowOpen }
+        assertTrue(h.viewModel.uiState.value.historyGate.enabled)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `non-dsh 404 keeps opening the legacy confirm dialog`() = runTest {
+        val api = HistoryApi() // default forkPreview answer: ApiError(404)
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+
+        h.viewModel.requestForkAtMessage("u-local-1")
+        assertEquals(
+            PendingHistoryAction.ForkAtMessage("u-local-1"),
+            h.viewModel.conversationHistory.first { it.dialog != null }.dialog,
+        )
         h.viewModel.stop()
     }
 }

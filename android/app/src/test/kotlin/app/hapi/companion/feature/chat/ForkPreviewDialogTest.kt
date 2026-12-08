@@ -60,6 +60,52 @@ class ForkPreviewDialogTest {
     )
 
     @Test
+    fun `shows the dsh historical note only for the dsh flow`() {
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                ForkPreviewDialog(
+                    view = messageView,
+                    prefixMayHaveMore = false,
+                    stale = false,
+                    loading = false,
+                    pending = false,
+                    onCancel = {},
+                    onConfirm = {},
+                    dshHistorical = true,
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("fork-preview-dsh-note").assertIsDisplayed()
+        compose.onNodeWithText(
+            "Copies the history up to the previous completed round · The new session keeps the same working directory · Files are not rolled back",
+        ).assertIsDisplayed()
+        // The generic message-mode caption stays.
+        compose.onNodeWithText("The new session resumes just before this message · The original session is unchanged").assertIsDisplayed()
+    }
+
+    @Test
+    fun `omits the dsh historical note for other forks`() {
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                ForkPreviewDialog(
+                    view = messageView,
+                    prefixMayHaveMore = false,
+                    stale = false,
+                    loading = false,
+                    pending = false,
+                    onCancel = {},
+                    onConfirm = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("fork-preview-dsh-note").assertDoesNotExist()
+    }
+
+    @Test
     fun `shows hub error text inside dialog and clears when view refreshes`() {
         var viewState by mutableStateOf(messageView)
         var refusalState by mutableStateOf<DialogRefusal?>(DialogRefusal.Said("Fork current is not supported for this session"))

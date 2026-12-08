@@ -124,7 +124,7 @@ export const HappyUserMessage = memo(function HappyUserMessage() {
         && localId.length > 0
         && ctx.metadata?.conversationHistoryPoints?.[localId] === true
     const isLatestBoundary = ctx.isLatestCompletedBoundary?.(messageId) === true
-    const forkEnabled = !ctx.disabled || ctx.allowInactiveFork === true
+    const forkEnabled = !ctx.disabled || ctx.allowInactiveFork === true || ctx.dshHistoricalFork === true
     // A user-only finished turn can be the latest completed boundary while
     // another turn runs. Branch before that user turn, never from the live tail.
     const runningCodex = threadIsRunning && ctx.metadata?.flavor === 'codex'

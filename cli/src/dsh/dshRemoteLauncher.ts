@@ -182,6 +182,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             now?: () => number
             onModelRollback?: (model: string | null) => void
             onConfigDiscovered?: (model: string | null) => void
+            onReady?: () => void
             /** A reasoning-effort switch failed (or the model exposes no
              * thought_level option): the argument is the live effort
              * preference in the picker's domain — undefined = none tracked,
@@ -1128,6 +1129,7 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.launchedCatalogRevision = catalogRevision
         this.pendingHandoffSessionId = null
         this.reloadGate?.noteSpawned(fingerprint)
+        if (!opts.respawn) this.opts.onReady?.()
     }
 
     /**

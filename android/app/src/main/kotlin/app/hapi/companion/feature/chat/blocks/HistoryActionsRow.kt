@@ -67,8 +67,14 @@ fun HistoryActionsRow(
                 onClick = {
                     when (fork) {
                         HistoryActionKind.ForkCurrent -> interactions.requestForkCurrent()
-                        // historical fork: hasNativePoint guarantees localId
-                        HistoryActionKind.ForkAtMessage -> localId?.let { interactions.requestForkAtMessage(it) }
+                        // historical fork: user rows anchor at their own
+                        // localId (hasNativePoint guarantees it); an
+                        // assistant row anchors at the next user localId the
+                        // gate mapped for its block key.
+                        HistoryActionKind.ForkAtMessage -> {
+                            val anchor = localId ?: interactions.historyGate.assistantForkAnchors[blockKey]
+                            anchor?.let { interactions.requestForkAtMessage(it) }
+                        }
                     }
                 },
                 tag = "chat-history-fork",

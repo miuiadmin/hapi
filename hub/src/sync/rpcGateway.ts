@@ -31,6 +31,9 @@ import {
     ArchiveCodexSessionRpcResponseSchema,
     AgentAvailabilityResponseSchema,
     AgentQuotasResponseSchema,
+    DshHistoricalForkResponseSchema,
+    type DshHistoricalForkRequest,
+    type DshHistoricalForkResponse,
     CursorChatStoreStatusSchema,
     ListCodexSessionsRpcResponseSchema,
     ListOpencodeSessionsRpcResponseSchema,
@@ -509,7 +512,8 @@ export class RpcGateway {
         /** Fresh machine-spawn stub — distinct from reopen existingSessionId. */
         reservedSessionId?: string,
         /** Claude: resume the spawned child truncated to this entry uuid. */
-        resumeSessionAt?: string
+        resumeSessionAt?: string,
+        namespace?: string
     ): Promise<
         | {
             type: 'success'
@@ -609,7 +613,8 @@ export class RpcGateway {
                     forkSession: forkSession === true,
                     resumeSessionAt
                 },
-                agent === 'codex' ? CODEX_SPAWN_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS
+                agent === 'codex' ? CODEX_SPAWN_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS,
+                namespace
             )
             if (result && typeof result === 'object') {
                 const obj = result as Record<string, unknown>
@@ -1153,6 +1158,18 @@ export class RpcGateway {
         if (typeof result?.error === 'string') return { error: result.error, rollbackSafe: result.rollbackSafe === true }
         if (typeof result?.nativeSessionId !== 'string' || !result.nativeSessionId) throw new Error('Native archived fork did not return a session id')
         return { nativeSessionId: result.nativeSessionId }
+    }
+
+    async dshHistoricalFork(machineId: string, namespace: string, request: DshHistoricalForkRequest): Promise<DshHistoricalForkResponse> {
+        // Leave ample headroom for JSON-RPC framing and other traffic on this runner.
+        if (Buffer.byteLength(JSON.stringify(request)) > 2 * 1024 * 1024) {
+            return { type: 'error', code: 'unverified' }
+        }
+        const result = await this.machineRpc(machineId, RPC_METHODS.DshHistoricalFork, request,
+            request.action === 'preview' ? 25_000 : 45_000, namespace)
+        const parsed = DshHistoricalForkResponseSchema.safeParse(result)
+        if (!parsed.success) throw new Error('The runner did not return a valid DSH history response')
+        return parsed.data
     }
 
     async clearConversation(sessionId: string): Promise<{ sessionId: string }> {

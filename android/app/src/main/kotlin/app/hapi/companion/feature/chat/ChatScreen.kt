@@ -1228,6 +1228,7 @@ internal fun ChatScreen(
             onCancel = viewModel::dismissHistoryDialog,
             onConfirm = viewModel::confirmHistoryAction,
             refusal = conversationHistory.refusal,
+            dshHistorical = conversationHistory.dshHistorical,
         )
     }
     val previewError = conversationHistory.previewError

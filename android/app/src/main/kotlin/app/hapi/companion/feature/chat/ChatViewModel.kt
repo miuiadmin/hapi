@@ -103,6 +103,8 @@ import app.hapi.protocol.chat.buildForkPreviewView
 import app.hapi.protocol.chat.buildVisibleChatBlocks
 import app.hapi.protocol.chat.filterConciseChatBlocks
 import app.hapi.protocol.chat.findLatestCompletedBoundaryKey
+import app.hapi.protocol.chat.deriveDshHistoryPoints
+import app.hapi.protocol.chat.resolveAssistantForkAnchors
 import app.hapi.protocol.chat.buildSessionStatusData
 import app.hapi.protocol.chat.getInputStringAny
 import app.hapi.protocol.chat.isAsyncRequestUserInput
@@ -124,6 +126,7 @@ import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.ForceStopRequest
 import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkPreviewResponse
+import app.hapi.protocol.wire.RunnerSkew
 import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.botOwningSession
 import app.hapi.protocol.wire.AgentQuotaBucket
@@ -890,6 +893,12 @@ data class ConversationHistoryUi(
      * 409 `ambiguous_native_boundary_fork_safe` boundary local id.
      */
     val rewindFallbackLocalId: String? = null,
+    /**
+     * The open flow is the DSH live-derived historical fork: the preview
+     * dialog adds the previous-completed-round / same-directory /
+     * no-file-rollback note (web `forkPreview.dshHistoricalNote`).
+     */
+    val dshHistorical: Boolean = false,
 ) {
     /** True while any preview, legacy confirm, or error dialog holds the UI (web `flowOpen`). */
     val flowOpen: Boolean
@@ -1789,6 +1798,8 @@ class ChatViewModel(
         val summary: SessionSummary?,
         val machines: List<Machine>,
         val detailLoadFailed: Boolean,
+        /** DSH historical fork entry suppressed by a hub 404 this session visit. */
+        val dshHistoricalForkSuppressed: Boolean,
         val permissionOverrides: Map<String, PermissionRowOverride>,
         /** Cursor gate probe verdict; null = unknown/loading/failed (soft-allow). */
         val cursorChatOnDisk: Boolean?,
@@ -1803,6 +1814,14 @@ class ChatViewModel(
     /** What [chatPrefs] holds; the defaults while there is no store. */
     private val chatSettings: Flow<ChatSettings> = chatPrefs?.settings ?: flowOf(ChatSettings())
 
+    /**
+     * The hub answered 404 for a DSH historical fork (old hub without the
+     * routes, or the session is gone): the derived entry hides for this
+     * session visit — no legacy token-less confirm, no probing. Resets with
+     * the view model (one per session open), like the web's per-visit state.
+     */
+    private val dshHistoricalForkSuppressed = MutableStateFlow(false)
+
     @OptIn(ExperimentalCoroutinesApi::class)
     val uiState: StateFlow<ChatUiState> = windowStore
         .filterNotNull()
@@ -1813,6 +1832,7 @@ class ChatViewModel(
                 summaryFlow(),
                 machineStore.machines,
                 detailLoadFailed,
+                dshHistoricalForkSuppressed,
                 permissionOverrides,
                 cursorChatStoreProbe,
                 combine(historyActionPending, historyPreviewLoading) { pending, loading -> pending || loading },
@@ -2323,6 +2343,34 @@ class ChatViewModel(
     /** What the hub said of a fork or a rewind it refused, for the dialog that asked. */
     private val historyRefusal = MutableStateFlow<DialogRefusal?>(null)
 
+    /**
+     * The DSH historical-fork view is open for this session: DSH flavor +
+     * native dsh id + the session's own machine online with the
+     * `dsh-historical-fork-v1` capability, and not suppressed by a 404. Old
+     * wrappers persist no conversationHistory capability or points, so this
+     * is derived live — never written back to session metadata.
+     */
+    val dshHistoricalFork: StateFlow<Boolean> = combine(
+        sessionStore.sessionDetail(sessionId),
+        machineStore.machines,
+        dshHistoricalForkSuppressed,
+    ) { detail, machines, suppressed ->
+        !suppressed && isDshHistoricalForkMachine(detail, machines)
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
+    /** Web `isDshHistoricalForkMachine`: same-machine online capability check. */
+    private fun isDshHistoricalForkMachine(detail: Session?, machines: List<Machine>): Boolean {
+        val metadata = detail?.metadata ?: return false
+        if (metadata.flavor != "dsh" || metadata.dshSessionId.isNullOrEmpty() || metadata.machineId.isNullOrEmpty()) {
+            return false
+        }
+        // The store keeps only online machines; the capability flag must be
+        // advertised by this session's own machine (older runners stay off).
+        val machine = machines.firstOrNull { it.id == metadata.machineId } ?: return false
+        return machine.active
+            && machine.metadata?.capabilities?.contains(RunnerSkew.CAPABILITY_DSH_HISTORICAL_FORK) == true
+    }
+
     private val historyPreviewSeq = AtomicLong(0L)
     private var pendingPreviewRequest: Pair<String, String?>? = null
     private var lastFailedPreviewRequest: Pair<String, String?>? = null
@@ -2344,7 +2392,7 @@ class ChatViewModel(
                 pending, fallback, refusal, paging ->
             HistoryConfirmSnapshot(pending, fallback, refusal, paging.phase != ChatHistoryPagingState.Phase.Exhausted)
         },
-    ) { prev, conf ->
+    ) { prev, conf, dshHistorical ->
         ConversationHistoryUi(
             dialog = prev.dialog,
             preview = prev.preview,
@@ -2355,6 +2403,7 @@ class ChatViewModel(
             opPending = conf.pending,
             refusal = conf.refusal,
             rewindFallbackLocalId = conf.fallback,
+            dshHistorical = dshHistorical,
         )
     }.stateIn(scope, SharingStarted.Eagerly, ConversationHistoryUi())
 
@@ -4974,7 +5023,17 @@ class ChatViewModel(
             } catch (error: Exception) {
                 if (seq != historyPreviewSeq.get()) return@launch
                 pendingPreviewRequest = null
-                if (error is ApiError && error.status == 404) {
+                if (error is ApiError && currentDetail()?.metadata?.flavor == "dsh"
+                    && (error.status == 404 || isDshHistoricalForkUnavailable(error))) {
+                    // DSH historical fork has no token-less legacy confirm and
+                    // no old-hub fallback: a 404 (no route / session gone) or
+                    // the exact 409 refusals an older hub without the DSH
+                    // branch answers close the flow and hide the entry for
+                    // this session visit. Any other 409 stays visible.
+                    historyPreview.value = null
+                    historyDialog.value = null
+                    dshHistoricalForkSuppressed.value = true
+                } else if (error is ApiError && error.status == 404) {
                     // Older hub without `/fork-preview`: fall back to the legacy confirm dialog.
                     historyPreview.value = null
                     historyDialog.value = when (intent) {
@@ -5108,7 +5167,11 @@ class ChatViewModel(
     private fun historyRequestsAllowed(): Boolean {
         if (historyActionPending.value || historyPreviewLoading.value) return false
         val detail = currentDetail() ?: return false
-        return detail.active && !detail.thinking && !terminalControlled(detail)
+        if (detail.thinking || terminalControlled(detail)) return false
+        // The DSH historical view stays actionable on an archived session
+        // while its source runner is online (web `dshHistoricalFork` bypass).
+        return detail.active
+            || (!dshHistoricalForkSuppressed.value && isDshHistoricalForkMachine(detail, machineStore.machines.value))
     }
 
     /**
@@ -5137,6 +5200,16 @@ class ChatViewModel(
                 historyPreviewStale.value = true
                 historyActionPending.value = false
                 fetchForkPreview(fromPreview.intent, fromPreview.messageLocalId)
+                return
+            }
+            if (fromPreview != null && error is ApiError && currentDetail()?.metadata?.flavor == "dsh"
+                && (error.status == 404 || isDshHistoricalForkUnavailable(error))) {
+                // The preview answered but the fork route is gone (hub changed
+                // underneath, or the session was removed), or this hub never
+                // had the DSH branch (the exact old-hub 409 refusals): same
+                // rule as the preview 404 — close the flow and hide the entry.
+                clearAllHistoryDialogs()
+                dshHistoricalForkSuppressed.value = true
                 return
             }
             historyRefused(error, fromFallback)
@@ -6875,13 +6948,14 @@ class ChatViewModel(
             summary = values[2] as SessionSummary?,
             machines = values[3] as List<Machine>,
             detailLoadFailed = values[4] as Boolean,
-            permissionOverrides = values[5] as Map<String, PermissionRowOverride>,
-            cursorChatOnDisk = (values[6] as? CursorChatStoreProbe.Loaded)?.onDisk,
-            historyActionPending = values[7] as Boolean,
-            headerMetadata = values[8] as SessionHeaderMetadata,
-            translateInputByDefault = values[9] as Boolean,
-            conciseView = (values[10] as ChatSettings).conciseView,
-            locateTarget = values[11] as LocateTarget?,
+            dshHistoricalForkSuppressed = values[5] as Boolean,
+            permissionOverrides = values[6] as Map<String, PermissionRowOverride>,
+            cursorChatOnDisk = (values[7] as? CursorChatStoreProbe.Loaded)?.onDisk,
+            historyActionPending = values[8] as Boolean,
+            headerMetadata = values[9] as SessionHeaderMetadata,
+            translateInputByDefault = values[10] as Boolean,
+            conciseView = (values[11] as ChatSettings).conciseView,
+            locateTarget = values[12] as LocateTarget?,
         )
     }
 
@@ -7157,14 +7231,34 @@ class ChatViewModel(
      * while a history RPC is in flight (`actionsLocked`); unavailable for
      * inactive, terminal-controlled, or history-diverged sessions. All-off
      * when the flavor reports no conversation-history capabilities.
+     *
+     * DSH: old wrappers persist no conversation-history capability or points,
+     * so the gate is derived live (web `dshFork` lib) — flavor + native dsh id
+     * + the same machine online with `dsh-historical-fork-v1`. Historical
+     * message fork only (no current fork, no rewind), anchored at invoked user
+     * rows with a completed round before them; assistant rows map to the next
+     * user row. An archived session keeps the entries while its source runner
+     * is online.
      */
     private fun buildHistoryGate(inputs: PipelineInputs, visibleBlocks: List<VisibleChatBlock>): ChatHistoryGate {
         val detail = inputs.detail ?: return ChatHistoryGate()
         val metadata = detail.metadata ?: return ChatHistoryGate()
         val capabilities = metadata.capabilities?.conversationHistory
-        val forkCurrent = capabilities?.forkCurrent == true
-        val forkAtMessage = capabilities?.forkAtMessage == true
-        val rewindToMessage = capabilities?.rewindToMessage == true
+        val dshHistorical = !inputs.dshHistoricalForkSuppressed
+            && isDshHistoricalForkMachine(detail, inputs.machines)
+        val dshPoints = if (dshHistorical) deriveDshHistoryPoints(visibleBlocks) else null
+        var forkCurrent = capabilities?.forkCurrent == true
+        var forkAtMessage = capabilities?.forkAtMessage == true
+        var rewindToMessage = capabilities?.rewindToMessage == true
+        var historyPoints = metadata.conversationHistoryPoints ?: emptyMap()
+        var assistantForkAnchors: Map<String, String> = emptyMap()
+        if (dshHistorical) {
+            forkCurrent = false
+            rewindToMessage = false
+            forkAtMessage = true
+            historyPoints = dshPoints ?: emptyMap()
+            assistantForkAnchors = resolveAssistantForkAnchors(visibleBlocks, dshPoints)
+        }
         if (!forkCurrent && !forkAtMessage && !rewindToMessage) {
             return ChatHistoryGate()
         }
@@ -7172,15 +7266,17 @@ class ChatViewModel(
             forkCurrent = forkCurrent,
             forkAtMessage = forkAtMessage,
             rewindToMessage = rewindToMessage,
-            historyPoints = metadata.conversationHistoryPoints ?: emptyMap(),
+            historyPoints = historyPoints,
             latestBoundaryKey = findLatestCompletedBoundaryKey(
                 blocks = visibleBlocks,
                 isRunning = detail.thinking,
                 activeTurnStartedAt = detail.activeTurnStartedAt,
             ),
-            available = detail.active &&
-                !terminalControlled(detail) &&
-                metadata.conversationHistoryDiverged != true,
+            dshHistorical = dshHistorical,
+            assistantForkAnchors = assistantForkAnchors,
+            available = (detail.active || dshHistorical)
+                && !terminalControlled(detail)
+                && metadata.conversationHistoryDiverged != true,
             locked = detail.thinking || inputs.historyActionPending,
         )
     }

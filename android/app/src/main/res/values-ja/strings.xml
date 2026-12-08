@@ -882,6 +882,7 @@
     <string name="fork_preview_current_tail">この会話のコピーが新しいセッションになります · 元のセッションは変更されません</string>
     <string name="fork_preview_latest_completed_tail">最後に完了したターンまでをコピーします · 元のセッションで実行中の応答は含まれません · 元のセッションは変更されません</string>
     <string name="fork_preview_rewind_below">巻き戻し地点以降のメッセージは削除されます · それ以前のメッセージは残ります</string>
+    <string name="fork_preview_dsh_note">前回の完了したターンまでの履歴をコピーします · 新しいセッションは同じ作業ディレクトリを使います · ファイルはロールバックされません</string>
     <string name="fork_preview_stale_notice">このプレビューの後に会話が変更されたため、更新されました。もう一度確認してください。</string>
     <string name="fork_preview_confirm">フォーク</string>
     <string name="fork_preview_rewind_confirm">ここまで巻き戻す</string>

@@ -975,6 +975,7 @@
     <string name="fork_preview_current_tail">复制此对话为一个新会话 · 原会话保持不变</string>
     <string name="fork_preview_latest_completed_tail">复制到最后一个已完成的回合 · 原会话中仍在生成的回复不会包含 · 原会话保持不变</string>
     <string name="fork_preview_rewind_below">回退点之后的消息将被移除 · 更早的消息保留</string>
+    <string name="fork_preview_dsh_note">复制截至前一完整轮的历史 · 新会话保留同一工作目录 · 不回滚文件</string>
     <string name="fork_preview_stale_notice">预览后对话发生了变化，已为你刷新预览。请再次确认。</string>
     <string name="fork_preview_confirm">分叉</string>
     <string name="fork_preview_rewind_confirm">回退到这里</string>

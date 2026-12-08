@@ -32,6 +32,13 @@ type HappyChatStableValue = {
     inputTranslationEnabled?: boolean
     disabled: boolean
     allowInactiveFork?: boolean
+    /**
+     * The DSH historical-fork view is derived live (DSH flavor + native id +
+     * same-machine online capability) instead of persisted metadata: its
+     * message-level fork entries stay available even while the session is
+     * inactive, and only fork-at-message is offered.
+     */
+    dshHistoricalFork?: boolean
     onRefresh: () => void
     codexPlanProposalId?: string | null
     onContinuePlan?: (planId: string) => void
@@ -73,7 +80,7 @@ export function HappyChatProvider(props: { value: HappyChatContextValue; childre
     const ids = continued.sessionId === props.value.sessionId ? continued.ids : NO_CONTINUED_PLANS
     const {
         api, sessionId, metadata, terminalToolDisplayMode, showSessionSummaryInChat, disabled, allowInactiveFork,
-        onRefresh, codexPlanProposalId, onContinuePlan, onRetryMessage, historyActionPending,
+        dshHistoricalFork, onRefresh, codexPlanProposalId, onContinuePlan, onRetryMessage, historyActionPending,
         onBranchConversation, onForkConversation, onRewindConversation, isLatestCompletedBoundary,
         assistantForkPoints, onShareTurn, onNestedScrollFollowChange, loadOlderMessagesPreservingScroll,
         hasMoreMessages, isSyncingTail, isLoadingMoreMessages,
@@ -89,6 +96,7 @@ export function HappyChatProvider(props: { value: HappyChatContextValue; childre
         showSessionSummaryInChat,
         disabled,
         allowInactiveFork,
+        dshHistoricalFork,
         onRefresh,
         codexPlanProposalId,
         continuedPlanIds: ids,
@@ -109,7 +117,7 @@ export function HappyChatProvider(props: { value: HappyChatContextValue; childre
         loadOlderMessagesPreservingScroll,
     }), [
         api, sessionId, metadata, terminalToolDisplayMode, showSessionSummaryInChat, disabled, allowInactiveFork,
-        onRefresh, codexPlanProposalId, ids, onContinuePlan, onRetryMessage, historyActionPending,
+        dshHistoricalFork, onRefresh, codexPlanProposalId, ids, onContinuePlan, onRetryMessage, historyActionPending,
         onBranchConversation, onForkConversation, onRewindConversation, isLatestCompletedBoundary,
         assistantForkPoints, onShareTurn, onNestedScrollFollowChange, loadOlderMessagesPreservingScroll,
     ])

@@ -972,6 +972,7 @@
     <string name="fork_preview_current_tail">Копия этого диалога станет новой сессией · Исходная сессия не изменится</string>
     <string name="fork_preview_latest_completed_tail">Копируется до последнего завершённого ответа · Текущий незаконченный ответ не попадёт · Исходная сессия не изменится</string>
     <string name="fork_preview_rewind_below">Сообщения с точки отката будут удалены · Предыдущие останутся</string>
+    <string name="fork_preview_dsh_note">Копирует историю до предыдущего завершённого раунда · Новая сессия сохраняет тот же рабочий каталог · Файлы не откатываются</string>
     <string name="fork_preview_stale_notice">Диалог изменился после создания предпросмотра. Предпросмотр обновлён — подтвердите снова.</string>
     <string name="fork_preview_confirm">Форк</string>
     <string name="fork_preview_rewind_confirm">Откатить сюда</string>

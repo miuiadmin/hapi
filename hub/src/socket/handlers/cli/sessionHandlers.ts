@@ -94,6 +94,7 @@ const HUB_OWNED_METADATA_KEYS = [
     'opencodeClearOperation',
     'nameLocked',
     'opencodeForkPending',
+    'dshForkPending',
     'titleSuggestionAutoAttemptedAt',
     'titleSuggestionTurn',
     'jobsAcceptedFromSessionIds',

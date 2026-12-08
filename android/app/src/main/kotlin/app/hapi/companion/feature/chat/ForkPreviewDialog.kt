@@ -59,6 +59,9 @@ fun ForkPreviewDialog(
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
     refusal: DialogRefusal? = null,
+    /** DSH historical fork: the copy keeps the native history up to the
+     *  previous completed round in the same directory, with no file rollback. */
+    dshHistorical: Boolean = false,
 ) {
     val tokens = MaterialTheme.hapiTokens
     val hint = MaterialTheme.hapi.hint
@@ -300,6 +303,16 @@ fun ForkPreviewDialog(
                     lineHeight = 16.sp,
                     color = hint,
                 )
+
+                if (dshHistorical) {
+                    Text(
+                        text = stringResource(R.string.fork_preview_dsh_note),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        color = hint,
+                        modifier = Modifier.testTag("fork-preview-dsh-note"),
+                    )
+                }
 
                 if (stale) {
                     Box(

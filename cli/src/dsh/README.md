@@ -22,6 +22,12 @@ Before writing to ACP, the CLI asks the Hub to persist every row in the batch as
 
 For DSH engines that advertise durable close and restore, Stop closes the ACP session (including its background descendants) and restores the same ID on the next turn. It does not restart the HAPI wrapper. If the old writer cannot be confirmed stopped, HAPI refuses to open a new writer. An engine without durable close and restore falls back to root cancellation and reports that background work was not confirmed stopped.
 
+## Forking from a completed turn
+
+In the HAPI transcript, open the fork action on a historical prompt to keep the completed history **before** that prompt. Where the assistant reply has a verified following prompt, its fork action keeps history **through that completed reply**. Review the preview before confirming. The original DSH session stays open (or archived) as it was. The new session shares the same working directory; this does not copy or rewind files.
+
+The source runner must be online and have the supported stock DSH runtime. HAPI verifies the selected boundary against DSH's durable history and uses DSH's native fork on that machine. The child is resumed by its new native ID and must confirm that binding before HAPI reports success. There is no fallback to a blank session or a prompt containing pasted history. Old wrappers need not be restarted to fork if their persisted history still matches exactly; some old or complex transcripts (for example pruned history, ambiguous retries or unsupported attachment forms) cannot be verified and show a preview error instead. Source and child have separate session IDs and message streams.
+
 ## Verification
 
 From `cli/`, run the DSH/ACP unit tests with `bun run test src/dsh src/agent/backends/acp/AcpSdkBackend.resume.test.ts` and `bun run typecheck`.
