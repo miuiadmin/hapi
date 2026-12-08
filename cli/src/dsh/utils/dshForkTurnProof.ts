@@ -94,6 +94,7 @@ type Turn = {
     inputSeen: boolean
     inboxDrained: boolean
     runtimeContextSeen: boolean
+    agentInstructionsSeen: boolean
     lastStep: number
     stop: boolean
     step?: Step
@@ -156,7 +157,7 @@ export function projectDshNativeForkTurns(events: readonly unknown[]): DshNative
             case 'turn/start':
                 if (turn || !queued || data.turn !== turns.length + 1 || turns.length >= 10_000) unsupported()
                 turn = { number: turns.length + 1, prompt: queued, inputSeen: false, inboxDrained: false,
-                    runtimeContextSeen: false, lastStep: 0, stop: false, output: [[]], toolCallIds: [] }
+                    runtimeContextSeen: false, agentInstructionsSeen: false, lastStep: 0, stop: false, output: [[]], toolCallIds: [] }
                 queued = undefined
                 break
             case 'step/start':
@@ -182,6 +183,14 @@ export function projectDshNativeForkTurns(events: readonly unknown[]): DshNative
                     addMessageId(data.id)
                     singleText(data.content)
                     turn.runtimeContextSeen = true
+                } else if (record(data.source).kind === 'agent-instructions') {
+                    // Desktop-launched DSH records the launcher's instruction
+                    // overlay in the first turn. Injected by the runtime, not
+                    // part of the operator prompt, and never copied to a child.
+                    if (turn.agentInstructionsSeen || turn.inputSeen || turn.number !== 1 || turn.step?.number !== 1) unsupported()
+                    addMessageId(data.id)
+                    singleText(data.content)
+                    turn.agentInstructionsSeen = true
                 } else {
                     const prompt = operatorPrompt(data)
                     if (turn.inputSeen || prompt.id !== turn.prompt.id || prompt.text !== turn.prompt.text) unsupported()

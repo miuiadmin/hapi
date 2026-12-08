@@ -121,6 +121,32 @@ describe('durable native DSH fork projection', () => {
         ], native, 1)).toBe(native[0]!.endSeq)
     })
 
+    it('ignores a single Desktop agent-instructions overlay before the operator prompt', () => {
+        const instructions = nativeRow('user/message', {
+            id: 'agent-instructions', role: 'user',
+            source: { kind: 'agent-instructions', form: 'overlay', baseline: 'fixture', baselineIdentity: 'id', changes: [] },
+            content: [text('launcher instructions')]
+        })
+        const head = fixture().slice(0, 5)
+        const tail = fixture().slice(5)
+        const events = index([
+            ...head,
+            instructions,
+            ...tail
+        ])
+        const native = projectDshNativeForkTurns(events)
+        expect(native).toHaveLength(2)
+        expect(native[0]!.inputDigest).toBe(digest('input', '  first\r\n🐇  '))
+        expect(() => projectDshNativeForkTurns(index([
+            nativeRow('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [input(2, 'second operator')] }),
+            nativeRow('turn/start', { turn: 1 }),
+            nativeRow('step/start', { turn: 1, step: 1 }),
+            instructions,
+            instructions,
+            nativeRow('user/message', input(2, 'second operator'))
+        ]))).toThrow()
+    })
+
     it('rejects native batch/injections, attachments, retries and truncation', () => {
         const replace = (type: string, changed: ReturnType<typeof nativeRow>) => {
             const events = fixture()
