@@ -1,7 +1,5 @@
 package app.hapi.companion.feature.chat
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
@@ -15,7 +13,6 @@ import app.hapi.companion.feature.chat.blocks.GeneratedImageBlockView
 import app.hapi.companion.feature.chat.blocks.ToolCallBlockView
 import app.hapi.companion.feature.chat.blocks.ToolGroupBlockView
 import app.hapi.companion.feature.chat.blocks.UserTextBlockView
-import app.hapi.companion.feature.settings.ToolCardDisplayMode
 import app.hapi.protocol.chat.AgentEventBlock
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AgentTextBlock
@@ -104,15 +101,14 @@ internal fun ChatBlockCard(
         is GeneratedImageBlock -> GeneratedImageBlockView(block, cardModifier)
         is CodexReviewBlock -> CodexReviewBlockView(block, cardModifier)
         is ToolCallBlock -> ToolCallBlockView(block, basePath, cardModifier, processSteps)
-        is ToolGroupBlock -> if (LocalChatSettings.current.toolCardDisplayMode == ToolCardDisplayMode.GROUPED) {
-            ToolGroupBlockView(block, basePath, cardModifier, target?.takeIf { it.memberId != null })
-        } else {
-            Column(modifier = cardModifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                block.tools.forEach { tool ->
-                    val memberModifier = target?.takeIf { it.memberId == tool.id }?.modifier ?: Modifier
-                    ToolCallBlockView(tool, basePath, memberModifier)
-                }
-            }
-        }
+        // The display mode has already spoken where the blocks were built
+        // (the ViewModel's projection, web `getToolCardDisplayPresentation`):
+        // `grouped` groups every eligible tool, `compact`/`detailed` switch
+        // to `classified`, where only the Codex exploration commands stay
+        // grouped. So a ToolGroupBlock here — whichever mode is set — is a
+        // group the projection chose to compose, and it renders as one; the
+        // card never re-splits what the mode already decided (under
+        // `classified` that would dismantle the exploration groups).
+        is ToolGroupBlock -> ToolGroupBlockView(block, basePath, cardModifier, target?.takeIf { it.memberId != null })
     }
 }

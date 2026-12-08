@@ -2,6 +2,7 @@ package app.hapi.companion.feature.chat
 
 import androidx.compose.runtime.staticCompositionLocalOf
 import app.hapi.companion.feature.chat.blocks.isPlanProposalTool
+import app.hapi.companion.feature.chat.blocks.isTerminalToolCard
 import app.hapi.protocol.chat.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,12 +102,22 @@ internal val LocalChatInspection = staticCompositionLocalOf<ChatInspectionAction
 /** Protocol grouping remains authoritative. Only the conversation presentation omits payloads. */
 internal class TranscriptProjection {
     private data class Entry(val key: Any, val block: VisibleChatBlock)
-    private data class GroupKey(val summary: ToolGroupSummary, val activity: String?, val history: String, val members: List<List<Any?>>)
+    private data class GroupKey(
+        val summary: ToolGroupSummary,
+        val activity: String?,
+        val history: String,
+        val defaultOpen: Boolean,
+        val presentationMode: String,
+        val round: RoundSummary?,
+        val members: List<List<Any?>>,
+    )
     private var previous = emptyMap<String, Entry>()
 
-    // Inline plan bodies need live diagnostics and the complete raw result.
-    private fun toolForTranscript(tool: ChatToolCall): ChatToolCall =
-        if (isPlanProposalTool(tool.name)) tool else tool.copy(result = null)
+    // Plans stay inline in every mode; only detailed standalone terminal
+    // cards retain their result. Full group/tool payloads live in inspection.
+    private fun toolForTranscript(block: ToolCallBlock, detailedTerminal: Boolean): ChatToolCall =
+        if (isPlanProposalTool(block.tool.name) || (detailedTerminal && isTerminalToolCard(block))) block.tool
+        else block.tool.copy(result = null)
 
     // A group card is worded from its tools (web `formatGroupedHeaderTitle`)
     // and counts its time from them (web `getToolGroupTiming`), so a group
@@ -141,17 +152,20 @@ internal class TranscriptProjection {
     private fun groupMembers(block: ToolGroupBlock): List<List<Any?>> = block.tools.map { member ->
         val tool = member.tool
         listOf(
-            tool.state, tool.description, tool.nativeTitle, headerInput(tool.input), tool.createdAt,
+            member.id, tool.name, tool.nativeKind, tool.state, tool.description, tool.nativeTitle, headerInput(tool.input), tool.createdAt,
             tool.startedAt, tool.completedAt, tool.execStartedAt, tool.execCompletedAt,
         )
     }
 
-    fun project(blocks: List<VisibleChatBlock>): List<VisibleChatBlock> {
+    fun project(blocks: List<VisibleChatBlock>, detailedTerminal: Boolean = false): List<VisibleChatBlock> {
         val next = mutableMapOf<String, Entry>()
         val result = blocks.map { block ->
             val key = when (block) {
-                is ToolGroupBlock -> GroupKey(block.summary, block.activityTitle, block.historyState, groupMembers(block))
-                is ToolCallBlock -> toolForTranscript(block.tool)
+                is ToolGroupBlock -> GroupKey(
+                    block.summary, block.activityTitle, block.historyState, block.defaultOpen,
+                    block.presentationMode, block.roundSummary, groupMembers(block),
+                )
+                is ToolCallBlock -> toolForTranscript(block, detailedTerminal)
                 else -> block
             }
             val retained = previous[block.stableId]?.takeIf { it.key == key }
@@ -160,7 +174,7 @@ internal class TranscriptProjection {
                 is ToolCallBlock -> ToolCallBlock(block.id, block.localId, block.createdAt, block.invokedAt,
                     durationMs = block.durationMs, usage = block.usage, model = block.model,
                     roundSummary = block.roundSummary,
-                    tool = toolForTranscript(block.tool), children = emptyList(), meta = block.meta)
+                    tool = toolForTranscript(block, detailedTerminal), children = emptyList(), meta = block.meta)
                 else -> block
             })
             next[block.stableId] = entry

@@ -62,6 +62,8 @@
     <string name="home_settings">Настройки</string>
     <string name="home_hub">Хаб</string>
     <string name="home_hub_menu">Хабы и настройки</string>
+    <!-- Web `browse.nav`: кнопка-папка в шапке, открывающая просмотр каталогов рабочего пространства. -->
+    <string name="home_browse">Обзор</string>
     <string name="home_switch_hub">Переключить хаб</string>
     <string name="home_pair_another">Сопрячь другой хаб…</string>
     <string name="home_sign_out">Выйти</string>
@@ -194,8 +196,8 @@
     <string name="settings_section_chat_tools">Карточки инструментов</string>
     <string name="settings_chat_reasoning_collapsed">Сворачивать рассуждения по умолчанию</string>
     <string name="settings_chat_reasoning_collapsed_description">Держать сообщения с рассуждениями ИИ свёрнутыми, в том числе во время потокового вывода</string>
-    <string name="settings_chat_tool_cards_collapsed">Сворачивать карточки инструментов по умолчанию</string>
-    <string name="settings_chat_tool_cards_collapsed_description">Карточки предложений плана свёрнуты, пока вы их не откроете</string>
+    <string name="settings_chat_tool_cards_collapsed">Сворачивать изученные группы инструментов по умолчанию</string>
+    <string name="settings_chat_tool_cards_collapsed_description">Держать активность чтения и поиска Codex свёрнутой, пока вы её не откроете.</string>
     <string name="settings_section_chat_toolbar">Панель ввода</string>
     <string name="settings_chat_toolbar_mode">Выравнивание</string>
     <string name="settings_chat_toolbar_mode_left">Слева</string>
@@ -381,13 +383,27 @@
     <string name="settings_models_no_machines">нет машин</string>
     <string name="settings_models_machines_synced">все машины синхронизированы</string>
     <string name="settings_models_machines_waiting">ожидание %1$s</string>
-    <string name="settings_models_broken_migration_title">Сбой миграции каталога</string>
-    <string name="settings_models_broken_migration_body">Hub не смог вынести ключи из файла настроек при запуске. Исправьте файл и перезапустите hub.</string>
+    <string name="settings_models_broken_migration_title">Список моделей повреждён</string>
+    <string name="settings_models_broken_migration_body">hub не смог удалить ключи, которые старая версия hapi хранила в списке (попытался дважды). Пока это не исправлено вручную, список не читается, не меняется и не используется; в журнале hub сказано, на каком шаге произошёл сбой.</string>
+    <!-- Web `settings.models.broken.unreadable-not-set-aside`: список не той формы, и hub не смог даже отложить его в сторону. Значение без собственной пары по-прежнему падает в общий `settings_models_broken_unreadable_*` ниже. -->
+    <string name="settings_models_broken_not_set_aside_title">Список моделей не удалось прочитать и отложить</string>
+    <string name="settings_models_broken_not_set_aside_body">Список в настройках hub имеет не ту форму, которую читает эта версия, и hub не смог перенести его в сторону (диск заполнен или недоступен для записи). Ничего не изменено: список остался на месте как был. Освободите место или сделайте диск доступным для записи и перезапустите hub; затем страница попросит подтверждение, и список будет создан заново.</string>
     <string name="settings_models_broken_unreadable_title">Не удалось прочитать каталог</string>
     <string name="settings_models_broken_unreadable_body">Сохранённый каталог не читается и не отложен. Исправьте настройки hub и перезапустите.</string>
     <string name="settings_models_unreadable_title">Сохранённый каталог не читается</string>
     <string name="settings_models_unreadable_body">Hub отложил его без перезаписи. Подтвердите создание нового списка.</string>
     <string name="settings_models_unreadable_ack">Начать заново</string>
+    <!-- Web `settings.models.badge` и `settings.models.state.*` (`agentModelConfigLabels`): строка «Конфигурация моделей: {state}» под машиной на странице машин. -->
+    <string name="settings_models_badge">Конфигурация моделей: %1$s</string>
+    <string name="settings_models_state_inert">Не настроено</string>
+    <string name="settings_models_state_synced">Синхронизировано</string>
+    <string name="settings_models_state_drifted">Расхождение</string>
+    <string name="settings_models_state_conflict">Конфликт env</string>
+    <string name="settings_models_state_error">Ошибка</string>
+    <string name="settings_models_state_pending">Синхронизация…</string>
+    <string name="settings_models_state_offline">Офлайн</string>
+    <string name="settings_models_state_needs_upgrade">Требуется обновление</string>
+    <string name="settings_models_state_unsupported">Не поддерживается на этой машине</string>
     <string name="settings_models_unknown_title">Статус каталога недоступен</string>
     <string name="settings_models_unknown_body">Hub не смог прочитать настройки, чтобы определить состояние каталога.</string>
     <string name="settings_models_off_title">Каталог моделей выключен</string>
@@ -786,10 +802,15 @@
     <string name="sessions_empty_loading_hint">Получение списка сессий с хаба.</string>
     <string name="sessions_empty_offline_hint">Потяните, чтобы повторить, когда вернётесь онлайн.</string>
     <string name="sessions_empty_hint">Запустите агента через CLI hapi, и он появится здесь.</string>
+    <!-- Web `sessions.empty.startSession` / `sessions.empty.browse`: две кнопки пустого состояния. -->
+    <string name="sessions_empty_start">Запустить сессию</string>
+    <string name="sessions_empty_browse">Просмотр рабочего пространства</string>
     <string name="sessions_badge_pending">ожидает</string>
     <string name="sessions_action_unpin">Открепить</string>
     <string name="sessions_action_pin_project">Закрепить за проектом</string>
     <string name="sessions_action_pin_global">Закрепить глобально</string>
+    <string name="sessions_action_unpin_project">Открепить от проекта</string>
+    <string name="sessions_action_unpin_global">Открепить глобально</string>
     <string name="sessions_action_rename">Переименовать</string>
     <string name="session_more_actions">Дополнительные действия</string>
     <string name="dialog_close">Закрыть</string>
@@ -861,6 +882,10 @@
     <string name="sessions_rename_title">Переименовать сессию</string>
     <string name="sessions_action_rename_save">Сохранить</string>
     <string name="sessions_action_copy_reference">Копировать ссылку</string>
+    <!-- Web `session.action.fork` / `forkRunning` / `forkNoCompleted`: пункт «Форк» в меню строки списка. -->
+    <string name="sessions_action_fork">Форк сессии</string>
+    <string name="sessions_action_fork_running">Дождитесь завершения текущего хода, прежде чем создавать форк.</string>
+    <string name="sessions_action_fork_no_completed">Нет завершённых ходов для создания ветки.</string>
     <string name="sessions_reference_copied">Ссылка скопирована</string>
     <string name="sessions_rename_suggest">Сгенерировать</string>
     <string name="sessions_rename_suggesting">Генерация…</string>
@@ -1090,6 +1115,12 @@
     <string name="pending_row_waiting">В очереди · ждёт агента</string>
     <string name="pending_row_position">В очереди · позиция %1$d</string>
     <string name="pending_row_unknown">Исход доставки неизвестен — повторите или явно отмените</string>
+    <!-- Web `queuedMessages.steerRequesting` / `deliveryPending` / `compactionPending`: три «в пути» формулировки, идущие до места ожидания. -->
+    <string name="pending_row_steer_requesting">Запрос доставки…</string>
+    <string name="pending_row_delivery_pending">Ожидание подтверждения от агента</string>
+    <string name="pending_row_compaction_pending">Сжатие контекста — ожидание подтверждения приёма сообщения</string>
+    <string name="pending_row_from_task">Из задачи</string>
+    <string name="pending_action_skip_task_prompt">Пропустить это сообщение</string>
     <string name="pending_action_steer">Доставить в текущий ход сейчас</string>
     <string name="pending_action_deliver_now">Отправить сейчас (без очереди)</string>
     <string name="pending_row_parked">Остановлено · ещё не отправлено</string>
@@ -1515,7 +1546,14 @@
     <string name="new_session_error_runner_upgrade_required">Перед созданием сессий обновите и перезапустите раннер HAPI на этой машине.</string>
     <string name="new_session_error_no_available_agents">На этой машине не установлены поддерживаемые агенты.</string>
     <string name="new_session_error_selected_agent_unavailable">Выбранный агент больше недоступен на этой машине. Обновите список и выберите другого агента.</string>
-    <string name="chat_back_to_latest">К последним</string>
+    <string name="chat_scroll_to_bottom">Прокрутить вниз</string>
+    <!-- Web `misc.newMessage` (веб использует одну форму для всех чисел): счётчик на кнопке возврата к последним сообщениям. -->
+    <plurals name="chat_new_messages">
+        <item quantity="one">Новых сообщений: %1$d</item>
+        <item quantity="few">Новых сообщений: %1$d</item>
+        <item quantity="many">Новых сообщений: %1$d</item>
+        <item quantity="other">Новых сообщений: %1$d</item>
+    </plurals>
     <string name="chat_search_target_unavailable">Найденное сообщение больше не доступно.</string>
     <string name="chat_search_locating">Поиск сообщения…</string>
     <string name="chat_search_locate_failed">Не удалось загрузить сообщение. Нажмите, чтобы повторить.</string>
@@ -1568,6 +1606,10 @@
     <string name="tool_answer_note">Примечание</string>
     <string name="chat_view_full_message">Показать сообщение целиком</string>
     <string name="chat_translate_input_on">Переводить мои сообщения на английский</string>
+    <!-- Web `composer.translate.onDefaultTitle` / `onTitle` / `offTitle`: значок EN над полем ввода. -->
+    <string name="composer_translate_on_default_title">Ваши сообщения переводятся на английский (по умолчанию). Нажмите, чтобы выключить для этой сессии.</string>
+    <string name="composer_translate_on_title">В этой сессии ваши сообщения переводятся на английский. Нажмите, чтобы выключить.</string>
+    <string name="composer_translate_off_title">Переводить ваши сообщения на английский в этой сессии</string>
     <string name="chat_goal_banner_entered">Режим цели</string>
     <string name="chat_goal_banner_exited">Режим цели выключен</string>
     <string name="chat_goal_banner_cleared">Режим цели завершён</string>
@@ -1582,6 +1624,10 @@
     <string name="chat_translated_label">Переведено</string>
     <string name="chat_translated_show_sent">Показать английский текст для агента</string>
     <string name="chat_translated_show_original">Показать оригинал</string>
+    <string name="chat_translated_pending">Перевод…</string>
+    <string name="chat_translated_failed">Не переведено</string>
+    <string name="chat_translated_failed_title">Перевод не удался, агенту отправлен исходный текст.</string>
+    <string name="branch_imported_reference">Импортированный контекст разговора</string>
     <string name="chat_full_message">Сообщение целиком</string>
     <string name="chat_previous_part">Предыдущая часть</string>
     <string name="chat_next_part">Следующая часть</string>

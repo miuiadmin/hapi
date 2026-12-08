@@ -96,7 +96,8 @@ class FilesPageSpecimenTest {
         // The conversation's header as the chat page draws it: its node ends 8 short of the edge (that stretch belongs to its actions).
         assertBox(box(tag("files-header")), left = 0f, top = 0f, width = 404f, height = 64f, "the header: the conversation's own, 64")
         val pressed = box(tag("files-return"))
-        assertBox(pressed, left = 368f, top = 0f, width = 32f, height = 64f, "the files button: 32 wide, ending 12 inside the screen, as tall as the header (its 32 circle is centred)")
+        assertBox(pressed, left = 328f, top = 0f, width = 32f, height = 64f, "the files button before the outline, 8 apart")
+        assertBox(box(tag("files-outline")), left = 368f, top = 0f, width = 32f, height = 64f, "the outline button follows the files button")
         assertEquals("返回会话", saidIn(tag("files-return")), "the pressed button says what it does (web `session.view.returnToChat`)")
         assertBox(box(tag("files-search-bar")), left = 0f, top = 64f, width = 412f, height = 61f, "the search strip: 12 + 36 + 12 + its hairline")
         assertBox(box(tag("files-search-input")), left = 12f, top = 76f, width = 344f, height = 36f, "the search box")

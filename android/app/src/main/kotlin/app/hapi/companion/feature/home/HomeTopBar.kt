@@ -46,6 +46,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
@@ -69,6 +72,9 @@ import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMenuItem
 import app.hapi.companion.ui.components.HapiMenuHeading
 import app.hapi.companion.ui.components.HapiMenuSeparator
+import app.hapi.companion.ui.components.shape
+import app.hapi.companion.ui.components.spec
+import app.hapi.companion.ui.components.webIcon
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 
@@ -114,6 +120,11 @@ internal fun HomeTopBar(
      * only while something is unread: the count and what the button does.
      */
     markAllRead: Pair<Int, () -> Unit>? = null,
+    /**
+     * The header's folder button (web `browse.nav`, rank 8): opens the
+     * workspace directory browser. Null hides it until a route exists for it.
+     */
+    onBrowse: (() -> Unit)? = null,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -262,6 +273,22 @@ internal fun HomeTopBar(
                                 Icon(
                                     HapiIcons.MarkAllRead,
                                     contentDescription = stringResource(R.string.sessions_mark_all_read, unread),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            },
+                        )
+                    }
+                    // web's browse (`browse.nav`, keep 8 — the row's last
+                    // glyph): a 20px open folder in the hint color.
+                    onBrowse?.let { browse ->
+                        HeaderGlyph(
+                            onClick = browse,
+                            size = 36.dp,
+                            modifier = Modifier.testTag("home-browse-button"),
+                            glyph = {
+                                Icon(
+                                    FolderOpen,
+                                    contentDescription = stringResource(R.string.home_browse),
                                     modifier = Modifier.size(20.dp),
                                 )
                             },
@@ -559,4 +586,21 @@ private fun HubMenu(
             )
         }
     }
+}
+
+/**
+ * The web's `FolderOpenIcon` (`router.tsx`): one stroked path of an open
+ * folder — a filled-less box whose flap is up — built here rather than in
+ * `HapiIcons` because the parity test's registry is the web's component
+ * set, and this glyph lives only in the router.
+ */
+private val FolderOpen: ImageVector by lazy {
+    webIcon(
+        spec(
+            "FolderOpen", stroke = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round,
+            shapes = arrayOf(
+                shape("M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"),
+            ),
+        ),
+    )
 }

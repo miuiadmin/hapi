@@ -24,10 +24,7 @@ import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -49,6 +46,7 @@ import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.PermissionRowOverride
+import app.hapi.companion.feature.settings.ToolCardDisplayMode
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
@@ -57,15 +55,21 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolCallBlock
+import app.hapi.protocol.chat.ToolGroupActionKind
 import app.hapi.protocol.chat.ToolPermission
 import app.hapi.protocol.chat.ToolState
+import app.hapi.protocol.chat.getToolGroupActionKind
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
+/** Web `isTerminalToolBlock`, plus the local aliases whose inspector uses the terminal view. */
+internal fun isTerminalToolCard(block: ToolCallBlock): Boolean =
+    getToolGroupActionKind(block) == ToolGroupActionKind.COMMAND || toolPresentationName(block.tool.name) in TERMINAL_TOOLS
+
 /**
- * Conversation summary; ordinary payloads and sidechains live in screen-owned
- * destinations. Plan proposals start expanded inline before approval controls
- * and retain explicit folding across input updates.
+ * Conversation summary; the header opens the screen-owned tool inspector.
+ * Plan proposals stay readable inline in every mode, before approval.
+ * Standalone terminal calls show their body only in the detailed mode.
  */
 @Composable
 fun ToolCallBlockView(block: ToolCallBlock, basePath: String?, modifier: Modifier = Modifier, processSteps: Int? = null) {
@@ -86,53 +90,31 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
     val inspection = app.hapi.companion.feature.chat.LocalChatInspection.current
     val steps = processSteps ?: block.children.size.takeIf { app.hapi.companion.feature.chat.opensToolProcess(block) }
     val planProposal = isPlanProposalTool(tool.name)
-    // An output-first placeholder can acquire its real tool name later. Open a
-    // newly recognized plan, but retain explicit folding across input updates.
-    // The *initial* fold follows the P2 Chat `toolCardsCollapsed` preference
-    // (default keeps plans expanded — web `codex-exploration-collapsed`'s
-    // nearest Android surface is this plan card, the only inline-foldable
-    // tool content; groups and ordinary calls open the inspector).
-    // Read outside the initializer: the rememberSaveable lambda is not
-    // composable, and only the *initial* fold follows the preference anyway.
-    val chatSettings = LocalChatSettings.current
-    var expanded by rememberSaveable(block.id, planProposal, chatSettings.toolCardDisplayMode) {
-        mutableStateOf(
-            planProposal && (
-                chatSettings.toolCardDisplayMode == app.hapi.companion.feature.settings.ToolCardDisplayMode.DETAILED ||
-                    !chatSettings.toolCardsCollapsed
-                ),
-        )
-    }
-
+    val terminal = isTerminalToolCard(block)
+    val inlineTerminal = terminal && LocalChatSettings.current.toolCardDisplayMode == ToolCardDisplayMode.DETAILED
     val pendingApproval = tool.permission?.takeIf { it.status == "pending" }
     val interactions = LocalChatInteractions.current
-    LaunchedEffect(block.id, planProposal, expanded) {
-        if (planProposal && expanded) interactions?.ensureFullMessage?.invoke(block.id)
+    LaunchedEffect(block.id, planProposal, interactions?.ensureFullMessage) {
+        if (planProposal) interactions?.ensureFullMessage?.invoke(block.id)
     }
 
     ToolCardSurface(modifier) {
         Column {
-            // A plan's body is inline, as on the web, whose card keeps the
-            // details chevron: tapping the header opens the tool's details
-            // (the web: a dialog with the proposal, its input and result).
-            // The chevron only turns into a fold mark, and the tap into a
-            // fold, when the Chat settings ask for plan cards to start folded
-            // (Android's own setting).
             ToolSummaryRow(
-                presentation, tool.state, expanded = expanded.takeIf { planProposal && chatSettings.toolCardsCollapsed },
+                presentation, tool.state,
                 tool = tool,
                 // The card under the header owns the pending state ("Waiting for
                 // approval…" inside it); a "pending" chip beside it would repeat it (iOS showsStatus).
                 showStatus = pendingApproval == null,
-                onClick = {
-                    if (planProposal && chatSettings.toolCardsCollapsed) expanded = !expanded else inspection?.openTool(block.id)
-                },
+                compactSubtitle = terminal && !inlineTerminal,
+                onClick = { inspection?.openTool(block.id) },
             )
 
-            // A to-do or plan tool that has a checklist shows it in the card,
-            // as on the web (`TodoWriteView`, `UpdatePlanView`).
-            val checklist = isChecklistTool(tool.name) && hasChecklist(tool.input)
-            if ((planProposal && expanded) || checklist) {
+            // Checklists and plans are independent of terminal display and the
+            // exploration-group fold. An expanded terminal preview uses the
+            // inspection screen only when the reader asks for full details.
+            val checklist = isChecklistTool(toolPresentationName(tool.name)) && hasChecklist(tool.input)
+            if (planProposal || checklist || inlineTerminal) {
                 // web: a `px-3 pb-3 pt-1` box around the body, 4px further
                 // down (`mt-1`) under a detail line.
                 ToolCallBody(
@@ -221,6 +203,7 @@ internal fun ToolSummaryRow(
     showStatus: Boolean = true,
     /** The call whose timing closes the title line; null leaves it out. */
     tool: ChatToolCall? = null,
+    compactSubtitle: Boolean = false,
     onClick: () -> Unit,
 ) {
     ToolSummaryLayout(
@@ -228,6 +211,7 @@ internal fun ToolSummaryRow(
         title = presentation.title,
         subtitle = presentation.subtitle,
         expanded = expanded,
+        compactSubtitle = compactSubtitle,
         onClick = onClick,
     ) {
         // The web lists a finished tool with its duration and a green check.
@@ -250,6 +234,7 @@ internal fun ToolSummaryLayout(
     title: String,
     subtitle: String?,
     expanded: Boolean? = null,
+    compactSubtitle: Boolean = false,
     onClick: () -> Unit,
     status: @Composable () -> Unit,
 ) {
@@ -299,8 +284,8 @@ internal fun ToolSummaryLayout(
                         it,
                         style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
                         color = tokens.toolCardSubtitle,
-                        maxLines = if (stacked) 2 else Int.MAX_VALUE,
-                        overflow = if (stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
+                        maxLines = if (compactSubtitle) 1 else if (stacked) 2 else Int.MAX_VALUE,
+                        overflow = if (compactSubtitle || stacked) TextOverflow.Ellipsis else TextOverflow.Clip,
                     )
                 }
             }

@@ -100,6 +100,7 @@ import app.hapi.companion.feature.chat.ChatHeader
 import app.hapi.companion.feature.chat.ChatHeaderUi
 import app.hapi.companion.feature.chat.HeaderAction
 import app.hapi.companion.feature.chat.HeaderActionsEnd
+import app.hapi.companion.feature.chat.OutlineOpenSignal
 import app.hapi.companion.ui.components.DownloadGlyph
 import app.hapi.companion.ui.components.FolderGlyph
 import app.hapi.companion.ui.components.GitBranchGlyph
@@ -261,6 +262,10 @@ internal fun FilesPage(
 
     val tokens = MaterialTheme.hapiTokens
     val returnToChat = stringResource(R.string.files_return_to_chat)
+    // Web `session.outline.open`: the header's outline toggle, which here asks
+    // the conversation to open its outline and returns to it (web
+    // `handleToggleOutline` → `/sessions/:id?outline=true`).
+    val openOutline = stringResource(R.string.outline_open)
     val searching = search.query.isNotBlank()
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -276,6 +281,16 @@ internal fun FilesPage(
                 ) {
                     // Web `headerToggleClass(true)`: the files button in its pressed look, which returns to the conversation.
                     HeaderAction(icon = HapiIcons.Files, contentDescription = returnToChat, onClick = onBack, modifier = Modifier.testTag("files-return"), active = true)
+                    // Web's outline button: opens the conversation's outline.
+                    HeaderAction(
+                        icon = HapiIcons.Outline,
+                        contentDescription = openOutline,
+                        onClick = {
+                            OutlineOpenSignal.request()
+                            onBack()
+                        },
+                        modifier = Modifier.testTag("files-outline"),
+                    )
                 }
             } else {
                 HapiPageHeader(title = stringResource(R.string.files_title), onBack = onBack, titleSize = HapiPageTitleSize.Medium, tag = "files-header")

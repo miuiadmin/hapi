@@ -7,6 +7,9 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import app.hapi.companion.ui.theme.ColorThemePreset
+import app.hapi.companion.ui.theme.ThemeColor
+import app.hapi.companion.ui.theme.ThemeColorAppearance
+import app.hapi.companion.ui.theme.ThemeColorKey
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -55,9 +58,11 @@ data class ThemeSettings(
  */
 class ThemePrefs(private val dataStore: DataStore<Preferences>) {
 
-    /** Current settings; emits again on every change. */
-    val settings: Flow<ThemeSettings> = dataStore.data
+    private val preferences = dataStore.data
         .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
+
+    /** Current appearance settings; individual color overrides have their own flow. */
+    val settings: Flow<ThemeSettings> = preferences
         .map { prefs ->
             ThemeSettings(
                 mode = ThemeMode.fromStorageKey(prefs[MODE_KEY]),
@@ -66,6 +71,36 @@ class ThemePrefs(private val dataStore: DataStore<Preferences>) {
             )
         }
         .distinctUntilChanged()
+
+    internal val themeColors: Flow<Map<ThemeColorAppearance, Map<ThemeColorKey, ThemeColor>>> = preferences
+        .map { prefs ->
+            val raw = prefs.asMap()
+            buildMap {
+                for ((appearance, keys) in COLOR_KEYS) {
+                    val colors = buildMap {
+                        for ((key, prefKey) in keys) {
+                            val color = (raw[prefKey] as? String)?.let { ThemeColor.parse(it) }
+                            if (color != null) put(key, color)
+                        }
+                    }
+                    if (colors.isNotEmpty()) put(appearance, colors)
+                }
+            }
+        }
+        .distinctUntilChanged()
+
+    internal suspend fun setColor(appearance: ThemeColorAppearance, key: ThemeColorKey, color: ThemeColor) {
+        dataStore.edit { it[COLOR_KEYS.getValue(appearance).getValue(key)] = color.hex }
+    }
+
+    internal suspend fun resetColor(appearance: ThemeColorAppearance, key: ThemeColorKey) {
+        dataStore.edit { it.remove(COLOR_KEYS.getValue(appearance).getValue(key)) }
+    }
+
+    /** Like Web's Reset all, only clears the active appearance, in one transaction. */
+    internal suspend fun resetAllColors(appearance: ThemeColorAppearance) {
+        dataStore.edit { prefs -> COLOR_KEYS.getValue(appearance).values.forEach { prefs.remove(it) } }
+    }
 
     suspend fun setMode(mode: ThemeMode) {
         dataStore.edit { it[MODE_KEY] = mode.storageKey }
@@ -83,5 +118,11 @@ class ThemePrefs(private val dataStore: DataStore<Preferences>) {
         val MODE_KEY: Preferences.Key<String> = stringPreferencesKey("theme_mode")
         val DYNAMIC_COLOR_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("theme_dynamic_color")
         val PRESET_KEY: Preferences.Key<String> = stringPreferencesKey("theme_preset")
+
+        private val COLOR_KEYS = ThemeColorAppearance.entries.associateWith { appearance ->
+            ThemeColorKey.entries.associateWith { key ->
+                stringPreferencesKey("theme_color_${appearance.storageKey}_${key.storageKey}")
+            }
+        }
     }
 }

@@ -52,6 +52,15 @@ data class DecryptedMessage(
     val invokedAt: OptionalField<Long?> = OptionalField.Absent,
     val scheduledAt: Long? = null,
     val deliveryState: String? = null,
+    /**
+     * A live dispatch is still unconfirmed, but is not an invitation to
+     * resend (wire `deliveryPending: z.literal(true).optional()`,
+     * `shared/src/schemas.ts`). The hub persists `delivery_state =
+     * 'dispatching'` and serves the flag on those rows (`hub/src/store/
+     * messages.ts`); null on ordinary rows and older hubs. Never `false` on
+     * the wire — decoded only when literally true, written only when true.
+     */
+    val deliveryPending: Boolean? = null,
     val contentRevision: Long? = null,
     /** Server-computed content fingerprint when requested with `withRowHashes=1`. */
     val rowHash: String? = null,
@@ -90,6 +99,7 @@ internal object DecryptedMessageSerializer : KSerializer<DecryptedMessage> {
             },
             scheduledAt = obj["scheduledAt"].longOrNull,
             deliveryState = obj["deliveryState"].stringOrNull,
+            deliveryPending = if (obj["deliveryPending"].boolOrNull == true) true else null,
             rowHash = obj["rowHash"].stringOrNull,
             truncatedContent = parseTruncatedContent(obj["truncatedContent"]),
         )
@@ -119,6 +129,7 @@ internal object DecryptedMessageSerializer : KSerializer<DecryptedMessage> {
             }
             value.scheduledAt?.let { put("scheduledAt", JsonPrimitive(it)) }
             value.deliveryState?.let { put("deliveryState", JsonPrimitive(it)) }
+            if (value.deliveryPending == true) put("deliveryPending", JsonPrimitive(true))
             value.rowHash?.let { put("rowHash", JsonPrimitive(it)) }
             value.truncatedContent?.let { meta ->
                 put(

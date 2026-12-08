@@ -42,6 +42,7 @@ import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.companion.feature.home.GlobalConnectionNotice
 import app.hapi.companion.feature.sessions.ChatOpenTarget
+import app.hapi.companion.feature.sessions.PinMode
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.apiErrorMessage
 import app.hapi.companion.feature.sessions.configChangeRefusal
@@ -60,6 +61,7 @@ import app.hapi.companion.feature.sessions.resolveCursorReopenGate
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.ChatSettings
+import app.hapi.companion.feature.settings.ToolCardDisplayMode
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.sse.ConnectionState
@@ -136,6 +138,7 @@ import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkPreviewResponse
 import app.hapi.protocol.wire.RunnerSkew
 import app.hapi.protocol.wire.GithubPrExternalRef
+import app.hapi.protocol.wire.isSessionTaskMessageLocalId
 import app.hapi.protocol.wire.botOwningSession
 import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.ApprovePermissionRequest
@@ -414,6 +417,17 @@ data class ChatHeaderUi(
      * value that means a CLI still owns it (`running`/`idle`).
      */
     val canArchive: Boolean = false,
+    /** Only branch sessions render a `branch-` user row as imported reference. */
+    val hasConversationBranch: Boolean = false,
+)
+
+/** Server-backed actions and their optimistic state, independent of transcript sampling. */
+data class ChatSessionMenuState(
+    val unread: Boolean = false,
+    val manualUnread: Boolean = false,
+    val pinned: Boolean = false,
+    val globalPinned: Boolean = false,
+    val available: Boolean = false,
 )
 
 /**
@@ -571,7 +585,34 @@ data class ComposerUiState(
 fun scratchlistSendRouting(scratchlistMode: Boolean, schedulePending: Boolean): Boolean =
     scratchlistMode && !schedulePending
 
+/**
+ * Web `getToolCardDisplayPresentation(mode).groupingMode`: `grouped` groups
+ * every eligible tool; `compact` and `detailed` both switch the grouping to
+ * `classified` — only the Codex exploration commands stay grouped, every
+ * other tool renders standalone. (The `compact`/`detailed` distinction is
+ * the card rendering's, not the grouping's.)
+ */
+internal fun toolGroupingModeOf(mode: ToolCardDisplayMode): String =
+    if (mode == ToolCardDisplayMode.GROUPED) "grouped" else "classified"
+
 data class ShareImportFailure(val fileId: String, val status: SharedFileStatus)
+
+/**
+ * The composer's input-translation badge model (web `SessionInputTranslation`
+ * → `StatusBar`'s `InputTranslationChip`, `composer.translate.*`). One chip
+ * state for both entrances (the chat header's toggle and the composer's):
+ * they share the session's translation state by reading this.
+ */
+data class InputTranslationBadge(
+    /** Hub has a provider, or this session is already on (so it can still be turned off). */
+    val visible: Boolean,
+    /** Effective state: the session's explicit choice, else the hub-wide default. */
+    val enabled: Boolean,
+    /** True when [enabled] comes from the hub default rather than a per-session choice. */
+    val fromDefault: Boolean,
+    /** A toggle is in flight: the chip waits (web disables it while `pending`). */
+    val pending: Boolean,
+)
 
 /**
  * One message the agent does not have yet (an uninvoked send): a row of the
@@ -609,8 +650,33 @@ data class QueuedRowUi(
      * ✎ and ✕.
      */
     val canDeliverNow: Boolean = false,
-    /** Native delivery outcome is unknown; show explicit retry instead of normal Steer. */
+    /** A delivery whose outcome could not be made out: the row offers ↻ and nothing else (web `needsResolution`). */
     val indeterminate: Boolean = false,
+    /**
+     * Web `waitingForCompaction`: the row's `deliveryState` is
+     * `indeterminate`, but the Codex CLI's live compaction holds it
+     * (`agentState.codexCompactionPendingMessageIds` while a steering turn is
+     * active). Not unknown — no ↻; it says where it stands until the CLI
+     * settles it. Mutually exclusive with [deliveryPending] in practice (the
+     * hub never reports both for one row), and never true with [indeterminate].
+     */
+    val waitingForCompaction: Boolean = false,
+    /**
+     * Web `deliveryPending` / `queuedMessages.deliveryPending`: a live
+     * dispatch is under way for this row (SSE `messages-indeterminate
+     * {dispatching:true}`, the steer read-back, or the hub's
+     * `deliveryPending` flag) while a turn is being dispatched
+     * (`deliveryActive`). Waiting for the agent's confirmation, not for a
+     * retry — and not a new Steer either.
+     */
+    val deliveryPending: Boolean = false,
+    /**
+     * A prompt a session task inserted (`localId` of `hapi-task:<taskId>:<n>`,
+     * web `isSessionTaskMessageLocalId`): the task tracks this row, so it
+     * offers Skip (an ordinary cancel), never Edit, Steer, or "send now",
+     * and it never joins a stop's batch resend.
+     */
+    val fromTask: Boolean = false,
     /**
      * The agent is free and has not taken this row (web `parked`): it is not
      * on its way, and goes out only when it is sent — what a stop leaves in
@@ -630,6 +696,8 @@ data class QueuedRowUi(
      * after a moment. A row still on this device may yet be on its way.
      */
     val canBeParked: Boolean = false,
+    /** This row's Steer POST is awaiting its receipt, rather than agent delivery. */
+    val steerPending: Boolean = false,
 ) {
     /**
      * Web `isScheduledForLater`: due at a time still ahead of [now]. One whose
@@ -1405,6 +1473,68 @@ class ChatViewModel(
         }
     }
 
+    val sessionMenuState: StateFlow<ChatSessionMenuState> =
+        combine(sessionStore.sessionDetail(sessionId), summaryFlow(), lastSeenStore.state) { detail, summary, seen ->
+            val current = sessionMenuSummary(detail, summary) ?: return@combine ChatSessionMenuState()
+            ChatSessionMenuState(
+                unread = LastSeenStore.isUnread(current, seen),
+                manualUnread = LastSeenStore.isManuallyUnread(current, seen),
+                pinned = current.pinned == true,
+                globalPinned = current.globalPinned == true,
+                available = true,
+            )
+        }.stateIn(scope, SharingStarted.Eagerly, ChatSessionMenuState())
+
+    private fun sessionMenuSummary(detail: Session?, summary: SessionSummary?): SessionSummary? {
+        if (detail == null) return summary
+        if (summary == null) return SummaryPatching.toSessionSummary(detail)
+        return summary.copy(
+            contentRevision = maxOf(summary.contentRevision ?: 0, detail.contentRevision ?: 0),
+            readState = SessionReadState.merge(summary.readState, detail.readState),
+            pinned = summary.pinned ?: detail.pinned,
+            globalPinned = summary.globalPinned ?: detail.globalPinned,
+        )
+    }
+
+    private fun currentSessionMenuSummary(): SessionSummary? = sessionMenuSummary(
+        sessionStore.currentDetail(sessionId),
+        sessionStore.sessions.value.firstOrNull { it.id == sessionId },
+    )
+
+    fun markSessionRead() {
+        val current = currentSessionMenuSummary() ?: return
+        val state = SessionReadState.merge(lastSeenStore.state.value.server[sessionId], current.readState)
+        scope.launch { applySessionReadAction { lastSeenStore.markSeen(sessionId, current.contentRevision ?: 0, state) } }
+    }
+
+    fun markSessionUnread() {
+        val current = currentSessionMenuSummary() ?: return
+        scope.launch { applySessionReadAction { lastSeenStore.markUnread(sessionId, current.readState) } }
+    }
+
+    private suspend fun applySessionReadAction(action: suspend () -> Unit) {
+        try {
+            action()
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // The shared durable read state will be reconciled on the next sync.
+        }
+    }
+
+    fun setSessionPinMode(mode: PinMode) {
+        if (currentSessionMenuSummary() == null) return
+        scope.launch {
+            try {
+                sessionStore.setPinMode(sessionId, mode.wire)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                notice(ChatNotice.ChangeNotConfirmed(dialogRefusal(error)) { setSessionPinMode(mode) })
+            }
+        }
+    }
+
     /** The UI calls only after laying out the observed tail in a resumed screen. */
     @MainThread
     internal fun markDisplayed(revision: Long?, serverState: SessionReadState?) {
@@ -1413,11 +1543,7 @@ class ChatViewModel(
             rendered.isSyncingTail || rendered.isInitialLoading || rendered.loadFailed ||
             rendered.warning != null || rendered.requiresLatestReset) return
         scope.launch {
-            try { lastSeenStore.markSeen(sessionId, revision, serverState) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) {
-                // The web says nothing of a read state it could not save, and asks again later (`sessionLastSeen.ts`).
-            }
+            applySessionReadAction { lastSeenStore.markSeen(sessionId, revision, serverState, preservePendingUnread = true) }
         }
     }
 
@@ -1486,6 +1612,19 @@ class ChatViewModel(
          */
         val entrySession: String? = null,
     ) {
+        /**
+         * Web `onMutate`'s request-time context: whether the agent was busy
+         * when this send's request left, and the idle epoch then. "Queued"
+         * is decided from these at the answer — busy at the answer alone
+         * proves nothing, since the hub reports a session as thinking from
+         * the moment this very message is queued on it (web `acceptedStatus`).
+         * Set by [dispatchSend] as the attempt leaves.
+         */
+        @Volatile var agentBusyWhenRequested: Boolean = false
+
+        /** [agentBusyWhenRequested]'s epoch counterpart — see [agentIdleEpoch]. */
+        @Volatile var agentIdleEpochAtRequest: Long = 0L
+
         /** The user stopped it: it is not to go out, and what comes back of it is not its row's business. */
         @Volatile var stopped = false
 
@@ -1666,6 +1805,7 @@ class ChatViewModel(
      */
     private val composerTouches = AtomicInteger(0)
     private val queuedOpPending = MutableStateFlow(false)
+    private val steerRequestKey = MutableStateFlow<String?>(null)
 
     /** True while a queued-message cancel/edit/retry/deliver-now is in flight; keeps [PendingPanelHost] open. */
     val queuedOperationPending: StateFlow<Boolean> = queuedOpPending.asStateFlow()
@@ -1822,6 +1962,34 @@ class ChatViewModel(
     /** Hub-wide `translateInputByDefault`; sessions without an explicit choice follow it. */
     private val translateInputByDefault = MutableStateFlow(false)
 
+    /** Mirror of [translateTogglePending]'s state for flows (the badge waits on it). */
+    private val translateTogglePendingState = MutableStateFlow(false)
+
+    /**
+     * The composer's "EN" badge (web `useSessionInputTranslation` →
+     * `StatusBar`'s `InputTranslationChip`): visible when the hub has a
+     * provider **or** the session is already on (a hub that lost its
+     * provider must not strand a session it turned on — it can still be
+     * switched off), the effective state (explicit `metadata.translateInput`
+     * wins over the hub default), whether that came from the default rather
+     * than a per-session choice, and whether a toggle is in flight (the chip
+     * waits then; "提交期间禁用").
+     */
+    val inputTranslationBadge: StateFlow<InputTranslationBadge> = combine(
+        inputTranslationAvailable,
+        translateInputByDefault,
+        sessionStore.sessionDetail(sessionId),
+        translateTogglePendingState,
+    ) { available, hubDefault, detail, pending ->
+        val explicit = detail?.metadata?.translateInput
+        InputTranslationBadge(
+            visible = available || explicit == true,
+            enabled = explicit ?: hubDefault,
+            fromDefault = explicit == null,
+            pending = pending,
+        )
+    }.stateIn(scope, SharingStarted.Eagerly, InputTranslationBadge(visible = false, enabled = false, fromDefault = true, pending = false))
+
     /**
      * Send-failure reopen card (slice 6d): a send failed because the session
      * was inactive AND the auto-resume failed — the card offers Reopen until
@@ -1857,6 +2025,9 @@ class ChatViewModel(
     @Volatile
     private var truncatedMessageIdsByBlockKey: Map<String, Set<String>> = emptyMap()
     private var previousGroups: List<ToolGroupBlock> = emptyList()
+
+    /** The grouping mode [previousGroups] was built under (web `visibleGroupsModeRef`). */
+    private var previousGroupingMode: String = "grouped"
     internal val markdownCache = MarkdownRenderCache()
     private var previousMarkdownSources = emptySet<String>()
     // Web `useGoalModeTransitionBanner`: the goal seen by the look before, whether there was a look, and the goal
@@ -1883,6 +2054,10 @@ class ChatViewModel(
         val translateInputByDefault: Boolean,
         /** The concise view is on (web `conciseChatMode`). */
         val conciseView: Boolean,
+        /** Web `toolCardDisplayMode` (`grouped | compact | detailed`): the tool-card display setting. */
+        val toolCardDisplayMode: ToolCardDisplayMode,
+        /** Web `codexExplorationCollapsed`: the collapse switch, aimed at exploration groups. */
+        val codexExplorationCollapsed: Boolean,
         val locateTarget: LocateTarget?,
     )
 
@@ -2026,8 +2201,9 @@ class ChatViewModel(
     internal val waiting: StateFlow<WaitingModel> = windowStore
         .filterNotNull()
         .flatMapLatest { store ->
-            combine(store.state, queuedOpPending, sessionStateFlow(), parkedTick, queueTicks) { window, opPending, session, _, _ ->
-                buildWaiting(window, opPending, session)
+            val steerAndQueue = combine(queueTicks, steerRequestKey) { _, steer -> steer }
+            combine(store.state, queuedOpPending, sessionStateFlow(), parkedTick, steerAndQueue) { window, opPending, session, _, steer ->
+                buildWaiting(window, opPending, session, steer)
             }
         }
         .stateIn(scope, SharingStarted.Eagerly, WaitingModel(inThread = null, inPanel = emptyList()))
@@ -2064,6 +2240,18 @@ class ChatViewModel(
 
     /** The sessions whose hub has no history route: the clock panel's History stays hidden there. */
     val taskHistoryBlind: StateFlow<Set<String>> = sessionTasks?.historyUnsupported ?: MutableStateFlow(emptySet())
+
+    /**
+     * The task history's invalidation word (web: `session-tasks-changed`
+     * invalidates the `session-tasks` query prefix the history query lives
+     * under, so React Query refetches it while the panel is open): each
+     * session's generation, moved by every change of its tasks. The clock
+     * panel's History hands its session's value to its load-while-shown, and
+     * the runs are asked for again when it moves. Empty where this chat has
+     * no task store.
+     */
+    val taskHistoryStale: StateFlow<Map<String, Long>> =
+        sessionTasks?.historyStale ?: MutableStateFlow(emptyMap<String, Long>())
 
     /** Where the clock panel's History reads this session's runs; null where this chat has no task store. */
     fun taskHistorySource(): TaskHistorySource? = sessionTasks?.let { store -> TaskHistorySource { store.history(sessionId) } }
@@ -2318,6 +2506,16 @@ class ChatViewModel(
     init {
         // What the hub says of the session is what the notice goes by.
         uiScope.launch { turnIsOn.collect { stopFlow.running.value = it } }
+        // The idle epoch's input (web `agentIdleEpochRef`, fed on every
+        // render there): every thinking word this screen sees moves it when
+        // the agent goes idle — the word a send's "queued" verdict is read
+        // against at the hub's answer.
+        uiScope.launch {
+            sessionStateFlow()
+                .map { it.thinking }
+                .distinctUntilChanged()
+                .collect { thinking -> noteSessionThinking(thinking) }
+        }
         uiScope.launch {
             // A notice that asks nothing stays its time and is closed (the web toast's own
             // timer), and the time starts again whenever the notice is replaced.
@@ -2358,7 +2556,7 @@ class ChatViewModel(
                 if (lid in stalledLocalIds && !row.isOptimistic) {
                     stalledLocalIds.remove(lid)
                     if (row.status == MessageStatus.Failed) {
-                        store.updateStatus(lid, successStatus())
+                        store.updateStatus(lid, acceptedStatus(lid))
                     }
                     // The request had reached the hub after all: the send is not this device's
                     // to carry any more (web `rightRow`'s forget).
@@ -2389,7 +2587,7 @@ class ChatViewModel(
                 val row = messages.firstOrNull { it.localId == localId } ?: continue
                 if (row.id != localId || row.invokedAtOrNull != null) {
                     if (row.status == MessageStatus.Failed) {
-                        store.updateStatus(localId, successStatus())
+                        store.updateStatus(localId, acceptedStatus(localId))
                     }
                     outbox.forget(sessionId, localId)
                     if (failedReason.isNotBlank()) {
@@ -4341,7 +4539,7 @@ class ChatViewModel(
     private suspend fun failedSend(store: MessageWindowStore, localId: String, error: Exception?): Boolean {
         val row = store.state.value.messages.firstOrNull { it.localId == localId }
         if (row != null && (row.invokedAtOrNull != null || row.id != localId)) {
-            if (row.invokedAtOrNull == null) store.updateStatus(localId, successStatus())
+            if (row.invokedAtOrNull == null) store.updateStatus(localId, acceptedStatus(localId))
             return true
         }
         failSend(store, localId, error)
@@ -4651,7 +4849,7 @@ class ChatViewModel(
                         false
                     }
                     else -> {
-                        store.updateStatus(localId, successStatus())
+                        store.updateStatus(localId, acceptedStatus(next))
                         // A send that went clears the composer's line about the last one (web `onSuccess`).
                         composerSendErrorState.value = null
                         // A copy kept for an edit, now sent under its own id: nothing is left to keep.
@@ -4675,7 +4873,7 @@ class ChatViewModel(
                     val existing = store.state.value.messages.firstOrNull { it.localId == localId }
                     if (existing != null && existing.id != localId) {
                         sendOutbox?.forget(next.entrySession ?: sessionId, localId)
-                        store.updateStatus(localId, successStatus())
+                        store.updateStatus(localId, acceptedStatus(next))
                         return@answer true
                     }
                 }
@@ -4741,6 +4939,14 @@ class ChatViewModel(
      * Its row is watched while it is out ([watchForAStall]).
      */
     private suspend fun putOnTheWire(store: MessageWindowStore, target: String, request: SendMessageRequest, next: SendAttempt): Boolean {
+        // The request-time timing is captured as the request actually leaves
+        // (web `onMutate` fires when the mutation starts, not when a message
+        // typed behind another was composed): a send enqueued while the
+        // agent was idle, whose request only goes out after the one before it
+        // started a turn, is "queued" by what was true at its leave — and
+        // never by the busy word the answer races, since the hub reports a
+        // session as thinking from the moment a message is queued on it.
+        noteRequestTiming(next)
         // Its request is about to leave this device, and this must be on disk before it does:
         // a process dying between the two would leave the send looking like no request of it
         // had ever left, and the recovery after it would post the message again without asking
@@ -4806,9 +5012,73 @@ class ChatViewModel(
         }
     }
 
-    /** Queued while a turn is active, sent otherwise (web `onMutate` successStatus). */
-    private fun successStatus(): MessageStatus =
-        if (currentSessionState().thinking) MessageStatus.Queued else MessageStatus.Sent
+    /** Queued while a turn was already running when the request went out, sent otherwise (web `onMutate` → `acceptedStatus`). */
+    private fun acceptedStatus(attempt: SendAttempt): MessageStatus =
+        if (attempt.agentBusyWhenRequested && attempt.agentIdleEpochAtRequest == agentIdleEpoch.get()) {
+            MessageStatus.Queued
+        } else {
+            MessageStatus.Sent
+        }
+
+    /**
+     * The same verdict for a row whose attempt is gone (a heal path: the
+     * request's answer was lost and the echo arrived by SSE/outbox). The
+     * timing it left behind answers; with none — a process restart — the row
+     * is sent, the milder wrong: a `messages-consumed` still stamps it when
+     * the agent takes it.
+     */
+    private fun acceptedStatus(localId: String): MessageStatus {
+        val timing = sendTimingByLocalId[localId] ?: return MessageStatus.Sent
+        return if (timing.busyWhenRequested && timing.idleEpochAtRequest == agentIdleEpoch.get()) {
+            MessageStatus.Queued
+        } else {
+            MessageStatus.Sent
+        }
+    }
+
+    /**
+     * Web `agentIdleEpochRef`: moved whenever this session is seen with its
+     * agent idle. A session is "thinking" from the moment a prompt is queued
+     * on it, by the hub's own grace, so its looking busy says nothing about
+     * whether a turn was already running before a message arrived; whether
+     * the agent has been seen idle since a request went out does.
+     */
+    private val agentIdleEpoch = AtomicLong(0L)
+
+    /** The last thinking word this screen saw for the session ([agentIdleEpoch]'s input). */
+    @Volatile private var lastSeenThinking: Boolean? = null
+
+    /** Request-time timing of a send, kept by localId for the paths that outlive the attempt (web `onMutate` context). */
+    private data class SendTiming(val busyWhenRequested: Boolean, val idleEpochAtRequest: Long)
+
+    /** [SendTiming] by localId; bounded — a send of the same localId replaces its entry. */
+    private val sendTimingByLocalId = LinkedHashMap<String, SendTiming>()
+
+    /**
+     * Records the request-time timing on [next] (and for the paths that
+     * outlive the attempt, in [sendTimingByLocalId]) — the moment its request
+     * leaves this device. Call from the leave itself, never from the enqueue.
+     */
+    private fun noteRequestTiming(next: SendAttempt) {
+        val busy = currentSessionState().thinking
+        val epoch = agentIdleEpoch.get()
+        next.agentBusyWhenRequested = busy
+        next.agentIdleEpochAtRequest = epoch
+        synchronized(sendTimingByLocalId) {
+            sendTimingByLocalId.remove(next.localId)
+            sendTimingByLocalId[next.localId] = SendTiming(busy, epoch)
+            while (sendTimingByLocalId.size > 64) {
+                sendTimingByLocalId.remove(sendTimingByLocalId.keys.first())
+            }
+        }
+    }
+
+    /** Bumps [agentIdleEpoch] as the session is seen going idle (web `wasThinkingRef` logic). */
+    private fun noteSessionThinking(thinking: Boolean?) {
+        val previous = lastSeenThinking
+        lastSeenThinking = thinking
+        if (previous == true && thinking == false) agentIdleEpoch.incrementAndGet()
+    }
 
     // ---------------------------------------------------------- the outbox --
 
@@ -5173,7 +5443,7 @@ class ChatViewModel(
         var accepted = false
         if (taken && !next.stopped) {
             next.answer {
-                targetStore.updateStatus(localId, successStatus())
+                targetStore.updateStatus(localId, acceptedStatus(next))
                 // The hub has the message now: it is no longer this device's to carry.
                 sendOutbox?.forget(entrySession, localId)
                 accepted = true
@@ -5381,6 +5651,7 @@ class ChatViewModel(
      */
     fun toggleTranslateInput() {
         if (!translateTogglePending.compareAndSet(false, true)) return
+        translateTogglePendingState.value = true
         val enabled = !effectiveTranslateInput(currentDetail()?.metadata?.translateInput, translateInputByDefault.value)
         scope.launch {
             try {
@@ -5401,6 +5672,7 @@ class ChatViewModel(
                 _events.tryEmit(ChatEvent.Notice(ChatNotice.TranslateInputFailed(error.message)))
             } finally {
                 translateTogglePending.set(false)
+                translateTogglePendingState.value = false
             }
         }
     }
@@ -6059,8 +6331,7 @@ class ChatViewModel(
             if (response.status == "invoked" && invokedMessage != null) {
                 store.appendOptimistic(invokedMessage.asWindowMessage(MessageStatus.Sent))
             } else if (response.status == "busy") {
-                store.appendOptimistic(row.copy(status = MessageStatus.Indeterminate))
-                runCatching { store.reconcileQueuedState() }
+                holdBusyCancel(store, row)
             }
             // The outcome is said out loud, except a `cancelled` that is only the first half of an edit.
             if (announce) {
@@ -6082,6 +6353,28 @@ class ChatViewModel(
             null
         } finally {
             queuedOpPending.value = false
+        }
+    }
+
+    /** Web `holdRowAsIndeterminate`: a busy answer holds the row until taken, SSE, or the next resync. */
+    private suspend fun holdBusyCancel(store: MessageWindowStore, row: WindowMessage) {
+        val held = store.holdAfterBusyCancel(row)
+        val localId = row.localId ?: return
+        try {
+            val state = api.getQueuedState(sessionId, listOf(localId))
+            val taken = state.invokedLocalMessages.firstOrNull { it.localId == localId }
+            if (taken != null) {
+                store.markConsumed(listOf(localId), taken.invokedAt)
+            } else if (row.deliveryUnconfirmed && held != null && localId in state.queuedLocalIds) {
+                // The user acted on an already-unconfirmed row; actual
+                // requeue can restore its normal actions, but only if this
+                // round trip still owns the hold that was written.
+                store.markRequeued(listOf(localId), onlyIf = mapOf(localId to held))
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // SSE or reconnect settles an unavailable read-back.
         }
     }
 
@@ -6139,6 +6432,10 @@ class ChatViewModel(
         scope.launch {
             val store = awaitWindowStore()
             val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
+            // A prompt a task inserted is the task's row (web `canEdit`'s
+            // `!fromTask`): its text is not the user's to take back — the
+            // task tracks it, and its run record would read as an edit.
+            if (isSessionTaskMessageLocalId(row.localId)) return@launch
             // Before the hub echoes a row a DELETE would find nothing while the request could still
             // land, so a send still on this device's wire is stopped here (web `canStopSend`).
             if (canStopSend(row)) {
@@ -6268,11 +6565,7 @@ class ChatViewModel(
                     // The hub holds a row of it whose delivery it cannot make out: the row is put back
                     // as it stands, one whose outcome is unknown and the user's to resolve.
                     copy?.let { ledger.letGoOfKept(sessionId, it.id) }
-                    store.appendOptimistic(row.copy(status = MessageStatus.Indeterminate))
-                    runCatching {
-                        api.getQueuedState(sessionId, listOf(localId)).invokedLocalMessages
-                            .firstOrNull { it.localId == localId }?.let { store.markConsumed(listOf(localId), it.invokedAt) }
-                    }
+                    holdBusyCancel(store, row)
                     notice(ChatNotice.SendEditBusyNotRestored)
                 }
                 answer?.status != "cancelled" -> {
@@ -6329,13 +6622,26 @@ class ChatViewModel(
      * Steer one queued message into the active turn. Non-optimistic: the
      * `messages-consumed` event settles the row (web `useSteerQueuedMessage`);
      * an `invoked` answer reconciles a missed consume.
+     *
+     * A `steered` receipt is **not** a consumption: the row is held as
+     * "delivery pending" (web `markMessagesDispatching`) — never released as
+     * queued again, and never shown as unknown — and the queued operation
+     * lock stays held while one single `queued-state` read-back asks the hub
+     * what became of that row. The read-back settles it by terminal priority
+     * (invoked > dispatching > indeterminate > queued > gone), but only when
+     * the row has not been settled by anything else in the meantime (web's
+     * `current() === pending` reference check). An unavailable read-back
+     * keeps the hold — the SSE or the reconnect reconciliation finishes it.
      */
     fun steerQueuedMessage(messageId: String) {
         scope.launch {
             val store = awaitWindowStore()
             val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
             if (!canActOnQueuedRow(row) || row.wire.scheduledAt != null) return@launch
+            // A prompt a task inserted is never steered (web `canSteerRow`'s `!fromTask`).
+            if (isSessionTaskMessageLocalId(row.localId)) return@launch
             if (!queuedOpPending.compareAndSet(expect = false, update = true)) return@launch
+            steerRequestKey.value = row.localId ?: row.id
             try {
                 val response = api.steerMessage(sessionId, messageId)
                 when (response.status) {
@@ -6350,15 +6656,61 @@ class ChatViewModel(
                             store.markConsumed(listOf(invokedLocalId), invokedAt)
                         }
                     }
-                    else -> Unit // "steered": messages-consumed removes the row.
+                    "steered" -> settleSteeredRow(store, response.localId)
+                    else -> Unit
                 }
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
                 _events.tryEmit(ChatEvent.Notice(ChatNotice.SteerFailed(error.message)))
             } finally {
+                steerRequestKey.value = null
                 queuedOpPending.value = false
             }
+        }
+    }
+
+    /**
+     * The read-back half of a `steered` answer (web `useSteerQueuedMessage`
+     * `onSuccess`): hold the row as dispatching, ask the hub for this one
+     * row, and settle it by what the answer says — a pending SSE may beat
+     * the read-back to a terminal word, in which case the hold is left to it.
+     */
+    private suspend fun settleSteeredRow(store: MessageWindowStore, localId: String?) {
+        if (localId == null) return
+        // Hold only if the store's current row still permits it. Take its
+        // identity from the write, not a re-read after persistence.
+        val held = store.holdSteeredDelivery(localId)
+        steerRequestKey.value = null
+        if (held == null) return
+        try {
+            val state = api.getQueuedState(sessionId, listOf(localId))
+            val invoked = state.invokedLocalMessages.firstOrNull { it.localId == localId }
+            if (invoked != null) {
+                // Terminal: outranks every unsettled word, whoever said it.
+                store.markConsumed(listOf(localId), invoked.invokedAt)
+                return
+            }
+            // Web `current() === pending`: only a row this read-back still
+            // owns is settled by it — anything that replaced the instance
+            // (an SSE word of its own, a local op) is the newer truth. The
+            // check alone is not enough here: the marks below are suspend
+            // writes, and an SSE word can land between the check and one of
+            // them — so the row instance the hold left is carried into every
+            // write, and a mark applies only while the row is still that one.
+            val onlyHeld = mapOf(localId to held)
+            when {
+                localId in state.dispatchingLocalIds -> store.markDispatching(listOf(localId), onlyIf = onlyHeld)
+                localId in state.indeterminateLocalIds -> store.markIndeterminate(listOf(localId), onlyIf = onlyHeld)
+                localId in state.queuedLocalIds -> store.markRequeued(listOf(localId), onlyIf = onlyHeld)
+                else -> store.reconcileQueuedLocalIds(listOf(localId), emptyList(), onlyIf = onlyHeld)
+            }
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            // An unavailable read-back is not evidence of rejection or
+            // delivery: the hold stands until SSE or the reconnect
+            // reconciliation settles the row (web catch {}).
         }
     }
 
@@ -6381,6 +6733,9 @@ class ChatViewModel(
             val store = awaitWindowStore()
             val row = store.state.value.messages.firstOrNull { it.id == messageId } ?: return@launch
             if (!canActOnQueuedRow(row)) return@launch
+            // A prompt a task inserted is the task's to send (web `canDeliverNowRow`'s
+            // `!fromTask`): a manual delivery would land beside the task's own.
+            if (isSessionTaskMessageLocalId(row.localId)) return@launch
             // A send still ahead of its time goes out by itself (hub: "scheduled").
             if (isStillAheadOfItsTime(row)) return@launch
             if (!queuedOpPending.compareAndSet(expect = false, update = true)) return@launch
@@ -6396,10 +6751,13 @@ class ChatViewModel(
      * "Send now" for each parked row, one after the other in the order they
      * are drawn (web `deliverRows`): what the stop's notice offers for what a
      * stop left in the queue. A session that is offline is resumed instead:
-     * the hub replays its queue to the agent once it is back.
+     * the hub replays its queue to the agent once it is back. A task's rows
+     * are never parked, so they are never here (web `canBeParked`); the
+     * filter is kept all the same — a stop must not resend what a task owns.
      */
     private suspend fun sendParkedRows() {
-        val rows = (listOfNotNull(waiting.value.inThread?.row) + waiting.value.inPanel).filter { it.parked }
+        val rows = (listOfNotNull(waiting.value.inThread?.row) + waiting.value.inPanel)
+            .filter { it.parked && !it.fromTask }
         if (rows.isEmpty()) return
         if (!currentSessionState().active) {
             reopenSession()
@@ -6454,6 +6812,11 @@ class ChatViewModel(
 
     private fun canActOnQueuedRow(row: WindowMessage): Boolean {
         val hasServerEcho = row.localId == null || row.id != row.localId
+        // Web `canSteerRow` / `canDeliverNowRow` both refuse a row whose
+        // `deliveryState` is indeterminate — a dispatch being confirmed, a
+        // compaction hold, or an outcome to resolve is not one a manual
+        // delivery may race (edit and cancel are elsewhere, and unaffected).
+        if (row.deliveryUnconfirmed) return false
         return hasServerEcho && !queuedOpPending.value
     }
 
@@ -6495,6 +6858,7 @@ class ChatViewModel(
         opPending: Boolean,
         session: SessionLiveState,
         parked: ParkedTracker? = this.parked,
+        steerKey: String? = null,
     ): List<QueuedRowUi> {
         // While a send stopped on the wire is remembered, its rows are left out (web `isSendAborted`).
         val ledger = abortedSends?.ledger
@@ -6510,15 +6874,38 @@ class ChatViewModel(
         return sorted.map { row ->
             val preview = queuedPreview(row)
             val hasServerEcho = row.localId == null || row.id != row.localId
-            val canAct = hasServerEcho && !opPending
-            // Its request is still this device's to stop, and the hub has echoed nothing of it (web `canStopSend`).
-            val canStopSend = !hasServerEcho && row.status == MessageStatus.Sending && !opPending && stoppable(row.localId)
             val failed = row.status == MessageStatus.Failed
-            val unsettled = row.status == MessageStatus.Indeterminate
-            val canSteer = canAct && session.canSteer && row.wire.scheduledAt == null && !unsettled
-            // Web `canBeParked`.
-            val canBeParked = hasServerEcho && !unsettled && !failed
+            val unsettled = row.deliveryUnconfirmed
+            // A prompt a task inserted is the task's to manage (web `fromTask`):
+            // Steer and "send now" are refused — a manual delivery would land
+            // beside the task's own and scramble its run records — while its
+            // cancel is the task's Skip, which reads like any other cancel here.
+            val fromTask = isSessionTaskMessageLocalId(row.localId)
             val key = row.localId ?: row.id
+            // The three ways an unsettled row is not "outcome unknown"
+            // (web `queuedMessageActions.row`): the CLI's live compaction
+            // holds it, or a dispatch is under way and unconfirmed, or
+            // neither — only then is the row's outcome the user's to resolve.
+            val waitingForCompaction = unsettled && !failed &&
+                session.compactionPendingMessageIds?.contains(key) == true
+            val deliveryPending = unsettled && !failed && !waitingForCompaction &&
+                row.deliveryPending && session.deliveryActive
+            // Web `operationPending`: a queued operation of this session, or a
+            // dispatch still being confirmed for this row. While either is so,
+            // the row's own buttons wait (`computeCanCancel`'s isPending) — a
+            // confirmation in flight is an operation, whoever started it. A
+            // compaction hold is NOT one: the web keeps edit and cancel
+            // offered there, so it is deliberately left out.
+            val operationPending = opPending || deliveryPending
+            val canAct = hasServerEcho && !operationPending
+            // Its request is still this device's to stop, and the hub has echoed nothing of it (web `canStopSend`).
+            val canStopSend = !hasServerEcho && row.status == MessageStatus.Sending && !operationPending && stoppable(row.localId)
+            val needsResolution = unsettled && !failed && !waitingForCompaction && !deliveryPending
+            val canSteer = canAct && session.canSteer && row.wire.scheduledAt == null && !unsettled && !fromTask
+            // Web `canBeParked` (`parked-messages.ts`): a task's row is never
+            // parked — the task sends it in its own time, so it is never in a
+            // stop's batch resend and never says "send parked".
+            val canBeParked = hasServerEcho && !unsettled && !failed && !fromTask
             // With the agent working nothing is parked (web `judgeParked` keeps no waiting rows then).
             val isParked = parked?.isParked(key, canBeParked) == true && !session.thinking
             // A parked row of an offline session is sent by resuming the session, which is the session's to do.
@@ -6533,15 +6920,20 @@ class ChatViewModel(
                 canStopSend = canStopSend,
                 canSteer = canSteer,
                 // Web `canDeliverNowRow`: only where ⚡ cannot run, in a
-                // session nobody else is driving (`sharedNative`).
-                canDeliverNow = resumeToSend ||
-                    (canAct && !canSteer && !session.deliveryActive && !session.sharedNative && !unsettled),
-                indeterminate = unsettled,
+                // session nobody else is driving (`sharedNative`) — and never
+                // for a task's row, which the task sends in its own time.
+                canDeliverNow = !fromTask && (resumeToSend ||
+                    (canAct && !canSteer && !session.deliveryActive && !session.sharedNative && !unsettled)),
+                indeterminate = needsResolution,
+                waitingForCompaction = waitingForCompaction,
+                deliveryPending = deliveryPending,
+                fromTask = fromTask,
                 parked = isParked,
                 resumeToSend = resumeToSend,
                 sending = row.status == MessageStatus.Sending,
                 queued = row.status == MessageStatus.Queued,
                 canBeParked = canBeParked,
+                steerPending = key == steerKey,
             )
         }
     }
@@ -6552,8 +6944,13 @@ class ChatViewModel(
      * in the thread at most — and the rest go to the panel, after which come
      * the scheduled.
      */
-    private fun buildWaiting(window: MessageWindowState, opPending: Boolean, session: SessionLiveState): WaitingModel {
-        val rows = buildQueuedRows(window, opPending, session)
+    private fun buildWaiting(
+        window: MessageWindowState,
+        opPending: Boolean,
+        session: SessionLiveState,
+        steerKey: String?,
+    ): WaitingModel {
+        val rows = buildQueuedRows(window, opPending, session, steerKey = steerKey)
         val waiting = rows.filterNot { it.isScheduledLater(now()) }
         // Only a taken or failed row moves to the transcript. A pending row
         // hidden by an explicit cancel, or moved to a future time, has no
@@ -6565,7 +6962,22 @@ class ChatViewModel(
         val threadRow = placed?.let { (row, arrived) ->
             window.messages.firstOrNull { it.localId == row.localId && it.id == row.id }
                 ?.let { message ->
-                    threadBlock(message)?.let { ThreadWaitingRow(row, it, sendPhaseOf(row, session.thinking), arrived) }
+                    // The send phase gives delivery facts precedence over the
+                    // row's local Steer request, just as UserSendState does.
+                    threadBlock(message)?.let {
+                        ThreadWaitingRow(
+                            row,
+                            it,
+                            sendPhaseOf(
+                                row,
+                                session.thinking,
+                                steerPending = row.steerPending,
+                                deliveryPending = row.deliveryPending,
+                                waitingForCompaction = row.waitingForCompaction,
+                            ),
+                            arrived,
+                        )
+                    }
                 }
         }
         return WaitingModel(
@@ -7476,6 +7888,13 @@ class ChatViewModel(
         val thinking: Boolean,
         val canSteer: Boolean = false,
         val sharedNative: Boolean = false,
+        /**
+         * Web `compactionPendingMessageIds` (`SessionChat.tsx`): the Codex
+         * CLI's live compaction holds these queued rows' delivery — only for
+         * a codex session that is active and steering, else the agent state
+         * field says nothing a row should act on. Null ⇒ no such word.
+         */
+        val compactionPendingMessageIds: List<String>? = null,
     ) {
         /** Web `deliveryActive`: a turn is being dispatched, so nothing needs sending by hand. */
         val deliveryActive: Boolean get() = active && thinking
@@ -7490,6 +7909,13 @@ class ChatViewModel(
             canSteer = detail.active && detail.thinking && !terminalControlled(detail) &&
                 Flavors.hasActiveSteeringTurn(metadata?.flavor, metadata, detail.thinking, detail.agentState?.steeringActive),
             sharedNative = metadata?.capabilities?.concurrentClients == true,
+            compactionPendingMessageIds = if (
+                metadata?.flavor == "codex" && detail.active && detail.agentState?.steeringActive == true
+            ) {
+                detail.agentState?.codexCompactionPendingMessageIds
+            } else {
+                null
+            },
         )
     }
 
@@ -7628,6 +8054,8 @@ class ChatViewModel(
             headerMetadata = values[9] as SessionHeaderMetadata,
             translateInputByDefault = values[10] as Boolean,
             conciseView = (values[11] as ChatSettings).conciseView,
+            toolCardDisplayMode = (values[11] as ChatSettings).toolCardDisplayMode,
+            codexExplorationCollapsed = (values[11] as ChatSettings).toolCardsCollapsed,
             locateTarget = values[12] as LocateTarget?,
         )
     }
@@ -7793,7 +8221,21 @@ class ChatViewModel(
         val thread = if (concise) filterConciseChatBlocks(reduced.blocks) else reduced.blocks
         val visibleBlocks = buildVisibleChatBlocks(
             filterEmptyReasoning(thread),
-            ToolGroupingOptions(hasMoreMessages = window.hasMore, previousGroups = previousGroups, groupingMode = "grouped"),
+            ToolGroupingOptions(
+                hasMoreMessages = window.hasMore,
+                previousGroups = previousGroups,
+                previousGroupingMode = previousGroupingMode,
+                // Web `getToolCardDisplayPresentation`: `grouped` keeps every
+                // eligible tool in ordinary groups; `compact`/`detailed`
+                // switch to `classified` — only the Codex exploration commands
+                // stay grouped, the rest render standalone (the card's own
+                // compact/detailed rendering is the view's half). The
+                // exploration-collapse switch has no say in `grouped` (web
+                // disables it there), and `null` would collapse the groups by
+                // default — the switch's word is passed as it is.
+                groupingMode = toolGroupingModeOf(inputs.toolCardDisplayMode),
+                codexExplorationCollapsed = inputs.codexExplorationCollapsed,
+            ),
         )
         val resolving = inputs.locateTarget as? LocateTarget.Resolving
         val destination = resolving?.destination
@@ -7804,6 +8246,7 @@ class ChatViewModel(
             )
         }
         previousGroups = visibleBlocks.filterIsInstance<ToolGroupBlock>()
+        previousGroupingMode = toolGroupingModeOf(inputs.toolCardDisplayMode)
         inspection.update(visibleBlocks, window.epoch)
         val sources = visibleBlocks.mapNotNull { block ->
             when (block) {
@@ -7837,7 +8280,7 @@ class ChatViewModel(
             header = buildHeader(inputs),
             flavor = flavor,
             basePath = inputs.detail?.metadata?.path ?: inputs.summary?.metadata?.path,
-            blocks = transcriptProjection.project(visibleBlocks),
+            blocks = transcriptProjection.project(visibleBlocks, detailedTerminal = inputs.toolCardDisplayMode == ToolCardDisplayMode.DETAILED),
             messageAggregates = aggregateResponseGroups(visibleBlocks),
             processSteps = visibleBlocks.filterIsInstance<ToolCallBlock>().filter(::opensToolProcess)
                 .associate { it.id to it.children.size },
@@ -8057,6 +8500,7 @@ class ChatViewModel(
             terminalSupported = detail?.metadata?.capabilities?.terminal ?: true,
             agentPty = detail?.metadata?.startingMode == "pty",
             translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),
+            hasConversationBranch = detail?.metadata?.conversationBranch != null,
             externalRefs = detail?.metadata?.externalRefs ?: summary?.metadata?.externalRefs ?: emptyList(),
             canSyncCodex = !(detail?.active ?: summary?.active ?: false) &&
                 !detail?.metadata?.codexSessionId.isNullOrBlank(),

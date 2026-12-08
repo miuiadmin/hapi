@@ -19,6 +19,7 @@ import app.hapi.protocol.wire.CreateBotItemRequest
 import app.hapi.protocol.wire.CreateBotRequest
 import app.hapi.protocol.wire.NeedsYouResponse
 import app.hapi.protocol.wire.AddModelCatalogModelRequest
+import app.hapi.protocol.wire.AgentModelConfigStatusResponse
 import app.hapi.protocol.wire.ModelCallAuditResponse
 import app.hapi.protocol.wire.ModelCatalogStatusResponse
 import app.hapi.protocol.wire.SetModelCatalogModelsShownRequest
@@ -1226,6 +1227,10 @@ class HapiApi internal constructor(
         request("GET", url("api", "bots", botId, "workers").build())
 
     // ------------------------------------------------------------ model catalog
+
+    /** Owner-only legacy agent model-config status used by the Machines badges. */
+    suspend fun getAgentModelConfig(): AgentModelConfigStatusResponse =
+        request("GET", url("api", "agent-model-config").build())
 
     override suspend fun getModelCatalog(): ModelCatalogStatusResponse =
         request("GET", url("api", "model-catalog").build())

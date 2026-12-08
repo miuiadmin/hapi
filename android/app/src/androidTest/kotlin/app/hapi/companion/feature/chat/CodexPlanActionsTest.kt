@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.Density
 import app.hapi.companion.feature.chat.blocks.ToolCallBlockView
 import app.hapi.companion.feature.chat.blocks.previewToolCall
 import app.hapi.companion.feature.settings.ChatSettings
+import app.hapi.companion.feature.settings.ToolCardDisplayMode
 import app.hapi.companion.feature.chat.composer.ChatComposer
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.chat.ToolCallBlock
@@ -45,11 +46,8 @@ class CodexPlanActionsTest {
         val continued = mutableListOf<String>()
         compose.setContent {
             HapiTheme {
-                // (Tapping a plan's header opens its details, as on the web; under the
-                // Chat setting that starts plans folded — Android's own — the header
-                // folds the card instead, which is what this test is about.)
                 CompositionLocalProvider(
-                    LocalChatSettings provides ChatSettings(toolCardsCollapsed = true),
+                    LocalChatSettings provides ChatSettings(toolCardsCollapsed = true, toolCardDisplayMode = ToolCardDisplayMode.COMPACT),
                     LocalChatInteractions provides ChatInteractions(
                         flavor = "codex", permissionOverrides = emptyMap(),
                         resolvePermission = { _, _ -> error("Plan is not a permission") }, retryFailedMessage = {},
@@ -62,15 +60,12 @@ class CodexPlanActionsTest {
                 }
             }
         }
-        compose.onNodeWithText("Plan proposal").performClick()
         compose.onNodeWithText("Plan document").assertIsDisplayed()
         compose.onNodeWithText("Waiting for approval", substring = true).assertDoesNotExist()
         compose.onNodeWithTag("plan-implement-proposal").performScrollTo().assertIsEnabled()
         compose.onNodeWithTag("plan-continue-proposal").performScrollTo().performClick()
         compose.runOnIdle { assertEquals(listOf("proposal"), continued) }
-        // Folding a plan only hides its document, not its action/status footer.
-        compose.onNodeWithText("Plan proposal").performScrollTo().performClick()
-        compose.onNodeWithText("Plan document").assertDoesNotExist()
+        compose.onNodeWithText("Plan document").assertExists()
         compose.onNodeWithTag("plan-implement-proposal").performScrollTo().performClick()
         compose.onNodeWithTag("plan-implement-proposal").assertIsNotEnabled()
         compose.onNodeWithTag("plan-continue-proposal").assertIsNotEnabled()
@@ -81,13 +76,12 @@ class CodexPlanActionsTest {
         compose.onNodeWithTag("plan-implement-proposal").assertIsNotEnabled()
         compose.runOnIdle { state.value = CodexPlanActions(errors = mapOf("proposal" to CodexPlanFailure("Not confirmed"))) }
         compose.onNodeWithTag("plan-implement-proposal").assertDoesNotExist()
-        compose.onNodeWithText("Not confirmed").assertIsDisplayed()
-        compose.onNodeWithText("Plan proposal").performClick()
-        compose.onNodeWithText("Plan document").assertIsDisplayed()
+        compose.onNodeWithText("Not confirmed").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Plan document").assertExists()
         compose.runOnIdle { state.value = CodexPlanActions(proposalId = "child-plan") }
         compose.onNodeWithTag("plan-continue-proposal").assertDoesNotExist()
         compose.onNodeWithText("Not confirmed").assertDoesNotExist()
-        compose.onNodeWithText("Plan document").assertIsDisplayed()
+        compose.onNodeWithText("Plan document").assertExists()
     }
 
     @Test fun continueButtonFocusesTheComposerAndPreservesDraftAtLargeFontScale() {

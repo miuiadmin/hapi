@@ -2,6 +2,8 @@ package app.hapi.companion.feature.chat.blocks
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,15 +42,19 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
+import app.hapi.companion.feature.chat.FromTaskChip
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.SendLineButton
 import app.hapi.companion.feature.chat.SendLineSurface
@@ -73,7 +79,12 @@ import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.chat.ChatAttachment
 import app.hapi.protocol.chat.UserTextBlock
+import app.hapi.protocol.chat.UserTextTranslationState
+import app.hapi.protocol.chat.splitBranchImportText
 import app.hapi.protocol.chat.translatedFrom
+import app.hapi.protocol.chat.translationFailed
+import app.hapi.protocol.chat.userTextTranslationState
+import app.hapi.protocol.wire.isSessionTaskMessageLocalId
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
@@ -98,38 +109,61 @@ internal fun extractLeadingDirectives(text: String): Pair<List<String>, String> 
 internal fun formatDirectiveLabel(value: String): String =
     value.removePrefix("$").removePrefix("/").replace(Regex("[_-]+"), " ").trim()
 
+internal class UserTextPresentation(
+    val text: String,
+    val branchReference: String?,
+    val translation: UserTextTranslationState,
+    val showingSent: Boolean,
+    val toggleTranslation: () -> Unit,
+)
+
+/** The transcript and its copy action use the very same visible variant. */
+@Composable
+internal fun rememberUserTextPresentation(
+    block: UserTextBlock,
+    translationEnabled: Boolean = false,
+    hasConversationBranch: Boolean = false,
+): UserTextPresentation {
+    val (reference, instruction) = remember(block.text, hasConversationBranch, block.localId) {
+        splitBranchImportText(block.text, hasConversationBranch, block.localId)
+    }
+    val state = userTextTranslationState(block, translationEnabled)
+    val translation = if (reference != null && state == UserTextTranslationState.TRANSLATED) {
+        // A branch prompt begins with imported context, not the text the user typed.
+        if (block.translationFailed) UserTextTranslationState.FAILED else UserTextTranslationState.NONE
+    } else state
+    var showSent by rememberSaveable(block.localId ?: block.id) { mutableStateOf(false) }
+    val text = if (translation == UserTextTranslationState.TRANSLATED && !showSent) {
+        block.translatedFrom ?: instruction
+    } else instruction
+    return UserTextPresentation(text, reference, translation, showSent) { showSent = !showSent }
+}
+
 /**
- * Operator prompt: right-aligned bubble (whitespace preserved — prompts are
- * not rendered as markdown, matching the web user bubble), attachments as
- * image thumbnails (decoded from the wire `previewUrl` data URL — both
- * Android- and web-sent messages carry one, and optimistic rows do too, so
- * thumbnails appear instantly on send) or filename chips, and a failed-send
- * tap-to-retry hint (B-M3f upgrades the former chips-only rendering).
- *
- * Hub-translated prompts (`meta.translatedFrom`) show what the user typed by
- * default; a caption under the bubble flips to the English actually sent to
- * the agent (web `HappyUserMessage`). Selection copies the visible variant.
- *
- * Under the text, inside the bubble, a message the agent does not have yet
- * says what is becoming of it and what can still be done with it (web
- * `UserSendLine`): a send that failed draws it on its own; [sendLine] is the
- * one of a message on its way, which the thread draws after its own messages.
+ * Operator prompt: a right-aligned bubble with attachments, translation and
+ * task/branch annotations, and a send line when it did not reach the agent.
+ * [bubbleModifier] marks the bubble itself (rather than the full message row).
  */
 @Composable
 fun UserTextBlockView(
     block: UserTextBlock,
     modifier: Modifier = Modifier,
     sendLine: (@Composable () -> Unit)? = null,
-    /**
-     * Goes on the bubble itself, the box that wraps the text, and not on the
-     * row: something drawn on it — an entrance that scales it — turns about
-     * the bubble's own centre, as the web's does on `.happy-user-bubble`.
-     */
+    bubbleModifier: Modifier = Modifier,
+    translationEnabled: Boolean = false,
+    hasConversationBranch: Boolean = false,
+) = UserTextBlockView(
+    block, rememberUserTextPresentation(block, translationEnabled, hasConversationBranch), modifier, sendLine, bubbleModifier,
+)
+
+@Composable
+internal fun UserTextBlockView(
+    block: UserTextBlock,
+    presentation: UserTextPresentation,
+    modifier: Modifier = Modifier,
+    sendLine: (@Composable () -> Unit)? = null,
     bubbleModifier: Modifier = Modifier,
 ) {
-    val translatedFrom = block.translatedFrom
-    var showSentText by rememberSaveable(block.id) { mutableStateOf(false) }
-    val visibleText = if (translatedFrom != null && !showSentText) translatedFrom else block.text
     BoxWithConstraints(modifier.fillMaxWidth()) {
         // web `user-bubble.tsx`: max-w-[92%] of the message row.
         val maxBubbleWidth = maxWidth * 0.92f
@@ -151,37 +185,16 @@ fun UserTextBlockView(
                     if (sendLine != null || block.status == "failed") {
                         // A line under the text decides with it how wide the bubble is.
                         SendBubble(
-                            body = { BubbleBody(block, visibleText) },
+                            body = { BubbleBody(block, presentation) },
                             line = { if (sendLine != null) sendLine() else FailedSendLine(block) },
-                            after = { SteeredMark(block) },
+                            after = { BubbleAnnotations(block, presentation) },
                         )
                     } else {
                         // web: px-4 py-2.5.
                         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                            BubbleBody(block, visibleText)
-                            SteeredMark(block)
+                            BubbleBody(block, presentation)
+                            BubbleAnnotations(block, presentation)
                         }
-                    }
-                }
-                if (translatedFrom != null) {
-                    // web: `mt-1 inline-flex items-center gap-1 text-[10px]
-                    // leading-none text-[var(--app-hint)] hover:underline`, the
-                    // label, a middle dot, then what the tap shows.
-                    val action = stringResource(
-                        if (showSentText) R.string.chat_translated_show_original else R.string.chat_translated_show_sent,
-                    )
-                    Row(
-                        modifier = Modifier
-                            .padding(top = 4.dp)
-                            .clip(RoundedCornerShape(4.dp))
-                            .clickable(role = Role.Button, onClick = { showSentText = !showSentText })
-                            .semantics(mergeDescendants = true) {},
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(stringResource(R.string.chat_translated_label), style = Caption, color = MaterialTheme.hapi.hint)
-                        Text("·", style = Caption, color = MaterialTheme.hapi.hint)
-                        Text(action, style = Caption, color = MaterialTheme.hapi.hint)
                     }
                 }
             }
@@ -189,9 +202,101 @@ fun UserTextBlockView(
     }
 }
 
-/** The words of a prompt and what it carries (web `UserBubbleContent`, `MessageAttachments`): what a bubble holds above anything else. */
 @Composable
-private fun BubbleBody(block: UserTextBlock, text: String) {
+private fun BubbleAnnotations(block: UserTextBlock, presentation: UserTextPresentation) {
+    Column {
+        val hint = MaterialTheme.hapi.hint
+        when (presentation.translation) {
+            UserTextTranslationState.TRANSLATED -> {
+                val action = stringResource(
+                    if (presentation.showingSent) R.string.chat_translated_show_original else R.string.chat_translated_show_sent,
+                )
+                // Web: label · action inside the bubble, beneath the body.
+                Text(
+                    text = "${stringResource(R.string.chat_translated_label)} · $action",
+                    style = Caption,
+                    color = hint,
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable(role = Role.Button, onClick = presentation.toggleTranslation)
+                        .testTag("chat-user-translation-toggle"),
+                )
+            }
+            UserTextTranslationState.FAILED -> {
+                val explanation = stringResource(R.string.chat_translated_failed_title)
+                Text(
+                    text = stringResource(R.string.chat_translated_failed),
+                    style = Caption,
+                    color = hint,
+                    modifier = Modifier.padding(top = 4.dp).semantics { contentDescription = explanation },
+                )
+            }
+            UserTextTranslationState.PENDING -> Text(
+                text = stringResource(R.string.chat_translated_pending),
+                style = Caption,
+                color = hint,
+                modifier = Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            UserTextTranslationState.NONE -> Unit
+        }
+        SteeredMark(block)
+    }
+}
+
+/** The words of a prompt and what it carries (web `UserBubbleContent`, `MessageAttachments`). */
+@Composable
+private fun BubbleBody(block: UserTextBlock, presentation: UserTextPresentation) {
+    if (isSessionTaskMessageLocalId(block.localId)) {
+        FromTaskChip(tag = "chat-user-from-task", bottomPadding = 6.dp)
+    }
+    if (presentation.text.isNotEmpty()) PromptText(block, presentation.text)
+    presentation.branchReference?.takeIf { it.isNotEmpty() }?.let { reference ->
+        BranchReference(block.id, reference)
+    }
+    block.attachments?.takeIf { it.isNotEmpty() }?.let { attachments ->
+        Column(
+            modifier = Modifier.padding(top = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalAlignment = Alignment.End,
+        ) {
+            attachments.forEach { AttachmentView(it) }
+        }
+    }
+}
+
+@Composable
+private fun BranchReference(blockId: String, reference: String) {
+    var expanded by rememberSaveable(blockId) { mutableStateOf(false) }
+    val foldState = stringResource(if (expanded) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed)
+    Column(Modifier.padding(top = 8.dp)) {
+        Row(
+            modifier = Modifier
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .semantics { stateDescription = foldState }
+                .testTag("chat-branch-reference-toggle"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = if (expanded) HapiIcons.ChevronDown else HapiIcons.ToolDetails,
+                contentDescription = null,
+                modifier = Modifier.size(12.dp),
+            )
+            Text(text = stringResource(R.string.branch_imported_reference), style = HapiTypography.caption)
+        }
+        if (expanded) {
+            Column(Modifier.padding(top = 8.dp).heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                SelectionContainer {
+                    Text(text = reference, style = HapiTypography.code, modifier = Modifier.testTag("chat-branch-reference"))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PromptText(block: UserTextBlock, text: String) {
     // A prompt that opens with `/command`s shows each as a chip before its
     // words (web `UserBubbleContent`); the words are what follows them.
     val (directives, words) = remember(text) { extractLeadingDirectives(text) }
@@ -220,15 +325,6 @@ private fun BubbleBody(block: UserTextBlock, text: String) {
     if (preview.end < words.length) {
         TextButton(onClick = { inspection?.openMessage(block.id) }, enabled = inspection != null) {
             Text(stringResource(R.string.chat_view_full_message))
-        }
-    }
-    block.attachments?.takeIf { it.isNotEmpty() }?.let { attachments ->
-        Column(
-            modifier = Modifier.padding(top = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-            horizontalAlignment = Alignment.End,
-        ) {
-            attachments.forEach { AttachmentView(it) }
         }
     }
 }

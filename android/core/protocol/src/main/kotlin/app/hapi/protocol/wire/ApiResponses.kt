@@ -373,6 +373,13 @@ data class QueuedStateResponse(
     val invokedLocalMessages: List<InvokedLocalMessage>,
     val indeterminateLocalIds: List<String> = emptyList(),
     /**
+     * Subset of [indeterminateLocalIds] still awaiting delivery
+     * confirmation (`dispatchingLocalIds`, `shared/src/apiTypes.ts`): the
+     * CLI reported a live dispatch for them, so they say "waiting for agent
+     * confirmation" instead of "outcome unknown". Absent on older hubs.
+     */
+    val dispatchingLocalIds: List<String> = emptyList(),
+    /**
      * Neither a row of the hub nor waiting anywhere: a cancel of it stood
      * shortly before, and the hub will not take the message in should its
      * request land after all (web `cancelledBeforeArrivalLocalIds`; sent only

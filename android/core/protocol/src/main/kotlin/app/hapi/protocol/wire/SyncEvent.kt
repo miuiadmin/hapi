@@ -154,6 +154,15 @@ sealed interface SyncEvent {
         override val namespace: String? = null,
         val sessionId: String,
         val localIds: List<String>,
+        /**
+         * Live marker that the CLI is delivering these rows into the active
+         * turn right now (`dispatching: z.literal(true).optional()`,
+         * `shared/src/schemas.ts`): the rows are marked "delivery pending"
+         * rather than "outcome unknown", and offer no manual retry. Older
+         * hubs omit the key — clients conservatively keep the unresolved
+         * wording, so absent means false here, not null.
+         */
+        val dispatching: Boolean = false,
     ) : SyncEvent
 
     @Serializable

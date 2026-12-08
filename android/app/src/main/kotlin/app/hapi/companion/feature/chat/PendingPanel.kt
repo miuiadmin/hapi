@@ -423,6 +423,29 @@ private val TabAttentionAmber = Color(0xFFF59E0B)
 /** The web's `text-xs` line, 12px of text in a 16px box: what the panel's small print is written in. */
 private val lineStyle: TextStyle = HapiTypography.wholeLines(HapiTypography.caption)
 
+/**
+ * Web `FromTaskChip`: `rounded-md bg-[var(--app-bg)] px-2 py-0.5 text-xs` in
+ * the hint colour — the mark of a prompt a session task put in the queue.
+ */
+@Composable
+internal fun FromTaskChip(
+    modifier: Modifier = Modifier,
+    tag: String = "pending-row-from-task",
+    bottomPadding: Dp = 4.dp,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    Row(
+        modifier
+            .padding(bottom = bottomPadding)
+            .clip(RoundedCornerShape(6.dp))
+            .background(tokens.bg)
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .testTag(tag),
+    ) {
+        Text(text = stringResource(R.string.pending_row_from_task), style = lineStyle, color = tokens.hint, maxLines = 1)
+    }
+}
+
 /** A line of a single height, as wide as its digits are alike: the tab's `leading-none tabular-nums` texts. */
 private fun tabular(fontSize: TextUnit, lineHeight: TextUnit, fontWeight: FontWeight? = null) = HapiTypography.wholeLines(
     HapiTypography.caption.copy(fontSize = fontSize, lineHeight = lineHeight),
@@ -512,7 +535,19 @@ internal fun WaitingRow(
         row = row,
         modifier = modifier,
         status = when {
+            // Web `WaitingRow`: what is still unsettled about the delivery is
+            // said in place of where it stands — the compaction the CLI runs
+            // (in the hint colour), the dispatch being confirmed, and only
+            // then an outcome the reader must resolve; settled rows take the
+            // clock and their place in the line.
+            row.waitingForCompaction -> StatusLine.Unsettled(
+                stringResource(R.string.pending_row_compaction_pending), warning = false,
+            )
+            row.deliveryPending -> StatusLine.Unsettled(
+                stringResource(R.string.pending_row_delivery_pending), warning = true,
+            )
             row.indeterminate -> StatusLine.Plain(stringResource(R.string.pending_row_unknown))
+            !row.sending && row.steerPending -> StatusLine.SteerRequesting
             row.parked -> StatusLine.WithClock(stringResource(R.string.pending_row_parked))
             position == 1 -> StatusLine.WithClock(stringResource(R.string.pending_row_waiting))
             else -> StatusLine.WithClock(stringResource(R.string.pending_row_position, position))
@@ -527,6 +562,9 @@ internal fun WaitingRow(
 private sealed interface StatusLine {
     data class WithClock(val text: String) : StatusLine
     data class Plain(val text: String) : StatusLine
+    data object SteerRequesting : StatusLine
+    /** A settled in-flight wording (web: a compaction, in the hint colour the web gives it there). */
+    data class Unsettled(val text: String, val warning: Boolean) : StatusLine
 }
 
 /**
@@ -565,6 +603,11 @@ private fun PendingRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Column(Modifier.weight(1f)) {
+            // Web `FromTaskChip`: above the text, saying a task — not the
+            // reader — put this row in the queue.
+            if (row.fromTask) {
+                FromTaskChip()
+            }
             if (text.isNotEmpty()) {
                 Text(text = text, style = HapiTypography.wholeLines(MaterialTheme.typography.bodyLarge), color = tokens.fg, maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
@@ -587,6 +630,14 @@ private fun PendingRow(
                 }
             }
             when (status) {
+                StatusLine.SteerRequesting -> Row(
+                    Modifier.padding(top = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    SendStatusIcon(SendPhase.SteerRequesting, tokens.hint)
+                    Text(stringResource(SendPhase.SteerRequesting.label), style = lineStyle, color = tokens.hint)
+                }
                 is StatusLine.WithClock -> Row(
                     Modifier.padding(top = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -597,6 +648,15 @@ private fun PendingRow(
                 }
                 // The web colours this with a variable it never defines: it reads in the foreground colour.
                 is StatusLine.Plain -> Text(status.text, style = lineStyle, color = tokens.fg, modifier = Modifier.padding(top = 4.dp))
+                // Web `WaitingRow`'s unsettled lines: a compaction in the hint
+                // colour; the other two where the web's undefined warning
+                // colour lands — the foreground, as the line above.
+                is StatusLine.Unsettled -> Text(
+                    status.text,
+                    style = lineStyle,
+                    color = if (status.warning) tokens.fg else tokens.hint,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
         }
         // At the top of the row, as on the web (`items-start`): the buttons stand on the message's first line.

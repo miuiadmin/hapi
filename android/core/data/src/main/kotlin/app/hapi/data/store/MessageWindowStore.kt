@@ -751,10 +751,10 @@ class MessageWindowStore(
     suspend fun onMessageEvent(event: SyncEvent) {
         when (event) {
             is SyncEvent.MessageReceived -> ingestSseMessages(listOf(event.message.asWindowMessage()))
-            is SyncEvent.MessagesConsumed -> markConsumed(event.localIds, event.invokedAt, event.steered)
-            is SyncEvent.MessagesIndeterminate -> markIndeterminate(event.localIds)
-            is SyncEvent.MessagesRequeued -> markRequeued(event.localIds)
-            is SyncEvent.MessageCancelled -> removeMessage(event.messageId)
+            is SyncEvent.MessagesConsumed,
+            is SyncEvent.MessagesIndeterminate,
+            is SyncEvent.MessagesRequeued,
+            is SyncEvent.MessageCancelled -> applyQueueDelivery(event)
             is SyncEvent.StreamDelta -> handleStreamDelta(event)
             is SyncEvent.StreamBaseline -> handleStreamBaseline(event)
             is SyncEvent.StreamEnd -> handleStreamEnd(event)
@@ -767,8 +767,68 @@ class MessageWindowStore(
         }
     }
 
+    /**
+     * Apply a queue verdict to rows present at write time. [canApply] and the
+     * mutation read the same window under its lock. [onApplied] receives only
+     * matched logical ids after the write, including an already-matching row.
+     * A frame that beats the row's message echo has no target to acknowledge.
+     */
+    internal suspend fun applyQueueDelivery(
+        event: SyncEvent,
+        canApply: (String) -> Boolean = { true },
+        onApplied: (List<String>) -> Unit = {},
+    ) {
+        var applied: List<String> = emptyList()
+        var changed = false
+        update { previous ->
+            fun eligible(localIds: List<String>, accepts: (WindowMessage) -> Boolean): List<String> {
+                val targets = localIds.toSet()
+                return previous.messages.mapNotNull { row ->
+                    val id = row.localId ?: return@mapNotNull null
+                    id.takeIf { it in targets && accepts(row) && canApply(it) }
+                }.distinct()
+            }
+            val next = when (event) {
+                is SyncEvent.MessagesConsumed -> {
+                    applied = eligible(event.localIds) { it.status != MessageStatus.Failed }
+                    MessageWindowLogic.markConsumed(previous, applied, event.invokedAt, event.steered)
+                }
+                is SyncEvent.MessagesIndeterminate -> {
+                    applied = eligible(event.localIds) { it.invokedAtOrNull == null }
+                    if (event.dispatching) MessageWindowLogic.markDispatching(previous, applied)
+                    else MessageWindowLogic.markIndeterminate(previous, applied)
+                }
+                is SyncEvent.MessagesRequeued -> {
+                    applied = eligible(event.localIds) { it.invokedAtOrNull == null }
+                    MessageWindowLogic.markRequeued(previous, applied)
+                }
+                is SyncEvent.MessageCancelled -> {
+                    val localId = event.localId?.takeIf { it.isNotEmpty() }
+                    val aliases = setOfNotNull(event.messageId.takeIf { it.isNotEmpty() }, localId)
+                    val row = previous.messages.firstOrNull { it.id in aliases || it.localId in aliases }
+                    val key = row?.let { localId ?: it.localId ?: it.id }
+                    if (key != null && canApply(key)) {
+                        applied = listOf(key)
+                        aliases.fold(previous, MessageWindowLogic::removeByLocalIdOrId)
+                    } else previous
+                }
+                else -> previous
+            }
+            changed = next !== previous
+            next
+        }
+        if (applied.isNotEmpty()) onApplied(applied)
+        if (changed) persist()
+    }
+
     /** SSE `message-received` ingest (web `ingestIncomingMessages`). */
-    suspend fun ingestSseMessages(messages: List<WindowMessage>) {
+    suspend fun ingestSseMessages(messages: List<WindowMessage>) = ingestSseMessages(messages, keepDelivery = false)
+
+    /** The slower session pipe can echo a row whose newer verdict already arrived on the global pipe. */
+    internal suspend fun ingestEarlierMessageEcho(message: DecryptedMessage) =
+        ingestSseMessages(listOf(message.asWindowMessage()), keepDelivery = true)
+
+    private suspend fun ingestSseMessages(messages: List<WindowMessage>, keepDelivery: Boolean) {
         if (messages.isEmpty()) return
         update { previous ->
             var base = previous
@@ -777,7 +837,16 @@ class MessageWindowStore(
                 activeStreams.remove(settledStreamId)
                 base = MessageWindowLogic.removeByLocalIdOrId(base, "$LIVE_STREAM_ID_PREFIX$settledStreamId")
             }
-            MessageWindowLogic.ingestIncoming(base, messages)
+            val incoming = if (!keepDelivery) messages else messages.map { echo ->
+                if (echo.invokedAtOrNull != null) return@map echo
+                val current = base.messages.firstOrNull {
+                    it.id == echo.id || (echo.localId != null && it.localId == echo.localId)
+                } ?: return@map echo
+                current.copy(
+                    wire = echo.wire.copy(deliveryState = current.wire.deliveryState, deliveryPending = current.wire.deliveryPending),
+                )
+            }
+            MessageWindowLogic.ingestIncoming(base, incoming)
         }
         persist()
     }
@@ -981,14 +1050,99 @@ class MessageWindowStore(
         persist()
     }
 
-    suspend fun markIndeterminate(localIds: List<String>) {
-        update { MessageWindowLogic.markIndeterminate(it, localIds) }
+    /**
+     * The rows a guarded mark actually took, keyed by localId — see
+     * [markDispatching].
+     */
+    private suspend fun applyGuardedMark(
+        localIds: List<String>,
+        onlyIf: Map<String, WindowMessage>?,
+        transform: (MessageWindowState, List<String>, Map<String, WindowMessage>?) -> MessageWindowState,
+    ): Map<String, WindowMessage> {
+        if (localIds.isEmpty()) return emptyMap()
+        val wanted = localIds.toSet()
+        var applied: Map<String, WindowMessage> = emptyMap()
+        update {
+            val previous = it
+            val next = transform(previous, localIds, onlyIf)
+            applied = next.messages.mapNotNull { message ->
+                val id = message.localId ?: return@mapNotNull null
+                if (id !in wanted) return@mapNotNull null
+                val before = previous.messages.firstOrNull { row -> row.localId == id }
+                if (before === message) return@mapNotNull null
+                id to message
+            }.toMap()
+            next
+        }
         persist()
+        return applied
     }
 
-    suspend fun markRequeued(localIds: List<String>) {
-        update { MessageWindowLogic.markRequeued(it, localIds) }
+    /**
+     * SSE `messages-indeterminate {dispatching:false}` (web
+     * `markMessagesIndeterminate`): the rows' delivery outcome is unknown —
+     * unconfirmed and not dispatching, so they offer manual resolution.
+     *
+     * [onlyIf] is the queued-state reconciliation's (and the steer
+     * read-back's) write-time guard — see [MessageWindowLogic.
+     * markUnconfirmedDelivery]; null (the SSE path) applies unconditionally.
+     *
+     * @return the rows this write took (the written instances), keyed by
+     *   localId; a row the guard refused, or a reference-stable no-op, is
+     *   left out.
+     */
+    suspend fun markIndeterminate(localIds: List<String>, onlyIf: Map<String, WindowMessage>? = null): Map<String, WindowMessage> =
+        applyGuardedMark(localIds, onlyIf, MessageWindowLogic::markIndeterminate)
+
+    /**
+     * SSE `messages-indeterminate {dispatching:true}` (web
+     * `markMessagesDispatching`): the rows say a delivery is under way —
+     * unconfirmed, but not unknown, so they offer no manual resolution.
+     *
+     * [onlyIf] is the queued-state reconciliation's (and the steer
+     * read-back's) write-time guard — see [MessageWindowLogic.
+     * markUnconfirmedDelivery]; null (the SSE path) applies unconditionally.
+     *
+     * @return the rows this write took, keyed by localId (the written
+     *   instances; a row the guard refused, or a reference-stable no-op, is
+     *   left out). A caller that needs "the row my hold left" reads it from
+     *   here, never from a re-read after [persist] — an SSE word landing in
+     *   that gap would otherwise be mistaken for the hold.
+     */
+    suspend fun markDispatching(localIds: List<String>, onlyIf: Map<String, WindowMessage>? = null): Map<String, WindowMessage> =
+        applyGuardedMark(localIds, onlyIf, MessageWindowLogic::markDispatching)
+
+    /** Inspect and mark in one write; the returned reference belongs to this receipt, not a later SSE. */
+    suspend fun holdSteeredDelivery(localId: String): WindowMessage? =
+        applyGuardedMark(listOf(localId), onlyIf = null) { current, _, _ ->
+            MessageWindowLogic.holdSteeredDelivery(current, localId)
+        }[localId]
+
+    /**
+     * SSE `messages-requeued` (web `markMessagesRequeued`): the rows are back
+     * to plainly queued, any unconfirmed-delivery mark cleared.
+     *
+     * [onlyIf] as on [markIndeterminate].
+     *
+     * @return the rows this write took, keyed by localId.
+     */
+    suspend fun markRequeued(localIds: List<String>, onlyIf: Map<String, WindowMessage>? = null): Map<String, WindowMessage> =
+        applyGuardedMark(localIds, onlyIf, MessageWindowLogic::markRequeued)
+
+    /** A busy cancel restores an unknown-delivery row, but never overwrites a row received while DELETE was in flight. */
+    suspend fun holdAfterBusyCancel(snapshot: WindowMessage): WindowMessage? {
+        val held = WindowMessage(
+            wire = snapshot.wire.copy(deliveryState = "indeterminate", deliveryPending = null),
+            status = MessageStatus.Indeterminate,
+            steered = snapshot.steered,
+        )
+        val written = update { previous ->
+            val exists = previous.messages.any { it.id == snapshot.id || (snapshot.localId != null && it.localId == snapshot.localId) }
+            if (exists) previous else MessageWindowLogic.appendOptimistic(previous, held)
+        }
+        if (written.messages.none { it === held }) return null
         persist()
+        return held
     }
 
     /** SSE `message-cancelled` / optimistic DELETE removal (web `removeOptimisticMessage`). */
@@ -1051,8 +1205,12 @@ class MessageWindowStore(
     fun queuedReconcileCandidateLocalIds(): List<String> =
         MessageWindowLogic.queuedReconcileCandidateLocalIds(_state.value)
 
-    suspend fun reconcileQueuedLocalIds(candidateLocalIds: List<String>, queuedLocalIds: List<String>) {
-        update { MessageWindowLogic.reconcileQueuedLocalIds(it, candidateLocalIds, queuedLocalIds) }
+    suspend fun reconcileQueuedLocalIds(
+        candidateLocalIds: List<String>,
+        queuedLocalIds: List<String>,
+        onlyIf: Map<String, WindowMessage>? = null,
+    ) {
+        update { MessageWindowLogic.reconcileQueuedLocalIds(it, candidateLocalIds, queuedLocalIds, onlyIf) }
         persist()
     }
 
@@ -1094,13 +1252,18 @@ class MessageWindowStore(
         syncTail(ensureAfterCurrent = true)
         val candidateLocalIds = queuedReconcileCandidateLocalIds()
         if (candidateLocalIds.isEmpty()) return
+        // Reference baseline: a row is "unchanged" while the request is out
+        // only if nothing (SSE, a local op) replaced its instance.
+        val baseline = rowsByLocalId()
         val queuedLocalIds = mutableListOf<String>()
         val indeterminateLocalIds = mutableListOf<String>()
+        val dispatchingLocalIds = mutableListOf<String>()
         val invokedLocalMessages = mutableListOf<Pair<String, Long>>()
         candidateLocalIds.chunked(QUEUED_STATE_BATCH_SIZE).forEach { batch ->
             val response = api.getQueuedState(sessionId, batch)
             queuedLocalIds += response.queuedLocalIds
             indeterminateLocalIds += response.indeterminateLocalIds
+            dispatchingLocalIds += response.dispatchingLocalIds
             invokedLocalMessages += response.invokedLocalMessages.map { it.localId to it.invokedAt }
         }
         val invokedByTimestamp = LinkedHashMap<Long, MutableList<String>>()
@@ -1110,9 +1273,38 @@ class MessageWindowStore(
         for ((invokedAt, localIds) in invokedByTimestamp) {
             markConsumed(localIds, invokedAt)
         }
-        markIndeterminate(indeterminateLocalIds)
-        reconcileQueuedLocalIds(candidateLocalIds, queuedLocalIds + indeterminateLocalIds)
+        // Nonterminal snapshots must not overwrite newer SSE or local
+        // operations (web `queued-state-reconciliation.ts`): the plain-queued
+        // verdict clears stale unresolved marks, the dispatching subset is
+        // marked after the unknown one so a live dispatch wins, and every
+        // held id counts as known for the reconcile verdict. The web's
+        // `unchanged` check and its marks are one synchronous step; here each
+        // mark is a suspend write and SSE can land between a check and the
+        // write, so the verdict's rows ride WITH the writes: a mark applies
+        // only to a row that is still one the verdict read — the baseline, or
+        // a row an earlier mark of this same verdict wrote (the web runs the
+        // marks in this order over the unchanged rows, so a later mark wins
+        // for a row in two lists). A terminal `invoked` needs no such guard —
+        // it outranks every unsettled word anyway.
+        val dispatching = dispatchingLocalIds.toSet()
+        var held: Map<String, WindowMessage> = baseline
+        held += markRequeued(queuedLocalIds, onlyIf = held)
+        held += markIndeterminate(indeterminateLocalIds.filter { it !in dispatching }, onlyIf = held)
+        held += markDispatching(dispatchingLocalIds, onlyIf = held)
+        reconcileQueuedLocalIds(
+            candidateLocalIds,
+            queuedLocalIds + indeterminateLocalIds + dispatchingLocalIds,
+            onlyIf = held,
+        )
     }
+
+    /**
+     * Rows keyed by `localId` at the moment the queued-state request left
+     * (identity matters — see [reconcileQueuedState]): the web's baseline
+     * map, `baseline.get(id) === current.get(id)`.
+     */
+    private fun rowsByLocalId(): Map<String, WindowMessage> =
+        _state.value.messages.mapNotNull { message -> message.localId?.let { it to message } }.toMap()
 
     // ------------------------------------------------------------ lifecycle --
 

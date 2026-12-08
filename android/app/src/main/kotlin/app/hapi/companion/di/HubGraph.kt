@@ -10,6 +10,7 @@ import app.hapi.companion.feature.home.RunnerSkewChrome
 import app.hapi.companion.feature.sessions.ApiSessionExportFetcher
 import app.hapi.companion.feature.sessions.SessionExportFormatStore
 import app.hapi.companion.feature.sessions.SessionExportSupport
+import app.hapi.companion.feature.settings.isOwnerNamespace
 import app.hapi.data.HubSession
 import app.hapi.data.auth.AuthEvents
 import app.hapi.data.auth.CredentialStore
@@ -218,6 +219,12 @@ class HubGraph(
     )
 
     val machineStore: MachineStore = MachineStore(session.api, scope, snapshotDir)
+
+    /** Web Machines badge source. Use the refreshed session token, not global settings or the pairing value. */
+    suspend fun machineModelConfigStates(): Map<String, String> {
+        if (!isOwnerNamespace(session.ensureFreshToken())) return emptyMap()
+        return session.api.getAgentModelConfig().machines.associate { it.machineId to it.state }
+    }
 
     private val readNamespace = credentialStore.get(session.hubUrl)?.jwt?.let { JwtPeek.peek(it)?.ns }
     val lastSeenStore: LastSeenStore = LastSeenStore(scope, snapshotDir, namespace = readNamespace)

@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.settings
 
+import androidx.annotation.StringRes
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -47,6 +48,15 @@ import kotlinx.coroutines.launch
 fun MachinesScreen(
     viewModel: MachinesViewModel,
     onBack: () -> Unit,
+    /**
+     * The hub's agent model configuration state per machine, by machine id
+     * (web `AgentModelConfigMachineStatus.state`); null/absent hides that
+     * row's badge. The web shows it only to the owner — the caller decides,
+     * as the web's token-namespace check does.
+     */
+    modelConfigStates: Map<String, String> = emptyMap(),
+    /** Opens the model settings page from a badge (web navigates to `/settings/models`); null leaves the badge inert. */
+    onOpenModelConfig: (() -> Unit)? = null,
 ) {
     val machines by viewModel.machines.collectAsState()
 
@@ -58,6 +68,8 @@ fun MachinesScreen(
         MachineListContent(
             machines = machines,
             onRename = viewModel::rename,
+            modelConfigStates = modelConfigStates,
+            onOpenModelConfig = onOpenModelConfig,
         )
     }
 }
@@ -67,6 +79,8 @@ fun MachinesScreen(
 internal fun MachineListContent(
     machines: List<Machine>,
     onRename: suspend (machineId: String, draft: String) -> RenameOutcome,
+    modelConfigStates: Map<String, String> = emptyMap(),
+    onOpenModelConfig: (() -> Unit)? = null,
 ) {
     SettingsSection(title = stringResource(R.string.machines_your)) {
         if (machines.isEmpty()) {
@@ -81,7 +95,12 @@ internal fun MachineListContent(
             machines.forEachIndexed { index, machine ->
                 if (index > 0) SettingsDivider()
                 key(machine.id) {
-                    MachineRow(machine = machine, onRename = onRename)
+                    MachineRow(
+                        machine = machine,
+                        onRename = onRename,
+                        modelConfigState = modelConfigStates[machine.id],
+                        onOpenModelConfig = onOpenModelConfig,
+                    )
                 }
             }
         }
@@ -101,6 +120,10 @@ internal fun MachineListContent(
 internal fun MachineRow(
     machine: Machine,
     onRename: suspend (machineId: String, draft: String) -> RenameOutcome,
+    /** The machine's model-config sync state (web `ModelConfigBadge`); null hides the badge. */
+    modelConfigState: String? = null,
+    /** Opens the model settings page from the badge; null leaves it inert (web navigates to `/settings/models`). */
+    onOpenModelConfig: (() -> Unit)? = null,
 ) {
     var editing by rememberSaveable(machine.id) { mutableStateOf(false) }
     var draft by rememberSaveable(machine.id) { mutableStateOf("") }
@@ -188,6 +211,11 @@ internal fun MachineRow(
                         modifier = Modifier.padding(top = 2.dp),
                     )
                 }
+                // Web `ModelConfigBadge`: under the subtitle, one read-only line
+                // of how far this machine is with the hub's model configuration.
+                modelConfigState?.let { state ->
+                    ModelConfigBadge(state = state, onOpen = onOpenModelConfig)
+                }
             }
         }
         if (editing && error) {
@@ -201,4 +229,50 @@ internal fun MachineRow(
             )
         }
     }
+}
+
+/**
+ * Web `stateLabel` (`agentModelConfigLabels.ts`): the machine's model-config
+ * sync state in words, one pair per wire value. A state this version has no
+ * words for returns null and the badge is not drawn (the web's type check
+ * refuses to build until a value has words; hiding is this port's degrade).
+ */
+@StringRes
+internal fun modelConfigStateLabel(state: String): Int? = when (state) {
+    "inert" -> R.string.settings_models_state_inert
+    "synced" -> R.string.settings_models_state_synced
+    "drifted" -> R.string.settings_models_state_drifted
+    "conflict" -> R.string.settings_models_state_conflict
+    "error" -> R.string.settings_models_state_error
+    "pending" -> R.string.settings_models_state_pending
+    "offline" -> R.string.settings_models_state_offline
+    "needs-upgrade" -> R.string.settings_models_state_needs_upgrade
+    "unsupported" -> R.string.settings_models_state_unsupported
+    else -> null
+}
+
+/**
+ * Web `ModelConfigBadge`: read-only, `mt-0.5 truncate text-xs` in the hint
+ * colour — "Model config: {state}" — leading to the page that manages it.
+ * Without [onOpen] (a caller that cannot navigate) the line stays as
+ * information, inert, the way the web's span would be.
+ */
+@Composable
+private fun ModelConfigBadge(state: String, onOpen: (() -> Unit)?, modifier: Modifier = Modifier) {
+    val label = modelConfigStateLabel(state) ?: return
+    val words = stringResource(label)
+    val text = stringResource(R.string.settings_models_badge, words)
+    val action = if (onOpen != null) Modifier.clickable(role = Role.Button, onClick = onOpen) else Modifier
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.hapi.hint,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+            .padding(top = 2.dp)
+            .fillMaxWidth()
+            .then(action)
+            .testTag("machine-model-config-badge"),
+    )
 }

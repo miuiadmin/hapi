@@ -36,9 +36,8 @@ import app.hapi.companion.ui.theme.hapiTokens
 /**
  * Chat subpage of the settings hub (P2): the web `/settings/chat` page scoped
  * to this roadmap slice — the composer Enter behavior, the concise view, the
- * reasoning and tool-card collapse defaults, composer toolbar customization,
- * and the tool-card / user-bubble surface presets. Terminal display and
- * custom hex colors remain web-only; Android offers the shared color presets.
+ * reasoning and exploration-group collapse defaults, three tool-card modes,
+ * composer toolbar customization, and the tool-card / user-bubble surface presets.
  */
 @Composable
 fun SettingsChatScreen(

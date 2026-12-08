@@ -89,6 +89,13 @@ internal class TaskPickerBridge(
     val make: TaskMaker,
     /** The runs of the session's tasks, for the panel's History; null where the hub has no such route. */
     val history: TaskHistorySource? = null,
+    /**
+     * The History panel's invalidation word (web: `session-tasks-changed`
+     * refetches the runs while the panel is open): this session's task-store
+     * generation, which changes whenever its tasks do. The runs are asked
+     * for again while the panel shows and it moves.
+     */
+    val historyInvalidation: Any? = null,
 )
 
 /**

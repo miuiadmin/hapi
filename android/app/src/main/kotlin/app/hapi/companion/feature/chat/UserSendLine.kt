@@ -52,7 +52,7 @@ import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapiTokens
 
-/** What is happening to a row the agent does not have yet (web `UserSendPhase`, and `parked`). */
+/** What is happening to a row the agent does not have yet (web `UserSendPhase`, plus the words it says while a delivery is still settling). */
 internal enum class SendPhase(@StringRes val label: Int) {
     /** The send failed on the way (a failed row is a message of the thread, not a waiting one). */
     Failed(R.string.send_status_failed),
@@ -62,16 +62,46 @@ internal enum class SendPhase(@StringRes val label: Int) {
     Waiting(R.string.pending_row_waiting),
     /** The agent is free and has not taken it: it is not on its way, and goes out only when it is sent. */
     Parked(R.string.pending_row_parked),
+    /**
+     * A steer for this row was asked for and its request is still out (web
+     * `steerPending` → `queuedMessages.steerRequesting`). Not a settled word:
+     * the mark keeps turning until the hub answers.
+     */
+    SteerRequesting(R.string.pending_row_steer_requesting),
+    /** The hub holds the row for a turn it is dispatching (web `deliveryPending` → `queuedMessages.deliveryPending`). */
+    DeliveryPending(R.string.pending_row_delivery_pending),
+    /** The row waits for a compaction to make room for it (web `waitingForCompaction` → `queuedMessages.compactionPending`). */
+    CompactionPending(R.string.pending_row_compaction_pending),
+    /** Its delivery could not be made out and is not still confirming (web `needsResolution` → `queuedMessages.steerOutcomeUnknown`). */
+    OutcomeUnknown(R.string.pending_row_unknown),
 }
 
 /**
- * What a waiting row's line says (web `getUserSendStatusKey`): that it is
- * parked comes first; otherwise where it waits — "waiting" only while the
- * agent works a turn that was already under way when the hub took it, for the
- * agent's being busy alone does not make a row wait: the hub reports a session
- * as thinking from the moment a prompt is queued on it.
+ * What a waiting row's line says (web `getUserSendStatusKey`): only a row
+ * the hub already has can be parked, or waiting behind an active turn.
+ * Agent busy alone does not make it wait: the hub can report thinking the
+ * moment a prompt is queued.
+ *
+ * A row still on this device's wire says `sending` regardless of other flags.
+ * Otherwise unsettled delivery states precede the settled words: a compaction
+ * ([waitingForCompaction]), then a dispatch under way ([deliveryPending]),
+ * then an outcome to resolve ([QueuedRowUi.indeterminate]), then a steer
+ * still being asked for ([steerPending], the one the row does not carry
+ * yet; a caller that does not know it passes false, which leaves the
+ * settled words).
  */
-internal fun sendPhaseOf(row: QueuedRowUi, agentBusy: Boolean): SendPhase = when {
+internal fun sendPhaseOf(
+    row: QueuedRowUi,
+    agentBusy: Boolean,
+    steerPending: Boolean = false,
+    deliveryPending: Boolean = false,
+    waitingForCompaction: Boolean = false,
+): SendPhase = when {
+    row.sending -> SendPhase.Sending
+    waitingForCompaction -> SendPhase.CompactionPending
+    deliveryPending -> SendPhase.DeliveryPending
+    row.indeterminate -> SendPhase.OutcomeUnknown
+    steerPending -> SendPhase.SteerRequesting
     row.parked -> SendPhase.Parked
     row.queued && agentBusy -> SendPhase.Waiting
     else -> SendPhase.Sending
@@ -224,8 +254,11 @@ internal fun SendStatusIcon(phase: SendPhase, ink: Color) {
             HapiIcons.SendFailed, contentDescription = null, tint = ink,
             modifier = Modifier.size(14.dp).testTag("send-status-icon"),
         )
+        // Web `settledWords`: everything but `sending` and `steerRequesting`
+        // takes the clock; those two keep the spinner turning.
+        SendPhase.SteerRequesting -> SendingSpinner(Modifier.size(12.dp).testTag("send-spinner"), ink)
         SendPhase.Sending -> SendingSpinner(Modifier.size(12.dp).testTag("send-spinner"), ink)
-        SendPhase.Waiting, SendPhase.Parked -> Icon(
+        SendPhase.Waiting, SendPhase.Parked, SendPhase.DeliveryPending, SendPhase.CompactionPending, SendPhase.OutcomeUnknown -> Icon(
             HapiIcons.QueueClock, contentDescription = null, tint = ink,
             modifier = Modifier.size(14.dp).testTag("send-status-icon"),
         )
@@ -310,10 +343,19 @@ internal fun SendLineWordButton(
     }
 }
 
-/** Web `cancelLabel`: a send still on this device is stopped, not cancelled. */
+/**
+ * Web `cancelLabel`: a send still on this device is stopped, not cancelled;
+ * a prompt a task inserted is skipped, not cancelled (the task moves on, and
+ * the history lists the prompt as cancelled — web `queuedMessages.skipTaskPrompt`).
+ */
 @Composable
-internal fun cancelLabel(row: QueuedRowUi): String =
-    stringResource(if (row.sending) R.string.send_action_cancel_sending else R.string.pending_action_cancel)
+internal fun cancelLabel(row: QueuedRowUi): String = stringResource(
+    when {
+        row.fromTask -> R.string.pending_action_skip_task_prompt
+        row.sending -> R.string.send_action_cancel_sending
+        else -> R.string.pending_action_cancel
+    },
+)
 
 /**
  * What a message the agent does not have yet offers, in the web's order
@@ -335,15 +377,16 @@ internal fun RowScope.WaitingRowActions(
 ) {
     val overhang = surface == SendLineSurface.Bubble
     val ink = sendLineInk(surface)
+    val requestingSteer = !row.sending && row.steerPending && !row.waitingForCompaction && !row.deliveryPending
     when {
         row.indeterminate -> SendLineButton(
-            stringResource(R.string.pending_action_retry), row.canAct, { onRetry(row.id) }, "pending-row-retry", ink, overhang,
+            stringResource(R.string.pending_action_retry), row.canAct && !row.steerPending, { onRetry(row.id) }, "pending-row-retry", ink, overhang,
         ) {
             // The web's ↻: the font's own glyph, as on it.
             Text(text = "↻", style = sendGlyphStyle, color = ink)
         }
-        row.canSteer -> SendLineButton(
-            stringResource(R.string.pending_action_steer), true, { onSteer(row.id) }, "pending-row-steer", ink, overhang,
+        row.canSteer || requestingSteer -> SendLineButton(
+            stringResource(R.string.pending_action_steer), !row.steerPending, { onSteer(row.id) }, "pending-row-steer", ink, overhang,
         ) {
             Icon(HapiIcons.QueueSteer, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
         }
@@ -368,9 +411,10 @@ internal fun RowScope.WaitingRowActions(
     // Web `canCancel`: a send still on this device's wire can be stopped
     // before the hub has echoed it (`canStopSend`); otherwise it takes the
     // hub's echo. Web `canEdit` takes that too, and not what carries files:
-    // handed back to the composer, only its text could follow.
-    val canCancel = row.canAct || row.canStopSend
-    val canEdit = canCancel && row.attachmentNames.isEmpty()
+    // handed back to the composer, only its text could follow — and never a
+    // prompt a task inserted (the task tracks that row, web `!fromTask`).
+    val canCancel = !row.steerPending && (row.canAct || row.canStopSend)
+    val canEdit = canCancel && !row.fromTask && row.attachmentNames.isEmpty()
     SendLineButton(stringResource(R.string.pending_action_edit), canEdit, { onEdit(row.id) }, "pending-row-edit", ink, overhang) {
         Icon(HapiIcons.QueueEdit, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
     }

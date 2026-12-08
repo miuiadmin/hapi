@@ -200,17 +200,29 @@ internal fun SettingsModelsContent(
 
         when (uiKind) {
             ModelCatalogUiKind.BROKEN -> {
-                val isMigration = status?.broken == "migration-failed"
+                // Web `BROKEN_WORDS`: one pair of words per way the list is
+                // broken — the migration that could not clear the old keys,
+                // and a list that is the wrong shape and could not even be
+                // set aside. A value with no words of its own yet keeps the
+                // generic pair (forward compatibility).
+                val (titleRes, bodyRes) = when (status?.broken) {
+                    "migration-failed" ->
+                        R.string.settings_models_broken_migration_title to R.string.settings_models_broken_migration_body
+                    "unreadable-not-set-aside" ->
+                        R.string.settings_models_broken_not_set_aside_title to R.string.settings_models_broken_not_set_aside_body
+                    else ->
+                        R.string.settings_models_broken_unreadable_title to R.string.settings_models_broken_unreadable_body
+                }
                 SettingsSection(title = null) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = stringResource(if (isMigration) R.string.settings_models_broken_migration_title else R.string.settings_models_broken_unreadable_title),
+                            text = stringResource(titleRes),
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Medium,
                             color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
                         )
                         Text(
-                            text = stringResource(if (isMigration) R.string.settings_models_broken_migration_body else R.string.settings_models_broken_unreadable_body),
+                            text = stringResource(bodyRes),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.hapi.hint,
                         )

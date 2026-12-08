@@ -46,6 +46,17 @@ data class ToolGroupingOptions(
     val previousGroups: List<ToolGroupBlock> = emptyList(),
     val codexExplorationCollapsed: Boolean? = null,
     /**
+     * The grouping mode the [previousGroups] cache was built under (web
+     * `ToolGroupingOptions.previousGroupingMode`). A display-mode switch
+     * re-partitions the thread, so a cache from another mode is dropped —
+     * but its member ids stay addressable through [previousGroups]' member
+     * keys only when the mode matches; when it does not, the fresh ids are
+     * derived from the same boundary tool ids, so locate targets and the
+     * unseen-count anchors still resolve. Null ⇒ the caller has no cache to
+     * guard (first run) and [previousGroups] is taken as-is.
+     */
+    val previousGroupingMode: String? = null,
+    /**
      * The web's `groupingMode`, which follows its tool-card display setting:
      * `'grouped'` (the web's default) puts every eligible tool in an ordinary
      * group; `'classified'` groups only the Codex exploration commands and
@@ -369,7 +380,16 @@ fun buildVisibleChatBlocks(
     options: ToolGroupingOptions,
 ): List<VisibleChatBlock> {
     val visibleBlocks = mutableListOf<VisibleChatBlock>()
-    val previousGroups = options.previousGroups
+    // Web `buildVisibleChatBlocks`: the id-reuse cache is only valid for the
+    // mode it was built under — a display-mode switch re-partitions the
+    // thread, and reusing the old ids would pin regrouped rows to the stale
+    // split. With no recorded mode (a caller that predates the setting) the
+    // cache is trusted, as it always was.
+    val previousGroups = if (options.previousGroupingMode == null || options.previousGroupingMode == options.groupingMode) {
+        options.previousGroups
+    } else {
+        emptyList()
+    }
     val reservedGroupIds = previousGroups.mapTo(mutableSetOf()) { it.id }
     val usedIds = blocks.mapTo(mutableSetOf()) { it.id }
 

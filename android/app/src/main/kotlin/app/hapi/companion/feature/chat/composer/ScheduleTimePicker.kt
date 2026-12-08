@@ -167,7 +167,13 @@ internal fun ScheduleTimePicker(
         }
         // The runs in place of the forms while History is open, fetched while shown, and shown alone (web `ScheduleTaskHistoryView`).
         when (if (historyOpen && tasks?.history != null) null else mode) {
-            null -> tasks?.history?.let { history -> TaskHistoryView(history, onUnsupported = { historyOpen = false }) }
+            null -> tasks?.history?.let { history ->
+                TaskHistoryView(
+                    history,
+                    onUnsupported = { historyOpen = false },
+                    invalidateOn = tasks.historyInvalidation,
+                )
+            }
             ScheduleMode.Send -> {
                 Row(Modifier.padding(start = 12.dp, end = 12.dp).padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TaskSegment(stringResource(R.string.chat_schedule_relative_tab), tab == SchedulePickerTab.Relative, { tab = SchedulePickerTab.Relative }, Modifier.weight(1f), tag = "schedule-tab-relative")

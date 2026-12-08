@@ -69,6 +69,7 @@ import androidx.compose.runtime.setValue
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -99,6 +100,7 @@ import app.hapi.companion.feature.chat.composer.ChatComposer
 import app.hapi.companion.feature.sessions.relativeTimeLabel
 import app.hapi.companion.feature.chat.composer.StatusColors
 import app.hapi.companion.feature.chat.composer.ComposerStatus
+import app.hapi.companion.feature.chat.composer.ComposerInputTranslation
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
@@ -120,6 +122,8 @@ import app.hapi.companion.feature.sessions.ArchiveSessionDialog
 import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.DeleteSessionDialog
 import app.hapi.companion.feature.sessions.LinkPrDialog
+import app.hapi.companion.feature.sessions.PinMode
+import app.hapi.companion.feature.sessions.SessionReference
 import app.hapi.companion.feature.sessions.LinkedPrMenuInfo
 import app.hapi.companion.feature.sessions.LinkedPrMenuSection
 import app.hapi.companion.feature.sessions.linkedPrMenuInfo
@@ -153,6 +157,11 @@ import java.io.File
 import java.util.Locale
 import java.util.Date
 import java.text.SimpleDateFormat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 import kotlinx.coroutines.delay
@@ -191,6 +200,31 @@ private val CameraCaptureSaver = listSaver<CameraCapture?, String>(
         if (saved.size < 2) null else CameraCapture(Uri.parse(saved[0]), File(saved[1]))
     },
 )
+
+/**
+ * UI-layer channel from the files page to the conversation it belongs to
+ * (web `handleToggleOutline`: the files route navigates back to the session
+ * with `?outline=true`, which opens the outline there). On a phone the
+ * files page composes over this one; on a tablet beside it; either way it
+ * cannot reach the conversation's nav entry from where it composes, so the
+ * request rides a process-wide slot: the files page sets it before going
+ * back, and the conversation that composes next — the one the page was
+ * opened from, the only one that can — takes it and opens its outline.
+ */
+internal object OutlineOpenSignal {
+    private val pending = MutableStateFlow(false)
+    val requested: StateFlow<Boolean> = pending.asStateFlow()
+
+    /** The files page asks for the conversation's outline to open when it is next seen. */
+    fun request() {
+        pending.value = true
+    }
+
+    /** The conversation takes the request; nothing is left for a later one. */
+    fun consume() {
+        pending.value = false
+    }
+}
 
 /** Conversation destination. ChatHost owns the shared session and reader navigation. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -262,6 +296,13 @@ internal fun ChatScreen(
     val taskList by viewModel.sessionTaskList.collectAsState()
     val taskConfig by viewModel.config.collectAsState()
     val taskHistoryBlind by viewModel.taskHistoryBlind.collectAsState()
+    // The History panel's invalidation word for this session (web: the
+    // `session-tasks-changed` SSE invalidates the query the panel reads
+    // while it is open): its generation in the task store, which moves with
+    // every change of this session's tasks.
+    val taskHistoryInvalidation by remember(viewModel.sessionId) {
+        viewModel.taskHistoryStale.map { it[viewModel.sessionId] }.distinctUntilChanged()
+    }.collectAsState(initial = null)
     // The notice of a stop, over the top of everything (web `ToastContainer`):
     // what it says is made here, from where the stop stands.
     val stopFacts by viewModel.stopNotice.collectAsState()
@@ -298,6 +339,16 @@ internal fun ChatScreen(
     // fresh app entry like the web's per-mount useState.
     var agentTerminalVisible by rememberSaveable { mutableStateOf(false) }
     var outlineSheetOpen by remember { mutableStateOf(false) }
+    // The files page's outline entry (web `?outline=true`): a request it left
+    // behind opens the outline the moment this conversation composes again.
+    LaunchedEffect(state.sessionId) {
+        OutlineOpenSignal.requested.collect { requested ->
+            if (requested) {
+                OutlineOpenSignal.consume()
+                outlineSheetOpen = true
+            }
+        }
+    }
     val homeBot = viewModel.homeBot.collectAsState().value
     // An open belongs to this visible destination and its current home bot;
     // don't save a modal that could reappear when returning to the chat later.
@@ -704,6 +755,10 @@ internal fun ChatScreen(
                 )
                 run {
                     val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
+                    // The EN chip's state and the menu row's pending share one
+                    // badge (web `useSessionInputTranslation`): visible, on, and
+                    // whether a toggle is on its way to the hub.
+                    val translationBadge by viewModel.inputTranslationBadge.collectAsState()
                     val developerMode by viewModel.developerMode.collectAsState()
                     val hubFeatures by viewModel.hubFeatures.collectAsState()
                     val prAwarenessEnabled = hubFeatures?.githubPrAwareness?.enabled == true
@@ -714,6 +769,7 @@ internal fun ChatScreen(
                     }
                     // The concise view's switch in the settings page and this menu item are one stored preference.
                     val conciseView = LocalChatSettings.current.conciseView
+                    val menuState by viewModel.sessionMenuState.collectAsState()
                     SessionOverflowMenu(
                         active = state.header.active,
                         linkedPr = linkedPr,
@@ -767,11 +823,31 @@ internal fun ChatScreen(
                         // A session-level setting, like Rename. Offered when the hub has a
                         // provider, or to switch off a session that was left translating.
                         translateInputEnabled = state.header.translateInput,
+                        translateTogglePending = translationBadge.pending,
                         onToggleTranslateInput = if (inputTranslationAvailable || state.header.translateInput) {
                             viewModel::toggleTranslateInput
                         } else {
                             null
                         },
+                        // Web `handleCopyReference`: the reference is built from the title the
+                        // header shows and this session's id, then said with the same toast the
+                        // list's row uses.
+                        onCopyReference = {
+                            val reference = SessionReference.buildSessionReferenceText(
+                                state.header.title,
+                                viewModel.sessionId,
+                            )
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("HAPI", reference))
+                            Toast.makeText(context, R.string.sessions_reference_copied, Toast.LENGTH_SHORT).show()
+                        },
+                        sessionUnread = menuState.unread,
+                        sessionManualUnread = menuState.manualUnread,
+                        onMarkSessionRead = if (menuState.available) viewModel::markSessionRead else null,
+                        onMarkSessionUnread = if (menuState.available) viewModel::markSessionUnread else null,
+                        sessionPinned = menuState.pinned,
+                        sessionGlobalPinned = menuState.globalPinned,
+                        onSetPinMode = if (menuState.available) viewModel::setSessionPinMode else null,
                         onArchive = if (state.header.canArchive) {
                             { archiveDialogTitle = state.header.title }
                         } else null,
@@ -818,6 +894,9 @@ internal fun ChatScreen(
                         // kept the message in the page's words, and its Reopen while the hub refused the
                         // send as `session_inactive` and the session can come back.
                         val sendError = viewModel.composerSendError.collectAsState().value
+                        // The EN chip's state, collected in the composer's own scope: the
+                        // top bar's menu row reads the same badge through its own.
+                        val translationBadge by viewModel.inputTranslationBadge.collectAsState()
                         // Where the web draws it: under the status line and 8 above the card (web `composer-send-error`).
                         // A session-inactive error keeps its Reopen action visible, disabled while the request is out.
                         // The composer can report an error even while the history can't load.
@@ -857,6 +936,19 @@ internal fun ChatScreen(
                                 fastMode = configState.flavor == "codex" &&
                                     SessionConfigSections.isFastServiceTier(configState.serviceTier),
                                 permissionMode = permissionMode,
+                                // The EN chip (web `StatusBar.inputTranslation`): the
+                                // ViewModel's badge carries what the web's hook does —
+                                // visibility (a provider, or a session already on),
+                                // the effective state, whether it came from the hub
+                                // default, and a toggle in flight (the chip waits then).
+                                inputTranslation = translationBadge.takeIf { it.visible }?.let { badge ->
+                                    ComposerInputTranslation(
+                                        enabled = badge.enabled,
+                                        fromDefault = badge.fromDefault,
+                                        pending = badge.pending,
+                                        onToggle = viewModel::toggleTranslateInput,
+                                    )
+                                },
                             ),
                             onContextClick = { configSheetOpen = true },
                             onPermissionClick = { configSheetOpen = true },
@@ -891,6 +983,9 @@ internal fun ChatScreen(
                                 modeLabel = { taskConfig.permissionModes.firstOrNull { it.wireId == taskConfig.permissionMode }?.label },
                                 make = TaskMaker { request, text, onDone -> viewModel.createTask(request, text, onDone) },
                                 history = if (viewModel.sessionId in taskHistoryBlind) null else viewModel.taskHistorySource(),
+                                // Web: a `session-tasks-changed` invalidates the open History's
+                                // query, so the runs are asked for again while it shows.
+                                historyInvalidation = taskHistoryInvalidation,
                             ),
                             dictation = if (dictationAvailable || (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null)) {
                                 dictationState
@@ -1333,7 +1428,7 @@ internal fun ChatScreen(
  * / Park) live in the composer action row.
  */
 @Composable
-private fun SessionOverflowMenu(
+internal fun SessionOverflowMenu(
     active: Boolean,
     linkedPr: LinkedPrMenuInfo? = null,
     onLinkPr: (() -> Unit)? = null,
@@ -1366,6 +1461,26 @@ private fun SessionOverflowMenu(
     /** null ⇒ hidden (hub has no translation provider and the session is off). */
     onToggleTranslateInput: (() -> Unit)? = null,
     translateInputEnabled: Boolean = false,
+    /** A translate toggle is on its way to the hub: the row stands disabled meanwhile. */
+    translateTogglePending: Boolean = false,
+    /** null ⇒ no Copy-reference row (web `session.action.copyReference`). */
+    onCopyReference: (() -> Unit)? = null,
+    /**
+     * The session's read state for the Read rows (web `ReadAction`): whether
+     * it reads unread, and whether that is a manual mark. Both rows stay
+     * hidden unless their action is given.
+     */
+    sessionUnread: Boolean = false,
+    sessionManualUnread: Boolean = false,
+    /** null ⇒ no "Mark as read" row (needs the last-seen store in scope). */
+    onMarkSessionRead: (() -> Unit)? = null,
+    /** null ⇒ no "Mark as unread" row (needs the last-seen store in scope). */
+    onMarkSessionUnread: (() -> Unit)? = null,
+    /** The session's pin state for the two pin rows (web `sessionPinned` / `sessionGlobalPinned`). */
+    sessionPinned: Boolean = false,
+    sessionGlobalPinned: Boolean = false,
+    /** null ⇒ no pin rows (needs the session store in scope). */
+    onSetPinMode: ((PinMode) -> Unit)? = null,
 ) {
     var open by remember { mutableStateOf(false) }
     HeaderAction(
@@ -1455,6 +1570,19 @@ private fun SessionOverflowMenu(
             )
             HapiActionMenuGap()
         }
+        if (onCopyReference != null) {
+            // Web's Copy-reference: hub-path prose + steer suffix, never a share link.
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_copy_reference),
+                icon = HapiIcons.Copy,
+                modifier = Modifier.testTag("chat-menu-copy-reference"),
+                onClick = {
+                    open = false
+                    onCopyReference()
+                },
+            )
+            HapiActionMenuGap()
+        }
         if (onOpenTerminal != null) {
             HapiActionMenuItem(
                 text = stringResource(R.string.chat_open_terminal),
@@ -1500,6 +1628,33 @@ private fun SessionOverflowMenu(
             )
             HapiActionMenuGap()
         }
+        // Web `ReadAction`: "Mark as read" while the session reads unread,
+        // "Mark as unread" while its unread is not a manual mark — the web
+        // draws the two independently, so a row with new content shows both.
+        if (sessionUnread && onMarkSessionRead != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_mark_read),
+                icon = HapiIcons.Check,
+                modifier = Modifier.testTag("chat-menu-mark-read"),
+                onClick = {
+                    open = false
+                    onMarkSessionRead()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        if (!sessionManualUnread && onMarkSessionUnread != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_mark_unread),
+                icon = HapiIcons.Unread,
+                modifier = Modifier.testTag("chat-menu-mark-unread"),
+                onClick = {
+                    open = false
+                    onMarkSessionUnread()
+                },
+            )
+            HapiActionMenuGap()
+        }
         if (onToggleTranslateInput != null) {
             // The web's `menuitemcheckbox`: the glyph takes the link color while the translation is on.
             HapiActionMenuItem(
@@ -1511,9 +1666,38 @@ private fun SessionOverflowMenu(
                     },
                 ),
                 icon = HapiIcons.Translate,
+                enabled = !translateTogglePending,
+                modifier = Modifier.testTag("chat-menu-translate"),
                 onClick = {
                     open = false
                     onToggleTranslateInput()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        // Web's pin rows: one for the project, one for everywhere; each turns into its own "unpin".
+        if (onSetPinMode != null) {
+            HapiActionMenuItem(
+                text = stringResource(
+                    if (sessionPinned) R.string.sessions_action_unpin_project else R.string.sessions_action_pin_project,
+                ),
+                icon = if (sessionPinned) HapiIcons.PinFilled else HapiIcons.Pin,
+                modifier = Modifier.testTag("chat-menu-pin-project"),
+                onClick = {
+                    open = false
+                    onSetPinMode(if (sessionPinned) PinMode.None else PinMode.Project)
+                },
+            )
+            HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(
+                    if (sessionGlobalPinned) R.string.sessions_action_unpin_global else R.string.sessions_action_pin_global,
+                ),
+                icon = if (sessionGlobalPinned) HapiIcons.PinFilled else HapiIcons.Pin,
+                modifier = Modifier.testTag("chat-menu-pin-global"),
+                onClick = {
+                    open = false
+                    onSetPinMode(if (sessionGlobalPinned) PinMode.None else PinMode.Global)
                 },
             )
             HapiActionMenuGap()

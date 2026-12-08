@@ -10,10 +10,13 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.rememberTextMeasurer
+import app.hapi.companion.HapiApp
 
 /**
  * Neutral (hue-free) surface ladders mirroring iOS `HapiTheme.light/.dark`.
@@ -152,16 +155,19 @@ fun HapiTheme(
         supportsDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
     )
     val presetPalette = (schemeSource as? ThemeSchemeSource.Preset)?.palette
-    // The web client's built-in theme for this scheme. A color theme preset
-    // layers its own tokens on top, the way `applyColorTheme()` overrides the
-    // same properties on the web (OLED takes a preset's dark set there too).
-    val builtInTokens = when {
-        oled -> HapiTokensOled
-        darkTheme -> HapiTokensDark
-        else -> HapiTokensLight
+    val appearance = ThemeColorAppearance.resolve(dark = darkTheme, oled = oled)
+    val builtInTokens = appearance.tokens
+    // Reuse the app's ThemePrefs at the root, before MainActivity provides LocalAppGraph.
+    // Previews and standalone hosts without HapiApp keep the existing theme defaults.
+    val themePrefs = (LocalContext.current.applicationContext as? HapiApp)?.appGraph?.themePrefs
+    val colorGroups = themePrefs?.themeColors?.collectAsState(initial = emptyMap())?.value
+    val overrides = colorGroups?.get(appearance).orEmpty()
+    val themeColors = remember(appearance, overrides, presetPalette) {
+        ThemeColors(appearance, overrides, presetPalette)
     }
-    val tokens = presetPalette?.let { builtInTokens.withPreset(it, dark = darkTheme || oled) } ?: builtInTokens
-    val colorScheme = when (val source = schemeSource) {
+    val baseTokens = presetPalette?.let { builtInTokens.withPreset(it, dark = darkTheme || oled) } ?: builtInTokens
+    val tokens = themeColors.applyTo(baseTokens)
+    val baseColorScheme = when (val source = schemeSource) {
         is ThemeSchemeSource.Preset -> source.palette.colorScheme()
         ThemeSchemeSource.Oled, ThemeSchemeSource.StaticDark, ThemeSchemeSource.StaticLight ->
             builtInTokens.toColorScheme()
@@ -194,11 +200,12 @@ fun HapiTheme(
         LocalOverscrollFactory provides null,
         LocalHapiExtendedColors provides extendedColors,
         LocalHapiTokens provides tokens,
+        LocalThemeColors provides themeColors,
         LocalThemeSchemeSource provides schemeSource,
         LocalLineBoxes provides lineBoxes,
     ) {
         MaterialTheme(
-            colorScheme = colorScheme,
+            colorScheme = themeColors.applyTo(baseColorScheme),
             typography = typography,
             content = content,
         )
@@ -220,8 +227,9 @@ fun NeutralChatSurfaces(content: @Composable () -> Unit) {
         content()
         return
     }
+    val neutralScheme = MaterialTheme.colorScheme.withNeutralSurfaces(source.dark)
     MaterialTheme(
-        colorScheme = MaterialTheme.colorScheme.withNeutralSurfaces(source.dark),
+        colorScheme = LocalThemeColors.current.applyTo(neutralScheme),
         typography = MaterialTheme.typography,
         shapes = MaterialTheme.shapes,
         content = content,

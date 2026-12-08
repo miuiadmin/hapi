@@ -88,4 +88,37 @@ class ToolGroupingModeTest {
         val implicit = buildVisibleChatBlocks(listOf(read("r1"), read("r2")), ToolGroupingOptions(hasMoreMessages = false)).single() as ToolGroupBlock
         assertEquals("default", implicit.presentationMode)
     }
+
+    @Test fun `a display-mode switch drops the previous groups' id cache but keeps the boundary ids addressable`() {
+        val reads = listOf(read("r1"), read("r2"))
+        val grouped = visible(reads, "grouped").single() as ToolGroupBlock
+        val groupedId = grouped.id
+
+        // Same mode: the cache is honored — the group keeps its id.
+        val sameMode = buildVisibleChatBlocks(
+            reads,
+            ToolGroupingOptions(hasMoreMessages = false, previousGroups = listOf(grouped), previousGroupingMode = "grouped", groupingMode = "grouped"),
+        ).single() as ToolGroupBlock
+        assertEquals(groupedId, sameMode.id)
+
+        // A switch to `classified`: the ordinary tools stand alone and no old
+        // group id is reused — the split the reader must not mistake for the
+        // layout they saw. The member tool ids stay exactly what they were,
+        // so locate targets and unseen anchors still resolve.
+        val classified = buildVisibleChatBlocks(
+            reads,
+            ToolGroupingOptions(hasMoreMessages = false, previousGroups = listOf(grouped), previousGroupingMode = "grouped", groupingMode = "classified"),
+        )
+        assertEquals(2, classified.size)
+        assertTrue(classified.all { it is ToolCallBlock })
+        assertEquals(listOf("r1", "r2"), classified.map { (it as ToolCallBlock).id })
+
+        // No recorded mode (a caller predating the setting): the cache is
+        // trusted, as it always was.
+        val unguarded = buildVisibleChatBlocks(
+            reads,
+            ToolGroupingOptions(hasMoreMessages = false, previousGroups = listOf(grouped), groupingMode = "grouped"),
+        ).single() as ToolGroupBlock
+        assertEquals(groupedId, unguarded.id)
+    }
 }

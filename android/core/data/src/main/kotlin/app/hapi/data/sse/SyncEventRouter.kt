@@ -28,6 +28,9 @@ interface SyncTargets {
      */
     fun onMessageEvent(scope: SseSubscriptionKey, event: SyncEvent)
 
+    /** Replayable frames retain the hub's id even when routed from either pipe. */
+    fun onMessageEvent(scope: SseSubscriptionKey, event: SyncEvent, eventId: String?) = onMessageEvent(scope, event)
+
     /** `toast` — visibility-targeted in-app banner; never replayed, no id. */
     fun onToast(event: SyncEvent.Toast)
 
@@ -61,7 +64,7 @@ interface SyncTargets {
      * `GET /api/sessions/:id/tasks` again (web `useSSE.ts`). Default no-op, as
      * above: only a store that holds tasks does something.
      */
-    fun onSessionTasksChanged(scope: SseSubscriptionKey, event: SyncEvent.SessionTasksChanged) {}
+    fun onSessionTasksChanged(scope: SseSubscriptionKey, event: SyncEvent.SessionTasksChanged, eventId: String? = null) {}
 
     /** `bots-changed`: bot list or counts changed (`GET /api/bots`). */
     fun onBotsChanged(scope: SseSubscriptionKey, event: SyncEvent.BotsChanged) {}
@@ -88,11 +91,11 @@ class SyncEventRouter(private val targets: SyncTargets) {
                     targets.requestFullResync(scope)
                 }
             }
-            is EngineEvent.Sync -> routeSync(scope, event.event)
+            is EngineEvent.Sync -> routeSync(scope, event.event, event.eventId)
         }
     }
 
-    private fun routeSync(scope: SseSubscriptionKey, event: SyncEvent) {
+    private fun routeSync(scope: SseSubscriptionKey, event: SyncEvent, eventId: String?) {
         when (event) {
             is SyncEvent.SessionAdded,
             is SyncEvent.SessionUpdated,
@@ -110,13 +113,13 @@ class SyncEventRouter(private val targets: SyncTargets) {
             is SyncEvent.StreamDelta,
             is SyncEvent.StreamBaseline,
             is SyncEvent.StreamEnd,
-            -> targets.onMessageEvent(scope, event)
+            -> targets.onMessageEvent(scope, event, eventId)
 
             is SyncEvent.MachineUpdated -> targets.onMachineEvent(scope, event)
 
             is SyncEvent.AgyModelsUpdated -> targets.onAgyModelsUpdated(event.machineId)
 
-            is SyncEvent.SessionTasksChanged -> targets.onSessionTasksChanged(scope, event)
+            is SyncEvent.SessionTasksChanged -> targets.onSessionTasksChanged(scope, event, eventId)
 
             is SyncEvent.BotsChanged -> targets.onBotsChanged(scope, event)
 

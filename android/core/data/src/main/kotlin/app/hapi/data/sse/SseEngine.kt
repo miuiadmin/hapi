@@ -64,7 +64,7 @@ sealed interface EngineEvent {
      * A post-handshake protocol event. Never `heartbeat`/`connection-changed`
      * (consumed by the engine) and never `Unknown` (dropped, mirroring web).
      */
-    data class Sync(val event: SyncEvent) : EngineEvent
+    data class Sync(val event: SyncEvent, val eventId: String? = null) : EngineEvent
 }
 
 /**
@@ -574,7 +574,7 @@ class SseEngine(
                 // Unknown-but-well-formed type: skipped without emission
                 // (redelivery cannot help), cursor advances below.
             }
-            else -> sub.events.emit(EngineEvent.Sync(parsed))
+            else -> sub.events.emit(EngineEvent.Sync(parsed, raw.id))
         }
 
         // At-least-once: the cursor moves past an event only after the

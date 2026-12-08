@@ -168,7 +168,7 @@ class SessionRowGestureTest {
         val longPressed = ArrayList<String>()
         // More rows than the screen holds, all in one tall item: a drag has somewhere to take the list.
         mount((0 until 40).map { row("row-%02d".format(it)) }, opened, longPressed)
-        val far = compose.onNodeWithTag("session-row-row-30")
+        val far = compose.onNodeWithTag("session-row-row-10")
         val before = far.fetchSemanticsNode().positionInRoot.y
 
         // A row in sight, dragged up by most of the screen: the finger stays on the screen.

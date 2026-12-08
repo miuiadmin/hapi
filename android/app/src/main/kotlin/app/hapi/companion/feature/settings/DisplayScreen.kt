@@ -1,19 +1,58 @@
 package app.hapi.companion.feature.settings
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import app.hapi.companion.ui.components.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.di.LocalAppGraph
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.ui.components.HapiTextField
+import app.hapi.companion.ui.theme.LocalThemeColors
+import app.hapi.companion.ui.theme.ThemeColor
+import app.hapi.companion.ui.theme.ThemeColorKey
+import app.hapi.companion.ui.theme.ThemeColors
+import app.hapi.companion.ui.theme.hapiTokens
+import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 /**
  * Display subpage of the settings hub (P2): the web `/settings/display` page
  * scoped to this roadmap slice — session-list preferences (preview limit,
  * active-only, pin-in-progress, status mode), the eleven session-header
- * metadata switches, and the font-scale tiers. Appearance (theme/Material You) stays
- * on the General subpage; fields whose Android consumption surface has not
- * landed on this branch still persist here, defaults aligned with the web.
+ * metadata switches, the font-scale tiers, and per-appearance custom colors.
+ * Appearance mode, presets, and Material You stay on the General subpage.
  */
 @Composable
 fun SettingsDisplayScreen(
@@ -21,6 +60,8 @@ fun SettingsDisplayScreen(
     onBack: () -> Unit,
 ) {
     val settings by viewModel.settings.collectAsState()
+    val graph = LocalAppGraph.current
+    val colors = LocalThemeColors.current
 
     SettingsDisplayContent(
         settings = settings,
@@ -37,6 +78,20 @@ fun SettingsDisplayScreen(
         onSetFontScale = viewModel::setFontScale,
         onSetHeaderMetadata = viewModel::setHeaderMetadata,
         onBack = onBack,
+        appearanceColors = {
+            SettingsThemeColors(
+                colors = colors,
+                onSetColor = { key, color ->
+                    graph.scope.launch { graph.themePrefs.setColor(colors.appearance, key, color) }
+                },
+                onResetColor = { key ->
+                    graph.scope.launch { graph.themePrefs.resetColor(colors.appearance, key) }
+                },
+                onResetAll = {
+                    graph.scope.launch { graph.themePrefs.resetAllColors(colors.appearance) }
+                },
+            )
+        },
     )
 }
 
@@ -58,12 +113,15 @@ internal fun SettingsDisplayContent(
     onSetShowPresenceBadge: (Boolean) -> Unit = {},
     onSetEagerLoading: (Boolean) -> Unit = {},
     onSetBaselineMode: (Boolean) -> Unit = {},
+    appearanceColors: (@Composable () -> Unit)? = null,
 ) {
     SettingsPage(
         title = stringResource(R.string.settings_category_display),
         onBack = onBack,
         description = stringResource(R.string.settings_category_display_summary),
     ) {
+        appearanceColors?.invoke()
+
         SettingsSection(title = stringResource(R.string.settings_section_display_sessions)) {
             StepperRow(
                 label = stringResource(R.string.settings_display_preview_limit),
@@ -220,6 +278,152 @@ internal fun SettingsDisplayContent(
             )
         }
     }
+}
+
+@Composable
+internal fun SettingsThemeColors(
+    colors: ThemeColors,
+    onSetColor: (ThemeColorKey, ThemeColor) -> Unit,
+    onResetColor: (ThemeColorKey) -> Unit,
+    onResetAll: () -> Unit,
+): Unit = key(colors.appearance) {
+    // A picker opened before a system appearance switch must not save into the new group.
+    var pickerKey by rememberSaveable { mutableStateOf<ThemeColorKey?>(null) }
+    var expandedByUser by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val customized = colors.overrides.isNotEmpty()
+    val expanded = expandedByUser ?: customized
+
+    SettingsCard {
+        SettingsRow(
+            label = stringResource(R.string.settings_display_theme_colors_title),
+            description = stringResource(R.string.settings_display_theme_colors_description),
+            value = stringResource(
+                if (customized) R.string.settings_display_theme_colors_customized
+                else R.string.settings_display_theme_colors_expand,
+            ),
+            modifier = Modifier.testTag("theme-colors-toggle"),
+            onClick = { expandedByUser = !expanded },
+        )
+        if (expanded) {
+            if (customized) {
+                SettingsDivider()
+                Box(Modifier.fillMaxWidth().padding(end = 12.dp), contentAlignment = Alignment.CenterEnd) {
+                    TextButton(onClick = onResetAll, modifier = Modifier.testTag("theme-colors-reset-all")) {
+                        Text(stringResource(R.string.settings_display_theme_colors_reset_all))
+                    }
+                }
+            }
+            for (colorKey in ThemeColorKey.entries) {
+                val value = colors.pickerValue(colorKey)
+                SettingsDivider()
+                SettingsRow(
+                    label = stringResource(colorKey.labelRes()),
+                    modifier = Modifier.testTag("theme-color-${colorKey.storageKey}")
+                        .semantics { stateDescription = value.hex },
+                    onClick = { pickerKey = colorKey },
+                    trailing = {
+                        if (colorKey in colors.overrides) {
+                            TextButton(
+                                onClick = { onResetColor(colorKey) },
+                                modifier = Modifier.testTag("theme-color-reset-${colorKey.storageKey}"),
+                            ) { Text(stringResource(R.string.settings_display_theme_colors_reset)) }
+                        }
+                        ThemeColorSwatch(value, Modifier.size(width = 36.dp, height = 28.dp))
+                    },
+                )
+            }
+        }
+    }
+
+    val colorKey = pickerKey
+    if (colorKey != null) {
+        ThemeColorPicker(
+            label = stringResource(colorKey.labelRes()),
+            initial = colors.pickerValue(colorKey),
+            onDismiss = { pickerKey = null },
+            onPick = { color ->
+                onSetColor(colorKey, color)
+                pickerKey = null
+            },
+        )
+    }
+}
+
+/** Visual RGB controls and precise hex entry for the same opaque color. */
+@Composable
+private fun ThemeColorPicker(label: String, initial: ThemeColor, onDismiss: () -> Unit, onPick: (ThemeColor) -> Unit) {
+    var draft by rememberSaveable { mutableStateOf(initial.hex) }
+    var lastRgb by rememberSaveable { mutableStateOf(initial.rgb) }
+    val parsed = ThemeColor.parse(draft)
+    val update: (String) -> Unit = { next ->
+        draft = next
+        ThemeColor.parse(next)?.let { lastRgb = it.rgb }
+    }
+    val save: () -> Unit = { parsed?.let(onPick) }
+    HapiAlertDialog(
+        title = { Text(label) },
+        onDismissRequest = onDismiss,
+        content = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ThemeColorSwatch(ThemeColor.fromRgb(lastRgb), Modifier.fillMaxWidth().height(40.dp))
+                HapiTextField(
+                    value = draft,
+                    onValueChange = update,
+                    enabled = true,
+                    placeholder = "#RRGGBB",
+                    label = "#RRGGBB",
+                    tag = "theme-color-hex",
+                    onDone = save,
+                    onEscape = onDismiss,
+                    maxLength = 32,
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                )
+                "RGB".forEachIndexed { index, channel ->
+                    val shift = (2 - index) * 8
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(channel.toString(), style = MaterialTheme.typography.bodyMedium)
+                        Slider(
+                            value = ((lastRgb shr shift) and 0xff).toFloat(),
+                            valueRange = 0f..255f,
+                            onValueChange = { value ->
+                                val rgb = (lastRgb and (0xff shl shift).inv()) or (value.roundToInt() shl shift)
+                                update(ThemeColor.fromRgb(rgb).hex)
+                            },
+                            modifier = Modifier.weight(1f).semantics { contentDescription = channel.toString() },
+                        )
+                    }
+                }
+            }
+        },
+        dismissButton = { HapiDialogDismissButton(stringResource(R.string.settings_cancel), onClick = onDismiss) },
+        confirmButton = {
+            HapiDialogConfirmButton(
+                stringResource(R.string.settings_save),
+                onClick = save,
+                enabled = parsed != null,
+                modifier = Modifier.testTag("theme-color-save"),
+            )
+        },
+    )
+}
+
+@Composable
+private fun ThemeColorSwatch(value: ThemeColor, modifier: Modifier) {
+    val shape = RoundedCornerShape(6.dp)
+    Box(modifier.background(value.color, shape).border(1.dp, MaterialTheme.hapiTokens.border, shape))
+}
+
+private fun ThemeColorKey.labelRes(): Int = when (this) {
+    ThemeColorKey.BACKGROUND -> R.string.settings_display_theme_colors_background
+    ThemeColorKey.SURFACE -> R.string.settings_display_theme_colors_surface
+    ThemeColorKey.TEXT -> R.string.settings_display_theme_colors_text
+    ThemeColorKey.HINT -> R.string.settings_display_theme_colors_hint
+    ThemeColorKey.ACCENT -> R.string.settings_display_theme_colors_accent
+    ThemeColorKey.BORDER -> R.string.settings_display_theme_colors_border
+    ThemeColorKey.USER_BUBBLE -> R.string.settings_display_theme_colors_user_bubble
 }
 
 // ------------------------------------------------------------- parts --

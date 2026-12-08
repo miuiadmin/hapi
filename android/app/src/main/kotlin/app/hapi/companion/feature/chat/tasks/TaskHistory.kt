@@ -103,12 +103,25 @@ private val runTextStyle: TextStyle = HapiTypography.wholeLines(TextStyle(fontSi
  * route hands the panel back to the forms at once.
  */
 @Composable
-internal fun TaskHistoryView(source: TaskHistorySource, onUnsupported: () -> Unit, modifier: Modifier = Modifier) {
+internal fun TaskHistoryView(
+    source: TaskHistorySource,
+    onUnsupported: () -> Unit,
+    modifier: Modifier = Modifier,
+    /**
+     * An invalidation signal: whenever this value changes, the runs are
+     * asked for again while the panel is open (web: React Query refetches
+     * the `sessionTasks` history when `session-tasks-changed` lands; the
+     * store's answer here is its `historyStale` generation for this session,
+     * which a ViewModel surface can hand down). Null keeps the
+     * load-while-shown behaviour unchanged.
+     */
+    invalidateOn: Any? = null,
+) {
     val tokens = MaterialTheme.hapiTokens
     // Not keyed on `source`: the chat builds its bridge anew on every recomposition, and the source is always this session's.
     var answer by remember { mutableStateOf<TaskHistory?>(null) }
     var again by remember { mutableIntStateOf(0) }
-    LaunchedEffect(again) { answer = source.load() }
+    LaunchedEffect(again, invalidateOn) { answer = source.load() }
     var handed by remember { mutableStateOf(false) }
     LaunchedEffect(answer) {
         // Once: the effect's first run can already read the answer the load above has just written.

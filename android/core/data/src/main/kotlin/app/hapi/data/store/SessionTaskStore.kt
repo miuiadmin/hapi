@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -101,8 +102,24 @@ class SessionTaskStore(
     /** Reads the list again and returns when it is answered. */
     suspend fun refreshNow(sessionId: String) = read(sessionId)
 
-    /** `session-tasks-changed`: the event names the session only; the tasks are read again. */
-    fun onTasksChanged(sessionId: String) = refresh(sessionId)
+    suspend fun refreshAfterGap(sessionId: String) {
+        invalidateHistory(sessionId)
+        read(sessionId)
+    }
+
+    /** `session-tasks-changed`: refresh once per replayable event, across both SSE pipes. */
+    fun onTasksChanged(sessionId: String, eventId: String? = null) {
+        synchronized(historyLock) {
+            // Older hubs can omit the id. Identical session-only payloads
+            // do not prove duplication, so accept both in that case.
+            if (!eventId.isNullOrEmpty()) {
+                if (!seenTaskEvents.add(sessionId to eventId)) return
+                if (seenTaskEvents.size > TASK_EVENT_DEDUP_LIMIT) seenTaskEvents.remove(seenTaskEvents.first())
+            }
+            invalidateHistoryLocked(sessionId)
+        }
+        refresh(sessionId)
+    }
 
     /** Session ids whose tasks have been tracked in this store (for gap resync). */
     fun knownSessionIds(): Set<String> = states.keys.toSet()
@@ -115,7 +132,11 @@ class SessionTaskStore(
     /** The session is gone: nothing of it is kept. */
     fun remove(sessionId: String) {
         states.remove(sessionId)
-        historyFresh.remove(sessionId)
+        synchronized(historyLock) {
+            history.remove(sessionId)
+            mutableHistoryStale.value = mutableHistoryStale.value - sessionId
+            _historyUnsupported.value = _historyUnsupported.value - sessionId
+        }
     }
 
     private suspend fun read(sessionId: String) {
@@ -185,8 +206,27 @@ class SessionTaskStore(
     private val _historyUnsupported = MutableStateFlow<Set<String>>(emptySet())
     val historyUnsupported: StateFlow<Set<String>> = _historyUnsupported
 
-    /** Each session's last runs and when they came; an answer younger than [HISTORY_FRESH_MS] is given again without asking. */
-    private val historyFresh = ConcurrentHashMap<String, Pair<Long, List<SessionTaskRun>>>()
+    private class HistorySlot(var generation: Long = 0, var answer: HistoryAnswer? = null)
+    private data class HistoryAnswer(val limit: Int, val at: Long, val runs: List<SessionTaskRun>)
+    private val historyLock = Any()
+    private val history = mutableMapOf<String, HistorySlot>()
+    private val seenTaskEvents = LinkedHashSet<Pair<String, String>>()
+    private val mutableHistoryStale = MutableStateFlow<Map<String, Long>>(emptyMap())
+
+    /** The generation of each session's last history invalidation; observers re-ask when it moves. */
+    val historyStale: StateFlow<Map<String, Long>> = mutableHistoryStale.asStateFlow()
+
+    /** Drops the session's cached history answer (web query invalidation; see [historyStale]). */
+    fun invalidateHistory(sessionId: String) {
+        synchronized(historyLock) { invalidateHistoryLocked(sessionId) }
+    }
+
+    private fun invalidateHistoryLocked(sessionId: String) {
+        val slot = history.getOrPut(sessionId) { HistorySlot() }
+        slot.answer = null
+        slot.generation += 1L
+        mutableHistoryStale.value = mutableHistoryStale.value + (sessionId to slot.generation)
+    }
 
     /**
      * The newest runs of a session's tasks, for the clock panel's History (web
@@ -196,18 +236,34 @@ class SessionTaskStore(
      * told as [TaskHistory.Unsupported].
      */
     suspend fun history(sessionId: String, limit: Int = 50): TaskHistory {
-        historyFresh[sessionId]?.let { (at, runs) -> if (now() - at < HISTORY_FRESH_MS) return TaskHistory.Runs(runs) }
+        val (slot, generation) = synchronized(historyLock) {
+            val current = this.history.getOrPut(sessionId) { HistorySlot() }
+            current.answer?.let { answer ->
+                if (answer.limit == limit && now() - answer.at < HISTORY_FRESH_MS) return TaskHistory.Runs(answer.runs)
+            }
+            current to current.generation
+        }
         var failure: Throwable? = null
         repeat(HISTORY_ASKS) { attempt ->
             // Off the caller's thread: the panel asks from the composition's, and a main thread may not read a body of this size.
             val result = withContext(Dispatchers.IO) { runs(sessionId, limit) }
             result.getOrNull()?.let { runs ->
-                historyFresh[sessionId] = now() to runs
+                // Check and publish together. A removed/reopened session also
+                // has a different slot even if its generation starts at zero.
+                synchronized(historyLock) {
+                    if (this.history[sessionId] === slot && slot.generation == generation) {
+                        slot.answer = HistoryAnswer(limit, now(), runs)
+                    }
+                }
                 return TaskHistory.Runs(runs)
             }
             val cause = checkNotNull(result.exceptionOrNull())
             if (isGone(cause)) {
-                _historyUnsupported.value = _historyUnsupported.value + sessionId
+                synchronized(historyLock) {
+                    if (this.history[sessionId] === slot && slot.generation == generation) {
+                        _historyUnsupported.value = _historyUnsupported.value + sessionId
+                    }
+                }
                 return TaskHistory.Unsupported
             }
             failure = cause
@@ -272,6 +328,8 @@ private const val HISTORY_ASKS = 3
 private val HISTORY_RETRY_MS = longArrayOf(1_000L, 2_000L)
 /** An answer this young is given again without asking (web `staleTime`). */
 private const val HISTORY_FRESH_MS = 15_000L
+/** Bounded event identities; the hub's SSE replay window is also bounded. */
+private const val TASK_EVENT_DEDUP_LIMIT = 4_096
 
 /**
  * Applies a change to the task as the hub will (web `applySessionTaskEdit`),

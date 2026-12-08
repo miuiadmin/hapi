@@ -78,7 +78,35 @@ data class SessionSummaryMetadata(
     val externalRefs: List<GithubPrExternalRef>? = null,
     /** Set when this session was superseded/reopened/migrated into a newer session. */
     val supersededBySessionId: String? = null,
+    /** Flattened from full `metadata.capabilities.conversationHistory` by the hub. */
+    val conversationHistory: ConversationHistoryCapabilities? = null,
 )
+
+/** Web `SessionList`'s row-menu fork modes. A known empty completed prefix differs from an unknown one. */
+enum class SessionListForkMode {
+    Hidden, Current, LatestCompleted, Archived, Running, NoCompleted;
+
+    val canFork: Boolean get() = this == Current || this == LatestCompleted || this == Archived
+}
+
+val SessionSummary.listForkMode: SessionListForkMode
+    get() {
+        val metadata = metadata ?: return SessionListForkMode.Hidden
+        if (metadata.flavor != "codex") return SessionListForkMode.Hidden
+        if (!active) {
+            return if (metadata.lifecycleState == "archived" && !metadata.agentSessionId.isNullOrBlank() && !metadata.machineId.isNullOrBlank()) {
+                SessionListForkMode.Archived
+            } else SessionListForkMode.Hidden
+        }
+        val history = metadata.conversationHistory
+        if (history?.forkCurrent != true) return SessionListForkMode.Hidden
+        if (!thinking) return SessionListForkMode.Current
+        return when (history.forkLatestCompleted) {
+            true -> SessionListForkMode.LatestCompleted
+            false -> SessionListForkMode.NoCompleted
+            null -> SessionListForkMode.Running
+        }
+    }
 
 /**
  * `MetadataSchema.lastModelError` as the list row reads it (the prompt-sized

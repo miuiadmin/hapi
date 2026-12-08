@@ -62,6 +62,8 @@
     <string name="home_settings">Settings</string>
     <string name="home_hub">Hub</string>
     <string name="home_hub_menu">Hubs and settings</string>
+    <!-- Web `browse.nav`: the header's folder button that opens the workspace directory browser. -->
+    <string name="home_browse">Browse</string>
     <string name="home_switch_hub">Switch hub</string>
     <string name="home_pair_another">Pair another hub…</string>
     <string name="home_sign_out">Sign out</string>
@@ -195,8 +197,8 @@
     <string name="settings_section_chat_tools">Tool cards</string>
     <string name="settings_chat_reasoning_collapsed">Collapse reasoning by default</string>
     <string name="settings_chat_reasoning_collapsed_description">Keep AI reasoning messages collapsed, including while streaming</string>
-    <string name="settings_chat_tool_cards_collapsed">Collapse tool cards by default</string>
-    <string name="settings_chat_tool_cards_collapsed_description">Fold plan-proposal cards until you open them</string>
+    <string name="settings_chat_tool_cards_collapsed">Collapse explored tool groups</string>
+    <string name="settings_chat_tool_cards_collapsed_description">Collapse Codex read and search activity; click to view details.</string>
     <string name="settings_section_chat_toolbar">Composer toolbar</string>
     <string name="settings_chat_toolbar_mode">Alignment</string>
     <string name="settings_chat_toolbar_mode_left">Left</string>
@@ -381,13 +383,31 @@
     <string name="settings_models_no_machines">no machines</string>
     <string name="settings_models_machines_synced">all machines synced</string>
     <string name="settings_models_machines_waiting">waiting on %1$s</string>
-    <string name="settings_models_broken_migration_title">Catalog could not migrate</string>
-    <string name="settings_models_broken_migration_body">The hub could not take stored keys out of its settings file at startup. Fix the file and restart the hub.</string>
+    <string name="settings_models_broken_migration_title">The model list is broken</string>
+    <string name="settings_models_broken_migration_body">The hub could not clear the keys an older version of hapi kept in the list, though it tried twice. Until it is repaired by hand, it is not read, not changed and not used; the hub\'s log says which step failed.</string>
+    <!-- Web `settings.models.broken.unreadable-not-set-aside`: the list is the wrong shape and the
+         hub could not even move it aside. A hub value without its own pair falls back to the
+         generic `settings_models_broken_unreadable_*` below, as before. -->
+    <string name="settings_models_broken_not_set_aside_title">The model list could not be read, and could not be set aside</string>
+    <string name="settings_models_broken_not_set_aside_body">The list kept in the hub\'s settings is not the shape this version reads, and the hub could not move it aside (the disk is full, or not writable). Nothing was changed: the list is still there as it was. Free some space, or make the disk writable, then restart the hub; the page then asks you to confirm, and the list is built again.</string>
+    <!-- Generic fallback for a broken value the web does not word yet (forward compatibility). -->
     <string name="settings_models_broken_unreadable_title">Catalog could not be read</string>
     <string name="settings_models_broken_unreadable_body">The stored catalog could not be read or set aside. Fix the hub settings file and restart.</string>
     <string name="settings_models_unreadable_title">Stored catalog could not be read</string>
     <string name="settings_models_unreadable_body">The hub set it aside without overwriting it. Confirm before writing a fresh list.</string>
     <string name="settings_models_unreadable_ack">Start a fresh list</string>
+    <!-- Web `settings.models.badge` and `settings.models.state.*` (`agentModelConfigLabels`): the
+         machines page's read-only "Model config: {state}" line under a machine. -->
+    <string name="settings_models_badge">Model config: %1$s</string>
+    <string name="settings_models_state_inert">Not configured</string>
+    <string name="settings_models_state_synced">Synced</string>
+    <string name="settings_models_state_drifted">Drifted</string>
+    <string name="settings_models_state_conflict">Env conflict</string>
+    <string name="settings_models_state_error">Error</string>
+    <string name="settings_models_state_pending">Syncing…</string>
+    <string name="settings_models_state_offline">Offline</string>
+    <string name="settings_models_state_needs_upgrade">Needs upgrade</string>
+    <string name="settings_models_state_unsupported">Not supported on this machine</string>
     <string name="settings_models_unknown_title">Catalog status unavailable</string>
     <string name="settings_models_unknown_body">The hub could not read its settings to tell whether the catalog is on or off.</string>
     <string name="settings_models_off_title">Model catalog is off</string>
@@ -790,10 +810,16 @@
     <string name="sessions_empty_loading_hint">Fetching the session list from the hub.</string>
     <string name="sessions_empty_offline_hint">Pull to retry once you are back online.</string>
     <string name="sessions_empty_hint">Start an agent with the hapi CLI and it will appear here.</string>
+    <!-- Web `sessions.empty.startSession` / `sessions.empty.browse`: the empty state's two buttons. -->
+    <string name="sessions_empty_start">Start a session</string>
+    <string name="sessions_empty_browse">Browse workspace</string>
     <string name="sessions_badge_pending">pending</string>
     <string name="sessions_action_unpin">Unpin</string>
     <string name="sessions_action_pin_project">Pin to project</string>
     <string name="sessions_action_pin_global">Pin globally</string>
+    <!-- Web session.action.unpinProject / unpinGlobal: the chat menu's two pin rows each unpin themselves. -->
+    <string name="sessions_action_unpin_project">Unpin from project</string>
+    <string name="sessions_action_unpin_global">Unpin globally</string>
     <string name="sessions_action_rename">Rename</string>
     <string name="session_more_actions">More actions</string>
     <string name="dialog_close">Close</string>
@@ -867,6 +893,10 @@
     <string name="sessions_action_rename_save">Save</string>
     <string name="sessions_action_copy_reference">Copy reference</string>
     <string name="sessions_reference_copied">Reference copied</string>
+    <!-- Web `session.action.fork` / `forkRunning` / `forkNoCompleted`: the list row's Fork entry. -->
+    <string name="sessions_action_fork">Fork session</string>
+    <string name="sessions_action_fork_running">Wait for the current turn to finish before forking this session.</string>
+    <string name="sessions_action_fork_no_completed">No completed turn is available to fork.</string>
     <string name="sessions_rename_suggest">Generate</string>
     <string name="sessions_rename_suggesting">Generating…</string>
     <string name="sessions_rename_suggest_error">Failed to generate a title. Please try again.</string>
@@ -1096,6 +1126,14 @@
     <string name="pending_row_waiting">Queued · waiting for the agent</string>
     <string name="pending_row_position">Queued · %1$d in line to send</string>
     <string name="pending_row_unknown">Delivery outcome unknown — retry or cancel explicitly</string>
+    <!-- Web `queuedMessages.steerRequesting` / `deliveryPending` / `compactionPending`: the three
+         in-flight wordings a settled row takes before where it waits (web `getUserSendStatusKey`). -->
+    <string name="pending_row_steer_requesting">Requesting delivery…</string>
+    <string name="pending_row_delivery_pending">Waiting for agent confirmation</string>
+    <string name="pending_row_compaction_pending">Compacting context — waiting for message acceptance</string>
+    <!-- Web `queuedMessages.fromTask` / `skipTaskPrompt`: a prompt a session task inserted offers Skip, not Cancel. -->
+    <string name="pending_row_from_task">From task</string>
+    <string name="pending_action_skip_task_prompt">Skip this message</string>
     <string name="pending_action_steer">Deliver into the running turn now</string>
     <string name="pending_action_deliver_now">Send now (skip the queue)</string>
     <string name="pending_row_parked">Stopped. Not sent yet</string>
@@ -1511,7 +1549,12 @@
     <string name="new_session_error_runner_upgrade_required">Upgrade and restart this machine’s HAPI runner before creating sessions.</string>
     <string name="new_session_error_no_available_agents">No supported Agents are installed on this machine.</string>
     <string name="new_session_error_selected_agent_unavailable">The selected Agent is no longer available on this machine. Refresh and choose another Agent.</string>
-    <string name="chat_back_to_latest">Back to latest</string>
+    <string name="chat_scroll_to_bottom">Scroll to bottom</string>
+    <!-- Web `misc.newMessage` (`{n} new message{s}`): the count pill on the jump-to-latest button. -->
+    <plurals name="chat_new_messages">
+        <item quantity="one">%1$d new message</item>
+        <item quantity="other">%1$d new messages</item>
+    </plurals>
     <string name="chat_search_target_unavailable">The searched message is no longer available.</string>
     <string name="chat_search_locating">Locating message…</string>
     <string name="chat_search_locate_failed">Could not load the message. Tap to retry.</string>
@@ -1563,6 +1606,10 @@
     <string name="tool_answer_note">Note</string>
     <string name="chat_view_full_message">View full message</string>
     <string name="chat_translate_input_on">Translate my messages to English</string>
+    <!-- Web `composer.translate.onDefaultTitle` / `onTitle` / `offTitle`: the EN chip above the composer. -->
+    <string name="composer_translate_on_default_title">Your messages are translated to English (hub default). Tap to turn off for this session.</string>
+    <string name="composer_translate_on_title">Your messages are translated to English in this session. Tap to turn off.</string>
+    <string name="composer_translate_off_title">Translate your messages to English in this session</string>
     <string name="chat_goal_banner_entered">Goal mode</string>
     <string name="chat_goal_banner_exited">Goal mode exited</string>
     <string name="chat_goal_banner_cleared">Goal mode ended</string>
@@ -1577,6 +1624,10 @@
     <string name="chat_translated_label">Translated</string>
     <string name="chat_translated_show_sent">Show English sent to agent</string>
     <string name="chat_translated_show_original">Show original</string>
+    <string name="chat_translated_pending">Translating…</string>
+    <string name="chat_translated_failed">Not translated</string>
+    <string name="chat_translated_failed_title">Translation failed, so your original text was sent to the agent.</string>
+    <string name="branch_imported_reference">Imported conversation reference</string>
     <string name="chat_full_message">Full message</string>
     <string name="chat_previous_part">Previous part</string>
     <string name="chat_next_part">Next part</string>

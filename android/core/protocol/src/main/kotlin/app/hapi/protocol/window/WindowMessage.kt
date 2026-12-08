@@ -58,6 +58,8 @@ data class WindowMessage(
      * re-hydrate it like the web's window persistence does.
      */
     val steered: Boolean = false,
+    /** Transient ownership of a local Steer receipt's hold; never serialized. */
+    internal val steerReceiptHold: Boolean = false,
 ) {
     val id: String get() = wire.id
     val seq: Long? get() = wire.seq
@@ -68,6 +70,18 @@ data class WindowMessage(
     val positionAt: Long get() = wire.positionAt
 
     val invokedAtOrNull: Long? get() = wire.invokedAtOrNull
+
+    /**
+     * Web `message.deliveryPending === true`: a live dispatch is still
+     * unconfirmed (the wire flag the hub serves for `delivery_state =
+     * 'dispatching'`, or the client's own marking of a steer in flight). Not
+     * an invitation to resend — see [MessageWindowLogic.markDispatching].
+     */
+    val deliveryPending: Boolean get() = wire.deliveryPending == true
+
+    /** Authoritative delivery verdict, with the collapsed status as a fallback for older snapshots. */
+    val deliveryUnconfirmed: Boolean
+        get() = wire.deliveryState == "indeterminate" || deliveryPending || status == MessageStatus.Indeterminate
 
     /** A row is optimistic iff it has a localId and `id === localId`. */
     val isOptimistic: Boolean
@@ -89,7 +103,7 @@ data class WindowMessage(
 fun DecryptedMessage.asWindowMessage(status: MessageStatus? = null): WindowMessage =
     WindowMessage(
         this,
-        status ?: if (deliveryState == "indeterminate") MessageStatus.Indeterminate else null,
+        status ?: if (deliveryState == "indeterminate" || deliveryPending == true) MessageStatus.Indeterminate else null,
     )
 
 /**
@@ -107,9 +121,8 @@ internal object WindowMessageSerializer : KSerializer<WindowMessage> {
             ?: throw SerializationException("WindowMessage supports JSON only")
         val obj = input.decodeJsonElement() as? JsonObject
             ?: throw SerializationException("WindowMessage must be a JSON object")
-        return WindowMessage(
-            wire = input.json.decodeFromJsonElement(DecryptedMessage.serializer(), obj),
-            status = MessageStatus.fromWire(obj["status"].stringOrNull),
+        val wire = input.json.decodeFromJsonElement(DecryptedMessage.serializer(), obj)
+        return wire.asWindowMessage(MessageStatus.fromWire(obj["status"].stringOrNull)).copy(
             steered = obj["steered"].boolOrNull ?: false,
         )
     }

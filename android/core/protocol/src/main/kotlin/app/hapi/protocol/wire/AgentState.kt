@@ -22,6 +22,15 @@ data class AgentState(
      * it says nothing.
      */
     val steeringActive: Boolean? = null,
+    /**
+     * Observed dequeue during live context compaction (`AgentStateSchema`,
+     * `shared/src/schemas.ts`); **not** a consumption ACK. The ids are
+     * `localId`s of queued rows the Codex CLI pulled for compaction; the web
+     * gates them on `agentFlavor === 'codex' && session.active &&
+     * agentState.steeringActive === true` before showing
+     * `queuedMessages.compactionPending` (`SessionChat.tsx`).
+     */
+    val codexCompactionPendingMessageIds: List<String>? = null,
     /** `'local' | 'remote' | 'pty'` — mode the session was started in. */
     val startingMode: String? = null,
     /** Pending requests keyed by request id (the `:rid` in the approve/deny routes). */

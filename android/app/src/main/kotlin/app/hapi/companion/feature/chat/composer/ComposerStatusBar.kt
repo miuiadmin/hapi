@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Icon
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -37,6 +39,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -57,6 +63,23 @@ import java.util.Locale
 
 /** The word beside the dot; the first that applies wins, in declaration order (web `getConnectionStatus`). */
 internal enum class StatusWord { RESTORING, OFFLINE, PENDING, THINKING, BACKGROUND_TASKS, ONLINE }
+
+/**
+ * The composer's EN chip (web `StatusBarInputTranslation`): the toggle for
+ * translating this session's messages to English, drawn at the head of the
+ * settings on the right of the line. [fromDefault] says the state comes from
+ * the hub-wide default rather than a per-session choice; [pending] says a
+ * toggle is on its way to the hub (the chip stands disabled at 60% until it
+ * answers).
+ */
+data class ComposerInputTranslation(
+    /** Effective state: the session's explicit choice, else the hub default. */
+    val enabled: Boolean,
+    /** True when [enabled] comes from the hub default rather than a per-session choice. */
+    val fromDefault: Boolean = false,
+    val pending: Boolean = false,
+    val onToggle: () -> Unit,
+)
 
 /**
  * What the line above the card says besides the connection: what the session
@@ -88,6 +111,8 @@ data class ComposerStatus(
     /** A collaboration or agent mode, in blue. */
     val modeLabel: String? = null,
     val permissionMode: PermissionMode? = null,
+    /** The EN chip (web `StatusBar.inputTranslation`); null hides it. */
+    val inputTranslation: ComposerInputTranslation? = null,
 )
 
 /** Web `getConnectionStatus` without its voice case: the first that applies wins. */
@@ -326,6 +351,9 @@ internal fun ComposerStatusBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(GroupGap),
             ) {
+                // Web `InputTranslationChip` leads the settings: the glyph and "EN",
+                // in the link colour while on, the hint at 70% while off.
+                status.inputTranslation?.let { InputTranslationChip(it) }
                 status.effortLabel?.let { SettingsText(it, hint) }
                 if (status.fastMode) SettingsText("fast", StatusColors.Green)
                 status.modeLabel?.let { SettingsText(it, StatusColors.Blue500) }
@@ -411,6 +439,64 @@ private fun SettingsText(text: String, color: Color, modifier: Modifier = Modifi
         softWrap = false,
         modifier = modifier,
     )
+}
+
+/**
+ * The composer's EN chip (web `InputTranslationChip`): the translate glyph
+ * beside "EN" (`gap-0.5`, `text-xs leading-none`), in the link colour while
+ * the session translates, the hint colour at 70% while it does not. It says
+ * what a tap does in its label — the web's three titles, one for each state
+ * (`composer.translate.onDefaultTitle` / `onTitle` / `offTitle`) — and stands
+ * disabled at 60% while a toggle is on its way (web
+ * `disabled:cursor-default disabled:opacity-60`), as a control that is
+ * pressed does (web `aria-pressed`).
+ */
+@Composable
+private fun InputTranslationChip(state: ComposerInputTranslation, modifier: Modifier = Modifier) {
+    val link = MaterialTheme.hapiTokens.link
+    val hint = MaterialTheme.hapi.hint
+    val title = stringResource(
+        when {
+            state.enabled && state.fromDefault -> R.string.composer_translate_on_default_title
+            state.enabled -> R.string.composer_translate_on_title
+            else -> R.string.composer_translate_off_title
+        },
+    )
+    val chipStyle = MaterialTheme.typography.bodySmall.copy(lineHeight = 12.sp)
+    // Web: the off state sits at 70%, and a pending toggle at 60% (disabled).
+    val chipAlpha = when {
+        state.pending -> 0.6f
+        !state.enabled -> 0.7f
+        else -> 1f
+    }
+    Row(
+        modifier = modifier
+            .testTag("composer-translate-toggle")
+            .alpha(chipAlpha)
+            .clickable(enabled = !state.pending, onClick = state.onToggle)
+            .semantics(mergeDescendants = true) {
+                contentDescription = title
+                role = Role.Checkbox
+                selected = state.enabled
+                if (state.pending) disabled()
+            },
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            HapiIcons.Translate,
+            contentDescription = null,
+            tint = if (state.enabled) link else hint,
+            modifier = Modifier.size(12.dp),
+        )
+        Text(
+            text = "EN",
+            style = chipStyle,
+            color = if (state.enabled) link else hint,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
 }
 
 private fun Placeable.firstBaseline(): Int =

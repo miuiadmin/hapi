@@ -300,12 +300,16 @@ class SessionStore(
                 }
             )
         }
+        updateDetailLocal(sessionId) { it.copy(pinned = mode == "project", globalPinned = mode == "global") }
         try {
             api.setSessionPinMode(sessionId, mode)
         } catch (error: Exception) {
-            // Roll forward to server truth instead of restoring a stale list
+            // Roll forward to server truth instead of restoring stale caches
             // (SSE may have moved other rows since the optimistic write).
             scheduleRefresh()
+            if (_details.value.containsKey(sessionId)) {
+                scope.launch { runCatching { loadSessionDetail(sessionId) } }
+            }
             throw error
         }
     }

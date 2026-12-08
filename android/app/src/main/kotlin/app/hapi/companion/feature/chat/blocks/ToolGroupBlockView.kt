@@ -20,6 +20,7 @@ import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,7 +78,11 @@ internal fun ToolGroupBlockView(
     val inspection = LocalChatInspection.current
     val resources = LocalContext.current.resources
     val exploration = block.presentationMode == "codex-exploration"
-    var open by rememberSaveable(block.id) { mutableStateOf(block.defaultOpen) }
+    var open by key(block.id, block.presentationMode, block.defaultOpen) {
+        // Ordinary tool updates keep a user's explicit fold; a setting change
+        // supplies a new default even if the group keeps its boundary ids.
+        rememberSaveable { mutableStateOf(block.defaultOpen) }
+    }
     // A new navigation can repeat the same target after this row is disposed.
     var revealedTarget by remember(block.id) { mutableStateOf<String?>(null) }
     val revealKey = target?.revealKey

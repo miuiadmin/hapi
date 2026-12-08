@@ -56,23 +56,30 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
 import app.hapi.companion.feature.chat.blocks.UserTextBlockView
+import app.hapi.companion.feature.chat.blocks.rememberUserTextPresentation
 import app.hapi.companion.feature.chat.share.ShareTurnSelection
 import app.hapi.data.store.ChatHistoryPagingState
 import app.hapi.protocol.chat.AggregatedAssistantMeta
+import app.hapi.protocol.chat.AgentEventBlock
 import app.hapi.protocol.chat.AgentReasoningBlock
+import app.hapi.protocol.chat.AgentTextBlock
+import app.hapi.protocol.chat.ChatBlock
 import app.hapi.protocol.chat.CliOutputBlock
 import app.hapi.protocol.chat.CodexReviewBlock
 import app.hapi.protocol.chat.GeneratedImageBlock
@@ -98,6 +105,103 @@ private data class TranscriptItem(val block: VisibleChatBlock) {
     val id: String get() = block.stableId
     val key: String get() = block.transcriptKey
 }
+
+/**
+ * Snapshot of the blocks the reader had already seen when they left the tail
+ * (web `UnseenWatermark`): compared against the blocks now in the window to
+ * answer "how much new content is below me". Tracks localId beside the block
+ * id because a block's id is not stable — an optimistic row is replaced by
+ * the stored row carrying the same localId under a new server id — so
+ * without it the reader's own message would read as new content the moment
+ * its echo arrives.
+ */
+internal data class UnseenWatermark(val ids: Set<String>, val localIds: Set<String>)
+
+/** Web `createUnseenWatermark`: what the window held, in both of its ids. */
+internal fun createUnseenWatermark(blocks: List<VisibleChatBlock>): UnseenWatermark {
+    val ids = HashSet<String>()
+    val localIds = HashSet<String>()
+    for (block in blocks) {
+        ids.add(block.stableId)
+        if (block is ToolGroupBlock) {
+            // A display-mode switch can replace a group with its member
+            // tool-call blocks: keep those ids too, so the same historical
+            // tools are not reported as new content.
+            for (tool in block.tools) {
+                ids.add(tool.id)
+                tool.localId?.let(localIds::add)
+            }
+        }
+        localIdOf(block)?.let(localIds::add)
+    }
+    return UnseenWatermark(ids, localIds)
+}
+
+/** The localId a block carries, or null where the kind has none (web `getLocalId`). */
+private fun localIdOf(block: VisibleChatBlock): String? = when (block) {
+    is ToolGroupBlock -> null
+    is ChatBlock -> when (block) {
+        is UserTextBlock -> block.localId
+        is AgentTextBlock -> block.localId
+        is AgentReasoningBlock -> block.localId
+        is CodexReviewBlock -> block.localId
+        is CliOutputBlock -> block.localId
+        is GeneratedImageBlock -> block.localId
+        is ToolCallBlock -> block.localId
+        is AgentEventBlock -> null
+    }
+}
+
+/** Web `isKnownBlock`: the watermark saw this block, by either id, or as a group it absorbed. */
+private fun isKnownBlock(block: VisibleChatBlock, watermark: UnseenWatermark): Boolean {
+    if (block.stableId in watermark.ids) return true
+    val localId = localIdOf(block)
+    if (localId != null && localId in watermark.localIds) return true
+    // A lone tool-call renders under its own id until a second eligible tool
+    // arrives and absorbs it into a group; match on the member ids so the
+    // absorption itself is not read as new content.
+    if (block is ToolGroupBlock) {
+        return block.firstToolId in watermark.ids || block.lastToolId in watermark.ids
+    }
+    return false
+}
+
+/**
+ * Web `countRenderedRowsAfter`: the rows that appeared after the anchor.
+ * Blocks are not rows — a run of adjacent assistant-role blocks renders as
+ * one card, so reasoning + text + a tool call is a single new row. The role
+ * assignment is the protocol's own [visibleBlockRole], as on the web.
+ */
+private fun countRenderedRowsAfter(blocks: List<VisibleChatBlock>, anchor: Int): Int {
+    var rows = 0
+    var previousRole = visibleBlockRole(blocks[anchor])
+    for (index in anchor + 1 until blocks.size) {
+        val role = visibleBlockRole(blocks[index])
+        if (role != "assistant" || previousRole != "assistant") rows += 1
+        previousRole = role
+    }
+    return rows
+}
+
+/**
+ * Web `countUnseenBlocks`: the rendered rows that appeared after the last
+ * block the watermark knows about — what the reader would find by scrolling
+ * down. Anchor-based, not timestamp-based: the window is not monotonic in
+ * time, and prepended history lands before the anchor, so it is free. If
+ * every seen block was trimmed out of the window, nothing is claimed rather
+ * than the whole window being called new.
+ */
+internal fun countUnseenBlocks(blocks: List<VisibleChatBlock>, watermark: UnseenWatermark?): Int {
+    if (watermark == null || watermark.ids.isEmpty()) return 0
+    for (index in blocks.indices.reversed()) {
+        if (isKnownBlock(blocks[index], watermark)) return countRenderedRowsAfter(blocks, index)
+    }
+    return 0
+}
+
+/** The cap the pill shows before it stops counting ("99+", web `HappyThread`). */
+internal const val UNSEEN_COUNT_CAP: Int = 99
+
 
 /** Positive-order keys preserve the TOP reading anchor, including tall rows
  * whose bottom is still streaming. Ordinary prepends never request a jump. */
@@ -171,6 +275,19 @@ internal fun ChatTranscript(
     // Restore intent with LazyListState, otherwise the first tail effect
     // overwrites a saved history position on navigation/activity recreation.
     var followsTail by readingState::followsTail
+    // The "N new messages" pill (web `useUnseenBlockCount`): the watermark of
+    // what was seen is taken in this recomposition, the moment the reader
+    // leaves the tail, and cleared on return — so the first frame after
+    // leaving already reports 0 rather than a stale count. It is seeded from
+    // the reading state the session was left in: returning to a session that
+    // was left in history mode is not a fresh leave, and captures nothing.
+    var unseenLeftTailAt by remember(state.sessionId) { mutableStateOf(followsTail) }
+    var unseenWatermark by remember(state.sessionId) { mutableStateOf<UnseenWatermark?>(null) }
+    if (followsTail != unseenLeftTailAt) {
+        unseenLeftTailAt = followsTail
+        unseenWatermark = if (followsTail) null else createUnseenWatermark(state.blocks)
+    }
+    val unseenCount = remember(state.blocks, unseenWatermark) { countUnseenBlocks(state.blocks, unseenWatermark) }
     var consumedJumpToken by rememberSaveable(state.sessionId) { mutableLongStateOf(0) }
     var correctingTail by remember(state.sessionId) { mutableStateOf(false) }
     var correctingTarget by remember(state.sessionId) { mutableStateOf(false) }
@@ -528,14 +645,28 @@ internal fun ChatTranscript(
                                     },
                                 )
                             }
-                            ChatBlockCard(
-                                block = row.block,
-                                basePath = state.basePath,
-                                // A tool part's own padding (`py-1`).
-                                modifier = if (row.block.isToolPart()) Modifier.padding(vertical = 4.dp) else Modifier,
-                                processSteps = state.processSteps[row.id],
-                                target = cardTarget,
-                            )
+                            val userBlock = row.block as? UserTextBlock
+                            val userPresentation = userBlock?.let {
+                                rememberUserTextPresentation(
+                                    it, state.header.translateInput, state.header.hasConversationBranch,
+                                )
+                            }
+                            if (userBlock != null && userPresentation != null) {
+                                UserTextBlockView(
+                                    userBlock,
+                                    userPresentation,
+                                    bubbleModifier = cardTarget?.modifier ?: Modifier,
+                                )
+                            } else {
+                                ChatBlockCard(
+                                    block = row.block,
+                                    basePath = state.basePath,
+                                    // A tool part's own padding (`py-1`).
+                                    modifier = if (row.block.isToolPart()) Modifier.padding(vertical = 4.dp) else Modifier,
+                                    processSteps = state.processSteps[row.id],
+                                    target = cardTarget,
+                                )
+                            }
                             // One row under the message (web `MessageActions`):
                             // copy, the history actions, share-a-turn, details
                             // and the time — a user message's in reverse.
@@ -558,7 +689,7 @@ internal fun ChatTranscript(
                                 ShareTurnSelection.canAnchorShareTurn(row.block)
                             }
                             val userText = when (val block = row.block) {
-                                is UserTextBlock -> block.text
+                                is UserTextBlock -> userPresentation?.text
                                 is CliOutputBlock -> block.text.takeIf { block.source == "user" }
                                 else -> null
                             }
@@ -607,11 +738,13 @@ internal fun ChatTranscript(
                             horizontal = 12.dp,
                         ) {
                             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
-                                // The exact delivered bubble and footer footprint. A send
-                                // changes the metadata, not the size or painting of the text.
+                                // Same bubble and footer as a delivered prompt; while
+                                // translation is pending the bubble also says so.
                                 UserTextBlockView(
                                     block = waiting.block,
                                     modifier = Modifier.testTag("chat-waiting-row"),
+                                    translationEnabled = state.header.translateInput,
+                                    hasConversationBranch = state.header.hasConversationBranch,
                                 )
                                 MessageActionsRow(alignEnd = true, sendStatus = {
                                     WaitingMessageStatus(waiting, onOpenWaitingActions)
@@ -622,10 +755,14 @@ internal fun ChatTranscript(
                 }
             }
         }
-        if (targetMessageId != null || !followsTail || state.requiresLatestReset || jumpingLatest) {
+        // Web: the count pill shows whenever something is unseen
+        // (`NewMessagesIndicator`); the plain button shows only while nothing
+        // is (`shouldRenderScrollToBottomButton`).
+        if (targetMessageId != null || !followsTail || state.requiresLatestReset || jumpingLatest || unseenCount > 0) {
             JumpToLatestButton(
                 jumping = jumpingLatest,
                 onClick = onJumpToLatest,
+                unseenCount = unseenCount,
                 modifier = Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 12.dp),
             )
         }
@@ -635,21 +772,37 @@ internal fun ChatTranscript(
 /**
  * Floating round button to jump back to the latest messages in the thread —
  * matches the web's circular `ScrollToBottomButton` and native iOS/Android
- * circular floating controls rather than a labelled text pill.
+ * circular floating controls rather than a labelled text pill. While
+ * [unseenCount] rows landed below the reader, the web swaps the chevron for
+ * the button's filled form with the count in it (10px tabular numerals, 99
+ * at most — `ScrollToBottomButton`'s `99+`), so the button itself says how
+ * much is waiting; the circle keeps this port's 40dp reach under a finger.
  */
 @Composable
 internal fun JumpToLatestButton(
     jumping: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** How many rendered rows landed below the reader; 0 draws the chevron. */
+    unseenCount: Int = 0,
 ) {
     val tokens = MaterialTheme.hapiTokens
-    val label = stringResource(R.string.chat_back_to_latest)
+    val hasCount = unseenCount > 0
+    val label = if (hasCount) {
+        // Web: `${t('misc.newMessage')} — ${t('misc.scrollToBottom')}`.
+        "${pluralStringResource(R.plurals.chat_new_messages, unseenCount, unseenCount)} — ${
+            stringResource(R.string.chat_scroll_to_bottom)
+        }"
+    } else {
+        stringResource(R.string.chat_scroll_to_bottom)
+    }
     Surface(
         shape = CircleShape,
-        color = tokens.dialogBg,
-        contentColor = tokens.fg,
-        border = BorderStroke(1.dp, tokens.border),
+        // Web: the count form is `bg-[var(--app-button)]` with its own border
+        // and text; the plain form is the secondary surface with a hairline.
+        color = if (hasCount) tokens.button else tokens.dialogBg,
+        contentColor = if (hasCount) tokens.buttonText else tokens.fg,
+        border = BorderStroke(1.dp, if (hasCount) tokens.button else tokens.border),
         shadowElevation = 6.dp,
         tonalElevation = 0.dp,
         modifier = modifier
@@ -669,6 +822,18 @@ internal fun JumpToLatestButton(
                     strokeWidth = 2.dp,
                     color = tokens.fg,
                 )
+            } else if (hasCount) {
+                // `text-[10px] font-semibold leading-none tabular-nums`, the 99+ cap included.
+                Text(
+                    text = if (unseenCount > UNSEEN_COUNT_CAP) "${UNSEEN_COUNT_CAP}+" else unseenCount.toString(),
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 10.sp,
+                        lineHeight = 10.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.testTag("chat-latest-unseen"),
+                )
             } else {
                 Icon(
                     imageVector = HapiIcons.ChevronDown,
@@ -684,8 +849,10 @@ internal fun JumpToLatestButton(
 /** Web `PendingUserMessage`: words and the actions affordance share the settled message's footer. */
 @Composable
 private fun WaitingMessageStatus(waiting: ThreadWaitingRow, onOpenActions: (() -> Unit)?) {
-    val uncertain = waiting.row.indeterminate && !waiting.row.sending
-    val status = stringResource(if (uncertain) R.string.pending_row_unknown else waiting.phase.label)
+    // The phase already says what the web's status key says — including the
+    // three unsettled wordings, and "outcome unknown" for a row that must be
+    // resolved (its clock keeps the settled look, as on the web).
+    val status = stringResource(waiting.phase.label)
     val ink = sendLineInk(SendLineSurface.Panel)
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
@@ -693,7 +860,7 @@ private fun WaitingMessageStatus(waiting: ThreadWaitingRow, onOpenActions: (() -
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SendStatusIcon(if (uncertain) SendPhase.Waiting else waiting.phase, ink)
+            SendStatusIcon(waiting.phase, ink)
             Text(text = status, style = sendLineStyle, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (onOpenActions != null) {

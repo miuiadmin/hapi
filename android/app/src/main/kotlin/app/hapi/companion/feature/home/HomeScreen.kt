@@ -50,6 +50,8 @@ fun HomeScreen(
     connectionChrome: ConnectionChrome? = null,
     /** Runner version-skew banner state; null hides the banner (slice C-②). */
     runnerSkewChrome: RunnerSkewChrome? = null,
+    /** Browse workspace roots; hidden when the parent route has none. */
+    onBrowse: (() -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val botListState by viewModel.botListState.collectAsState()
@@ -95,6 +97,7 @@ fun HomeScreen(
                 onOpenSettings = onOpenSettings,
                 onSignOut = { showSignOutConfirm = true },
                 onNewSession = onNewSession,
+                onBrowse = onBrowse,
                 onNewBot = if (botsSupported) { { createBotOpen = true } } else null,
                 machine = machineLine,
                 viewMenuOpen = viewMenuOpen,
@@ -134,6 +137,10 @@ fun HomeScreen(
                 modifier = Modifier.fillMaxSize(),
                 sessionExport = sessionExport,
                 onNewSessionInGroup = onNewSessionInGroup,
+                // The web's empty state has the same two buttons its header does.
+                onNewSession = onNewSession,
+                onBrowse = onBrowse,
+                onForkSession = if (viewModel.sessionForkAvailable) viewModel::requestSessionFork else null,
             )
         }
     }

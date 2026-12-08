@@ -1,5 +1,6 @@
 package app.hapi.protocol.chat
 
+import app.hapi.protocol.wire.boolOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -491,6 +492,43 @@ class UserTextBlock(
  */
 val UserTextBlock.translatedFrom: String?
     get() = asString(asObject(meta)?.get("translatedFrom"))
+
+/**
+ * The hub could not translate the prompt (`meta.translationFailed === true`,
+ * web `assistant-runtime.ts` → `HappyChatMessageMetadata.translationFailed`):
+ * the row shows "translation failed" and the original text it actually sent.
+ * A failed translation is not a failed send — no retry that would resend it.
+ */
+val UserTextBlock.translationFailed: Boolean
+    get() = asObject(meta)?.get("translationFailed").boolOrNull == true
+
+/**
+ * Which of the three translation markers a user row carries (web
+ * `UserMessage.tsx`): translated (with what the user typed), failed, or —
+ * while a send is out with translation on and the text is not a `/`
+ * command — pending. None of them otherwise.
+ */
+enum class UserTextTranslationState { TRANSLATED, FAILED, PENDING, NONE }
+
+/**
+ * The translation state of a user row as the thread words it (web
+ * `UserMessage.tsx` `isTranslated` / `translationFailed` / pending branch).
+ * `translationEnabled` is the session's effective input-translation state;
+ * a row still on this device (`status == "sending"`) is the one that can be
+ * pending — the pending bubble is the waiting row, and a stored row never is.
+ */
+fun userTextTranslationState(
+    block: UserTextBlock,
+    translationEnabled: Boolean,
+): UserTextTranslationState {
+    val from = block.translatedFrom
+    if (from != null) return UserTextTranslationState.TRANSLATED
+    if (block.translationFailed) return UserTextTranslationState.FAILED
+    if (block.status == "sending" && translationEnabled && !block.text.trimStart().startsWith("/")) {
+        return UserTextTranslationState.PENDING
+    }
+    return UserTextTranslationState.NONE
+}
 
 class AgentTextBlock(
     override val id: String,

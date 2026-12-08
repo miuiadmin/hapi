@@ -119,7 +119,46 @@ data class SessionMetadata(
     val externalRefs: List<GithubPrExternalRef>? = null,
     /** Set when this session was superseded/reopened/migrated into a newer session. */
     val supersededBySessionId: String? = null,
+    /**
+     * `metadata.conversationBranch` (`MetadataSchema`): this session was
+     * created by a portable branch that carries visible reference context
+     * (never native session ids). The first user message of such a session
+     * has a `localId` of `branch-<requestId>` and carries the imported
+     * reference ahead of the `NEW_USER_INSTRUCTION:` marker — the chat splits
+     * that row for display (`chat/branchImport.kt`), the header links back to
+     * [ConversationBranchMetadata.sourceSessionId].
+     */
+    val conversationBranch: ConversationBranchMetadata? = null,
 )
+
+/**
+ * `metadata.conversationBranch` (`MetadataSchema`, `shared/src/schemas.ts`).
+ * Closed enums (`boundary`… `state`, `workspace`) stay raw strings so an
+ * unknown future value cannot fail the whole metadata decode; interpret via
+ * [ConversationBranchMetadata.isStarted] & friends.
+ */
+@Serializable
+data class ConversationBranchMetadata(
+    /** The HAPI session the reference context came from. */
+    val sourceSessionId: String,
+    val messageLocalId: String? = null,
+    val messageId: String? = null,
+    /** `'before' | 'after'` — which side of the boundary row was imported. */
+    val boundary: String,
+    /** Always `'visible-text'` on the wire (kept raw for future modes). */
+    val mode: String,
+    /** Guards a retried branch request against replaying a different one. */
+    val requestFingerprint: String,
+    /** `'launching' | 'started' | 'uncertain'` — a non-`started` state says so in the header. */
+    val state: String,
+    val createdAt: Long,
+    /** How many reference entries the import carried. */
+    val messageCount: Long,
+    /** `'current' | 'worktree'`. */
+    val workspace: String,
+) {
+    val isStarted: Boolean get() = state == "started"
+}
 
 /** `metadata.piSelectedModel` — `{provider, modelId}` (`MetadataSchema`). */
 @Serializable

@@ -22,6 +22,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -55,6 +56,10 @@ import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.feature.chat.ChatHost
 import app.hapi.companion.feature.chat.ChatViewModel
+import app.hapi.companion.feature.chat.ForkPreviewDialog
+import app.hapi.companion.feature.chat.ForkPreviewErrorDialog
+import app.hapi.companion.feature.chat.HistoryActionConfirmDialog
+import app.hapi.companion.feature.chat.PendingHistoryAction
 import app.hapi.companion.feature.chat.InSessionMatchMemoryCache
 import app.hapi.companion.feature.chat.attachments.AttachmentPreparer
 import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
@@ -100,6 +105,9 @@ import app.hapi.companion.feature.files.filesDirExpandDataStore
 import app.hapi.companion.feature.files.FilesViewModel
 import app.hapi.companion.feature.files.ViewerMode
 import app.hapi.companion.feature.home.HomeScreen
+import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPage
+import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserController
+import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
 import app.hapi.companion.feature.newsession.ApiNewSessionGateway
 import app.hapi.companion.feature.newsession.NewSessionPrefs
 import app.hapi.companion.feature.newsession.NewSessionScreen
@@ -238,6 +246,9 @@ object Routes {
     const val SCRATCHLIST = "chat/{sessionId}/scratchlist"
 
     fun scratchlist(sessionId: String) = "chat/$sessionId/scratchlist"
+
+    /** Workspace browser entry from Home; distinct from a chat's file view. */
+    const val BROWSE = "browse"
 
     /** New-session form (B-M3d); optional machine and directory preselect. */
     const val NEW_SESSION = "newSession?machineId={machineId}&directory={directory}"
@@ -536,20 +547,25 @@ fun HapiNavigation() {
                 // swap — the old hub's fetcher cannot finish a row the new
                 // hub is showing.
                 key(hubGraph) {
+                    val listModel = holder.forHub(
+                        hubGraph,
+                        graph.sessionListOrderPrefs,
+                        graph.displayPrefs,
+                        graph.sessionGroupCollapsePrefs,
+                        graph.sessionGroupDisplayPrefs,
+                    )
+                    val machines by listModel.machinesList.collectAsState()
                     HomeScreen(
-                        viewModel = holder.forHub(
-                            hubGraph,
-                            graph.sessionListOrderPrefs,
-                            graph.displayPrefs,
-                            graph.sessionGroupCollapsePrefs,
-                            graph.sessionGroupDisplayPrefs,
-                        ),
+                        viewModel = listModel,
                         activeHubUrl = activeHubUrl,
                         pairedHubs = registryState.hubs,
                         onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
                         onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
                         onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
                         onOpenSession = { sessionId, target -> openChatFromHub(hubGraph, sessionId, target) },
+                        onBrowse = if (machines.any { RemoteDirectoryPath.workspaceRoots(it).isNotEmpty() }) {
+                            { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
+                        } else null,
                         onNewSession = { navController.navigate(Routes.newSession()) },
                         onNewSessionInGroup = { machineId, directory ->
                             navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
@@ -559,7 +575,22 @@ fun HapiNavigation() {
                         runnerSkewChrome = hubGraph.runnerSkewChrome,
                         sessionExport = hubGraph.sessionExportSupport,
                     )
+                    SessionListForkHost(listModel) { openChatFromHub(hubGraph, it) }
                 }
+            }
+        }
+
+        composable(Routes.BROWSE) {
+            val hubGraph = activeHubGraph ?: return@composable
+            key(hubGraph) {
+                HomeBrowseRoute(
+                    hubGraph = hubGraph,
+                    graph = graph,
+                    onBack = { navController.popBackStack() },
+                    onStart = { machineId, path ->
+                        navController.navigate(Routes.newSession(machineId, path)) { launchSingleTop = true }
+                    },
+                )
             }
         }
 
@@ -622,9 +653,26 @@ fun HapiNavigation() {
                 key = "settingsMachines:${hubGraph.hubUrl}",
                 factory = viewModelFactory { MachinesViewModelHolder(hubGraph) },
             )
+            var modelConfigStates by remember(hubGraph) { mutableStateOf(emptyMap<String, String>()) }
+            LaunchedEffect(hubGraph, currentRoute) {
+                if (currentRoute == Routes.SETTINGS_MACHINES) {
+                    modelConfigStates = try {
+                        hubGraph.machineModelConfigStates()
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: Exception) {
+                        // This auxiliary badge is hidden when the query fails (web: no retry).
+                        emptyMap()
+                    }
+                }
+            }
             MachinesScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
+                modelConfigStates = modelConfigStates,
+                onOpenModelConfig = if (modelConfigStates.isEmpty()) null else {
+                    { navController.navigate(Routes.SETTINGS_MODELS) { launchSingleTop = true } }
+                },
             )
         }
 
@@ -1203,6 +1251,7 @@ fun HapiNavigation() {
             graph.sessionGroupCollapsePrefs,
             graph.sessionGroupDisplayPrefs,
         )
+        val sidebarMachines by sidebarVm.machinesList.collectAsState()
         LaunchedEffect(sidebarVm, openChatId) {
             sidebarVm.setSelectedSessionId(openChatId)
         }
@@ -1225,6 +1274,9 @@ fun HapiNavigation() {
                                 launchSingleTop = true
                             }
                         },
+                        onBrowse = if (sidebarMachines.any { RemoteDirectoryPath.workspaceRoots(it).isNotEmpty() }) {
+                            { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
+                        } else null,
                         onNewSession = { navController.navigate(Routes.newSession()) },
                         onNewSessionInGroup = { machineId, directory ->
                             navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
@@ -1236,6 +1288,12 @@ fun HapiNavigation() {
                         // sidebar's menu is the same web action menu.
                         sessionExport = wideHubGraph.sessionExportSupport,
                     )
+                    SessionListForkHost(sidebarVm) { sessionId ->
+                        openChatFromHub(wideHubGraph, sessionId) {
+                            popUpTo(Routes.HOME)
+                            launchSingleTop = true
+                        }
+                    }
                 }
             }
             Box(
@@ -1291,6 +1349,115 @@ fun HapiNavigation() {
     } else {
         renderNavHost(Modifier.fillMaxSize())
     }
+    }
+}
+
+@Composable
+private fun HomeBrowseRoute(
+    hubGraph: HubGraph,
+    graph: AppGraph,
+    onBack: () -> Unit,
+    onStart: (String, String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val fallbackError = stringResource(R.string.directory_browser_error)
+    val showHidden = remember(hubGraph) { mutableStateOf(false) }
+    val controller = remember(hubGraph, fallbackError) {
+        RemoteDirectoryBrowserController(
+            scope = scope,
+            listDirectory = hubGraph.session.api::listMachineDirectory,
+            fallbackError = fallbackError,
+            includeHiddenProvider = { showHidden.value },
+            onIncludeHiddenChange = { value ->
+                showHidden.value = value
+                graph.scope.launch { runCatching { graph.directoryBrowserPrefs.writeShowHidden(value) } }
+            },
+        )
+    }
+    val browserState by controller.state.collectAsState()
+    DisposableEffect(controller) { onDispose { controller.close() } }
+    LaunchedEffect(controller) {
+        val store = hubGraph.machineStore
+        var refreshing = true
+        showHidden.value = graph.directoryBrowserPrefs.readShowHidden()
+        fun applyMachines() {
+            val machines = store.machines.value
+            val current = controller.state.value
+            val loading = refreshing && machines.isEmpty()
+            if (!current.open || (current.machineId == null && machines.isNotEmpty())) {
+                val firstRoot = machines.firstOrNull { RemoteDirectoryPath.workspaceRoots(it).isNotEmpty() }
+                controller.open(machines, initialMachineId = firstRoot?.id, machinesLoading = loading)
+            } else if (current.machines != machines || current.machinesLoading != loading) {
+                controller.setMachines(machines, loading = loading)
+            }
+        }
+        applyMachines()
+        launch {
+            try {
+                store.refresh()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // Keep the snapshot if a refresh fails.
+            }
+            refreshing = false
+            applyMachines()
+        }
+        store.machines.collect { applyMachines() }
+    }
+    DirectoryBrowserPage(
+        state = browserState,
+        onBack = onBack,
+        onMachineSelected = controller::selectMachine,
+        onRootSelected = controller::selectRoot,
+        onNavigate = controller::navigate,
+        onNavigateEntry = controller::navigateEntry,
+        onNavigateUp = controller::navigateUp,
+        onRefresh = controller::refresh,
+        onIncludeHiddenChange = controller::setIncludeHidden,
+        onStart = {
+            val current = controller.state.value
+            val machineId = current.machineId
+            val path = current.path
+            if (machineId != null && current.roots.any { RemoteDirectoryPath.isWithinRoot(path, it) }) {
+                onStart(machineId, path)
+            }
+        },
+    )
+}
+
+@Composable
+private fun SessionListForkHost(viewModel: SessionListViewModel, onForked: (String) -> Unit) {
+    val navigate by rememberUpdatedState(onForked)
+    LaunchedEffect(viewModel) { viewModel.forkedSessionIds.collect { navigate(it) } }
+    val current by viewModel.sessionFork.collectAsState()
+    val state = current ?: return
+    val preview = state.preview
+    val error = state.error
+    when {
+        preview != null -> ForkPreviewDialog(
+            view = preview,
+            prefixMayHaveMore = preview.prefixTruncated,
+            stale = state.stale,
+            loading = state.loading,
+            pending = state.confirming,
+            refusal = state.refusal,
+            onCancel = viewModel::dismissSessionFork,
+            onConfirm = viewModel::confirmSessionFork,
+        )
+        error != null -> ForkPreviewErrorDialog(
+            error = error,
+            loading = state.loading,
+            onRetry = viewModel::retrySessionForkPreview,
+            onDismiss = viewModel::dismissSessionFork,
+        )
+        else -> HistoryActionConfirmDialog(
+            action = PendingHistoryAction.ForkCurrent,
+            pending = state.loading || state.confirming,
+            refusal = state.refusal,
+            onConfirm = viewModel::confirmSessionFork,
+            onDismiss = viewModel::dismissSessionFork,
+        )
     }
 }
 
@@ -1416,6 +1583,7 @@ private class SessionListViewModelHolder : ViewModel() {
             // The list's message-content search rides this hub's own client;
             // the share picker deliberately stays metadata-only.
             contentSearchGateway = ApiSessionContentSearchGateway(hubGraph.session.api),
+            sessionForkApi = hubGraph.session.api,
         ).also { model = it }
     }
 

@@ -246,13 +246,21 @@ class LastSeenStore(
         }
     }
 
-    suspend fun markSeen(sessionId: String, revision: Long, serverState: SessionReadState? = null) {
+    suspend fun markSeen(
+        sessionId: String,
+        revision: Long,
+        serverState: SessionReadState? = null,
+        preservePendingUnread: Boolean = false,
+    ) {
         if (closed || namespace == null || sessionId.isEmpty() || revision < 0) return
         commit { current ->
             val server = SessionReadState.merge(current.server[sessionId], serverState) ?: SessionReadState()
             val seen = maxOf(current.lastSeen[sessionId] ?: 0, server.readRevision)
             val pending = current.pending[sessionId]
-            val manualUnread = server.manualUnread && pending?.request?.expectedVersion != server.version
+            // A layout receipt can be running when the user taps Mark unread.
+            // It must not throw away that explicit operation before it reaches the hub.
+            if (preservePendingUnread && pending?.request?.type == "unread") return@commit current
+            val manualUnread = effectiveManualUnread(server, pending)
             if (seen >= revision && !manualUnread) return@commit current
             val request = SessionReadStateRequest(type = "read", readRevision = maxOf(seen, revision), expectedVersion = serverState?.version ?: server.version)
             current.copy(
@@ -355,10 +363,21 @@ class LastSeenStore(
                 try {
                     val response = sender(id, pending.request)
                     commit(identity) { current ->
-                        current.copy(
-                            server = current.server + (id to (SessionReadState.merge(current.server[id], response) ?: response)),
-                            pending = if (current.pending[id]?.id == pending.id) current.pending - id else current.pending,
-                        )
+                        val server = SessionReadState.merge(current.server[id], response) ?: response
+                        val newer = current.pending[id]?.takeUnless { it.id == pending.id }
+                        val nextPending = when {
+                            newer == null -> current.pending - id
+                            // Rebase only over our own successful preceding write. A
+                            // version newer than this receipt (e.g. another device's
+                            // manual unread) must still win the normal Hub conflict.
+                            newer.request.expectedVersion == pending.request.expectedVersion &&
+                                response.version == pending.request.expectedVersion + 1 &&
+                                response.version == server.version &&
+                                response.manualUnread == (pending.request.type == "unread") ->
+                                    current.pending + (id to newer.copy(request = newer.request.copy(expectedVersion = response.version)))
+                            else -> current.pending
+                        }
+                        current.copy(server = current.server + (id to server), pending = nextPending)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -408,11 +427,19 @@ class LastSeenStore(
         /** Debounce window for local atomic snapshot writes (`fd.sync()`). */
         const val DEFAULT_PERSIST_DEBOUNCE_MS: Long = 500L
 
+        private fun effectiveManualUnread(server: SessionReadState, pending: PendingRead?): Boolean =
+            if (pending?.request?.expectedVersion == server.version) pending.request.type == "unread"
+            else server.manualUnread
+
+        fun isManuallyUnread(summary: SessionSummary, state: LastSeenState): Boolean {
+            val server = SessionReadState.merge(state.server[summary.id], summary.readState) ?: SessionReadState()
+            return effectiveManualUnread(server, state.pending[summary.id])
+        }
+
         fun isUnread(summary: SessionSummary, state: LastSeenState): Boolean {
             val server = SessionReadState.merge(state.server[summary.id], summary.readState) ?: SessionReadState()
-            val pending = state.pending[summary.id]
-            val manual = server.manualUnread && pending?.request?.expectedVersion != server.version
-            return manual || (summary.contentRevision ?: 0) > maxOf(server.readRevision, state.lastSeen[summary.id] ?: 0)
+            return effectiveManualUnread(server, state.pending[summary.id]) ||
+                (summary.contentRevision ?: 0) > maxOf(server.readRevision, state.lastSeen[summary.id] ?: 0)
         }
     }
 }

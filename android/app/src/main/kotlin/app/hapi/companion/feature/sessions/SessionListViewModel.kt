@@ -1,5 +1,8 @@
 package app.hapi.companion.feature.sessions
 
+import app.hapi.companion.feature.chat.ForkPreviewErrorUi
+import app.hapi.data.api.ApiError
+import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.sse.ConnectionState
 import app.hapi.data.store.BotArchiveAfterRemoval
 import app.hapi.data.store.BotHomeChatGuard
@@ -11,6 +14,12 @@ import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
 import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.companion.feature.settings.PinInProgressMode
+import app.hapi.protocol.chat.ForkPreviewView
+import app.hapi.protocol.chat.buildForkPreviewView
+import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
+import app.hapi.protocol.wire.ForkPreviewResponse
+import app.hapi.protocol.wire.SessionListForkMode
+import app.hapi.protocol.wire.listForkMode
 import app.hapi.protocol.wire.AgentAvailabilityResponse
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.BotSummary
@@ -30,6 +39,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -48,6 +58,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -401,6 +412,22 @@ const val CONNECTION_REVEAL_MS: Long = 2_000
  * stores. Navigation hosts it behind a per-hub lifecycle holder built from
  * `HubGraph`; the screen calls [start]/[stop] with its composition.
  */
+/** One list-owned fork request, retained while tapping confirm or refreshing a stale boundary. */
+internal data class SessionListForkUi(
+    val sessionId: String,
+    val mode: SessionListForkMode,
+    val loading: Boolean = true,
+    val confirming: Boolean = false,
+    val stale: Boolean = false,
+    val legacy: Boolean = false,
+    val response: ForkPreviewResponse? = null,
+    val preview: ForkPreviewView? = null,
+    val error: ForkPreviewErrorUi? = null,
+    val refusal: DialogRefusal? = null,
+    // A late response after close → reopen must not match the new dialog's state.
+    val request: Any = Any(),
+)
+
 class SessionListViewModel(
     private val sessionStore: SessionListStore,
     private val machineStore: MachineListStore,
@@ -474,6 +501,7 @@ class SessionListViewModel(
     private val contentSearchGateway: SessionContentSearchGateway? = null,
     /** Debounce before a content-search request fires (web 180 ms); tests inject a controlled window. */
     private val contentSearchDebounceMs: Long = CONTENT_SEARCH_DEBOUNCE_MS,
+    private val sessionForkApi: ChatSessionApi? = null,
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
@@ -507,6 +535,104 @@ class SessionListViewModel(
 
     val botListState: StateFlow<BotListState> = botStore?.bots ?: MutableStateFlow(BotListState.Unsupported)
     val machinesList: StateFlow<List<Machine>> get() = machineStore.machines
+
+    val sessionForkAvailable: Boolean get() = sessionForkApi != null
+    private val mutableSessionFork = MutableStateFlow<SessionListForkUi?>(null)
+    internal val sessionFork: StateFlow<SessionListForkUi?> = mutableSessionFork.asStateFlow()
+    private val mutableForkedSessionIds = Channel<String>(Channel.BUFFERED)
+    internal val forkedSessionIds: Flow<String> = mutableForkedSessionIds.receiveAsFlow()
+
+    fun requestSessionFork(row: SessionRowUi) {
+        val api = sessionForkApi ?: return
+        // The long-press menu captures its row; re-check the live summary on tap.
+        val live = liveForkSummary(row.id) ?: return
+        val mode = live.listForkMode
+        if (!mode.canFork) return
+        val request = SessionListForkUi(live.id, mode)
+        if (!mutableSessionFork.compareAndSet(null, request)) return
+        scope.launch { fetchSessionForkPreview(api, request) }
+    }
+
+    private fun liveForkSummary(sessionId: String): SessionSummary? =
+        sessionStore.sessions.value.firstOrNull { it.id == sessionId }
+            ?: uiState.value.rows.firstOrNull { it.id == sessionId }?.summary
+
+    internal fun dismissSessionFork() {
+        val current = mutableSessionFork.value ?: return
+        if (!current.confirming) mutableSessionFork.compareAndSet(current, null)
+    }
+
+    internal fun retrySessionForkPreview() {
+        val api = sessionForkApi ?: return
+        val current = mutableSessionFork.value ?: return
+        if (current.loading || current.error?.canRetry != true) return
+        val next = current.copy(loading = true, request = Any())
+        if (mutableSessionFork.compareAndSet(current, next)) {
+            scope.launch { fetchSessionForkPreview(api, next) }
+        }
+    }
+
+    private suspend fun fetchSessionForkPreview(api: ChatSessionApi, request: SessionListForkUi) {
+        val next = try {
+            val response = api.forkPreview(request.sessionId, intent = "current", messageLocalId = null)
+            request.copy(loading = false, legacy = false, response = response, preview = buildForkPreviewView(response), error = null)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            // An old hub without /fork-preview keeps the confirmation, but a
+            // moved preview must never silently degrade to an unpinned cut.
+            val legacy = request.response == null && !request.stale && error is ApiError && error.status == 404
+            request.copy(
+                loading = false,
+                legacy = legacy,
+                response = null,
+                preview = null,
+                error = if (legacy) null else ForkPreviewErrorUi("current", dialogRefusal(error), canRetry = error !is ApiError),
+            )
+        }
+        mutableSessionFork.compareAndSet(request, next)
+    }
+
+    internal fun confirmSessionFork() {
+        val api = sessionForkApi ?: return
+        val current = mutableSessionFork.value ?: return
+        if (current.loading || current.confirming || (!current.legacy && current.response == null)) return
+        val latestCompleted = if (current.legacy) {
+            // Without the hub's boundary token, recompute the legacy mode; a
+            // session no longer eligible must not dispatch a legacy fork.
+            val mode = liveForkSummary(current.sessionId)?.listForkMode
+            if (mode == null || !mode.canFork) {
+                dismissSessionFork()
+                return
+            }
+            mode == SessionListForkMode.LatestCompleted
+        } else current.response?.mode == "latestCompleted"
+        val posting = current.copy(confirming = true, refusal = null)
+        if (!mutableSessionFork.compareAndSet(current, posting)) return
+        scope.launch {
+            try {
+                val answer = api.forkConversation(
+                    current.sessionId,
+                    messageLocalId = null,
+                    latestCompleted = true.takeIf { latestCompleted },
+                    boundary = current.response?.boundary,
+                )
+                if (mutableSessionFork.compareAndSet(posting, null)) {
+                    sessionStore.scheduleRefresh()
+                    mutableForkedSessionIds.send(answer.sessionId)
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                if (error is ApiError && error.code == BOUNDARY_MOVED_CODE && !current.legacy) {
+                    val next = posting.copy(confirming = false, loading = true, stale = true, request = Any())
+                    if (mutableSessionFork.compareAndSet(posting, next)) fetchSessionForkPreview(api, next)
+                } else {
+                    mutableSessionFork.compareAndSet(posting, current.copy(refusal = dialogRefusal(error)))
+                }
+            }
+        }
+    }
 
     /** Web `useBotHomeChatGuard`, the call layer archive and delete share. */
     private val botHomeChat = BotHomeChatGuard(botStore)
@@ -727,6 +853,20 @@ class SessionListViewModel(
     private var refreshJob: Job? = null
 
     init {
+        sessionForkApi?.let { api ->
+            scope.launch {
+                sessionStore.sessions.collect { sessions ->
+                    val current = mutableSessionFork.value ?: return@collect
+                    if (current.confirming || current.legacy) return@collect
+                    val mode = sessions.firstOrNull { it.id == current.sessionId }?.listForkMode ?: return@collect
+                    if (mode == current.mode) return@collect
+                    val next = current.copy(mode = mode, loading = true, refusal = null, request = Any())
+                    if (mutableSessionFork.compareAndSet(current, next)) {
+                        launch { fetchSessionForkPreview(api, next) }
+                    }
+                }
+            }
+        }
         // Persisted display prefs drive the grouping toggle; local writes
         // echo through the DataStore flow with the same value (no fight).
         displayPrefs?.let { prefs ->

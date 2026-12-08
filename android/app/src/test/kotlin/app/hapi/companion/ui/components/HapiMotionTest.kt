@@ -5,11 +5,15 @@ import androidx.compose.foundation.OverscrollFactory
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsEqualTo
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertWidthIsEqualTo
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.feature.chat.JumpToLatestButton
 import app.hapi.companion.ui.theme.HapiTheme
@@ -26,7 +30,7 @@ import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35])
+@Config(sdk = [35], qualifiers = "en")
 class HapiMotionTest {
     @get:Rule val compose = createComposeRule()
 
@@ -84,7 +88,8 @@ class HapiMotionTest {
             .assertHeightIsEqualTo(40.dp)
             .performClick()
         assertEquals(1, clicks)
-        compose.onAllNodesWithText("Back to latest").assertCountEquals(0)
+        compose.onNodeWithContentDescription("Scroll to bottom").assertExists()
+        compose.onAllNodesWithText("Scroll to bottom").assertCountEquals(0)
     }
 
     @Test
@@ -96,7 +101,7 @@ class HapiMotionTest {
             }
         }
         compose.waitForIdle()
-        compose.onNodeWithTag("chat-latest").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("chat-latest").assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
         assertEquals(0, clicks)
     }
 }

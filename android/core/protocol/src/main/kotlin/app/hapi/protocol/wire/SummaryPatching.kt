@@ -160,6 +160,7 @@ object SummaryPatching {
             lastModelError = metadata.lastModelError,
             externalRefs = metadata.externalRefs,
             supersededBySessionId = metadata.supersededBySessionId,
+            conversationHistory = metadata.capabilities?.conversationHistory,
         )
     }
 
@@ -311,6 +312,7 @@ object SummaryPatching {
             && current.flavor == next.flavor
             && current.agentSessionId == next.agentSessionId
             && current.lifecycleState == next.lifecycleState
+            && current.conversationHistory == next.conversationHistory
             && current.worktree?.basePath == next.worktree?.basePath
             && current.worktree?.branch == next.worktree?.branch
             && current.worktree?.name == next.worktree?.name

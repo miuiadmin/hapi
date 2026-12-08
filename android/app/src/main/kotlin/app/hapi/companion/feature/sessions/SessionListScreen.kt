@@ -21,6 +21,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,7 +39,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListItemInfo
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,8 +70,11 @@ import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.State
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
@@ -79,6 +87,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -123,11 +133,17 @@ import app.hapi.companion.ui.components.HapiActionMenuGap
 import app.hapi.companion.ui.components.HapiActionMenuHeading
 import app.hapi.companion.ui.components.HapiActionMenuItem
 import app.hapi.companion.ui.components.HapiBottomSheet
+import app.hapi.companion.ui.components.HapiButton
+import app.hapi.companion.ui.components.HapiButtonSize
+import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiToastAction
 import app.hapi.companion.ui.components.HapiToastWords
 import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.components.HapiMenuAnchor
+import app.hapi.companion.ui.components.shape
+import app.hapi.companion.ui.components.spec
+import app.hapi.companion.ui.components.webIcon
 import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
@@ -139,7 +155,9 @@ import app.hapi.protocol.wire.botOwningSession
 import app.hapi.protocol.wire.PrChipDisplayProfile
 import app.hapi.protocol.wire.getPrimaryGithubPrRef
 import app.hapi.protocol.wire.PendingRequest
+import app.hapi.protocol.wire.SessionListForkMode
 import app.hapi.protocol.wire.SessionSummary
+import app.hapi.protocol.wire.listForkMode
 import app.hapi.protocol.wire.SessionSummaryMetadata
 import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.TodoProgress
@@ -214,6 +232,16 @@ fun SessionListScreen(
     sessionExport: SessionExportSupport? = null,
     /** null ⇒ no "New session here" entry in directory group menu. */
     onNewSessionInGroup: ((machineId: String?, directory: String) -> Unit)? = null,
+    /** Web `sessions.empty.startSession`: the empty state's primary button; null hides it. */
+    onNewSession: (() -> Unit)? = null,
+    /** Web `sessions.empty.browse`: the empty state's outline button; null hides it alone. */
+    onBrowse: (() -> Unit)? = null,
+    /**
+     * Web `onForkSession`: forks the row's conversation through a preview
+     * (the ViewModel's history API). Null hides the Fork row — the web hides
+     * it too unless the history supports a fork.
+     */
+    onForkSession: ((row: SessionRowUi) -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val botListState by viewModel.botListState.collectAsState()
@@ -420,6 +448,8 @@ fun SessionListScreen(
                                         isOffline = state.isOffline,
                                         hasDateFilter = state.dateRange != null,
                                         hasFilters = state.hasActiveFilters,
+                                        onNewSession = onNewSession,
+                                        onBrowse = onBrowse,
                                     )
                                 }
                             }
@@ -538,6 +568,29 @@ fun SessionListScreen(
             )
             HapiActionMenuGap()
             val summary = row.summary
+            // Web shows Fork right after Copy reference, including a disabled
+            // reason when turn state is the only reason it cannot run yet.
+            val forkMode = summary.listForkMode
+            if (onForkSession != null && forkMode != SessionListForkMode.Hidden) {
+                val forkHint = when (forkMode) {
+                    SessionListForkMode.Running -> stringResource(R.string.sessions_action_fork_running)
+                    SessionListForkMode.NoCompleted -> stringResource(R.string.sessions_action_fork_no_completed)
+                    else -> null
+                }
+                HapiActionMenuItem(
+                    text = stringResource(R.string.sessions_action_fork),
+                    icon = HapiIcons.Fork,
+                    modifier = Modifier.testTag("session-menu-fork"),
+                    enabled = forkHint == null,
+                    hint = forkHint,
+                    onClick = {
+                        close()
+                        onForkSession(row)
+                    },
+                )
+                HapiActionMenuGap()
+            }
+            HapiActionMenuGap()
             // Web's `ReadAction`: what the row is not, is what it offers.
             if (row.unread) {
                 HapiActionMenuItem(
@@ -562,7 +615,7 @@ fun SessionListScreen(
             }
             // Web's pin rows: one for the project, one for everywhere; each turns into its own "unpin".
             HapiActionMenuItem(
-                text = stringResource(if (summary.pinned == true) R.string.sessions_action_unpin else R.string.sessions_action_pin_project),
+                text = stringResource(if (summary.pinned == true) R.string.sessions_action_unpin_project else R.string.sessions_action_pin_project),
                 icon = if (summary.pinned == true) HapiIcons.PinFilled else HapiIcons.Pin,
                 onClick = {
                     viewModel.setPinMode(row.id, if (summary.pinned == true) PinMode.None else PinMode.Project)
@@ -571,7 +624,7 @@ fun SessionListScreen(
             )
             HapiActionMenuGap()
             HapiActionMenuItem(
-                text = stringResource(if (summary.globalPinned == true) R.string.sessions_action_unpin else R.string.sessions_action_pin_global),
+                text = stringResource(if (summary.globalPinned == true) R.string.sessions_action_unpin_global else R.string.sessions_action_pin_global),
                 icon = if (summary.globalPinned == true) HapiIcons.PinFilled else HapiIcons.Pin,
                 onClick = {
                     viewModel.setPinMode(row.id, if (summary.globalPinned == true) PinMode.None else PinMode.Global)
@@ -838,6 +891,25 @@ fun SessionListScreen(
 /** A directory group the actions menu named (web `groupMenu`): its key, the name it shows, its directory. */
 private data class GroupMenuTarget(val key: String, val title: String, val directory: String)
 
+/**
+ * The empty state's box glyph (web `SessionsEmptyState`'s 44px svg): a
+ * filled-less rect with a header rule and two lines of "writing", stroked
+ * at 1.5 with round caps, drawn in the hint colour at 60% by its caller.
+ */
+private val SessionsEmptyGlyph: ImageVector by lazy {
+    webIcon(
+        spec(
+            "SessionsEmpty", stroke = 1.5f, cap = StrokeCap.Round, join = StrokeJoin.Round,
+            shapes = arrayOf(
+                shape("M5 4H19A2 2 0 0 1 21 6V18A2 2 0 0 1 19 20H5A2 2 0 0 1 3 18V6A2 2 0 0 1 5 4Z"),
+                shape("M3 9H21"),
+                shape("M8 14H16"),
+                shape("M8 17H13"),
+            ),
+        ),
+    )
+}
+
 // ------------------------------------------------------------------ list --
 
 /** The list's clock, ticked once a minute: every row's time and job line read it (web `useMinuteTick`). */
@@ -860,6 +932,151 @@ private const val HEADER = "section-header"
 private const val SPACER = "spacer"
 private const val DIVIDER = "divider"
 private const val FOLD = "fold"
+
+/**
+ * The viewport's rows as they were before the list changed (web
+ * `SessionListScrollAnchor`'s snapshot): each item's key, and where its top
+ * sat relative to the viewport's top.
+ */
+internal data class ListAnchorSnapshot(val anchors: List<Pair<Any, Int>>)
+
+/** Takes the snapshot from the layout as it stands (web `getSnapshotBeforeUpdate`). */
+internal fun anchorSnapshot(info: LazyListLayoutInfo): ListAnchorSnapshot =
+    ListAnchorSnapshot(info.visibleItemsInfo.map { it.key to it.offset })
+
+/**
+ * Web `componentDidUpdate`'s choice, in LazyColumn terms: of the rows the
+ * viewport held before the change, the survivor that now sits nearest to
+ * where it was — the least-reordered one, not a row just sent to the top or
+ * the bottom (a pinned or an archived one). Returns how far to scroll so it
+ * lands where it was, or null when no old row is in view any more, which
+ * leaves the list where Compose put it.
+ */
+internal fun anchorScrollCorrection(anchors: List<Pair<Any, Int>>, visible: List<LazyListItemInfo>): Float? {
+    if (anchors.isEmpty()) return null
+    val byKey = visible.associateBy { it.key }
+    var best: Int? = null
+    for ((key, wasAt) in anchors) {
+        val now = byKey[key]?.offset ?: continue
+        val delta = now - wasAt
+        val reigning = best
+        if (reigning == null || abs(delta) < abs(reigning)) best = delta
+    }
+    return best?.toFloat()
+}
+
+private data class DirectoryPreview(
+    val visibleRows: List<SessionRowUi>,
+    val collapseCount: Int = 0,
+    val expandCount: Int = 0,
+) {
+    val hasFoldControls: Boolean get() = collapseCount > 0 || expandCount > 0
+}
+
+private fun directoryPreview(
+    rows: List<SessionRowUi>,
+    limit: Int,
+    previewLimit: Int,
+    selectedSessionId: String?,
+    keepUnreadSessionsVisible: Boolean,
+): DirectoryPreview {
+    val visible = SessionPreviewFold.visible(rows, limit, selectedSessionId, keepUnread = keepUnreadSessionsVisible)
+    if (rows.size <= previewLimit) return DirectoryPreview(visible)
+    val currentLimit = minOf(limit, rows.size)
+    val previousLimit = SessionPreviewFold.previous(currentLimit, previewLimit)
+    val collapseCount = if (previousLimit < currentLimit) {
+        visible.size - SessionPreviewFold.visible(rows, previousLimit, selectedSessionId, keepUnread = keepUnreadSessionsVisible).size
+    } else 0
+    return DirectoryPreview(
+        visibleRows = visible,
+        collapseCount = collapseCount.coerceAtLeast(0),
+        expandCount = minOf(previewLimit, rows.size - visible.size),
+    )
+}
+
+/**
+ * What the LazyColumn will be built of, as a comparable value: the sections'
+ * kinds, keys and collapse flags, their row ids, and every state that decides
+ * which of them are composed (the collapses, the folds, the search). A list
+ * refresh that changes no row's place keeps this equal, so the anchor never
+ * runs for it.
+ */
+internal fun structureFingerprint(
+    sections: List<SessionSectionUi>,
+    pinnedCollapsed: Boolean,
+    inProgressCollapsed: Boolean,
+    unfolded: Map<String, Int>,
+    searching: Boolean,
+    previewLimit: Int,
+    selectedSessionId: String?,
+    keepUnreadSessionsVisible: Boolean,
+): String = buildString {
+    append(if (pinnedCollapsed) "P;" else "p;")
+    append(if (inProgressCollapsed) "I;" else "i;")
+    append(if (searching) "S;" else "s;")
+    append(if (keepUnreadSessionsVisible) "U;" else "u;")
+    append("n$previewLimit;sel${selectedSessionId.orEmpty()};")
+    unfolded.entries.sortedBy { it.key }.forEach { (key, count) -> append("f$key=$count;") }
+    sections.forEach { section ->
+        append(section.kind.name)
+        append(section.key.orEmpty())
+        append(if (section.collapsed) "c" else "o")
+        append(':')
+        when (section.kind) {
+            // The buckets are what compose: a row moving between buckets is
+            // a reorder, even where the flattened id list reads the same.
+            SessionSectionKind.IN_PROGRESS -> section.buckets.forEach { bucket ->
+                append(bucket.kind.name)
+                append('(')
+                bucket.rows.forEach { row -> appendRow(row, foldFlags = false) }
+                append(')')
+            }
+            // A collapsed group composes no rows; an open one composes the
+            // folded subset (`SessionPreviewFold.visible`), whose membership
+            // turns on the same per-row flags — so they are part of the
+            // structure: an SSE update that flips one on a same-id row
+            // changes what the list builds without changing any id.
+            SessionSectionKind.DIRECTORY -> if (section.collapsed) {
+                append('-')
+            } else {
+                val key = section.key.orEmpty()
+                val limit = unfolded[key] ?: previewLimit
+                val preview = directoryPreview(section.rows, limit, previewLimit, selectedSessionId, keepUnreadSessionsVisible)
+                preview.visibleRows.forEachIndexed { index, row ->
+                    // A pin divider composes between the pinned rows of this
+                    // group and the rest; it is part of the structure too.
+                    if (index > 0 && preview.visibleRows[index - 1].summary.pinned == true && row.summary.pinned != true) append('|')
+                    appendRow(row, foldFlags = true)
+                }
+                // The first hidden row inserts fold-$key without changing the
+                // visible rows. Count changes alone do not add/remove a button.
+                if (preview.hasFoldControls) {
+                    append("[fold")
+                    if (preview.collapseCount > 0) append('-')
+                    if (preview.expandCount > 0) append('+')
+                    append(']')
+                }
+            }
+            else -> section.rows.forEach { row -> appendRow(row, foldFlags = false) }
+        }
+        append(';')
+    }
+}
+
+/**
+ * A row's place in the structure: its id — and, inside a directory's fold,
+ * the flags that decide whether it stays composed past the limit
+ * (`SessionPreviewFold.visible`), because an SSE update that flips one on a
+ * same-id row changes what the list builds without changing any id.
+ */
+private fun StringBuilder.appendRow(row: SessionRowUi, foldFlags: Boolean) {
+    append(row.id)
+    if (foldFlags) {
+        if (row.unread) append('u')
+        if (row.summary.active && row.summary.pendingRequestsCount > 0) append('p')
+    }
+    append(',')
+}
 
 /**
  * The list, as the web's `SessionList.tsx` lays it out (`pl-1.5 pr-2 pb-2
@@ -902,6 +1119,8 @@ internal fun SessionRows(
     botsHeader: (@Composable () -> Unit)? = null,
     /** A fixed clock, for specimens; null = the list's own, ticked once a minute. */
     nowMs: Long? = null,
+    /** The list's scroll state, kept here so the anchor can read and move it. */
+    listState: LazyListState = rememberLazyListState(),
 ) {
     val tick = if (nowMs == null) rememberMinuteNow() else null
     val now = nowMs ?: tick?.value ?: 0L
@@ -910,6 +1129,48 @@ internal fun SessionRows(
     var inProgressCollapsed by rememberSaveable { mutableStateOf(false) }
     var unfolded by rememberSaveable(stateSaver = UnfoldedSaver) { mutableStateOf<Map<String, Int>>(emptyMap()) }
 
+    // The list holds its place while the hub moves rows around it (web
+    // `SessionListScrollAnchor`): a pin floats a row to the pinned section,
+    // an archive takes one away, work in progress drifts between buckets —
+    // each is a change of what is composed above the reader, and Compose's
+    // LazyColumn keeps its scroll by index, so the viewport would ride along
+    // with whatever landed at that index instead of staying with what the
+    // reader was looking at.
+    //
+    // The snapshot is taken here, in the recomposition that carries the new
+    // sections, while `layoutInfo` still describes the old ones; the
+    // correction runs once the new rows have measured, and only when the
+    // reader is not scrolling themselves (a correction never fights a
+    // finger). At the very top nothing is held (web `scrollTop <= 0`).
+    val structure = remember(sections, pinnedCollapsed, inProgressCollapsed, unfolded, searching, previewLimit, selectedSessionId, keepUnreadSessionsVisible) {
+        structureFingerprint(sections, pinnedCollapsed, inProgressCollapsed, unfolded, searching, previewLimit, selectedSessionId, keepUnreadSessionsVisible)
+    }
+    var anchoredStructure by remember { mutableStateOf<String?>(null) }
+    var pendingAnchor by remember { mutableStateOf<ListAnchorSnapshot?>(null) }
+    if (structure != anchoredStructure) {
+        anchoredStructure = structure
+        // Read without observation: a plain read of `layoutInfo` in
+        // composition would subscribe the whole list to every scroll frame.
+        pendingAnchor = Snapshot.withoutReadObservation {
+            if (listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
+                null
+            } else {
+                anchorSnapshot(listState.layoutInfo)
+            }
+        }
+    }
+    LaunchedEffect(structure) {
+        val snapshot = pendingAnchor ?: return@LaunchedEffect
+        pendingAnchor = null
+        // Let the new rows measure and draw first — one frame for the
+        // composition's layout, one more so the correction lands after it.
+        withFrameNanos { }
+        withFrameNanos { }
+        if (listState.isScrollInProgress) return@LaunchedEffect
+        val correction = anchorScrollCorrection(snapshot.anchors, listState.layoutInfo.visibleItemsInfo)
+        if (correction != null && correction != 0f) listState.scrollBy(correction)
+    }
+
     CompositionLocalProvider(
         LocalSessionRowDisplayPrefs provides SessionRowDisplayPrefs(
             compactRows = compactRows,
@@ -917,6 +1178,7 @@ internal fun SessionRows(
         ),
     ) {
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 6.dp, end = 8.dp, bottom = 8.dp),
     ) {
@@ -944,19 +1206,33 @@ internal fun SessionRows(
                             onToggle = { pinnedCollapsed = !pinnedCollapsed },
                         )
                     }
-                    // `ml-3 pl-1 py-1 gap-0.5`: the rows 2px apart, 4px above the first and under the last.
+                    // `ml-3 pl-1 py-1 gap-0.5`: the rows 2px apart, 4px above
+                    // the first and under the last. One item per row, so the
+                    // scroll anchor can hold the viewport to a row of the
+                    // pinned section, not to the section as one block.
                     if (!pinnedCollapsed || searching) {
-                        item(key = "rows-pinned", contentType = { ROW }) {
-                            SessionRowsBlock(
-                                rows = section.rows,
-                                detailedStatus = detailedStatus,
-                                now = now,
-                                showStoppedTime = showStoppedTime,
-                                showPrChip = showPrChip,
-                                prChipDisplay = prChipDisplay,
-                                onOpen = onOpen,
-                                onLongPress = onLongPress,
-                            )
+                        section.rows.forEachIndexed { index, row ->
+                            item(key = "pinned-row-${row.id}", contentType = { ROW }) {
+                                Box(
+                                    Modifier.padding(
+                                        start = 16.dp,
+                                        top = if (index == 0) 4.dp else 2.dp,
+                                        bottom = if (index == section.rows.lastIndex) 4.dp else 0.dp,
+                                    ),
+                                ) {
+                                    SessionRow(
+                                        row = row,
+                                        onOpen = onOpen,
+                                        onLongPress = onLongPress,
+                                        inRunningSection = true,
+                                        detailedStatus = detailedStatus,
+                                        now = now,
+                                        showStoppedTime = showStoppedTime,
+                                        showPrChip = showPrChip,
+                                        prChipDisplay = prChipDisplay,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -974,13 +1250,20 @@ internal fun SessionRows(
                         )
                     }
                     if (!inProgressCollapsed || searching) {
-                        // `ml-3 pl-1 py-1 gap-0.5`: the buckets 2px apart, 4px above the first and under the last.
-                        section.buckets.forEachIndexed { index, bucket ->
-                            item(key = "bucket-${bucket.kind}", contentType = { ROW }) {
-                                Column(Modifier.padding(start = 16.dp, top = if (index == 0) 4.dp else 2.dp)) {
+                        // `ml-3 pl-1 py-1 gap-0.5`: the buckets 2px apart, 4px
+                        // above the first. The label is its own item and each
+                        // row its own, so the anchor holds the viewport to a
+                        // row, not to a bucket as one block; the rows of one
+                        // bucket touch: no gap between them on the web.
+                        section.buckets.forEachIndexed { bucketIndex, bucket ->
+                            item(key = "bucket-label-${bucket.kind}", contentType = { HEADER }) {
+                                Column(Modifier.padding(start = 16.dp, top = if (bucketIndex == 0) 4.dp else 2.dp)) {
                                     BucketLabel(bucket.kind, bucket.rows.size)
-                                    // The rows of one bucket touch: no gap between them on the web.
-                                    bucket.rows.forEach { row ->
+                                }
+                            }
+                            bucket.rows.forEach { row ->
+                                item(key = "bucket-row-${bucket.kind}-${row.id}", contentType = { ROW }) {
+                                    Box(Modifier.padding(start = 16.dp)) {
                                         SessionRow(
                                             row = row,
                                             onOpen = onOpen,
@@ -1058,14 +1341,8 @@ internal fun SessionRows(
                     // tests see the full group); only rendering skips them.
                     if (!section.collapsed) {
                         val limit = unfolded[key] ?: previewLimit
-                        val visible = SessionPreviewFold.visible(rows, limit, selectedSessionId, keepUnread = keepUnreadSessionsVisible)
-                        val hidden = rows.size - visible.size
-                        val currentLimit = minOf(limit, rows.size)
-                        val previousLimit = SessionPreviewFold.previous(currentLimit, previewLimit)
-                        val collapseCount = visible.size - SessionPreviewFold.visible(rows, previousLimit, selectedSessionId, keepUnread = keepUnreadSessionsVisible).size
-                        val canShowFewer = previousLimit < currentLimit && collapseCount > 0
-                        val expandCount = minOf(previewLimit, hidden)
-                        val showFold = rows.size > previewLimit && (hidden > 0 || canShowFewer)
+                        val preview = directoryPreview(rows, limit, previewLimit, selectedSessionId, keepUnreadSessionsVisible)
+                        val visible = preview.visibleRows
 
                         item(key = "lead-$key", contentType = { SPACER }) { Spacer(Modifier.height(4.dp)) }
                         visible.forEachIndexed { index, row ->
@@ -1092,11 +1369,11 @@ internal fun SessionRows(
                                 }
                             }
                         }
-                        if (showFold) {
+                        if (preview.hasFoldControls) {
                             item(key = "fold-$key", contentType = { FOLD }) {
                                 FoldButtons(
-                                    collapseCount = if (canShowFewer) collapseCount else 0,
-                                    expandCount = if (hidden > 0) expandCount else 0,
+                                    collapseCount = preview.collapseCount,
+                                    expandCount = preview.expandCount,
                                     onMore = { unfolded = unfolded + (key to SessionPreviewFold.next(limit, previewLimit, rows.size)) },
                                     onFewer = { unfolded = unfolded + (key to SessionPreviewFold.previous(limit, previewLimit)) },
                                 )
@@ -1117,41 +1394,6 @@ private data class SessionRowDisplayPrefs(
 )
 
 private val LocalSessionRowDisplayPrefs = androidx.compose.runtime.compositionLocalOf { SessionRowDisplayPrefs() }
-
-/**
- * The rows of the pinned section: `ml-3 pl-1 py-1 gap-0.5` — 16 in from the
- * list's edge, 4 above the first and under the last, 2 between two.
- */
-@Composable
-private fun SessionRowsBlock(
-    rows: List<SessionRowUi>,
-    detailedStatus: Boolean,
-    now: Long,
-    showStoppedTime: Boolean,
-    showPrChip: Boolean,
-    prChipDisplay: PrChipDisplayProfile?,
-    onOpen: (String, ChatOpenTarget?) -> Unit,
-    onLongPress: (SessionRowUi, Offset) -> Unit,
-) {
-    Column(
-        modifier = Modifier.padding(start = 16.dp, top = 4.dp, bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        rows.forEach { row ->
-            SessionRow(
-                row = row,
-                onOpen = onOpen,
-                onLongPress = onLongPress,
-                inRunningSection = true,
-                detailedStatus = detailedStatus,
-                now = now,
-                showStoppedTime = showStoppedTime,
-                showPrChip = showPrChip,
-                prChipDisplay = prChipDisplay,
-            )
-        }
-    }
-}
 
 /**
  * The header of the pinned and of the in-progress section (web
@@ -2396,7 +2638,16 @@ private fun ActiveEmptyState() {
 }
 
 @Composable
-private fun EmptyState(hasLoaded: Boolean, isOffline: Boolean, hasDateFilter: Boolean = false, hasFilters: Boolean = false) {
+private fun EmptyState(
+    hasLoaded: Boolean,
+    isOffline: Boolean,
+    hasDateFilter: Boolean = false,
+    hasFilters: Boolean = false,
+    /** Web `sessions.empty.startSession`: the empty state's primary button; null hides both. */
+    onNewSession: (() -> Unit)? = null,
+    /** Web `sessions.empty.browse`: the outline button beside it; null hides it alone. */
+    onBrowse: (() -> Unit)? = null,
+) {
     // verticalScroll keeps the pull-to-refresh gesture available even though
     // there is nothing to scroll.
     Column(
@@ -2407,6 +2658,22 @@ private fun EmptyState(hasLoaded: Boolean, isOffline: Boolean, hasDateFilter: Bo
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        // The web's empty state (SessionsEmptyState) puts its own 44px box
+        // glyph above the words; only the truly-empty branch draws it, as
+        // only that branch is the web's own words (`sessions.empty.*`).
+        val plainEmpty = hasLoaded && !isOffline && !hasDateFilter && !hasFilters
+        if (plainEmpty) {
+            Icon(
+                imageVector = SessionsEmptyGlyph,
+                contentDescription = null,
+                tint = MaterialTheme.hapi.hint,
+                modifier = Modifier
+                    .size(44.dp)
+                    .alpha(0.6f)
+                    .testTag("sessions-empty-glyph"),
+            )
+            Spacer(modifier = Modifier.size(12.dp))
+        }
         Text(
             text = stringResource(
                 when {
@@ -2433,6 +2700,31 @@ private fun EmptyState(hasLoaded: Boolean, isOffline: Boolean, hasDateFilter: Bo
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        // Web: two buttons under the words — a filled "Start a session" and an
+        // outlined "Browse workspace" (`px-4 py-1.5 text-sm rounded-lg`, 8 apart).
+        if (plainEmpty && onNewSession != null) {
+            Spacer(modifier = Modifier.size(12.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HapiButton(
+                    label = stringResource(R.string.sessions_empty_start),
+                    onClick = onNewSession,
+                    size = HapiButtonSize.Small,
+                    modifier = Modifier.testTag("sessions-empty-start"),
+                )
+                onBrowse?.let { browse ->
+                    HapiButton(
+                        label = stringResource(R.string.sessions_empty_browse),
+                        onClick = browse,
+                        size = HapiButtonSize.Small,
+                        variant = HapiButtonVariant.Outline,
+                        modifier = Modifier.testTag("sessions-empty-browse"),
+                    )
+                }
+            }
+        }
     }
 }
 

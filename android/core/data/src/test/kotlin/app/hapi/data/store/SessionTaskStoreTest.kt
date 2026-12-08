@@ -299,6 +299,84 @@ class SessionTaskStoreTest {
         assertEquals(2, hub.calls.size)
     }
 
+    @Test
+    fun `a task change invalidates the history's cache - a fresh answer is asked for while the panel is open`() = runTest {
+        val first = app.hapi.protocol.wire.SessionTaskRunListResponse(listOf(aRun("a", "sent")))
+        val refreshed = app.hapi.protocol.wire.SessionTaskRunListResponse(
+            listOf(aRun("b", "sent"), aRun("a", "cancelled")),
+        )
+        val hub = FakeHub()
+        var clock = 1_000L
+        val store = SessionTaskStore(hub, eagerScope(), now = { clock })
+        hub.onRuns = { _, _ -> first }
+        assertEquals(TaskHistory.Runs(first.runs), store.history("s1"))
+        clock += 1_000
+        // Still inside the 15 s window: the cached answer serves, no ask.
+        assertEquals(TaskHistory.Runs(first.runs), store.history("s1"))
+        assertEquals(1, hub.calls.count { it.startsWith("runs") })
+
+        // `session-tasks-changed` (both SSE pipes name it; one read follows
+        // the one that is out): the history's cache is dropped with the list's.
+        hub.onRuns = { _, _ -> refreshed }
+        store.onTasksChanged("s1")
+        assertEquals(1L, historyStaleGeneration(store, "s1"))
+        assertEquals(TaskHistory.Runs(refreshed.runs), store.history("s1"))
+        assertEquals(2, hub.calls.count { it.startsWith("runs") })
+    }
+
+    @Test
+    fun `an invalidation moves even while nothing asks - observers re-ask on the generation`() = runTest {
+        val hub = FakeHub().apply { onRuns = { _, _ -> app.hapi.protocol.wire.SessionTaskRunListResponse(listOf(aRun("a", "sent"))) } }
+        val store = SessionTaskStore(hub, eagerScope())
+        assertEquals(0L, historyStaleGeneration(store, "s1") ?: 0L)
+        store.onTasksChanged("s1")
+        store.onTasksChanged("s1")
+        assertEquals(2L, historyStaleGeneration(store, "s1"))
+        // The stale map is per session; another session's stays untouched.
+        assertEquals(null, historyStaleGeneration(store, "s2"))
+        // And a session taken away is gone from it too.
+        store.remove("s1")
+        assertEquals(null, historyStaleGeneration(store, "s1"))
+    }
+
+    @Test
+    fun `a history request in flight when the invalidation lands does not write its older answer back`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val before = app.hapi.protocol.wire.SessionTaskRunListResponse(listOf(aRun("a", "sent")))
+        val after = app.hapi.protocol.wire.SessionTaskRunListResponse(listOf(aRun("b", "sent")))
+        val hub = FakeHub()
+        var answered = 0
+        hub.onRuns = { _, _ ->
+            gate.await()
+            answered += 1
+            if (answered == 1) before else after
+        }
+        val store = SessionTaskStore(hub, eagerScope())
+        val own = eagerScope()
+        val first = own.async { store.history("s1") }
+        // The request has reached the hub (a real IO hop under the store's
+        // `withContext`), so its generation was captured before the change.
+        awaitReal { hub.calls.any { it.startsWith("runs") } }
+        store.invalidateHistory("s1")
+        gate.complete(Unit)
+        assertEquals(TaskHistory.Runs(before.runs), first.await(), "the panel still shows the answer it got")
+        // Nothing of it was cached: the next ask is the hub's again, not the older word.
+        assertEquals(TaskHistory.Runs(after.runs), store.history("s1"))
+        assertEquals(2, hub.calls.count { it.startsWith("runs") })
+    }
+
+    /** Waits for [check] on a real clock (the store reads bodies off the caller's thread). */
+    private fun awaitReal(timeoutMs: Long = 2_000, check: () -> Boolean) {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (!check() && System.currentTimeMillis() < end) {
+            Thread.sleep(5)
+        }
+        check(check()) { "condition not reached on the real clock" }
+    }
+
+    private fun historyStaleGeneration(store: SessionTaskStore, sessionId: String): Long? =
+        store.historyStale.value[sessionId]
+
     // ---------------------------------------------------------------- changes --
 
     @Test

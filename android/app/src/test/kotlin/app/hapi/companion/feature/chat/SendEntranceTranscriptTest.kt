@@ -132,7 +132,12 @@ class SendEntranceTranscriptTest {
         }
         compose.onNodeWithText("Queued · waiting for the agent", useUnmergedTree = true).assertIsDisplayed()
         val before = footprint(WAITING)
-        update { waiting.value = WaitingModel(echoed.copy(row = echoed.row.copy(indeterminate = true)), emptyList()) }
+        update {
+            waiting.value = WaitingModel(
+                echoed.copy(row = echoed.row.copy(indeterminate = true), phase = SendPhase.OutcomeUnknown),
+                emptyList(),
+            )
+        }
         compose.onNodeWithText("Delivery outcome unknown — retry or cancel explicitly", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithTag("send-spinner", useUnmergedTree = true).assertDoesNotExist()
         compose.onNodeWithTag("chat-waiting-actions").performClick()

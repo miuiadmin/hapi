@@ -24,9 +24,11 @@ import app.hapi.protocol.chat.ToolCallBlock
 import androidx.compose.ui.test.onFirst
 import app.hapi.companion.feature.chat.blocks.ToolCallBody
 import app.hapi.companion.feature.settings.ChatSettings
+import app.hapi.companion.feature.settings.ToolCardDisplayMode
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -98,26 +100,29 @@ class PlanProposalTest {
         compose.waitForIdle()
     }
 
-    /** Android's own setting (Chat: start with plan cards folded) is the one case where the header folds the card. */
-    @Test fun plansStartFoldedAndFoldFromTheHeaderWhenTheChatSettingAsks() {
-        val block = mutableStateOf(previewToolCall("folded", "ExitPlanMode", input = mapOf("plan" to "# 实施计划\n\nRead **input.plan**.")))
+    @Test fun plansStayInlineWhenExplorationGroupsStartFolded() {
+        val block = mutableStateOf(previewToolCall("proposal", "ExitPlanMode", input = mapOf("plan" to "# 实施计划\n\nRead **input.plan**.")))
+        val details = DetailsOpener()
         compose.setContent {
             HapiTheme {
-                CompositionLocalProvider(LocalChatSettings provides ChatSettings(toolCardsCollapsed = true)) {
+                CompositionLocalProvider(
+                    LocalChatSettings provides ChatSettings(toolCardsCollapsed = true, toolCardDisplayMode = ToolCardDisplayMode.COMPACT),
+                    LocalChatInspection provides details.actions,
+                ) {
                     Column(Modifier.verticalScroll(rememberScrollState())) { ToolCallBlockView(block.value, null) }
                 }
             }
         }
-        compose.onNodeWithText("实施计划").assertDoesNotExist()
-        compose.onNodeWithText("Plan proposal").performClick()
         compose.onNodeWithText("实施计划").assertIsDisplayed()
-        // The same call keeps the user's explicit folding through updates.
+        compose.onNodeWithText("Plan proposal").performClick()
+        compose.runOnIdle { assertEquals(listOf("proposal"), details.opened.toList()) }
+        compose.onNodeWithText("实施计划").assertIsDisplayed()
+        // Updates replace the visible proposal without needing to open details again.
         compose.runOnIdle {
             block.value = block.value.withTool(block.value.tool.copy(input = JsonObject(mapOf("plan" to JsonPrimitive("# Revised plan\n\nUpdated document.")))))
         }
         compose.onNodeWithText("Revised plan").assertIsDisplayed()
-        compose.onNodeWithText("Plan proposal").performClick()
-        compose.onNodeWithText("Revised plan").assertDoesNotExist()
+        compose.onNodeWithText("实施计划").assertDoesNotExist()
     }
 
     @Test fun lowercaseProposalOpensWhenInputArrivesAndPrecedesApproval() {

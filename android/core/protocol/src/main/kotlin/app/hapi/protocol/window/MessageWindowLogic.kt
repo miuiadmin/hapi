@@ -709,11 +709,24 @@ object MessageWindowLogic {
             advanceTailRevision = true,
         )
 
+    /**
+     * A client word for its own send (web `updateMessageStatus`): the answer
+     * of a POST, a watchdog failure, or a heal that learns the request
+     * reached the hub after all.
+     *
+     * The authoritative delivery word sits on the wire row; older windows
+     * also represent it as an Indeterminate status. Neither representation
+     * may be replaced by a successful POST, and an invocation is terminal.
+     * Failure remains the local display priority, without erasing the wire
+     * verdict.
+     */
     fun updateStatus(previous: MessageWindowState, localId: String, status: MessageStatus): MessageWindowState {
         if (localId.isEmpty()) return previous
         var changed = false
         val messages = previous.messages.map { message ->
             if (message.localId != localId || message.status == status) {
+                message
+            } else if (status != MessageStatus.Failed && (message.deliveryUnconfirmed || message.invokedAtOrNull != null)) {
                 message
             } else {
                 changed = true
@@ -723,32 +736,103 @@ object MessageWindowLogic {
         return if (changed) previous.withMessages(messages) else previous
     }
 
-    /** Mark a row's native delivery outcome as unknown without invoking it. */
-    fun markIndeterminate(previous: MessageWindowState, localIds: List<String>): MessageWindowState {
+    /** Mark a row's native delivery outcome as unknown without invoking it (web `markMessagesIndeterminate`). */
+    fun markIndeterminate(
+        previous: MessageWindowState,
+        localIds: List<String>,
+        onlyIf: Map<String, WindowMessage>? = null,
+    ): MessageWindowState = markUnconfirmedDelivery(previous, localIds, dispatching = false, onlyIf = onlyIf)
+
+    /**
+     * Mark rows as "delivery pending" (web `markMessagesDispatching`): a live
+     * dispatch is under way (SSE `messages-indeterminate {dispatching:true}`,
+     * a `steered` answer, or the hub's `delivery_state = 'dispatching'`). The
+     * row stays uninvoked and offers no manual retry — it is on its way, not
+     * lost. Rows already invoked never flip back, and a row already in the
+     * requested state is left as it is (reference-stable no-op).
+     */
+    fun markDispatching(
+        previous: MessageWindowState,
+        localIds: List<String>,
+        onlyIf: Map<String, WindowMessage>? = null,
+    ): MessageWindowState = markUnconfirmedDelivery(previous, localIds, dispatching = true, onlyIf = onlyIf)
+
+    /** Try a local Steer receipt's hold on a row still awaiting ordinary delivery. */
+    fun holdSteeredDelivery(previous: MessageWindowState, localId: String): MessageWindowState {
+        val current = previous.messages.firstOrNull { it.localId == localId } ?: return previous
+        if (!current.isQueuedForInvocation || current.deliveryUnconfirmed) return previous
+        return markUnconfirmedDelivery(
+            previous, listOf(localId), dispatching = true, onlyIf = mapOf(localId to current), steerReceiptHold = true,
+        )
+    }
+
+    /**
+     * Web `markUnconfirmedDelivery`: put the row into the `indeterminate`
+     * delivery state, with [dispatching] saying whether a live dispatch is
+     * still unconfirmed (`deliveryPending`). Already-invoked rows are left
+     * alone — a late non-terminal snapshot never overrides a newer consume.
+     *
+     * [onlyIf] (null on the SSE path) carries the row instances a
+     * queued-state verdict was computed against: the web's marks are
+     * synchronous, so its `unchanged` check and the write are one step; here
+     * each mark is a suspend update and SSE can land between the check and
+     * the write, so a verdict applies only to rows that are still the very
+     * instances it read. A non-terminal verdict then can never overwrite a
+     * newer SSE word, however the interleaving falls.
+     */
+    private fun markUnconfirmedDelivery(
+        previous: MessageWindowState,
+        localIds: List<String>,
+        dispatching: Boolean,
+        onlyIf: Map<String, WindowMessage>? = null,
+        steerReceiptHold: Boolean = false,
+    ): MessageWindowState {
         if (localIds.isEmpty()) return previous
         val ids = localIds.toSet()
         var changed = false
         val messages = previous.messages.map { message ->
-            if (message.localId == null || message.localId !in ids || message.status == MessageStatus.Indeterminate) {
+            if (message.localId == null
+                || message.localId !in ids
+                || message.invokedAtOrNull != null
+                || (onlyIf != null && message !== onlyIf[message.localId])
+                || (message.deliveryUnconfirmed && message.deliveryPending == dispatching &&
+                    message.steerReceiptHold == steerReceiptHold)
+            ) {
                 message
             } else {
                 changed = true
-                message.copy(status = MessageStatus.Indeterminate)
+                message.copy(
+                    status = if (message.status == MessageStatus.Failed) MessageStatus.Failed else MessageStatus.Indeterminate,
+                    wire = message.wire.copy(deliveryState = "indeterminate", deliveryPending = if (dispatching) true else null),
+                    steerReceiptHold = steerReceiptHold,
+                )
             }
         }
         return if (changed) previous.withMessages(messages) else previous
     }
 
-    fun markRequeued(previous: MessageWindowState, localIds: List<String>): MessageWindowState {
+    fun markRequeued(
+        previous: MessageWindowState,
+        localIds: List<String>,
+        onlyIf: Map<String, WindowMessage>? = null,
+    ): MessageWindowState {
         if (localIds.isEmpty()) return previous
         val ids = localIds.toSet()
         var changed = false
         val messages = previous.messages.map { message ->
-            if (message.localId == null || message.localId !in ids || message.status != MessageStatus.Indeterminate) {
+            if (message.localId == null
+                || message.localId !in ids
+                || !message.deliveryUnconfirmed
+                || (onlyIf != null && message !== onlyIf[message.localId])
+            ) {
                 message
             } else {
                 changed = true
-                message.copy(status = MessageStatus.Queued)
+                message.copy(
+                    status = if (message.status == MessageStatus.Indeterminate) MessageStatus.Queued else message.status,
+                    wire = message.wire.copy(deliveryState = null, deliveryPending = null),
+                    steerReceiptHold = false,
+                )
             }
         }
         return if (changed) previous.withMessages(messages) else previous
@@ -785,12 +869,19 @@ object MessageWindowLogic {
             val needsStatus = message.status != MessageStatus.Sent
             val needsInvokedAt = message.wire.hasExplicitNullInvokedAt
             val needsSteered = steered && !message.steered
-            if (!needsStatus && !needsInvokedAt && !needsSteered) return@map message
+            val needsClearDelivery = message.deliveryUnconfirmed || message.steerReceiptHold
+            if (!needsStatus && !needsInvokedAt && !needsSteered && !needsClearDelivery) return@map message
             changed = true
             var next = message
             if (needsStatus) next = next.copy(status = MessageStatus.Sent)
             if (needsInvokedAt) next = next.withInvokedAt(invokedAt)
             if (needsSteered) next = next.copy(steered = true)
+            // Web `markMessagesConsumed` strips the client hold (deliveryState,
+            // deliveryPending): a consume outranks every unsettled-delivery word.
+            if (needsClearDelivery) next = next.copy(
+                wire = next.wire.copy(deliveryState = null, deliveryPending = null),
+                steerReceiptHold = false,
+            )
             next
         }
         if (!changed) return previous
@@ -828,6 +919,7 @@ object MessageWindowLogic {
         previous: MessageWindowState,
         candidateLocalIds: List<String>,
         queuedLocalIds: List<String>,
+        onlyIf: Map<String, WindowMessage>? = null,
     ): MessageWindowState {
         if (candidateLocalIds.isEmpty()) return previous
         val candidates = candidateLocalIds.toSet()
@@ -835,6 +927,10 @@ object MessageWindowLogic {
         val messages = previous.messages.filter { message ->
             val localId = message.localId
             if (localId == null || localId !in candidates) return@filter true
+            // A row the verdict no longer recognizes as held is dropped — but
+            // only the row the verdict read: one an SSE word replaced in the
+            // meantime is the newer truth, and stays (see [markUnconfirmedDelivery]'s onlyIf).
+            if (onlyIf != null && message !== onlyIf[localId]) return@filter true
             localId in queued || !isQueuedReconcileCandidate(message)
         }
         return if (messages.size == previous.messages.size) previous else previous.withMessages(messages)

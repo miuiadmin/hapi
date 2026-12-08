@@ -69,6 +69,8 @@
     <string name="home_settings">设置</string>
     <string name="home_hub">Hub</string>
     <string name="home_hub_menu">Hub 与设置</string>
+    <!-- Web `browse.nav`：顶栏打开 workspace 目录浏览的文件夹按钮。 -->
+    <string name="home_browse">浏览</string>
     <string name="home_switch_hub">切换 hub</string>
     <string name="home_pair_another">配对另一个 hub…</string>
     <string name="home_sign_out">退出登录</string>
@@ -201,8 +203,8 @@
     <string name="settings_section_chat_tools">工具卡片</string>
     <string name="settings_chat_reasoning_collapsed">思考内容默认折叠</string>
     <string name="settings_chat_reasoning_collapsed_description">AI 思考内容默认保持折叠，流式输出期间也不会自动展开</string>
-    <string name="settings_chat_tool_cards_collapsed">工具卡片默认收起</string>
-    <string name="settings_chat_tool_cards_collapsed_description">计划提案卡片默认收起，点击后展开</string>
+    <string name="settings_chat_tool_cards_collapsed">收起已探索工具组</string>
+    <string name="settings_chat_tool_cards_collapsed_description">收起Codex的读取和搜索活动，点击后查看详情。</string>
     <string name="settings_section_chat_toolbar">输入工具栏</string>
     <string name="settings_chat_toolbar_mode">对齐方式</string>
     <string name="settings_chat_toolbar_mode_left">靠左</string>
@@ -387,13 +389,27 @@
     <string name="settings_models_no_machines">暂无机器</string>
     <string name="settings_models_machines_synced">全部机器已同步</string>
     <string name="settings_models_machines_waiting">等待 %1$s</string>
-    <string name="settings_models_broken_migration_title">目录迁移失败</string>
-    <string name="settings_models_broken_migration_body">hub 启动时未能从设置文件中迁出旧钥匙。请修复设置文件并重启 hub。</string>
+    <string name="settings_models_broken_migration_title">模型清单坏了</string>
+    <string name="settings_models_broken_migration_body">hub 没能把旧版 hapi 存在清单里的钥匙抹掉（试了两次）。修好之前，这份清单不读、不改、不用；hub 的日志里写着是哪一步失败的。</string>
+    <!-- Web `settings.models.broken.unreadable-not-set-aside`：清单形状不对，且 hub 连挪开另存都没做成。没有专属文案的 broken 值仍回退到下面的通用 `settings_models_broken_unreadable_*`。 -->
+    <string name="settings_models_broken_not_set_aside_title">模型清单读不出来，也没能挪开另存</string>
+    <string name="settings_models_broken_not_set_aside_body">hub 设置里存的清单不是这一版认的形状，hub 想把它挪开另存，却写不进去（磁盘满了，或者不可写）。什么都没动：清单还原样留在那里。腾出空间，或者让磁盘可写，然后重启 hub；之后页面会请你确认，清单再重建。</string>
     <string name="settings_models_broken_unreadable_title">无法读取模型目录</string>
     <string name="settings_models_broken_unreadable_body">已存储的目录无法读取也未能另存。请修复 hub 设置文件后重启。</string>
     <string name="settings_models_unreadable_title">无法读取已存储的目录</string>
     <string name="settings_models_unreadable_body">hub 已将其暂存且未覆盖。确认后才写入新的空白清单。</string>
     <string name="settings_models_unreadable_ack">重建新清单</string>
+    <!-- Web `settings.models.badge` 与 `settings.models.state.*`（`agentModelConfigLabels`）：机器页每台机器下方只读的「模型配置：{state}」。 -->
+    <string name="settings_models_badge">模型配置：%1$s</string>
+    <string name="settings_models_state_inert">未配置</string>
+    <string name="settings_models_state_synced">已同步</string>
+    <string name="settings_models_state_drifted">已漂移</string>
+    <string name="settings_models_state_conflict">环境冲突</string>
+    <string name="settings_models_state_error">同步失败</string>
+    <string name="settings_models_state_pending">同步中…</string>
+    <string name="settings_models_state_offline">离线</string>
+    <string name="settings_models_state_needs_upgrade">需升级</string>
+    <string name="settings_models_state_unsupported">这台机器的启动方式不支持</string>
     <string name="settings_models_unknown_title">目录状态未知</string>
     <string name="settings_models_unknown_body">hub 无法读取设置文件以确定模型目录当前是开启还是关闭。</string>
     <string name="settings_models_off_title">模型目录已关闭</string>
@@ -792,10 +808,15 @@
     <string name="sessions_empty_loading_hint">正在从 hub 获取会话列表。</string>
     <string name="sessions_empty_offline_hint">恢复网络后下拉重试。</string>
     <string name="sessions_empty_hint">用 hapi CLI 启动一个智能体，会话就会出现在这里。</string>
+    <!-- Web `sessions.empty.startSession` / `sessions.empty.browse`：空态的两个按钮。 -->
+    <string name="sessions_empty_start">启动会话</string>
+    <string name="sessions_empty_browse">浏览 workspace</string>
     <string name="sessions_badge_pending">待处理</string>
     <string name="sessions_action_unpin">取消置顶</string>
     <string name="sessions_action_pin_project">项目置顶</string>
     <string name="sessions_action_pin_global">全局置顶</string>
+    <string name="sessions_action_unpin_project">取消项目置顶</string>
+    <string name="sessions_action_unpin_global">取消全局置顶</string>
     <string name="sessions_action_rename">重命名</string>
     <string name="session_more_actions">更多操作</string>
     <string name="dialog_close">关闭</string>
@@ -867,6 +888,10 @@
     <string name="sessions_rename_title">重命名会话</string>
     <string name="sessions_action_rename_save">保存</string>
     <string name="sessions_action_copy_reference">复制引用</string>
+    <!-- Web `session.action.fork` / `forkRunning` / `forkNoCompleted`：列表行的分叉入口。 -->
+    <string name="sessions_action_fork">分叉会话</string>
+    <string name="sessions_action_fork_running">当前轮次完成后才能分叉此会话。</string>
+    <string name="sessions_action_fork_no_completed">暂无已完成轮次可分叉。</string>
     <string name="sessions_reference_copied">引用已复制</string>
     <string name="sessions_rename_suggest">生成</string>
     <string name="sessions_rename_suggesting">生成中…</string>
@@ -1096,6 +1121,12 @@
     <string name="pending_row_waiting">排队中，等待代理接手</string>
     <string name="pending_row_position">排队中 · 第 %1$d 个发</string>
     <string name="pending_row_unknown">发送结果未知，请明确重试或取消</string>
+    <!-- Web `queuedMessages.steerRequesting` / `deliveryPending` / `compactionPending`：已定行在等待位置之前的三种在途措辞。 -->
+    <string name="pending_row_steer_requesting">正在请求发送…</string>
+    <string name="pending_row_delivery_pending">等待代理确认接收</string>
+    <string name="pending_row_compaction_pending">正在压缩上下文，等待消息接收确认</string>
+    <string name="pending_row_from_task">来自任务</string>
+    <string name="pending_action_skip_task_prompt">跳过这条消息</string>
     <string name="pending_action_steer">立即插入当前回合</string>
     <string name="pending_action_deliver_now">立即发送（不用排队）</string>
     <string name="pending_row_parked">已停下，还没发出</string>
@@ -1503,7 +1534,11 @@
     <string name="new_session_error_runner_upgrade_required">创建会话前，请升级并重启此机器上的 HAPI runner。</string>
     <string name="new_session_error_no_available_agents">此机器上没有安装受支持的 Agent。</string>
     <string name="new_session_error_selected_agent_unavailable">所选 Agent 在此机器上已不可用，请刷新后选择其他 Agent。</string>
-    <string name="chat_back_to_latest">回到最新</string>
+    <string name="chat_scroll_to_bottom">跳到底部</string>
+    <!-- Web `misc.newMessage`：回到最新按钮上的新消息计数药丸。 -->
+    <plurals name="chat_new_messages">
+        <item quantity="other">%1$d 条新消息</item>
+    </plurals>
     <string name="chat_search_target_unavailable">搜索到的消息已不存在。</string>
     <string name="chat_search_locating">正在定位消息…</string>
     <string name="chat_search_locate_failed">消息加载失败，点按可重试。</string>
@@ -1553,6 +1588,10 @@
     <string name="tool_answer_note">备注</string>
     <string name="chat_view_full_message">查看完整消息</string>
     <string name="chat_translate_input_on">将我的消息翻译为英文</string>
+    <!-- Web `composer.translate.onDefaultTitle` / `onTitle` / `offTitle`：输入框上方的 EN 小徽。 -->
+    <string name="composer_translate_on_default_title">你的消息会被翻译为英文（全局默认）。点击为本会话关闭。</string>
+    <string name="composer_translate_on_title">本会话中你的消息会被翻译为英文。点击关闭。</string>
+    <string name="composer_translate_off_title">为本会话将你的消息翻译为英文</string>
     <string name="chat_goal_banner_entered">目标模式</string>
     <string name="chat_goal_banner_exited">目标模式已退出</string>
     <string name="chat_goal_banner_cleared">目标模式已结束</string>
@@ -1567,6 +1606,10 @@
     <string name="chat_translated_label">已翻译</string>
     <string name="chat_translated_show_sent">查看发送给 Agent 的英文</string>
     <string name="chat_translated_show_original">查看原文</string>
+    <string name="chat_translated_pending">翻译中…</string>
+    <string name="chat_translated_failed">未翻译</string>
+    <string name="chat_translated_failed_title">翻译失败，已将原文发送给 Agent。</string>
+    <string name="branch_imported_reference">导入的对话参考</string>
     <string name="chat_full_message">完整消息</string>
     <string name="chat_previous_part">上一段</string>
     <string name="chat_next_part">下一段</string>
