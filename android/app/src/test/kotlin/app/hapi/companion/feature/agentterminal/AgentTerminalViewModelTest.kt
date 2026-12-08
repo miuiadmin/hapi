@@ -442,7 +442,7 @@ private class FakeSessionStore : SessionDetailStore {
     override suspend fun setPinMode(sessionId: String, mode: String) = Unit
     override suspend fun archiveSession(sessionId: String) = Unit
     override suspend fun renameSession(sessionId: String, name: String) = Unit
-    override suspend fun deleteSession(sessionId: String) = Unit
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) = Unit
     override suspend fun updateSessionSummary(sessionId: String, text: String) = Unit
     override suspend fun suggestSessionTitle(sessionId: String): String = "Suggested title"
     override suspend fun titleSuggestionAvailable(): Boolean = false

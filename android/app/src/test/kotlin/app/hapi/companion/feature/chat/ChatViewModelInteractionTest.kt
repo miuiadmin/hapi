@@ -190,8 +190,8 @@ private class InteractionSessionStore : SessionDetailStore {
     }
 
     var deleteFailure: Exception? = null
-    override suspend fun deleteSession(sessionId: String) {
-        record("delete:$sessionId")
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {
+        record("delete:$sessionId" + if (clearAttachedJobs) ":clear" else "")
         deleteFailure?.let { throw it }
     }
 

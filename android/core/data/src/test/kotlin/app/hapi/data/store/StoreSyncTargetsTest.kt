@@ -53,8 +53,8 @@ class FakeSessionListStore : SessionListStore {
         calls += "rename:$sessionId:$name"
     }
 
-    override suspend fun deleteSession(sessionId: String) {
-        calls += "delete:$sessionId"
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {
+        calls += "delete:$sessionId" + if (clearAttachedJobs) ":clear" else ""
     }
 
     override suspend fun reopenSession(sessionId: String): app.hapi.protocol.wire.ReopenSessionResponse {

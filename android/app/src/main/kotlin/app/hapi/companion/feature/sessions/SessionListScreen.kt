@@ -803,12 +803,17 @@ fun SessionListScreen(
             onDismiss = { archiveRow = null },
         )
     }
-    deleteRow?.let { row ->
-        val homeBot = botOwningSession(bots, row.id)
+    deleteRow?.let { target ->
+        // Like the web sidebar, keep the target if its row leaves the list, but read fresh job state while it is present.
+        val summaries by viewModel.sessionSummaries.collectAsState()
+        val summary = summaries.firstOrNull { it.id == target.id } ?: target.summary
+        val hasRunningAttachedJob = summary.attachedJob?.isRunning == true
+        val homeBot = botOwningSession(bots, target.id)
         DeleteSessionDialog(
-            sessionTitle = row.title,
+            sessionTitle = SessionListViewModel.sessionTitle(summary),
             botName = homeBot?.name,
-            onConfirm = { viewModel.deleteSession(row.id, homeBot) },
+            hasRunningAttachedJob = hasRunningAttachedJob,
+            onConfirm = { viewModel.deleteSession(target.id, homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { deleteRow = null },
         )
     }

@@ -1,7 +1,9 @@
 package app.hapi.data.store
 
 import app.hapi.protocol.wire.SessionReadState
+import app.hapi.data.api.ApiError
 import app.hapi.data.api.HapiApi
+import app.hapi.data.api.isAttachedJobDeleteConflict
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.patch.applySessionDetailPatch
 import app.hapi.protocol.wire.GithubPrExternalRef
@@ -74,8 +76,16 @@ interface SessionListStore {
     /** Hub health capability `titleSuggestion` (fetched once per store). */
     suspend fun titleSuggestionAvailable(): Boolean
 
-    /** `DELETE /sessions/:id`, optimistic removal; 409 while active (restore + rethrow). */
-    suspend fun deleteSession(sessionId: String)
+    /**
+     * `DELETE /sessions/:id`, optimistic removal; 409 while active (restore +
+     * rethrow). With [clearAttachedJobs] the running attached jobs are cleared
+     * first (tiann/hapi#1404): the hub refuses the delete while any of them
+     * outlives the session, so the caller only sets this once its copy told
+     * the operator about the job. A job that vanished between list and delete
+     * (404) already reached the goal state; any other failure of the clearing
+     * aborts before the session delete is attempted.
+     */
+    suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean)
 
     /**
      * `POST /sessions/:id/reopen` — the returned id may differ (superseding
@@ -414,7 +424,8 @@ class SessionStore(
         return available
     }
 
-    override suspend fun deleteSession(sessionId: String) {
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {
+        if (clearAttachedJobs) clearRunningAttachedJobs(sessionId)
         val removed = _sessions.value.firstOrNull { it.id == sessionId }
         val removedDetail = _details.value[sessionId]
         updateSummaries { list -> list.filter { it.id != sessionId } }
@@ -434,7 +445,35 @@ class SessionStore(
                     if (map.containsKey(sessionId)) map else map + (sessionId to removedDetail)
                 }
             }
+            // The hub still saw a running attached job, so the summary this
+            // delete was confirmed against did not show it (stale list /
+            // race). Refetch the list so the retry's confirm copy names the
+            // job before the operator confirms again (web invalidates the
+            // sessions query on this conflict).
+            if (isAttachedJobDeleteConflict(error)) scheduleRefresh()
             throw error
+        }
+    }
+
+    /**
+     * List the session's attached jobs and delete the `running` ones (web
+     * `clearRunningAttachedJobs`, tiann/hapi#1404). Terminal jobs are left
+     * alone — the hub only blocks on running ones. A job that vanished
+     * between list and delete (404) already reached the goal state; any
+     * other failure aborts before the session delete is attempted.
+     */
+    private suspend fun clearRunningAttachedJobs(sessionId: String) {
+        val jobs = api.listSessionJobs(sessionId).jobs
+        for (job in jobs) {
+            if (!job.isRunning) continue
+            try {
+                api.deleteSessionJob(sessionId, job.key)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: ApiError) {
+                if (error.status == 404) continue
+                throw error
+            }
         }
     }
 

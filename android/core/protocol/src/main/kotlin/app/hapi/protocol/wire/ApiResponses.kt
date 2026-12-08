@@ -82,6 +82,20 @@ data class SessionResponse(
     val session: Session,
 )
 
+/**
+ * `GET /api/sessions/:id/jobs` (tiann/hapi#1404) — the session's whole job
+ * list plus the primary (earliest-started running) job the list row shows.
+ * The summary row carries only the primary, but the delete flow must clear
+ * every `running` job before the hub's `DELETE /sessions/:id` will agree;
+ * terminal jobs are left alone (the hub only blocks on running ones).
+ */
+@Serializable
+data class SessionJobsResponse(
+    val jobs: List<AttachedJob> = emptyList(),
+    /** The same projection the session row renders; null when no job runs. */
+    val primary: AttachedJob? = null,
+)
+
 /** `GET /api/machines`. */
 @Serializable
 data class MachinesResponse(

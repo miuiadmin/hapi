@@ -596,6 +596,15 @@ class SessionListViewModel(
 
     private val _errors = MutableSharedFlow<SessionListError>(extraBufferCapacity = 8)
 
+    /**
+     * The store's raw, unfiltered summary list (web `useQuery(['sessions'])`).
+     * A delete dialog the filters have moved off-screen still reads its row
+     * from here, as it is now — a job that lands while the dialog is open is
+     * still named and still cleared (`SidebarDeleteDialog` reads
+     * `sessions.find(...) ?? target`).
+     */
+    val sessionSummaries: StateFlow<List<SessionSummary>> get() = sessionStore.sessions
+
     /** Transient action failures (pin/archive/rename/summary/delete/reopen), said as the web says them (see `SessionListScreen`). */
     val errors: SharedFlow<SessionListError> = _errors.asSharedFlow()
 
@@ -1665,11 +1674,23 @@ class SessionListViewModel(
      * nothing is cascaded, even if the bot list lands a linked bot in between.
      */
     suspend fun deleteSession(sessionId: String, linkedBot: BotSummary?) {
+        deleteSession(sessionId, linkedBot, clearAttachedJobs = false)
+    }
+
+    /**
+     * As [deleteSession], with the job-clearing the confirmation actually
+     * showed (tiann/hapi#1404): the hub refuses the delete with 409 while a
+     * running attached job outlives the session, so `clearAttachedJobs` is
+     * only true once the dialog's copy named the job (web
+     * `deleteSession({clearAttachedJobs})`). False — the web's "just delete" —
+     * leaves the jobs alone and lets the 409 flow say so.
+     */
+    suspend fun deleteSession(sessionId: String, linkedBot: BotSummary?, clearAttachedJobs: Boolean) {
         runOnScope(scope) {
             // The conversation first; only once it is gone does the bot that
             // lived in it go with it. A delete refusal still propagates to the
             // dialog, and then the bot is left alone (web).
-            sessionStore.deleteSession(sessionId)
+            sessionStore.deleteSession(sessionId, clearAttachedJobs)
             archiveBotAfterSessionRemoval(linkedBot)
         }
     }

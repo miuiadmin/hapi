@@ -73,7 +73,7 @@ private class SimpleSessionListStore : SessionListStore {
     override suspend fun updateSessionSummary(sessionId: String, text: String) {}
     override suspend fun suggestSessionTitle(sessionId: String): String = ""
     override suspend fun titleSuggestionAvailable(): Boolean = false
-    override suspend fun deleteSession(sessionId: String) {}
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {}
     override suspend fun reopenSession(sessionId: String): ReopenSessionResponse =
         ReopenSessionResponse(sessionId = sessionId, resumed = true)
 }

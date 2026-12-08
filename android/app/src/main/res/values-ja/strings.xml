@@ -897,9 +897,9 @@
     <string name="fork_preview_confirm">フォーク</string>
     <string name="fork_preview_rewind_confirm">ここまで巻き戻す</string>
     <string name="fork_preview_error_dismiss">閉じる</string>
-    <plurals name="sessions_delete_scratchlist_entries">
-        <item quantity="other">スクラッチリストの項目 %d 件も削除されます。</item>
-    </plurals>
+    <string name="sessions_delete_scratchlist_one">スクラッチリストの項目 1 件も削除されます。</string>
+    <string name="sessions_delete_scratchlist_other">スクラッチリストの項目 %1$s 件も削除されます。</string>
+    <string name="sessions_delete_attached_job">このセッションには実行中の長時間ジョブが残っています。セッションを削除すると、そのジョブもクリアされます。</string>
     <string name="sessions_cancel">キャンセル</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->

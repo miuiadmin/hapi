@@ -38,6 +38,27 @@ class AttachedJobTest {
     }
 
     @Test
+    fun `the jobs route answer decodes the whole list with the primary`() {
+        val terminal = jobJson.replace("\"running\"", "\"succeeded\"").replace("\"key\":\"import\"", "\"key\":\"export\"")
+        val response = HapiJson.decodeFromString(
+            SessionJobsResponse.serializer(),
+            """{"jobs":[$jobJson,$terminal],"primary":$jobJson}""",
+        )
+        assertEquals(listOf("import", "export"), response.jobs.map { it.key })
+        assertTrue(response.jobs.first().isRunning)
+        assertFalse(response.jobs.last().isRunning, "only the running ones block a delete")
+        assertEquals("Import", response.primary?.label)
+        assertEquals(response.jobs.first(), response.primary, "the row shows the earliest-started running job")
+
+        // An empty session and a jobless hub both decode; `primary` is null then.
+        val empty = HapiJson.decodeFromString(SessionJobsResponse.serializer(), """{"jobs":[],"primary":null}""")
+        assertTrue(empty.jobs.isEmpty())
+        assertNull(empty.primary)
+        val bare = HapiJson.decodeFromString(SessionJobsResponse.serializer(), """{"jobs":[]}""")
+        assertNull(bare.primary)
+    }
+
+    @Test
     fun `job patches parse instead of forcing a refetch`() {
         val parsed = patch("""{"attachedJob":{"version":5,"value":$jobJson}}""")
         assertEquals(5L, parsed.attachedJob?.version)

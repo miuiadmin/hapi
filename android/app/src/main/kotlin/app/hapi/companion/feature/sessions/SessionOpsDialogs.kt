@@ -15,7 +15,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalFocusManager
-import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
@@ -29,6 +28,7 @@ import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.components.HapiDialogError
 import app.hapi.companion.ui.components.HapiTextField
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.data.api.isAttachedJobDeleteConflict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -268,20 +268,14 @@ internal fun ArchiveSessionDialog(
 /**
  * Delete confirmation — destructive and irreversible on the hub.
  *
- * Web `SessionHeader`: when the session holds scratchlist entries the
- * description additionally warns that deleting it cascades to them
- * ("This will also delete N scratchlist entries." — attachment-only entries
- * count too); at [scratchlistCount] 0 (or no wired store) the base copy alone
- * shows, with no scratchlist mention. Only the chat screen (web: the session
- * detail header) passes a count — the list-page delete stays bare, as on web.
+ * Web `SessionHeader` also warns about the scratchlist entries that will go
+ * with the session. Both the header and the list warn about a running attached
+ * job before allowing a confirm to clear it; bot ownership is mentioned last.
  *
- * The dialog waits for the hub's answer (web `ConfirmDialog` with
- * `keepOpenAfterConfirm`): while the request is on its way Delete reads
- * "Deleting…" and Cancel is disabled; a refusal is said in the red block
- * under the description — the hub's sentence, or the one sentence for a job
- * of the session's that is still running — and the dialog stays; it closes
- * when the hub did it. The close button, back and a touch outside still close
- * it, as on the web.
+ * While the request runs, Delete reads “Deleting…” and both buttons are
+ * disabled. An error appears below the description and leaves the dialog open
+ * for another confirmation. The close button, back and a touch outside still
+ * dismiss it, as on the web.
  */
 @Composable
 fun DeleteSessionDialog(
@@ -291,6 +285,7 @@ fun DeleteSessionDialog(
     onDismiss: () -> Unit,
     scratchlistCount: Int = 0,
     botName: String? = null,
+    hasRunningAttachedJob: Boolean = false,
 ) {
     var pending by remember { mutableStateOf(false) }
     var refusal by remember { mutableStateOf<DialogRefusal?>(null) }
@@ -301,14 +296,18 @@ fun DeleteSessionDialog(
         title = { Text(stringResource(R.string.sessions_delete_title)) },
         text = {
             val base = stringResource(R.string.sessions_delete_message, sessionTitle)
-            val scratchlistWarning = if (scratchlistCount > 0) {
-                pluralStringResource(R.plurals.sessions_delete_scratchlist_entries, scratchlistCount, scratchlistCount)
-            } else null
+            // Web uses the singular sentence for exactly one entry, even in Russian.
+            val scratchlistWarning = when {
+                scratchlistCount == 1 -> stringResource(R.string.sessions_delete_scratchlist_one)
+                scratchlistCount > 1 -> stringResource(R.string.sessions_delete_scratchlist_other, scratchlistCount.toString())
+                else -> null
+            }
+            val jobWarning = if (hasRunningAttachedJob) stringResource(R.string.sessions_delete_attached_job) else null
             val botWarning = botName?.let { stringResource(R.string.sessions_bot_home_delete_warning, it) }
             // The web's description sits 8px under the title and reads from the left.
             Box(Modifier.padding(top = 8.dp)) {
                 Text(
-                    text = listOfNotNull(base, scratchlistWarning, botWarning).joinToString(" "),
+                    text = listOfNotNull(base, scratchlistWarning, jobWarning, botWarning).joinToString(" "),
                     style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start),
                 )
             }
@@ -326,9 +325,9 @@ fun DeleteSessionDialog(
                 stringResource(if (pending) R.string.sessions_delete_pending else R.string.sessions_action_delete),
                 onClick = {
                     if (pending) return@HapiDialogConfirmButton
+                    pending = true
+                    refusal = null
                     scope.launch {
-                        pending = true
-                        refusal = null
                         try {
                             onConfirm()
                             // Deleted: the dialog goes.
@@ -336,7 +335,13 @@ fun DeleteSessionDialog(
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (error: Exception) {
-                            refusal = deleteRefusal(error)
+                            // Both Web entry points format the conflict before it reaches the
+                            // confirm dialog, even when the 409 includes the job's label.
+                            refusal = if (isAttachedJobDeleteConflict(error)) {
+                                DialogRefusal.AttachedJobConflict
+                            } else {
+                                deleteRefusal(error)
+                            }
                         } finally {
                             pending = false
                         }

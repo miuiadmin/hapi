@@ -874,10 +874,9 @@
     <string name="sessions_rename_placeholder">Session name</string>
     <string name="sessions_delete_title">Delete Session</string>
     <string name="sessions_delete_message">Are you sure you want to delete \"%1$s\"? This action cannot be undone.</string>
-    <plurals name="sessions_delete_scratchlist_entries">
-        <item quantity="one">This will also delete 1 scratchlist entry.</item>
-        <item quantity="other">This will also delete %d scratchlist entries.</item>
-    </plurals>
+    <string name="sessions_delete_scratchlist_one">This will also delete 1 scratchlist entry.</string>
+    <string name="sessions_delete_scratchlist_other">This will also delete %1$s scratchlist entries.</string>
+    <string name="sessions_delete_attached_job">This session still has a long-running job running. Deleting the session will also clear that job.</string>
     <string name="sessions_cancel">Cancel</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->

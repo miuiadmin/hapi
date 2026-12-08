@@ -374,7 +374,7 @@ class SessionStoreTest {
         store.loadSessionDetail("s1")
 
         server.enqueueJson("""{"ok":true}""")
-        store.deleteSession("s2")
+        store.deleteSession("s2", clearAttachedJobs = false)
         assertEquals(listOf("s1"), store.sessions.value.map { it.id })
         server.takeRequest() // GET /sessions
         server.takeRequest() // GET /sessions/s1
@@ -383,9 +383,108 @@ class SessionStoreTest {
         assertEquals("/api/sessions/s2", delete.path)
 
         server.enqueueJson("""{"error":"session is active","code":"session_active"}""", code = 409)
-        assertFailsWith<Exception> { store.deleteSession("s1") }
+        assertFailsWith<Exception> { store.deleteSession("s1", clearAttachedJobs = false) }
         assertEquals(listOf("s1"), store.sessions.value.map { it.id }, "failed delete restores the row")
         assertEquals("s1", store.currentDetail("s1")?.id, "failed delete restores the cached detail")
+    }
+
+    // --------------------------------------------- delete vs attached jobs --
+
+    private val runningJobJson =
+        """{"key":"import","label":"Import","status":"running","heartbeatAt":5,"startedAt":4,"updatedAt":5}"""
+    private val secondRunningJobJson =
+        """{"key":"sweep","label":"Sweep","status":"running","heartbeatAt":15,"startedAt":14,"updatedAt":15}"""
+    private val terminalJobJson =
+        """{"key":"export","label":"Export","status":"succeeded","heartbeatAt":50,"startedAt":49,"updatedAt":50}"""
+
+    @Test
+    fun `a delete that clears jobs lists them, deletes only the running ones, then the session`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson("""{"jobs":[$runningJobJson,$terminalJobJson],"primary":$runningJobJson}""")
+        server.enqueueJson("""{"ok":true}""") // DELETE job import
+        server.enqueueJson("""{"ok":true}""") // DELETE session
+
+        store.deleteSession("s1", clearAttachedJobs = true)
+
+        server.takeRequest() // GET /sessions
+        assertEquals("GET /api/sessions/s1/jobs", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals("DELETE /api/sessions/s1/jobs/import", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals("DELETE /api/sessions/s1", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals(4, server.requestCount, "the terminal job is left alone — the hub only blocks on running ones")
+        assertTrue(store.sessions.value.isEmpty(), "the delete succeeded")
+    }
+
+    @Test
+    fun `a job that vanished between list and delete already reached its goal`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson("""{"jobs":[$runningJobJson,$secondRunningJobJson],"primary":$runningJobJson}""")
+        server.enqueueJson("""{"error":"Job not found"}""", code = 404) // import vanished
+        server.enqueueJson("""{"ok":true}""") // DELETE job sweep
+        server.enqueueJson("""{"ok":true}""") // DELETE session
+
+        store.deleteSession("s1", clearAttachedJobs = true)
+
+        server.takeRequest() // GET /sessions
+        server.takeRequest() // GET /api/sessions/s1/jobs
+        assertEquals("DELETE /api/sessions/s1/jobs/import", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals("DELETE /api/sessions/s1/jobs/sweep", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals("DELETE /api/sessions/s1", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertTrue(store.sessions.value.isEmpty())
+    }
+
+    @Test
+    fun `a job the hub would not clear aborts the delete before it is attempted`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson("""{"jobs":[$runningJobJson],"primary":$runningJobJson}""")
+        server.enqueueJson("""{"error":"runner offline"}""", code = 500)
+
+        assertFailsWith<Exception> { store.deleteSession("s1", clearAttachedJobs = true) }
+
+        server.takeRequest() // GET /sessions
+        server.takeRequest() // GET /api/sessions/s1/jobs
+        assertEquals("DELETE /api/sessions/s1/jobs/import", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals(3, server.requestCount, "the session's own DELETE was never attempted")
+        assertEquals(listOf("s1"), store.sessions.value.map { it.id }, "the optimistic removal never ran")
+    }
+
+    @Test
+    fun `the attached-job 409 restores the row and refetches the list the retry reads`() = runStoreTest { store, server ->
+        // The list this delete was confirmed against did not show the job (stale list).
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson(
+            """{"error":"Cannot delete a session while an attached job is running. Complete or clear it first.","code":"attached_job_running"}""",
+            code = 409,
+        )
+        // The refetch the conflict schedules (16 ms batch): the row lands WITH its job.
+        server.enqueueJson(
+            sessionsResponseJson(
+                namedSummary("s1").copy(
+                    attachedJob = app.hapi.protocol.wire.AttachedJob(
+                        key = "import",
+                        label = "Import",
+                        heartbeatAt = 5,
+                        startedAt = 4,
+                        updatedAt = 5,
+                    ),
+                ),
+            ),
+        )
+
+        val refused = assertFailsWith<app.hapi.data.api.ApiError> { store.deleteSession("s1", clearAttachedJobs = false) }
+
+        assertEquals(409, refused.status)
+        // Restored first, whatever the refetch later says of it…
+        assertEquals(listOf("s1"), store.sessions.value.map { it.id }, "the refused delete restores the row")
+        // …then the refetch names the job the stale list did not show, so the
+        // retry's confirmation can say it and clear it.
+        store.sessions.first { list -> list.single().attachedJob?.label == "Import" }
+        server.takeRequest() // GET /sessions
+        assertEquals("DELETE /api/sessions/s1", server.takeRequest().let { "${it.method} ${it.path}" })
+        server.takeRequest() // GET /sessions (the conflict's refetch)
     }
 
     @Test

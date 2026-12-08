@@ -358,7 +358,7 @@ private class ContentResultsSessionStore : SessionListStore {
     override suspend fun updateSessionSummary(sessionId: String, text: String) {}
     override suspend fun suggestSessionTitle(sessionId: String): String = "Suggested"
     override suspend fun titleSuggestionAvailable(): Boolean = true
-    override suspend fun deleteSession(sessionId: String) {}
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {}
     override suspend fun reopenSession(sessionId: String): app.hapi.protocol.wire.ReopenSessionResponse =
         app.hapi.protocol.wire.ReopenSessionResponse(sessionId = sessionId, resumed = true)
 }

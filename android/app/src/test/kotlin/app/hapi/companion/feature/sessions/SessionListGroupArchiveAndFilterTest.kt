@@ -37,7 +37,7 @@ private class FakeGroupSessionListStore(initial: List<SessionSummary>) : Session
     override suspend fun archiveSession(sessionId: String) {
         archivedIds += sessionId
     }
-    override suspend fun deleteSession(sessionId: String) = Unit
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) = Unit
     override suspend fun reopenSession(sessionId: String): ReopenSessionResponse = ReopenSessionResponse(sessionId = sessionId, resumed = true)
 }
 

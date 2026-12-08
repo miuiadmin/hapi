@@ -170,8 +170,11 @@ internal class FakeSessionStore : SessionDetailStore {
     }
     override suspend fun renameSession(sessionId: String, name: String) = record("rename")
     var deleteFailure: Exception? = null
-    override suspend fun deleteSession(sessionId: String) {
+    /** (sessionId, clearAttachedJobs) per delete — what the call layer asked of the store. */
+    val deleteFlags = MutableStateFlow<List<Pair<String, Boolean>>>(emptyList())
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {
         record("delete")
+        deleteFlags.value = deleteFlags.value + (sessionId to clearAttachedJobs)
         deleteFailure?.let { throw it }
     }
     override suspend fun reopenSession(sessionId: String): app.hapi.protocol.wire.ReopenSessionResponse {
@@ -1444,6 +1447,52 @@ class ChatViewModelTest {
         assertEquals(refusal, thrown)
         assertTrue(botApi.archivedIds.value.isEmpty())
         assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun `the delete clears the attached jobs only when the confirmation named them`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        // The list row carries a running job; whether it is cleared is the
+        // confirmation's word, not the row's (web `clearAttachedJobs`).
+        harness.sessionStore.summaries.value = listOf(
+            summary(updatedAt = 1_000).copy(
+                attachedJob = app.hapi.protocol.wire.AttachedJob(
+                    key = "import",
+                    label = "Import",
+                    heartbeatAt = 1_000,
+                    startedAt = 900,
+                    updatedAt = 1_000,
+                ),
+            ),
+        )
+
+        harness.viewModel.deleteSession()
+        harness.viewModel.deleteSession(null, clearAttachedJobs = true)
+
+        assertEquals(
+            listOf(SESSION_ID to false, SESSION_ID to true),
+            harness.sessionStore.deleteFlags.value,
+            "no flag is the web's plain delete: the jobs are left for the 409 to say",
+        )
+    }
+
+    @Test
+    fun `runningAttachedJob reads the live list row the header has no job on`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        val job = app.hapi.protocol.wire.AttachedJob(
+            key = "import",
+            label = "Import",
+            heartbeatAt = 1_000,
+            startedAt = 900,
+            updatedAt = 1_000,
+        )
+
+        assertNull(harness.viewModel.runningAttachedJob.value, "no row, no job — the hub's 409 fallback covers it")
+        harness.sessionStore.summaries.value = listOf(summary(updatedAt = 1_000).copy(attachedJob = job))
+        assertEquals(job, harness.viewModel.runningAttachedJob.first { it != null })
+        // The hub's clear lands as a versioned patch: the row drops the job.
+        harness.sessionStore.summaries.value = listOf(summary(updatedAt = 2_000))
+        assertNull(harness.viewModel.runningAttachedJob.first { it == null })
     }
 
     @Test

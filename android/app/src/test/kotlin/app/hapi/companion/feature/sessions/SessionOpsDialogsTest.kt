@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -45,7 +46,7 @@ import org.robolectric.annotation.GraphicsMode
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w412dp-h915dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "en-rUS-w412dp-h915dp-xxhdpi")
 class SessionOpsDialogsTest {
     @get:Rule val compose = createComposeRule()
 
@@ -187,15 +188,20 @@ class SessionOpsDialogsTest {
         compose.settled("Could not reach the server. Check the connection and try again.")
         assertEquals(0, dismissed)
 
-        // Next failure: 409 with live attached job names the job.
+        // A real attached-job 409 carries a job label too, but still asks for a fresh confirmation.
+        val attachedJobError = "Cannot delete a session while an attached job is running. Complete or clear it first."
         nextFailure = ApiError(
             status = 409,
             code = "attached_job_running",
-            body = """{"code":"attached_job_running","job":{"label":"Nightly import"},"error":"Cannot delete"}""",
+            body = """{"code":"attached_job_running","job":{"label":"Nightly import"},"error":"$attachedJobError"}""",
         )
         compose.onNodeWithText("Delete").performClick()
-        compose.waitForIdle()
-        compose.settled("“Nightly import” is still reporting. Wait for it to finish before deleting the session; no further archive is needed.")
+        compose.settled(
+            "Not deleted: this session still has a running job. Once the session list refreshes, " +
+                "the delete prompt will mention the job — confirm again to clear it along with the session.",
+        )
+        compose.onNodeWithText(attachedJobError, substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Nightly import", substring = true).assertDoesNotExist()
         assertEquals(0, dismissed)
 
         // Retrying succeeds and closes the dialog.
@@ -203,6 +209,32 @@ class SessionOpsDialogsTest {
         compose.onNodeWithText("Delete").performClick()
         compose.waitForIdle()
         assertEquals(1, dismissed)
+    }
+
+    @Test
+    @Config(qualifiers = "ru-rRU-w412dp-h915dp-xxhdpi")
+    fun `delete dialog puts running job after the scratchlist and before the bot warning`() {
+        val count = mutableIntStateOf(1)
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                DeleteSessionDialog(
+                    sessionTitle = "Nightly import",
+                    onConfirm = {},
+                    onDismiss = {},
+                    scratchlistCount = count.intValue,
+                    botName = "Bot One",
+                    hasRunningAttachedJob = true,
+                )
+            }
+        }
+        val base = "Вы уверены, что хотите удалить «Nightly import»? Это действие необратимо."
+        val job = "В этой сессии всё ещё выполняется долгосрочная задача. При удалении сессии она тоже будет очищена."
+        val bot = "Это главный диалог бота «Bot One». Его удаление архивирует и самого бота: " +
+            "он перестаёт работать и исчезает из списка ботов. Отменить это нельзя."
+        compose.settled("$base Также будет удалена 1 запись блокнота. $job $bot")
+        compose.runOnIdle { count.intValue = 21 }
+        compose.settled("$base Также будут удалены записи блокнота: 21. $job $bot")
     }
 
     @Test

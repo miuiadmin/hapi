@@ -265,7 +265,7 @@ private class LeanSessionStore(var detailToLoad: Session? = null) : SessionDetai
     override suspend fun setPinMode(sessionId: String, mode: String) = Unit
     override suspend fun archiveSession(sessionId: String) = Unit
     override suspend fun renameSession(sessionId: String, name: String) = Unit
-    override suspend fun deleteSession(sessionId: String) = Unit
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) = Unit
 
     var reopenResult: ReopenSessionResponse? = null
     override suspend fun reopenSession(sessionId: String): ReopenSessionResponse =

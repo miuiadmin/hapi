@@ -53,3 +53,42 @@ class ApiError(
  */
 class RequestTimedOutException(val seconds: Long) :
     java.io.IOException("No answer from the hub within ${seconds}s")
+
+/** The hub's stable code for "a running attached job outlives the session" (`DELETE /sessions/:id` 409). */
+private const val ATTACHED_JOB_RUNNING_CODE = "attached_job_running"
+
+/** "attached job", the phrase the hub's conflict sentences carry (web `/attached job/i`). */
+private const val ATTACHED_JOB_PHRASE = "attached job"
+
+/** The hub's own `error` sentence of an [ApiError] body (`{error: string}`), when it says one. */
+private fun hubErrorSentence(body: String?): String? {
+    if (body.isNullOrBlank()) return null
+    val parsed = try {
+        Json.parseToJsonElement(body)
+    } catch (_: Exception) {
+        return null
+    }.objOrNull ?: return null
+    return parsed["error"].stringOrNull?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * tiann/hapi#1404, the native twin of web `isAttachedJobDeleteConflict`
+ * (`web/src/lib/deleteSessionError.ts`): the hub refuses
+ * `DELETE /sessions/:id` with 409 while a running attached job outlives the
+ * session — both in the route guard (`attached_job_running`) and in
+ * `SyncEngine.deleteSession`, which maps the same sentence to a bare 409.
+ *
+ * The web tests the message `apiErrorMessage` would show — the hub's `error`
+ * sentence, falling back to the code — for `attached job`. The code counts
+ * wherever it lives ([ApiError.code], or the body of an error built by hand
+ * that never derived one), with or without a `job.label`;
+ * `session_active` never matches: that conflict is the archive flow's, and
+ * its copy must not promise a job.
+ */
+fun isAttachedJobDeleteConflict(error: Throwable): Boolean {
+    if (error !is ApiError || error.status != 409) return false
+    val code = error.code ?: error.body?.let(ApiError::parseErrorCode)
+    if (code == ATTACHED_JOB_RUNNING_CODE) return true
+    val said = hubErrorSentence(error.body) ?: code
+    return said?.contains(ATTACHED_JOB_PHRASE, ignoreCase = true) == true
+}

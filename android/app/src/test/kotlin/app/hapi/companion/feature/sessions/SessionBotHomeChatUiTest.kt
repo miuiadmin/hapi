@@ -34,6 +34,7 @@ import app.hapi.companion.ui.components.HapiToastHostState
 import app.hapi.companion.ui.components.HapiToastTimer
 import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.data.api.ApiError
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.store.BotApi
 import app.hapi.data.store.BotListState
@@ -42,6 +43,7 @@ import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MessageWindowStores
 import app.hapi.data.store.SessionDetailStore
 import app.hapi.data.store.StoreSyncTargets
+import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.BotDeletedResponse
 import app.hapi.protocol.wire.BotItemCommentRequest
 import app.hapi.protocol.wire.BotListResponse
@@ -81,6 +83,8 @@ class SessionBotHomeChatUiTest {
     private var chatModel: ChatViewModel? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
     private val calls = CopyOnWriteArrayList<String>()
+    private val deleteConfirmations = CopyOnWriteArrayList<Boolean>()
+    private val runningJob = AttachedJob(key = "import", label = "Nightly import", heartbeatAt = 1, startedAt = 1, updatedAt = 1)
     private val backCount = AtomicInteger()
     private val toasts = HapiToastHostState(HapiToastTimer { _, _ -> {} })
     private val failures = SessionActionFailures()
@@ -140,17 +144,46 @@ class SessionBotHomeChatUiTest {
     }
 
     @Test
-    fun `list delete of an inactive home chat names its bot and archives it afterwards`() {
-        mount(active = false)
+    fun `list delete of an inactive home chat ignores its terminal job and archives its bot afterwards`() {
+        mount(active = false, attachedJob = runningJob.copy(status = "completed"))
         openListMenu()
         button(R.string.sessions_action_delete).performClick()
+        jobWarning().assertDoesNotExist()
         warning(R.string.sessions_bot_home_delete_warning).assertIsDisplayed()
         assertTrue(calls.isEmpty())
         button(R.string.sessions_action_delete).performClick()
         waitForDialogToClose()
+        assertEquals(listOf(false), deleteConfirmations.toList())
         assertEquals(listOf("delete:$SESSION_ID", "archive-bot:$BOT_ID"), calls.toList())
         compose.onNodeWithTag("session-row-$SESSION_ID").assertDoesNotExist()
         compose.onNodeWithTag("bot-row-$BOT_ID").assertDoesNotExist()
+    }
+
+    @Test
+    fun `list delete keeps an unseen job conflict inside and only clears on a new warned confirmation`() {
+        mount(active = false, rejectUnwarnedDelete = true)
+        openListMenu()
+        button(R.string.sessions_action_delete).performClick()
+        jobWarning().assertDoesNotExist()
+        button(R.string.sessions_action_delete).performClick()
+        button(R.string.sessions_delete_conflict).assertIsDisplayed()
+        assertEquals(listOf("delete:$SESSION_ID"), calls.toList())
+        assertEquals(listOf(false), deleteConfirmations.toList())
+
+        // The fresh row changes the open dialog, not the meaning of the earlier click.
+        compose.runOnIdle {
+            fakeSessions.summaries.value = fakeSessions.summaries.value.map {
+                it.copy(attachedJob = runningJob, attachedJobUpdatedAt = runningJob.updatedAt)
+            }
+        }
+        jobWarning().assertIsDisplayed()
+        button(R.string.sessions_delete_conflict).assertIsDisplayed()
+        assertEquals(listOf(false), deleteConfirmations.toList())
+
+        button(R.string.sessions_action_delete).performClick()
+        waitForDialogToClose()
+        assertEquals(listOf(false, true), deleteConfirmations.toList())
+        assertEquals(listOf("delete:$SESSION_ID", "delete:$SESSION_ID", "archive-bot:$BOT_ID"), calls.toList())
     }
 
     @Test
@@ -186,13 +219,16 @@ class SessionBotHomeChatUiTest {
 
     @Test
     @Config(qualifiers = "zh-rCN-w412dp-h915dp-xxhdpi")
-    fun `chat delete exits even when the linked bot archive fails and reports only that bot in a toast`() {
-        mount(chat = true, active = false, holdBot = true, rejectBot = true)
+    fun `chat delete warns about its running job and leaves only after the bot archive finishes`() {
+        mount(chat = true, active = false, holdBot = true, rejectBot = true, attachedJob = runningJob)
         openChatMenu()
         button(R.string.sessions_action_delete).performClick()
+        jobWarning().assertIsDisplayed()
         warning(R.string.sessions_bot_home_delete_warning).assertIsDisplayed()
+        assertTrue(deleteConfirmations.isEmpty())
         button(R.string.sessions_action_delete).performClick()
         compose.waitUntil(5_000) { calls.size == 2 }
+        assertEquals(listOf(true), deleteConfirmations.toList())
         assertEquals(listOf("delete:$SESSION_ID", "archive-bot:$BOT_ID"), calls.toList())
         button(R.string.sessions_delete_pending).assertIsDisplayed().assertIsNotEnabled()
         assertEquals(0, backCount.get())
@@ -207,7 +243,15 @@ class SessionBotHomeChatUiTest {
         assertEquals("机器人归档失败。", context.getString(R.string.bots_ledger_archive_failed))
     }
 
-    private fun mount(chat: Boolean = false, active: Boolean = true, holdBot: Boolean = false, rejectBot: Boolean = false, botState: String = "active") {
+    private fun mount(
+        chat: Boolean = false,
+        active: Boolean = true,
+        holdBot: Boolean = false,
+        rejectBot: Boolean = false,
+        botState: String = "active",
+        attachedJob: AttachedJob? = null,
+        rejectUnwarnedDelete: Boolean = false,
+    ) {
         val now = System.currentTimeMillis()
         val lifecycle = if (active) "running" else "archived"
         val row = summary(now)
@@ -215,6 +259,8 @@ class SessionBotHomeChatUiTest {
             row.copy(
                 active = active, activeAt = now, hasConversationContent = true,
                 metadata = row.metadata?.copy(name = CHAT_NAME, flavor = "claude", lifecycleState = lifecycle),
+                attachedJob = attachedJob,
+                attachedJobUpdatedAt = attachedJob?.updatedAt ?: 0L,
             ),
         )
         val detail = detailSession().copy(
@@ -235,8 +281,12 @@ class SessionBotHomeChatUiTest {
                 fakeSessions.setDetail(archived)
             }
 
-            override suspend fun deleteSession(sessionId: String) {
+            override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {
+                deleteConfirmations += clearAttachedJobs
                 calls += "delete:$sessionId"
+                if (rejectUnwarnedDelete && !clearAttachedJobs) {
+                    throw ApiError(409, body = """{"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""")
+                }
                 fakeSessions.summaries.value = fakeSessions.summaries.value.filterNot { it.id == sessionId }
                 fakeSessions.releaseDetail(sessionId)
             }
@@ -307,6 +357,8 @@ class SessionBotHomeChatUiTest {
     private fun button(id: Int) = compose.onNodeWithText(context.getString(id))
 
     private fun warning(id: Int) = compose.onNodeWithText(context.getString(id, BOT_NAME), substring = true)
+
+    private fun jobWarning() = compose.onNodeWithText(context.getString(R.string.sessions_delete_attached_job), substring = true)
 
     private fun waitForDialogToClose() {
         compose.waitUntil(5_000) {

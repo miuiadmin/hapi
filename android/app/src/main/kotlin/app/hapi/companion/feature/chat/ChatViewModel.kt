@@ -124,6 +124,7 @@ import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.buildOptimisticMessage
 import app.hapi.protocol.window.asWindowMessage
 import app.hapi.protocol.wire.AgentState
+import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
 import app.hapi.protocol.wire.BotSummary
 import app.hapi.protocol.wire.FeaturesResponse
@@ -1165,6 +1166,19 @@ class ChatViewModel(
             val list = (state as? BotListState.Loaded)?.bots.orEmpty()
             botOwningSession(list, sessionId)
         }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
+    /**
+     * The list row's primary attached job for this session, read live (web
+     * `useSessionListAttachedJob`): the detail the header renders carries no
+     * attached job, so the delete-confirm copy names it from the list row
+     * instead, and the delete clears what it named. Null when the list has no
+     * row for the session or the hub reports no job — the hub's 409 fallback
+     * covers that case.
+     */
+    val runningAttachedJob: StateFlow<AttachedJob?> = summaryFlow()
+        .map { it?.attachedJob }
+        .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, null)
 
     /** Web `useBotHomeChatGuard`, the call layer archive and delete share. */
@@ -4928,10 +4942,22 @@ class ChatViewModel(
      * a linked bot in between: what the operator did not see named does not go.
      */
     suspend fun deleteSession(linkedBot: BotSummary?) {
+        deleteSession(linkedBot, clearAttachedJobs = false)
+    }
+
+    /**
+     * As [deleteSession], with the job-clearing the confirmation actually
+     * showed (tiann/hapi#1404): the hub refuses the delete with 409 while a
+     * running attached job outlives the session, so `clearAttachedJobs` is
+     * only true once the dialog's copy named the job (web
+     * `deleteSession({clearAttachedJobs})`). False — the web's "just delete" —
+     * leaves the jobs alone and lets the 409 flow say so.
+     */
+    suspend fun deleteSession(linkedBot: BotSummary?, clearAttachedJobs: Boolean) {
         runOnScope(scope) {
             if (!sessionOpPending.compareAndSet(expect = false, update = true)) return@runOnScope
             try {
-                sessionStore.deleteSession(sessionId)
+                sessionStore.deleteSession(sessionId, clearAttachedJobs)
                 archiveBotAfterSessionRemoval(linkedBot)
                 _events.tryEmit(ChatEvent.SessionDeleted)
             } finally {

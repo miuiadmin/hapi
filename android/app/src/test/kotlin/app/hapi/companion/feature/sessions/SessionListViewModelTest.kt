@@ -118,8 +118,11 @@ private class FakeSessionStore : SessionListStore {
     override suspend fun titleSuggestionAvailable(): Boolean = titleSuggestion
 
     var deleteFailure: Exception? = null
-    override suspend fun deleteSession(sessionId: String) {
+    /** (sessionId, clearAttachedJobs) per delete — what the call layer asked of the store. */
+    val deleteFlags = MutableStateFlow<List<Pair<String, Boolean>>>(emptyList())
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {
         record("delete:$sessionId")
+        deleteFlags.value = deleteFlags.value + (sessionId to clearAttachedJobs)
         deleteFailure?.let { throw it }
     }
 
@@ -727,6 +730,31 @@ class SessionListViewModelTest {
         val thrown = runCatching { viewModel.deleteSession("s1") }.exceptionOrNull()
 
         assertEquals(refusal, thrown)
+    }
+
+    @Test
+    fun `delete clears the attached jobs only when the confirmation named them`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+
+        viewModel.deleteSession("s1")
+        viewModel.deleteSession("s1", null, clearAttachedJobs = true)
+
+        assertEquals(
+            listOf("s1" to false, "s1" to true),
+            sessions.deleteFlags.value,
+            "no flag is the web's plain delete: the jobs are left for the 409 to say",
+        )
+    }
+
+    @Test
+    fun `sessionSummaries is the raw list the filters cannot hide`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"), summary("s2"))
+
+        // The delete dialog reads its row from here while it is open, as it is
+        // now (web `sessions.find(...) ?? target`), even off the filtered view.
+        assertEquals(listOf("s1", "s2"), viewModel.sessionSummaries.value.map { it.id })
     }
 
     @Test

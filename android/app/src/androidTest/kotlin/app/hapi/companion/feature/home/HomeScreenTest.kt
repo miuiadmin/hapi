@@ -72,7 +72,7 @@ internal class HomeSessions : SessionListStore {
     override suspend fun updateSessionSummary(sessionId: String, text: String): Unit = error("unexpected action")
     override suspend fun suggestSessionTitle(sessionId: String): String = error("unexpected action")
     override suspend fun titleSuggestionAvailable(): Boolean = false
-    override suspend fun deleteSession(sessionId: String): Unit = error("unexpected action")
+    override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean): Unit = error("unexpected action")
     override suspend fun reopenSession(sessionId: String): ReopenSessionResponse = error("unexpected action")
 }
 

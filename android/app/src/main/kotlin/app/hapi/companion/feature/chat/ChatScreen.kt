@@ -1204,13 +1204,15 @@ internal fun ChatScreen(
         )
     }
     deleteDialogTitle?.let { title ->
+        // Web SessionHeader reads the list row, not the conversation detail, for attached jobs.
+        val runningJob by viewModel.runningAttachedJob.collectAsState()
+        val hasRunningAttachedJob = runningJob?.isRunning == true
         DeleteSessionDialog(
             sessionTitle = title,
-            // Web SessionHeader: entries present ⇒ "This will also delete N
-            // scratchlist entries." appended to the base description.
             scratchlistCount = scratchlistCount,
             botName = homeBot?.name,
-            onConfirm = { viewModel.deleteSession(homeBot) },
+            hasRunningAttachedJob = hasRunningAttachedJob,
+            onConfirm = { viewModel.deleteSession(homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { deleteDialogTitle = null },
         )
     }

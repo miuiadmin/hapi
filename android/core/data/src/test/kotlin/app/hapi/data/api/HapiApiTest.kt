@@ -15,6 +15,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
@@ -136,6 +137,66 @@ class HapiApiTest {
         assertEquals(500, error.status)
         assertNull(error.code)
         assertEquals("boom", error.body)
+    }
+
+    @Test
+    fun `the attached-job delete conflict is recognized in every shape the hub writes it`() {
+        // The route guard's 409: code + job + sentence.
+        val coded = ApiError.from(
+            409,
+            """{"code":"attached_job_running","job":{"key":"import","label":"Import"},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
+        )
+        assertTrue(isAttachedJobDeleteConflict(coded))
+
+        // SyncEngine's mapped 409: a bare sentence, no code.
+        val bare = ApiError.from(409, """{"error":"Cannot delete a session while an attached job is running."}""")
+        assertTrue(isAttachedJobDeleteConflict(bare))
+
+        // A hand-built error whose code never derived from the body: the body's sentence still says it.
+        val handBuilt = ApiError(409, body = """{"error":"Cannot delete a session while an attached job is running"}""")
+        assertTrue(isAttachedJobDeleteConflict(handBuilt))
+
+        // Code alone (with or without a job label) counts too — wherever it
+        // lives: the field, or the body of an error built by hand.
+        assertTrue(isAttachedJobDeleteConflict(ApiError(409, code = "attached_job_running")))
+        assertTrue(isAttachedJobDeleteConflict(ApiError(409, body = """{"code":"attached_job_running"}""")))
+
+        // The other 409 (still active), the job-clearing 404/409s, other statuses, and
+        // anything that never became the hub's to answer: not this conflict.
+        assertFalse(isAttachedJobDeleteConflict(ApiError.from(409, """{"code":"session_active","error":"Cannot delete active session. Archive it first."}""")))
+        assertFalse(isAttachedJobDeleteConflict(ApiError.from(409, """{"error":"Job run mismatch: expectedRunId does not match the current run (key was reused)."}""")))
+        assertFalse(isAttachedJobDeleteConflict(ApiError.from(500, """{"error":"attached job blew up"}""")))
+        assertFalse(isAttachedJobDeleteConflict(java.io.IOException("reset")))
+        assertFalse(isAttachedJobDeleteConflict(IllegalStateException("attached job")))
+    }
+
+    @Test
+    fun `list session jobs hits the jobs route and decodes the whole list with the primary`() = runBlocking {
+        val import = """{"key":"import","label":"Import","status":"running","heartbeatAt":10,"startedAt":9,"updatedAt":11}"""
+        val export = """{"key":"export","label":"Export","status":"succeeded","heartbeatAt":20,"startedAt":19,"updatedAt":21}"""
+        server.enqueue(ok("""{"jobs":[$import,$export],"primary":$import}"""))
+
+        val response = session.api.listSessionJobs("s1")
+
+        assertEquals(listOf("import", "export"), response.jobs.map { it.key })
+        assertEquals("Import", response.primary?.label)
+        assertEquals(false, response.jobs.first { it.key == "export" }.isRunning)
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/api/sessions/s1/jobs", request.path)
+    }
+
+    @Test
+    fun `delete session job sends DELETE and a vanished job answers 404`() = runBlocking {
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.deleteSessionJob("s1", "batch.001")
+        val request = server.takeRequest()
+        assertEquals("DELETE", request.method)
+        assertEquals("/api/sessions/s1/jobs/batch.001", request.path)
+
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"Job not found"}"""))
+        val error = assertFailsWith<ApiError> { session.api.deleteSessionJob("s1", "batch.001") }
+        assertEquals(404, error.status)
     }
 
     // ------------------------------------------------------ request shapes --

@@ -137,6 +137,7 @@ import app.hapi.protocol.wire.SessionContentSearchRequest
 import app.hapi.protocol.wire.SessionContentSearchResponse
 import app.hapi.protocol.wire.SessionExportResponse
 import app.hapi.protocol.wire.SessionResponse
+import app.hapi.protocol.wire.SessionJobsResponse
 import app.hapi.protocol.wire.SessionsResponse
 import app.hapi.protocol.wire.SetSessionPinRequest
 import app.hapi.protocol.wire.HubSettings
@@ -861,9 +862,26 @@ class HapiApi internal constructor(
         request<Unit>("POST", url("api", "sessions", sessionId, "archive").build(), EMPTY_JSON, tier = CallTimeoutTier.ARCHIVE)
     }
 
-    /** `DELETE /api/sessions/:id` — 409 while active (archive first). */
+    /** `DELETE /api/sessions/:id` — 409 while active (archive first) or a running attached job outlives the session. */
     suspend fun deleteSession(sessionId: String) {
         request<Unit>("DELETE", url("api", "sessions", sessionId).build())
+    }
+
+    /*
+     * Session-attached long-running jobs (tiann/hapi#1404). The row's
+     * `attachedJob` is only the primary running one; the delete flow lists
+     * the whole set to clear every running job before `deleteSession` —
+     * the hub refuses the session's DELETE with 409 while any of them
+     * still outlives it.
+     */
+
+    /** `GET /api/sessions/:id/jobs` — every job of the session plus the row's primary. */
+    suspend fun listSessionJobs(sessionId: String): SessionJobsResponse =
+        request("GET", url("api", "sessions", sessionId, "jobs").build())
+
+    /** `DELETE /api/sessions/:id/jobs/:jobKey` — `{ok:true}`; 404 when the job already reached its terminal state. */
+    suspend fun deleteSessionJob(sessionId: String, jobKey: String) {
+        request<Unit>("DELETE", url("api", "sessions", sessionId, "jobs", jobKey).build())
     }
 
     /** `PATCH /api/sessions/:id` — rename (1–255 chars). */

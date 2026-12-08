@@ -869,12 +869,9 @@
     <string name="sessions_rename_placeholder">Название сессии</string>
     <string name="sessions_delete_title">Удалить сессию</string>
     <string name="sessions_delete_message">Вы уверены, что хотите удалить «%1$s»? Это действие необратимо.</string>
-    <plurals name="sessions_delete_scratchlist_entries">
-        <item quantity="one">Также будет удалена %d запись блокнота.</item>
-        <item quantity="few">Также будут удалены записи блокнота: %d.</item>
-        <item quantity="many">Также будут удалены записи блокнота: %d.</item>
-        <item quantity="other">Также будут удалены записи блокнота: %d.</item>
-    </plurals>
+    <string name="sessions_delete_scratchlist_one">Также будет удалена 1 запись блокнота.</string>
+    <string name="sessions_delete_scratchlist_other">Также будут удалены записи блокнота: %1$s.</string>
+    <string name="sessions_delete_attached_job">В этой сессии всё ещё выполняется долгосрочная задача. При удалении сессии она тоже будет очищена.</string>
     <string name="sessions_cancel">Отмена</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
