@@ -416,6 +416,10 @@
     <string name="settings_models_disable_hint">各マシンは独自のローカルモデルリストに戻ります。</string>
     <string name="settings_models_disable_button">オフにする</string>
     <string name="settings_models_disable_confirm_body">共有モデルカタログをオフにしますか？各マシンは再びローカル設定を使用します。</string>
+    <string name="quota_auto_refresh_title">クォータの自動確認</string>
+    <string name="quota_auto_refresh_label">エージェントのクォータを自動取得</string>
+    <string name="quota_auto_refresh_desc">既定ではオンです。オフにすると、バックグラウンドのポーリングは前回の結果を表示するだけで CLI を起動しません。「更新」を押すと引き続き全マシンに問い合わせます。サインインしていない CLI がログインページを繰り返し開く場合はオフにしてください。</string>
+    <string name="quota_auto_refresh_off_hint">自動確認はオフです。以下の値は前回の結果です。「クォータを更新」を押すと今すぐ取得します。</string>
     <string name="quota_title">CLI アカウントのクォータ</string>
     <string name="quota_empty">CLI アカウントがインストールされたオンラインのマシンはありません。</string>
     <string name="quota_runner">CLI アカウントのクォータを表示するには、このマシンの runner を更新してください。</string>

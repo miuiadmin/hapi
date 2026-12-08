@@ -436,6 +436,10 @@
     <string name="settings_models_disable_hint">Машины вернутся к своим локальным спискам моделей.</string>
     <string name="settings_models_disable_button">Выключить</string>
     <string name="settings_models_disable_confirm_body">Выключить общий каталог моделей? Машины снова будут использовать локальные списки.</string>
+    <string name="quota_auto_refresh_title">Автоматическая проверка квот</string>
+    <string name="quota_auto_refresh_label">Автоматически запрашивать квоты агентов</string>
+    <string name="quota_auto_refresh_desc">Включено по умолчанию. Если выключено, фоновые опросы показывают последний снимок и не запускают CLI; кнопка «Обновить» по-прежнему запрашивает все машины. Отключите, если CLI без входа в систему постоянно открывает страницу входа.</string>
+    <string name="quota_auto_refresh_off_hint">Автоматическая проверка выключена; ниже показан последний снимок. Нажмите «Обновить квоты», чтобы запросить сейчас.</string>
     <string name="quota_title">Квоты аккаунтов CLI</string>
     <string name="quota_empty">Нет машин онлайн с установленными аккаунтами CLI.</string>
     <string name="quota_runner">Обновите раннер на этой машине, чтобы видеть квоты аккаунтов CLI.</string>

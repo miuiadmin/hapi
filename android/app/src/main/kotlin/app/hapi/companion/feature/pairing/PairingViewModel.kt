@@ -84,6 +84,7 @@ class PairingViewModel(
     private val clientFactory: PairingClientFactory,
     private val credentialStore: CredentialStore,
     private val registry: HubRegistry,
+    private val onRepaired: (String) -> Unit = {},
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val nowMs: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
@@ -221,6 +222,7 @@ class PairingViewModel(
             )
         }
         registry.addHub(hubUrl, makeActive = true)
+        onRepaired(hubUrl)
         mutablePrefill.value = null
         return PairingUiState.Success(hubUrl)
     }
@@ -298,6 +300,7 @@ class PairingViewModel(
             )
         }
         registry.addHub(hubUrl, makeActive = true)
+        onRepaired(hubUrl)
         mutablePrefill.value = null
         return PairingUiState.Success(hubUrl)
     }

@@ -94,13 +94,14 @@ class PairingViewModelTest {
     private val credentialStore = InMemoryCredentialStore()
     private val registry = HubRegistry(InMemoryHubRegistryStorage())
 
-    private fun viewModel() = PairingViewModel(
+    private fun viewModel(onRepaired: (String) -> Unit = {}) = PairingViewModel(
         clientFactory = PairingClientFactory { hubUrl ->
             requestedUrls += hubUrl
             client
         },
         credentialStore = credentialStore,
         registry = registry,
+        onRepaired = onRepaired,
         ioDispatcher = dispatcher,
         nowMs = { 1_234L },
     )
@@ -138,6 +139,18 @@ class PairingViewModelTest {
 
         assertEquals(listOf(HUB), registry.state.value.hubs)
         assertEquals(HUB, registry.activeHubUrl)
+    }
+
+    @Test
+    fun `a successful re-pair asks the app graph to rebuild the same hub`() = runVmTest {
+        val repaired = mutableListOf<String>()
+        val vm = viewModel(onRepaired = { repaired += it })
+
+        vm.pair(HUB, "tok")
+        advanceUntilIdle()
+
+        assertEquals(PairingUiState.Success(HUB), vm.state.value)
+        assertEquals(listOf(HUB), repaired)
     }
 
     @Test

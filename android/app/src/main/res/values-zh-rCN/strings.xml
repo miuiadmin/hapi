@@ -442,6 +442,10 @@
     <string name="settings_models_disable_hint">关闭后各机器恢复使用各自本地的模型列表。</string>
     <string name="settings_models_disable_button">关闭</string>
     <string name="settings_models_disable_confirm_body">确认关闭共享模型目录？各机器将恢复使用本地模型列表。</string>
+    <string name="quota_auto_refresh_title">自动查询配额</string>
+    <string name="quota_auto_refresh_label">自动查询 Agent 配额</string>
+    <string name="quota_auto_refresh_desc">默认开启。关闭后后台轮询只显示上次结果，不再启动 CLI；点「刷新」仍会实时查询所有机器。若某个 CLI 未登录时反复打开登录页，可关闭此项。</string>
+    <string name="quota_auto_refresh_off_hint">自动查询已关闭；下面的数值是上次结果，点「刷新额度」立即查询。</string>
     <string name="quota_title">CLI 账号额度</string>
     <string name="quota_empty">暂无在线机器或可用 CLI 账号。</string>
     <string name="quota_runner">请更新此机器上的 runner 以查看 CLI 账号额度。</string>

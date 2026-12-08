@@ -501,6 +501,14 @@ class AppGraph(context: Context) {
         }
     }
 
+    /** Rebuilds the active hub graph after a same-URL re-pair (new credentials). */
+    fun invalidateActiveHub() {
+        val state = hubRegistry.state.value
+        val activeUrl = state.activeHubUrl ?: return
+        val fallbacks = state.fallbackUrlsFor(activeUrl)
+        scope.launch { swapActiveHub(activeUrl, fallbacks) }
+    }
+
     /**
      * Removes [hubUrl]'s pairing: FCM registration deleted best-effort (must
      * happen first, while this hub's JWT still works — afterwards nothing

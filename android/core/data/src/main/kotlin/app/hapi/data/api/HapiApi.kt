@@ -944,7 +944,7 @@ class HapiApi internal constructor(
 
     // --------------------------------------------------------- hub settings --
 
-    /** `GET /api/hub-settings` — owner-only read (403 otherwise). */
+    /** `GET /api/hub-settings` — readable by every authenticated namespace. */
     override suspend fun getHubSettings(): HubSettings =
         request("GET", url("api", "hub-settings").build())
 
@@ -1937,6 +1937,7 @@ class HapiApi internal constructor(
         return request("GET", target.build())
     }
 
+    /** `GET /api/usage/quotas` — passive reads respect the hub's auto-refresh setting; only manual refresh forces a probe. */
     suspend fun getUsageQuotas(refresh: Boolean = false): UsageQuotasResponse {
         val target = url("api", "usage", "quotas")
         if (refresh) target.addQueryParameter("refresh", "1")

@@ -1864,8 +1864,10 @@ private class UsageViewModelHolder(hubGraph: HubGraph) : ViewModel() {
 
     val viewModel = UsageViewModel(
         gateway = hubGraph.session.api::getUsageSummary,
-        loadQuotas = hubGraph.session.api::getUsageQuotas,
+        quotaStore = hubGraph.usageQuotaStore,
         scope = scope,
+        foreground = hubGraph.lifecycleForeground,
+        networkAvailable = hubGraph.networkRoute.map { it == null || it.networkId != null },
     )
 
     override fun onCleared() {
@@ -1955,6 +1957,7 @@ private fun pairingViewModel(
                 clientFactory = graph.pairingClientFactory,
                 credentialStore = graph.credentialStore,
                 registry = graph.hubRegistry,
+                onRepaired = { graph.invalidateActiveHub() },
             )
         },
     )

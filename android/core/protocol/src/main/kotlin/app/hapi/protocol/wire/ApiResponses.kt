@@ -231,9 +231,8 @@ data class CancelMessageResponse(
 }
 
 /**
- * `GET /api/hub-settings` (`HubSettingsResponseSchema`) — hub-persisted,
- * owner-only (PUT 403s otherwise). Values apply to new/resumed sessions
- * hub-side.
+ * `GET /api/hub-settings` (`HubSettingsResponseSchema`) — readable by every
+ * authenticated namespace; only the hub owner can update it.
  *
  * Upstream carries only the two sessionSummary fields; [autoTitlePerTurn],
  * [disablePeerTools], [peerToolsBotsOnly] and the rest are nullable so a hub
@@ -263,6 +262,8 @@ data class HubSettings(
      * create form opens on these, as the web's does).
      */
     val peerSpawnDefaults: PeerSpawnDefaults? = null,
+    /** Whether passive quota reads may probe runners. Null means the hub did not report this setting. */
+    val agentQuotaAutoRefresh: Boolean? = null,
 )
 
 /**
@@ -296,6 +297,7 @@ data class UpdateHubSettingsRequest(
      * flavour's own.
      */
     val peerSpawnDefaults: PeerSpawnDefaults? = null,
+    val agentQuotaAutoRefresh: Boolean? = null,
 )
 
 @Serializable

@@ -12,19 +12,27 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -32,15 +40,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiSwitch
+import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.theme.HapiPalette
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.data.api.ApiError
 import app.hapi.protocol.catalog.AgentFlavor
 import app.hapi.protocol.catalog.Flavors
 import app.hapi.protocol.wire.AgentQuotaAccount
 import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.UsageMachineQuotas
-import app.hapi.companion.ui.theme.HapiPalette
-import app.hapi.companion.ui.theme.hapi
-import app.hapi.companion.ui.theme.hapiTokens
 import java.text.SimpleDateFormat
 import java.util.Date
 import kotlin.math.roundToInt
@@ -96,6 +106,60 @@ internal fun quotaBarColor(remainingPercent: Double, link: Color): Color = when 
     else -> link
 }
 
+/** The hub setting above the quotas (web `settings.usage.autoRefresh`). */
+@Composable
+internal fun UsageQuotaAutoRefreshSection(
+    state: QuotaAutoRefreshUiState,
+    onCheckedChange: (Boolean) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val checked = state.enabled
+    val busy = state.loading || state.saving
+    val loadFailed = state.loadFailure != null
+    val failure = state.loadFailure ?: state.saveFailure
+    // Older hubs omit the field. Until a value arrives there is no switch state to show.
+    if (checked == null && !busy && failure == null) return
+
+    val canChange = state.canChange && !loadFailed
+    val toggle = if (checked == null) Modifier else Modifier.toggleable(
+        value = checked,
+        enabled = canChange,
+        role = Role.Switch,
+        onValueChange = onCheckedChange,
+    )
+    val description = failure?.let { it.message?.takeIf(String::isNotBlank) ?: it.toString() }
+        ?: stringResource(R.string.quota_auto_refresh_desc)
+    SettingsSection(title = stringResource(R.string.quota_auto_refresh_title)) {
+        SettingsRow(
+            label = stringResource(R.string.quota_auto_refresh_label),
+            description = description,
+            modifier = toggle.semantics { liveRegion = LiveRegionMode.Polite },
+            trailing = {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (busy) CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = MaterialTheme.hapiTokens.link,
+                        strokeWidth = 2.dp,
+                    )
+                    if (loadFailed && !busy) SettingsSmallButton(
+                        label = stringResource(R.string.settings_retry),
+                        onClick = onRetry,
+                    )
+                    if (checked != null) HapiSwitch(
+                        checked = checked,
+                        onCheckedChange = null,
+                        // The row owns the action. Keep the last confirmed thumb position while disabled.
+                        modifier = Modifier.clearAndSetSemantics {}.alpha(if (canChange) 1f else 0.5f),
+                    )
+                }
+            },
+        )
+    }
+}
+
 /**
  * The quotas block of the usage page (web `usage.tsx`): its title with the
  * refresh button at the end of the row, over a card — a line saying what went
@@ -103,11 +167,12 @@ internal fun quotaBarColor(remainingPercent: Double, link: Color): Color = when 
  * While a refresh is in flight the quotas already loaded stay up, as on the web.
  */
 @Composable
-internal fun UsageQuotasSection(state: QuotaUiState, onRefresh: () -> Unit) {
+internal fun UsageQuotasSection(state: QuotaUiState, autoRefreshOff: Boolean = false, onRefresh: () -> Unit) {
     val status = (state.failure as? ApiError)?.status
     val refreshing = state.loading
     SettingsSection(
         title = stringResource(R.string.quota_title),
+        description = if (autoRefreshOff) stringResource(R.string.quota_auto_refresh_off_hint) else null,
         // The web keeps its refresh button unless the hub answered 403.
         titleTrailing = if (status == 403) {
             null
@@ -122,10 +187,11 @@ internal fun UsageQuotasSection(state: QuotaUiState, onRefresh: () -> Unit) {
         },
     ) {
         val items = quotaItems(state.snapshot?.machines.orEmpty(), stringResource(R.string.quota_runner))
-        if (state.failure != null) {
+        val failure = state.failure
+        if (failure != null) {
             SettingsRow(
                 label = stringResource(R.string.quota_error),
-                description = quotaFailureMessage(state.failure, hasSnapshot = state.snapshot != null),
+                description = quotaFailureMessage(failure, hasSnapshot = state.snapshot != null),
             )
         }
         when {
@@ -148,10 +214,14 @@ internal fun UsageQuotasSection(state: QuotaUiState, onRefresh: () -> Unit) {
  * failed refresh that kept the old quotas, that is what it says.
  */
 @Composable
-private fun quotaFailureMessage(failure: Exception, hasSnapshot: Boolean): String = when ((failure as? ApiError)?.status) {
-    403 -> stringResource(R.string.settings_owner_only)
-    404 -> stringResource(R.string.quota_older_hub)
-    else -> if (hasSnapshot) stringResource(R.string.quota_stale) else failure.message ?: stringResource(R.string.quota_error)
+private fun quotaFailureMessage(failure: Exception, hasSnapshot: Boolean): String {
+    val status = (failure as? ApiError)?.status
+    val message = failure.message
+    return when (status) {
+        403 -> stringResource(R.string.settings_owner_only)
+        404 -> stringResource(R.string.quota_older_hub)
+        else -> if (hasSnapshot) stringResource(R.string.quota_stale) else message ?: stringResource(R.string.quota_error)
+    }
 }
 
 /** Web `AccountQuotaCard`: `px-3 py-3 space-y-2.5`. */

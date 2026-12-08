@@ -436,6 +436,10 @@
     <string name="settings_models_disable_hint">Machines go back to using their own local model lists.</string>
     <string name="settings_models_disable_button">Turn off</string>
     <string name="settings_models_disable_confirm_body">Turn off the shared model catalog? Machines will answer with their own model lists again.</string>
+    <string name="quota_auto_refresh_title">Automatic quota checks</string>
+    <string name="quota_auto_refresh_label">Query agent quotas automatically</string>
+    <string name="quota_auto_refresh_desc">On by default. When off, background polls show the last snapshot without starting CLIs; the refresh button still queries every machine. Turn this off if a signed-out CLI keeps opening a login page.</string>
+    <string name="quota_auto_refresh_off_hint">Automatic checks are off; the values below are from the last snapshot. Press “Refresh quotas” to query now.</string>
     <string name="quota_title">CLI account quotas</string>
     <string name="quota_empty">No online machines with installed CLI accounts.</string>
     <string name="quota_runner">Update the runner on this machine to view CLI account quotas.</string>

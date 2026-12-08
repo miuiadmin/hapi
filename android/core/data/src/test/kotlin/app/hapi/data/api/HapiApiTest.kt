@@ -7,6 +7,7 @@ import app.hapi.data.fakeJwt
 import app.hapi.protocol.wire.ApprovePermissionRequest
 import app.hapi.protocol.wire.GithubPrAwarenessFeature
 import app.hapi.protocol.wire.UpdateFeaturesRequest
+import app.hapi.protocol.wire.UpdateHubSettingsRequest
 import app.hapi.protocol.wire.SendMessageRequest
 import app.hapi.protocol.wire.SpawnSessionRequest
 import kotlin.test.AfterTest
@@ -71,6 +72,23 @@ class HapiApiTest {
         assertEquals("PUT", req.method)
         assertEquals("/api/hub-settings", req.path)
         assertEquals("""{"autoBridgeTransientModelErrors":true}""", req.body.readUtf8())
+    }
+
+    @Test fun quotaAutoRefreshReadsAndWritesTheHubSetting() {
+        server.enqueue(ok("""{"sessionSummaryContract":false,"sessionSummaryInChat":false,"agentQuotaAutoRefresh":true}"""))
+        server.enqueue(ok("""{"sessionSummaryContract":false,"sessionSummaryInChat":false,"agentQuotaAutoRefresh":false}"""))
+
+        assertEquals(true, runBlocking { session.api.getHubSettings().agentQuotaAutoRefresh })
+        val get = server.takeRequest()
+        assertEquals("GET", get.method)
+        assertEquals("/api/hub-settings", get.path)
+
+        val patch = UpdateHubSettingsRequest(agentQuotaAutoRefresh = false)
+        assertEquals(false, runBlocking { session.api.updateHubSettings(patch).agentQuotaAutoRefresh })
+        val put = server.takeRequest()
+        assertEquals("PUT", put.method)
+        assertEquals("/api/hub-settings", put.path)
+        assertEquals("""{"agentQuotaAutoRefresh":false}""", put.body.readUtf8())
     }
 
     @Test fun githubPrAwarenessGoesAloneAndTheHubAnswersWithItsFeatures() {

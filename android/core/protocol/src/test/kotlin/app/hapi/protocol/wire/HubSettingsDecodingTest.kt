@@ -162,6 +162,28 @@ class HubSettingsDecodingTest {
     }
 
     @Test
+    fun `quota auto refresh preserves explicit false and distinguishes an older hub`() {
+        fun decode(extra: String = ""): HubSettings = HapiJson.decodeFromString(
+            HubSettings.serializer(),
+            """{"sessionSummaryContract":false,"sessionSummaryInChat":false$extra}""",
+        )
+        assertEquals(true, decode(""", "agentQuotaAutoRefresh":true""").agentQuotaAutoRefresh)
+        assertEquals(false, decode(""", "agentQuotaAutoRefresh":false""").agentQuotaAutoRefresh)
+        assertNull(decode().agentQuotaAutoRefresh)
+    }
+
+    @Test
+    fun `quota auto refresh off is serialized as the only field in its patch`() {
+        assertEquals(
+            """{"agentQuotaAutoRefresh":false}""",
+            HapiJson.encodeToString(
+                UpdateHubSettingsRequest.serializer(),
+                UpdateHubSettingsRequest(agentQuotaAutoRefresh = false),
+            ),
+        )
+    }
+
+    @Test
     fun `the features carry the GitHub PR awareness, and a change to it goes alone`() {
         val features = HapiJson.decodeFromString(
             FeaturesResponse.serializer(),

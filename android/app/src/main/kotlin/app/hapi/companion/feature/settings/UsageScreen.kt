@@ -15,7 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -50,8 +50,12 @@ fun UsageScreen(
     viewModel: UsageViewModel,
     onBack: () -> Unit,
 ) {
-    LaunchedEffect(viewModel) { viewModel.start() }
+    DisposableEffect(viewModel) {
+        viewModel.start()
+        onDispose { viewModel.stop() }
+    }
     val quotas by viewModel.quotas.collectAsState()
+    val quotaAutoRefresh by viewModel.quotaAutoRefresh.collectAsState()
     val range by viewModel.range.collectAsState()
     val state by viewModel.state.collectAsState()
 
@@ -60,7 +64,12 @@ fun UsageScreen(
         onBack = onBack,
         description = stringResource(R.string.settings_usage_summary),
     ) {
-        UsageQuotasSection(quotas, viewModel::refreshQuotas)
+        UsageQuotaAutoRefreshSection(
+            state = quotaAutoRefresh,
+            onCheckedChange = viewModel::setQuotaAutoRefresh,
+            onRetry = viewModel::retryQuotaAutoRefresh,
+        )
+        UsageQuotasSection(quotas, autoRefreshOff = quotaAutoRefresh.enabled == false, onRefresh = viewModel::refreshQuotas)
         UsageRangeControl(selected = range, onSelect = viewModel::setRange)
 
         when (val current = state) {

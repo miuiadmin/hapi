@@ -38,6 +38,7 @@ import app.hapi.data.store.ScratchlistStore
 import app.hapi.data.store.SessionStore
 import app.hapi.data.store.SessionTaskStore
 import app.hapi.data.store.StoreSyncTargets
+import app.hapi.data.store.UsageQuotaStore
 import app.hapi.data.store.WindowSnapshots
 import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.SyncEvent
@@ -200,6 +201,9 @@ class HubGraph(
     private val snapshotDir: File = File(File(context.filesDir, "hubs"), dirNameFor(session.hubUrl))
 
     val sessionStore: SessionStore = SessionStore(session.api, scope, snapshotDir)
+
+    /** Usage quota cache + hub setting (agentQuotaAutoRefresh), per Web stale times. */
+    val usageQuotaStore: UsageQuotaStore = UsageQuotaStore(session.api, scope)
 
     /**
      * Per-session scratchlist cache (B-M4d), refetched when a session patch
