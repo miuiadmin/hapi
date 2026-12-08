@@ -12,13 +12,16 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
@@ -671,7 +674,9 @@ internal fun ChatScreen(
         }
     }
 
-    Box(modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+    val ledgerWidth = botLedgerDockWidth(maxWidth, ledgerSheetOpen)
+    Box(Modifier.fillMaxSize().padding(end = ledgerWidth)) {
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
@@ -1213,6 +1218,26 @@ internal fun ChatScreen(
         operationPending = queuedOperationPending,
     )
     }
+    if (ledgerSheetOpen) {
+        val goneMsg = stringResource(R.string.bots_ledger_bot_gone)
+        BotLedgerSheet(
+            viewModel = ledgerVm,
+            ledgerTick = botLedgerTicks[ledgerVm.botId] ?: 0L,
+            onDismiss = { if (openLedgerBotId == ledgerVm.botId) openLedgerBotId = null },
+            onOpenSession = { sessionId, target ->
+                // Locate in this holder rather than pushing a second copy of the chat and its draft.
+                if (sessionId != viewModel.sessionId) onOpenSession(sessionId, target)
+                else if (target != null) viewModel.openLocateTarget(target)
+            },
+            onBotGone = {
+                toasts.showNotice(goneMsg)
+                viewModel.onBotGone()
+            },
+            docked = ledgerWidth > 0.dp,
+            modifier = Modifier.align(Alignment.CenterEnd).width(ledgerWidth).fillMaxHeight(),
+        )
+    }
+    }
 
     if (attachmentSheetOpen) {
         AttachmentPickerSheet(
@@ -1394,24 +1419,6 @@ internal fun ChatScreen(
             blocks = state.blocks,
             info = state.shareTurnInfo,
             onDismiss = { shareTurnBlock = null },
-        )
-    }
-    if (ledgerSheetOpen) {
-        val goneMsg = stringResource(R.string.bots_ledger_bot_gone)
-        BotLedgerSheet(
-            viewModel = ledgerVm,
-            ledgerTick = botLedgerTicks[ledgerVm.botId] ?: 0L,
-            onDismiss = { if (openLedgerBotId == ledgerVm.botId) openLedgerBotId = null },
-            onOpenSession = { sessionId, target ->
-                // The sheet has already closed. Locate within this holder rather than
-                // pushing another copy of the same conversation, draft and SSE pipe.
-                if (sessionId != viewModel.sessionId) onOpenSession(sessionId, target)
-                else if (target != null) viewModel.openLocateTarget(target)
-            },
-            onBotGone = {
-                toasts.showNotice(goneMsg)
-                viewModel.onBotGone()
-            },
         )
     }
 }

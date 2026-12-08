@@ -13,18 +13,37 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 
 /**
- * Session-list ordering (sort key + Active first). Row-hiding filters stay
- * transient on the ViewModel; only ordering persists, like web's
- * `useSessionListView` localStorage keys.
+ * Session-list view persistence (sort key + Active first + the persisted
+ * status/unread-only filters). The web stores all of these in one place
+ * (`useSessionListView` localStorage keys, observed across tabs); Android
+ * splits it into ordering plus the two persisted row filters — the remaining
+ * sheet conditions stay transient on the ViewModel.
  */
 interface SessionListOrderStore {
     val order: Flow<SessionListOrder>
     suspend fun setSort(sort: SessionListSort)
     suspend fun setActiveFirst(enabled: Boolean)
+
+    /**
+     * Web `hapi-session-list-status` twin: the stored "Show" filter, or null
+     * for the default (All). Default implementation = not persisted
+     * (transient, the pre-parity behavior).
+     */
+    val status: Flow<SessionListStatus?>
+        get() = flowOf(null)
+
+    /** Web `hapi-session-list-unread-only` twin: null = default (off). */
+    val unreadOnly: Flow<Boolean?>
+        get() = flowOf(null)
+
+    suspend fun setStatus(status: SessionListStatus?) {}
+
+    suspend fun setUnreadOnly(enabled: Boolean) {}
 }
 
 /** Not persisted: tests, previews and surfaces that keep a fixed order (share picker passes the base order). */
@@ -38,7 +57,9 @@ class InMemorySessionListOrderStore(initial: SessionListOrder = SessionListOrder
 /**
  * App-wide persistence over the `hapi_prefs` DataStore. Defaults are stored
  * as absent keys (web removes its keys too), so a changed default reaches
- * users who never chose; unreadable prefs degrade to defaults.
+ * users who never chose; unreadable prefs degrade to defaults. Scope is
+ * app-wide like the web's localStorage: machine ids and session lists differ
+ * per hub, but one view choice follows the operator (web never scoped it).
  */
 class SessionListOrderPrefs(private val dataStore: DataStore<Preferences>) : SessionListOrderStore {
 
@@ -50,6 +71,16 @@ class SessionListOrderPrefs(private val dataStore: DataStore<Preferences>) : Ses
                 activeFirst = prefs[ACTIVE_FIRST_KEY] ?: SessionListOrder.Default.activeFirst,
             )
         }
+        .distinctUntilChanged()
+
+    override val status: Flow<SessionListStatus?> = dataStore.data
+        .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
+        .map { prefs -> prefs[STATUS_KEY]?.let(SessionListStatus::fromStorageKey) }
+        .distinctUntilChanged()
+
+    override val unreadOnly: Flow<Boolean?> = dataStore.data
+        .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
+        .map { prefs -> prefs[UNREAD_ONLY_KEY] }
         .distinctUntilChanged()
 
     override suspend fun setSort(sort: SessionListSort) {
@@ -64,8 +95,22 @@ class SessionListOrderPrefs(private val dataStore: DataStore<Preferences>) : Ses
         }
     }
 
+    override suspend fun setStatus(status: SessionListStatus?) {
+        dataStore.edit {
+            if (status == null || status == SessionListStatus.All) it.remove(STATUS_KEY) else it[STATUS_KEY] = status.storageKey
+        }
+    }
+
+    override suspend fun setUnreadOnly(enabled: Boolean) {
+        dataStore.edit {
+            if (!enabled) it.remove(UNREAD_ONLY_KEY) else it[UNREAD_ONLY_KEY] = true
+        }
+    }
+
     companion object {
         val SORT_KEY: Preferences.Key<String> = stringPreferencesKey("session_list_sort")
         val ACTIVE_FIRST_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_active_first")
+        val STATUS_KEY: Preferences.Key<String> = stringPreferencesKey("session_list_status")
+        val UNREAD_ONLY_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_unread_only")
     }
 }

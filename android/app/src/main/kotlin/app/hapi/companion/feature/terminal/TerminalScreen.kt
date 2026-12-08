@@ -87,6 +87,7 @@ internal fun TerminalScreen(
     viewModel: TerminalViewModel,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onAppendToComposer: ((String) -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     Scaffold(
@@ -102,14 +103,12 @@ internal fun TerminalScreen(
         },
         bottomBar = {
             ReadingColumn {
-                TerminalInputArea(
-                    state = state,
-                    onWrite = viewModel::write,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .imePadding(),
-                )
+                Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+                    if (onAppendToComposer != null) {
+                        TerminalDraftActions(state.snapshot, state.session.supported, onAppendToComposer)
+                    }
+                    TerminalInputArea(state = state, onWrite = viewModel::write, modifier = Modifier.fillMaxWidth())
+                }
             }
         },
     ) { padding ->
@@ -429,19 +428,18 @@ private const val INPUT_MODE_COMMAND = "command"
 private const val INPUT_MODE_DIRECT = "direct"
 
 @Composable
-private fun TerminalInputArea(
+internal fun TerminalInputArea(
     state: TerminalUiState,
     onWrite: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val inputEnabled = state.session.active && state.status == TerminalStatus.Connected
+    val inputEnabled = state.session.active && state.session.supported && state.status == TerminalStatus.Connected
     var inputMode by rememberSaveable { mutableStateOf(INPUT_MODE_COMMAND) }
     var directPage by rememberSaveable { mutableStateOf(DIRECT_KEY_PAGE_IDS.first()) }
     var commandDraft by rememberSaveable { mutableStateOf("") }
-    // Sticky Ctrl/Alt (screen-local; a rotation clears them, like the web
-    // route resetting modifiers when its inputs re-mount).
-    var ctrlActive by remember { mutableStateOf(false) }
-    var altActive by remember { mutableStateOf(false) }
+    // Sticky Ctrl/Alt (screen-local; a disconnect, rotation, or mode switch clears them).
+    var ctrlActive by remember(inputEnabled, inputMode) { mutableStateOf(false) }
+    var altActive by remember(inputEnabled, inputMode) { mutableStateOf(false) }
 
     fun resetModifiers() {
         ctrlActive = false
@@ -533,8 +531,25 @@ private fun TerminalInputArea(
                 onToggleModifier = {},
             )
         } else {
+            @Suppress("DEPRECATION")
             val clipboard = LocalClipboardManager.current
             val pasteLabel = stringResource(R.string.terminal_paste)
+            val paste = {
+                if (inputEnabled) {
+                    val text = runCatching { clipboard.getText()?.text }.getOrNull()
+                    if (!text.isNullOrEmpty()) {
+                        // Web writePlainInput: paste raw text, clear rather than apply sticky modifiers.
+                        onWrite(text)
+                        resetModifiers()
+                    }
+                }
+            }
+            TerminalDirectInput(
+                enabled = inputEnabled,
+                onData = ::dispatch,
+                onPaste = paste,
+                modifier = Modifier.fillMaxWidth(),
+            )
             SegmentedRow(
                 options = DIRECT_KEY_PAGE_IDS.map { page -> page to stringResource(directPageLabel(page)) },
                 selected = directPage,
@@ -562,11 +577,7 @@ private fun TerminalInputArea(
                 leading = if (directPage == "control") {
                     {
                         OutlinedButton(
-                            onClick = {
-                                val text = clipboard.getText()?.text
-                                // Raw paste, no bracketed-paste wrapping (web parity).
-                                if (!text.isNullOrEmpty()) dispatch(text)
-                            },
+                            onClick = paste,
                             enabled = inputEnabled,
                             modifier = Modifier
                                 .fillMaxWidth()

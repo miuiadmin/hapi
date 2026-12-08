@@ -25,6 +25,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.feature.chat.composer.PRODUCTION_REALTIME_PROVIDERS
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
@@ -36,6 +37,7 @@ import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.TranscriptionCredentialStatus
+import app.hapi.protocol.wire.TranscriptionProviderInfo
 import app.hapi.protocol.wire.VoiceCatalogs
 import app.hapi.protocol.wire.VoiceCredentialEntry
 import app.hapi.protocol.wire.VoiceInfo
@@ -133,6 +135,7 @@ internal fun SettingsVoiceContent(
     var showCredentials by remember { mutableStateOf(false) }
     var languagePickerOpen by remember { mutableStateOf(false) }
     val s = state.settings
+    val nativeProviders = remember(state.providers) { nativeDictationProviders(state.providers) }
     val selectedVoiceName = state.voices
         .firstOrNull { it.id == s.voiceIdFor(state.effectiveBackend) }
         ?.name ?: stringResource(R.string.settings_voice_voice_default)
@@ -141,7 +144,7 @@ internal fun SettingsVoiceContent(
     val needsAssistantOnboard = s.voiceMode == VoiceInputMode.ASSISTANT &&
         state.backendsLoaded && state.configuredBackends.isEmpty()
     val needsDictationOnboard = s.voiceMode == VoiceInputMode.DICTATION &&
-        state.providersLoaded && state.providers.isEmpty()
+        state.providersLoaded && nativeProviders.isEmpty()
     val credentialsOpen = state.isOwner && (showCredentials || needsAssistantOnboard || needsDictationOnboard)
 
     SettingsPage(
@@ -150,7 +153,10 @@ internal fun SettingsVoiceContent(
         description = stringResource(R.string.settings_voice_description),
         modifier = modifier,
     ) {
-        SettingsSection(title = stringResource(R.string.settings_voice_input_mode)) {
+        SettingsSection(
+            title = stringResource(R.string.settings_voice_input_mode),
+            description = stringResource(R.string.settings_voice_input_mode_hint),
+        ) {
             SettingsChoiceGroup(
                 label = stringResource(R.string.settings_voice_input_mode),
                 showLabel = false,
@@ -174,7 +180,10 @@ internal fun SettingsVoiceContent(
             )
         }
 
-        SettingsSection(title = stringResource(R.string.settings_voice_connection)) {
+        SettingsSection(
+            title = stringResource(R.string.settings_voice_connection),
+            description = stringResource(R.string.settings_voice_group_hint),
+        ) {
             if (s.voiceMode == VoiceInputMode.ASSISTANT) {
                 if (state.configuredBackends.size > 1 && state.effectiveBackend != null) {
                     SettingsChoiceGroup(
@@ -196,38 +205,14 @@ internal fun SettingsVoiceContent(
                     SettingsDivider()
                 }
             } else {
-                if (state.providers.isNotEmpty()) {
-                    val activeProvider = state.storedProviderId
-                        ?.takeIf { id -> state.providers.any { it.id == id } }
-                        ?: state.providers.first().id
-                    SettingsChoiceGroup(
-                        label = stringResource(R.string.settings_dictation_provider),
-                        options = state.providers.map { p -> SettingsChoice(value = p.id, label = p.label) },
-                        selected = activeProvider,
-                        onSelect = { onSetDictationProvider(it) },
+                if (nativeProviders.isNotEmpty()) {
+                    DictationSourceSettings(
+                        providers = nativeProviders,
+                        storedProvider = state.storedProviderId,
+                        storedMode = s.transcriptionMode,
+                        onSetProvider = onSetDictationProvider,
+                        onSetMode = onSetTranscriptionMode,
                     )
-                    SettingsDivider()
-                    val modes = state.providers.firstOrNull { it.id == activeProvider }?.modes.orEmpty()
-                    if (modes.size > 1) {
-                        SettingsChoiceGroup(
-                            label = stringResource(R.string.settings_voice_transcription_mode),
-                            options = modes.map { m ->
-                                SettingsChoice(
-                                    value = m,
-                                    label = stringResource(
-                                        if (m == "realtime") {
-                                            R.string.settings_voice_transcription_mode_realtime
-                                        } else {
-                                            R.string.settings_voice_transcription_mode_standard
-                                        },
-                                    ),
-                                )
-                            },
-                            selected = s.transcriptionMode,
-                            onSelect = onSetTranscriptionMode,
-                        )
-                        SettingsDivider()
-                    }
                 } else if (state.providersLoaded) {
                     Text(
                         text = stringResource(R.string.settings_voice_no_provider),
@@ -243,7 +228,10 @@ internal fun SettingsVoiceContent(
                 if (!credentialsOpen) {
                     SettingsLinkRow(
                         label = stringResource(R.string.settings_voice_credentials_manage),
-                        description = stringResource(R.string.settings_voice_credentials_manage_hint),
+                        description = stringResource(
+                            if (s.voiceMode == VoiceInputMode.ASSISTANT) R.string.settings_voice_credentials_manage_assistant_hint
+                            else R.string.settings_voice_credentials_manage_hint,
+                        ),
                         onClick = { showCredentials = true },
                     )
                 } else {
@@ -262,7 +250,7 @@ internal fun SettingsVoiceContent(
             }
 
             SettingsRow(
-                label = stringResource(R.string.settings_dictation_language),
+                label = stringResource(R.string.settings_voice_language),
                 value = languageLabel,
                 onClick = { languagePickerOpen = true },
             )
@@ -313,7 +301,7 @@ internal fun SettingsVoiceContent(
     if (languagePickerOpen) {
         HapiAlertDialog(
             onDismissRequest = { languagePickerOpen = false },
-            title = { Text(stringResource(R.string.settings_dictation_language)) },
+            title = { Text(stringResource(R.string.settings_voice_language)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     LanguageOptionRow(
@@ -342,6 +330,64 @@ internal fun SettingsVoiceContent(
         )
     }
 }
+
+/** Web `useVoiceInputPreferences`: stored mode, then first advertised mode, then standard. */
+@Composable
+internal fun DictationSourceSettings(
+    providers: List<TranscriptionProviderInfo>,
+    storedProvider: String?,
+    storedMode: String,
+    onSetProvider: (String) -> Unit,
+    onSetMode: (String) -> Unit,
+) {
+    val activeProvider = providers.firstOrNull { it.id == storedProvider } ?: providers.firstOrNull() ?: return
+    SettingsChoiceGroup(
+        label = stringResource(R.string.settings_dictation_provider),
+        options = providers.map { SettingsChoice(value = it.id, label = it.label) },
+        selected = activeProvider.id,
+        onSelect = { providerId ->
+            onSetProvider(providerId)
+            val nextMode = resolveCaptureMode(providers.first { it.id == providerId }.captureModes(), storedMode)
+            if (nextMode != storedMode) onSetMode(nextMode)
+        },
+    )
+    SettingsDivider()
+    val modes = activeProvider.captureModes()
+    if (modes.size > 1) {
+        SettingsChoiceGroup(
+            label = stringResource(R.string.settings_voice_transcription_mode),
+            options = modes.map { mode ->
+                val realtime = mode == "realtime"
+                SettingsChoice(
+                    value = mode,
+                    label = stringResource(
+                        if (realtime) R.string.settings_voice_transcription_mode_realtime
+                        else R.string.settings_voice_transcription_mode_standard,
+                    ),
+                    description = stringResource(
+                        if (realtime) R.string.settings_voice_transcription_mode_realtime_hint
+                        else R.string.settings_voice_transcription_mode_standard_hint,
+                    ),
+                )
+            },
+            selected = resolveCaptureMode(modes, storedMode),
+            onSelect = onSetMode,
+        )
+        SettingsDivider()
+    }
+}
+
+internal fun nativeDictationProviders(providers: List<TranscriptionProviderInfo>): List<TranscriptionProviderInfo> =
+    providers.mapNotNull { provider ->
+        val modes = provider.captureModes().filter { it == "standard" || provider.id in PRODUCTION_REALTIME_PROVIDERS }
+        provider.copy(modes = modes).takeIf { it.id != "browser-local" && modes.isNotEmpty() }
+    }
+
+private fun TranscriptionProviderInfo.captureModes(): List<String> =
+    modes.filter { it == "standard" || it == "realtime" }.distinct()
+
+private fun resolveCaptureMode(modes: List<String>, storedMode: String): String =
+    storedMode.takeIf { it in modes } ?: modes.firstOrNull() ?: "standard"
 
 @Composable
 private fun LanguageOptionRow(

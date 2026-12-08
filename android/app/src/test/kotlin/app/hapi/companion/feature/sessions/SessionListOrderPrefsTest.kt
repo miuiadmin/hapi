@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.sessions
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import java.io.File
@@ -43,6 +44,49 @@ class SessionListOrderPrefsTest {
         try {
             val prefs = SessionListOrderPrefs(PreferenceDataStoreFactory.create(scope = secondScope) { file })
             assertEquals(SessionListOrder(SessionListSort.Created, activeFirst = true), prefs.order.first())
+        } finally {
+            secondScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `status and unread filters persist with absent-key defaults`() = runTest {
+        val file = File(tmp.root, "order-filters.preferences_pb")
+        val firstScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(scope = firstScope) { file }
+            val prefs = SessionListOrderPrefs(dataStore)
+            assertNull(prefs.status.first())
+            assertNull(prefs.unreadOnly.first())
+
+            prefs.setStatus(SessionListStatus.Archived)
+            prefs.setUnreadOnly(true)
+            assertEquals(SessionListStatus.Archived, prefs.status.first())
+            assertEquals(true, prefs.unreadOnly.first())
+
+            // Reset semantics: the default is the absent key again.
+            prefs.setStatus(SessionListStatus.All)
+            prefs.setUnreadOnly(false)
+            assertNull(dataStore.data.first()[SessionListOrderPrefs.STATUS_KEY], "All is the absent default")
+            assertNull(dataStore.data.first()[SessionListOrderPrefs.UNREAD_ONLY_KEY], "off is the absent default")
+
+            // Corrupt values degrade to the default, like the web's guard.
+            dataStore.edit { it[SessionListOrderPrefs.STATUS_KEY] = "bogus" }
+            assertEquals(SessionListStatus.All, prefs.status.first())
+        } finally {
+            firstScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+
+        val secondScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(scope = secondScope) { file }
+            dataStore.edit {
+                it[SessionListOrderPrefs.STATUS_KEY] = "archived"
+                it[SessionListOrderPrefs.UNREAD_ONLY_KEY] = true
+            }
+            val prefs = SessionListOrderPrefs(dataStore)
+            assertEquals(SessionListStatus.Archived, prefs.status.first())
+            assertEquals(true, prefs.unreadOnly.first())
         } finally {
             secondScope.coroutineContext[Job]?.cancelAndJoin()
         }

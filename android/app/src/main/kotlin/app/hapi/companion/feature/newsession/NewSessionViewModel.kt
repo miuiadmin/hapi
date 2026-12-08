@@ -1361,9 +1361,10 @@ class NewSessionViewModel(
         form.update { current ->
             current.copy(
                 model = if (remembered != null) resolved.model else (hubModel ?: resolved.model),
-                cursorSelectedBase = if (remembered == null && agent == "cursor" && hubModel != null) hubModel else current.cursorSelectedBase,
+                cursorSelectedBase = if (remembered == null && agent == "cursor" && hubModel != null) hubModel else resolved.cursorSelectedBase,
                 effort = resolved.effort,
                 modelReasoningEffort = resolved.modelReasoningEffort,
+                serviceTier = resolved.serviceTier ?: "standard",
                 permissionMode = when {
                     usesSharedPermissionModeState(agent) -> resolved.permissionMode ?: defaultPermissionMode(agent)
                     // Grok keeps its mode out of the remembered settings and takes the hub's on every switch
@@ -2216,6 +2217,11 @@ class NewSessionViewModel(
         current.sessionType == SESSION_TYPE_WORKTREE && worktreeNameError(current.worktreeName) != null
 
     private suspend fun persistOnSuccess(machineId: String, directory: String, created: NewSessionForm) {
+        // Web saves the codex service tier only while the fast tier was
+        // visible at create time (`showCodexFastMode`).
+        val codexFastTierVisible = created.agent == "codex" &&
+            (codexModels.value as? CodexModelsUi.Loaded)?.models
+                ?.let { NewSessionLogic.codexModelAdvertisesFastTier(created.model, it) } == true
         val updated = prefsData.value.let { stored ->
             stored.copy(
                 lastMachineId = machineId,
@@ -2225,7 +2231,7 @@ class NewSessionViewModel(
                 // every create-success path).
                 launchSettings = stored.launchSettings + (
                     machineId to ((stored.launchSettings[machineId] ?: emptyMap()) +
-                        (created.agent to launchPreferenceFrom(created)))
+                        (created.agent to launchPreferenceFrom(created, codexFastTierVisible)))
                     ),
             )
         }

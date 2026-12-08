@@ -168,10 +168,10 @@ enum class SessionPresence {
  * whose CLI went away. A running attached job keeps an idle session under
  * Active and out of Archived (web #1404 exception).
  */
-enum class SessionListStatus {
-    All,
-    Active,
-    Archived;
+enum class SessionListStatus(val storageKey: String) {
+    All("all"),
+    Active("active"),
+    Archived("archived");
 
     fun includes(summary: SessionSummary): Boolean {
         val live = summary.active || summary.runningAttachedJob != null
@@ -180,6 +180,11 @@ enum class SessionListStatus {
             Active -> live
             Archived -> !live
         }
+    }
+
+    companion object {
+        /** Unknown/corrupt stored values degrade to [All] (web `STATUSES.includes` guard). */
+        fun fromStorageKey(raw: String?): SessionListStatus = entries.firstOrNull { it.storageKey == raw } ?: All
     }
 }
 
@@ -872,6 +877,22 @@ class SessionListViewModel(
         displayPrefs?.let { prefs ->
             scope.launch { prefs.grouped.collect { grouped.value = it } }
         }
+        // Persisted view filters (web `hapi-session-list-status` /
+        // `hapi-session-list-unread-only`): a store that reports them drives
+        // the sheet conditions, local writes echo through the flow, and a
+        // fresh ViewModel (process death) restores them. The transient
+        // default (null emission) keeps the in-memory behavior of surfaces
+        // that pass a bare order store (share picker, tests).
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            orderStore.status.distinctUntilChanged().collect { stored ->
+                if (stored != null) statusFilter.value = stored
+            }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            orderStore.unreadOnly.distinctUntilChanged().collect { stored ->
+                if (stored != null) unreadOnly.value = stored
+            }
+        }
         // Display settings drive the list's three list preferences; tests and
         // previews construct without them and keep the defaults.
         // Undispatched, so that a first value is there before anything else
@@ -1349,14 +1370,16 @@ class SessionListViewModel(
         dateRange.value = null
     }
 
-    /** Web "Show" filter (transient, like the other sheet conditions). */
+    /** Web "Show" filter — persisted when the store reports it (web `hapi-session-list-status`). */
     fun setStatusFilter(status: SessionListStatus) {
         statusFilter.value = status
+        scope.launch { runCatching { orderStore.setStatus(status) } }
     }
 
-    /** Web "Unread only" lens (transient). */
+    /** Web "Unread only" lens — persisted when the store reports it (web `hapi-session-list-unread-only`). */
     fun setUnreadOnly(enabled: Boolean) {
         unreadOnly.value = enabled
+        scope.launch { runCatching { orderStore.setUnreadOnly(enabled) } }
     }
 
     /** Web "Working only" lens (transient). */
@@ -1397,13 +1420,17 @@ class SessionListViewModel(
 
     /**
      * The sort and filter menu's "Reset to default" (web `onReset`): every
-     * choice back to its default — the filters, then the order, which persists.
+     * choice back to its default — the filters, then the order and the two
+     * persisted view filters, which persist their reset (the web's
+     * `updateSessionListView` removes the localStorage keys).
      */
     fun resetView() {
         clearFilters()
         scope.launch {
             orderStore.setSort(SessionListOrder.Default.sort)
             orderStore.setActiveFirst(SessionListOrder.Default.activeFirst)
+            runCatching { orderStore.setStatus(null) }
+            runCatching { orderStore.setUnreadOnly(false) }
         }
     }
 

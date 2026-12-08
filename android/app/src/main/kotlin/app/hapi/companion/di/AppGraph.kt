@@ -15,6 +15,8 @@ import app.hapi.companion.feature.newsession.CodexImportedSessionsStore
 import app.hapi.companion.feature.newsession.DataStoreCodexImportedSessionsStore
 import app.hapi.companion.feature.newsession.DataStoreNewSessionPrefs
 import app.hapi.companion.feature.newsession.NewSessionPrefs
+import app.hapi.companion.feature.telemetry.telemetryAppVersion
+import app.hapi.companion.feature.telemetry.telemetryIdentity
 import app.hapi.companion.feature.sessions.SessionDisplayPrefs
 import app.hapi.companion.feature.sessions.SessionGroupCollapsePrefs
 import app.hapi.companion.feature.sessions.SessionGroupDisplayPrefs
@@ -369,6 +371,16 @@ class AppGraph(context: Context) {
     val pendingNewSessionShare = MutableStateFlow<ShareHandoff?>(null)
 
     /**
+     * The ShareInbox batch id routed through the new-session form (web's
+     * `shareTransferId` route search twin): the share picker arms it before
+     * navigating to the form; a successful spawn binds the batch's
+     * [ShareTarget] (creation success is the only moment a batch may bind),
+     * and backing out clears it. While armed, the top-level pending-share
+     * navigation stays suppressed so the picker does not yank the user back.
+     */
+    val pendingNewSessionShareBatchId = MutableStateFlow<String?>(null)
+
+    /**
      * Follow the conversation, not the dead id: when a chat is superseded
      * (resume/reopen), an armed seed for [fromSessionId] re-binds to
      * [toSessionId] (web `sharePendingState.ts` retarget).
@@ -462,6 +474,15 @@ class AppGraph(context: Context) {
         ready.first { it }
     }
 
+    /**
+     * Telemetry device identity (web `getOrCreateDeviceId`): a random
+     * once-per-install UUID in plain SharedPreferences — not a credential.
+     */
+    private val telemetryDeviceIdentity = telemetryIdentity(appContext)
+
+    /** The client's build label for telemetry batch envelopes. */
+    private val telemetryVersion: String = telemetryAppVersion(appContext)
+
     // --------------------------------------------------------------------------
 
     private val mutableActiveHubGraph = MutableStateFlow<HubGraph?>(null)
@@ -539,6 +560,8 @@ class AppGraph(context: Context) {
                 // preference (web localStorage twin), shared by every hub;
                 // only the fetcher is per-hub.
                 sessionExportFormatStore = sessionExportFormatStore,
+                telemetryDevice = telemetryDeviceIdentity.device(),
+                telemetryAppVersion = telemetryVersion,
             ).also { graph ->
                 // A hub activated while backgrounded must not burn retries.
                 if (!isForeground) graph.setLifecycleForeground(false)

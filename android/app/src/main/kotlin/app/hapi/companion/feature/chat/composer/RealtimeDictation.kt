@@ -34,13 +34,23 @@ interface RealtimeTranscriptionSession {
 }
 
 /**
+ * Provider ids the production Android engine can drive in **realtime**
+ * ([DeepgramRealtimeDictationEngine]): deepgram only. The web drives openai
+ * (WebRTC) and elevenlabs (SDK) too; on Android those providers stay
+ * standard-upload-only — the settings surface and any mode picker filter
+ * their realtime rows against this set so the UI never advertises a mode
+ * this build cannot run (web `modes` lists stay untouched on the wire).
+ */
+val PRODUCTION_REALTIME_PROVIDERS: Set<String> = setOf("deepgram")
+
+/**
  * A provider-capable streaming engine. Ids come from
  * `GET /api/voice/transcription/providers` entries whose `modes` contain
  * `realtime`; Android drives deepgram only (openai is WebRTC, elevenlabs
  * needs its SDK — both omitted in this slice).
  */
 interface RealtimeDictationEngine {
-    /** Provider ids this engine can drive (e.g. `["deepgram"]`). */
+    /** Provider ids this engine can drive (e.g. [PRODUCTION_REALTIME_PROVIDERS]). */
     val supportedProviders: Set<String>
 
     /**

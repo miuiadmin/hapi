@@ -122,8 +122,10 @@ class FileViewerViewModelTest {
 
         assertEquals(ViewerMode.FILE, viewModel.state.value.mode)
         assertEquals(12, viewModel.state.value.focusLine)
-        // The diff still loaded, so the user can flip to it.
-        assertIs<DiffUiState.Ready>(viewModel.state.value.diff)
+        // The diff query is gated: FILE mode never sends it until the user
+        // switches to the Diff tab.
+        assertTrue(gateway.diffFileCalls.isEmpty())
+        assertIs<DiffUiState.Loading>(viewModel.state.value.diff)
     }
 
     @Test

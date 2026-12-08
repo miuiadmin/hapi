@@ -36,6 +36,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -515,6 +516,8 @@ internal fun SettingsGeneralContent(
         }
 
         SettingsSection(title = stringResource(R.string.settings_section_about)) {
+            SettingsWebsiteRow()
+            SettingsDivider()
             SettingsRow(
                 label = stringResource(R.string.settings_app_version),
                 value = BuildConfig.VERSION_NAME,
@@ -646,6 +649,17 @@ internal fun SettingsGeneralContent(
             onDismiss = { showDictationLanguageDialog = false },
         )
     }
+}
+
+@Composable
+internal fun SettingsWebsiteRow() {
+    val uriHandler = LocalUriHandler.current
+    SettingsRow(
+        label = stringResource(R.string.settings_about_website),
+        trailing = { Text("hapi.run", color = MaterialTheme.hapiTokens.link) },
+        onClick = { runCatching { uriHandler.openUri("https://hapi.run") } },
+        modifier = Modifier.testTag("settings-about-website"),
+    )
 }
 
 // ---------------------------------------------------------------- dialogs --

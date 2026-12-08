@@ -2,6 +2,8 @@ package app.hapi.companion.feature.files
 
 import app.hapi.protocol.git.DiffFile
 import app.hapi.protocol.git.UnifiedDiffParser
+import app.hapi.protocol.markdown.MarkdownFileAssets
+import app.hapi.protocol.wire.DirectoryEntry
 import app.hapi.protocol.wire.FileReadResponse
 import java.util.Base64
 import kotlin.coroutines.cancellation.CancellationException
@@ -93,9 +95,12 @@ data class ViewerDownloadUiState(
  * One file, two modes (web `file.tsx`): **diff** — `git-diff-file` stdout
  * through `UnifiedDiffParser` into `DiffView`, with a staged/unstaged toggle —
  * and **full** — `file` read, base64-decoded into highlighted text, markdown
- * preview, or an image. Both loads run in parallel; like the web page, the
- * viewer auto-falls to full mode when the diff is empty/failed or the file is
- * an image, until the user picks a mode explicitly.
+ * preview, or an image. Web's gating is mirrored: the diff query only runs
+ * while the diff mode is showing — a viewer opened in FILE mode (directory
+ * browse, file search, chat citation — `isPureBrowseFileSearch`) never sends
+ * the Git request until the user switches to the Diff tab; an empty/failed
+ * diff auto-falls to full mode, keeping the failure visible as the web's
+ * expandable reason.
  */
 class FileViewerViewModel(
     private val sessionId: String,
@@ -110,6 +115,12 @@ class FileViewerViewModel(
     private val markdownPreviewSource: Flow<Boolean> = emptyFlow(),
     /** Persistence hook invoked on user-driven preview/source toggles. */
     private val onMarkdownPreviewChanged: suspend (Boolean) -> Unit = {},
+    /**
+     * Session workspace root (web `useSession` metadata.path), enabling the
+     * markdown relative-link/image containment checks; null keeps those
+     * targets inert (fail closed), like the web without workspace metadata.
+     */
+    private val workspacePath: String? = null,
     /** CPU-bound parsing/decoding dispatcher (`UnifiedDiffParser`, Base64, UTF-8, binary scan). */
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
@@ -139,7 +150,13 @@ class FileViewerViewModel(
     fun start() {
         if (started) return
         started = true
-        loadDiff()
+        // Web gating: the diff query is enabled only while diff mode is the
+        // display mode — a viewer opened in FILE mode (browse/search/chat
+        // origin, or an explicit mode= file link) never requests the diff
+        // until the user switches to the Diff tab.
+        if (stateFlow.value.mode == ViewerMode.DIFF) {
+            loadDiff()
+        }
         // In DIFF mode, defer full-file fetch until the diff is empty/failed or
         // the user switches to the FILE tab (images open directly in FILE mode).
         if (stateFlow.value.mode == ViewerMode.FILE || (!modeChosen && imageMimeType(path) != null)) {
@@ -155,7 +172,9 @@ class FileViewerViewModel(
     }
 
     fun refresh() {
-        loadDiff()
+        if (stateFlow.value.mode == ViewerMode.DIFF) {
+            loadDiff()
+        }
         if (stateFlow.value.mode == ViewerMode.FILE || contentRequested) {
             loadContent()
         }
@@ -240,6 +259,10 @@ class FileViewerViewModel(
         stateFlow.update { it.copy(mode = mode) }
         if (mode == ViewerMode.FILE) {
             ensureContentLoaded()
+        } else {
+            // Switching to the Diff tab mounts the query the FILE-mode entry
+            // never sent (web: `displayMode === 'diff'` enables the query).
+            loadDiff()
         }
     }
 
@@ -262,6 +285,143 @@ class FileViewerViewModel(
     fun setHtmlPreview(preview: Boolean) {
         if (stateFlow.value.htmlPreview == preview) return
         stateFlow.update { it.copy(htmlPreview = preview) }
+        if (preview) {
+            ensureHtmlDocument()
+        } else {
+            htmlJob?.cancel()
+            htmlRequested = false
+            mutableHtmlDocument.value = HtmlPreviewUiState.Inactive
+        }
+    }
+
+    // ------------------------------------------------------- html preview doc --
+
+    /** State of the self-contained HTML preview document ([htmlDocument]). */
+    sealed interface HtmlPreviewUiState {
+        /** No HTML document applies (not an HTML file / preview off / content not ready). */
+        data object Inactive : HtmlPreviewUiState
+        data object Loading : HtmlPreviewUiState
+        /** The inlined document; failures fall back to the raw source, like the web's per-asset skips. */
+        data class Ready(val document: String) : HtmlPreviewUiState
+    }
+
+    private val mutableHtmlDocument = MutableStateFlow<HtmlPreviewUiState>(HtmlPreviewUiState.Inactive)
+    /** The workspace-asset-inlined document for the sandboxed WebView (web `inlineHtmlAssets`). */
+    val htmlDocument: StateFlow<HtmlPreviewUiState> = mutableHtmlDocument.asStateFlow()
+
+    private var htmlJob: Job? = null
+    private var htmlRequested = false
+
+    private fun ensureHtmlDocument() {
+        val content = stateFlow.value.content
+        if (content !is FileContentUiState.Text || !content.isHtml) {
+            mutableHtmlDocument.value = HtmlPreviewUiState.Inactive
+            return
+        }
+        if (htmlRequested) return
+        htmlRequested = true
+        loadHtmlDocument(content.text)
+    }
+
+    private fun loadHtmlDocument(source: String) {
+        htmlJob?.cancel()
+        mutableHtmlDocument.value = HtmlPreviewUiState.Loading
+        htmlJob = scope.launch {
+            val inliner = HtmlAssetInliner(
+                readFileBase64 = { assetPath ->
+                    try {
+                        gateway.readFile(sessionId, assetPath).content
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: Exception) {
+                        null
+                    }
+                },
+                listDirectory = { dirPath ->
+                    try {
+                        gateway.listDirectory(sessionId, dirPath).entries
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: Exception) {
+                        null
+                    }
+                },
+                computeDispatcher = computeDispatcher,
+            )
+            val document = try {
+                inliner.inline(source, path).document
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // The web's per-asset failures only skip that asset; an
+                // outright failure here degrades to the raw source document.
+                source
+            }
+            if (mutableHtmlDocument.value !is HtmlPreviewUiState.Inactive) {
+                mutableHtmlDocument.value = HtmlPreviewUiState.Ready(document)
+            }
+        }
+    }
+
+    // --------------------------------------------------- markdown file context --
+
+    /**
+     * Classifies a link href from this file's markdown preview (web
+     * `resolveMarkdownFileLink`): a [MarkdownFileAssets.Target.Local] path
+     * opens the same session's file viewer; anchors stay in-document;
+     * remote/uri targets keep the normal link policy; everything else is
+     * inert (fail closed, never an invented route).
+     */
+    fun markdownLinkTarget(href: String): MarkdownFileAssets.Target =
+        MarkdownFileAssets.resolveFileLink(path, href, workspacePath)
+
+    /**
+     * Loads a workspace image referenced by this file's markdown preview as a
+     * `data:` URL (web `resolveMarkdownFileImage` + the size/type gate before
+     * reading). Null for anything not a local image (the caller keeps its own
+     * routing), unreadable files, and images past the web's 10 MiB cap. The
+     * cap applies to the LARGER of the hub-reported size and the actually
+     * decoded payload — an under-reported size cannot smuggle an oversize
+     * image past the gate.
+     */
+    suspend fun markdownImageDataUrl(src: String): String? {
+        val target = MarkdownFileAssets.resolveFileImage(path, src, workspacePath)
+        if (target !is MarkdownFileAssets.Target.Local) return null
+        val mime = MarkdownFileAssets.imageMimeType(target.path) ?: return null
+        val parent = target.path.substringBeforeLast('/', "")
+        val listing = try {
+            gateway.listDirectory(sessionId, parent.ifEmpty { null })
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return null
+        }
+        if (!listing.success) return null
+        val name = target.path.substringAfterLast('/')
+        val entry = listing.entries?.firstOrNull { it.name == name } ?: return null
+        if (entry.type != "file") return null
+        if ((entry.size ?: 0L) > MarkdownFileAssets.MAX_MARKDOWN_IMAGE_BYTES) return null
+        val response = try {
+            gateway.readFile(sessionId, target.path)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            return null
+        }
+        if (!response.success) return null
+        val base64 = response.content ?: return null
+        val bytes = try {
+            Base64.getMimeDecoder().decode(base64)
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        if (bytes.isEmpty()) return null
+        // The reported size gates without trusting it exclusively: the
+        // decoded payload length participates, so a hub that under-reports
+        // cannot push an oversize image through.
+        val effectiveSize = maxOf(entry.size ?: 0L, response.size ?: 0L, bytes.size.toLong())
+        if (effectiveSize > MarkdownFileAssets.MAX_MARKDOWN_IMAGE_BYTES) return null
+        return "data:$mime;base64,$base64"
     }
 
     // ---------------------------------------------------------------- diff --
@@ -318,6 +478,15 @@ class FileViewerViewModel(
                 )
             }
             autoSelectMode()
+            // The HTML preview document follows the content load (web runs
+            // inlineHtmlAssets once the file text is in hand); a refresh
+            // reloads it, a preview toggle arms it lazily.
+            if (content.state is FileContentUiState.Text && content.state.isHtml) {
+                htmlRequested = false
+                if (stateFlow.value.htmlPreview) ensureHtmlDocument()
+            } else {
+                mutableHtmlDocument.value = HtmlPreviewUiState.Inactive
+            }
         }
     }
 

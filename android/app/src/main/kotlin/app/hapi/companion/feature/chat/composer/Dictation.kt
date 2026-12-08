@@ -136,10 +136,41 @@ fun resolveStandardProvider(
 }
 
 /**
+ * Web `resolveProvider` + `resolveMode` (`useVoiceInputPreferences.ts`) in one
+ * pass: the stored provider wins while the hub still offers it (else the
+ * hub's first); the stored mode wins when the chosen provider still offers
+ * it, else the provider's own first mode. A provider only streams when the
+ * resolved mode is `realtime` AND the [RealtimeDictationEngine] can drive it
+ * — otherwise the same provider id runs the standard upload path.
+ */
+fun resolveProviderChoice(
+    preferredId: String?,
+    preferredMode: String?,
+    providers: List<TranscriptionProviderInfo>,
+    engine: RealtimeDictationEngine?,
+): Pair<String, Boolean>? {
+    val chosen = providers.firstOrNull { it.id == preferredId } ?: providers.firstOrNull() ?: return null
+    val storedMode = preferredMode?.takeIf { it == "standard" || it == "realtime" }
+    val mode = if (storedMode != null && storedMode in chosen.modes) storedMode
+    else chosen.modes.firstOrNull() ?: "standard"
+    val realtime = mode == "realtime" && engine != null &&
+        "realtime" in chosen.modes && chosen.id in engine.supportedProviders
+    // A realtime-only provider this platform cannot stream (web-only
+    // `browser-local`, or a provider the engine does not drive) has no
+    // standard upload — a stale stored id self-heals through the first
+    // standard-capable provider, like the web's provider fallback.
+    if (!realtime && "standard" !in chosen.modes) {
+        return resolveStandardProvider(preferredId, providers)?.let { it.id to false }
+    }
+    return chosen.id to realtime
+}
+
+/**
  * Press-to-toggle dictation (B-M3ce, realtime in C-③):
  * [refreshAvailability] discovers a provider on chat entry
- * (`GET /providers`, first entry supporting `realtime` when a
- * [realtimeEngine] can drive it, else first `standard`). The first [toggle]
+ * (`GET /providers`, resolving the stored provider/mode preference like the
+ * web's `useVoiceInputPreferences` — realtime only when the stored mode asks
+ * for it and the [realtimeEngine] can drive it). The first [toggle]
  * reuses it (or discovers one) and starts the take — a streaming session for
  * realtime providers (interim previews land in
  * [DictationState.Recording.partial], the final transcript in
@@ -147,7 +178,8 @@ fun resolveStandardProvider(
  * otherwise. The second press stops the take; [cancel] abandons it.
  *
  * Web reference: `useDictation.ts` / `useRealtimeDictation.ts`. Android
- * drives deepgram only; no language override yet — the hub auto-detects.
+ * drives deepgram only; the language preference (`hapi-voice-lang`) is passed
+ * to both the standard upload and the realtime websocket.
  *
  * Plain constructor over seams — JVM tests drive it with fakes.
  */
@@ -158,6 +190,13 @@ class DictationController(
     private val now: () -> Long = System::currentTimeMillis,
     private val preferredProviderId: () -> String? = { null },
     private val languageCode: () -> String? = { null },
+    /**
+     * Stored transcription mode (`hapi-transcription-mode` twin; "standard" /
+     * "realtime"). Null = the chosen provider's own first mode decides (web
+     * `resolveMode` default), which is `standard` for every server-side
+     * provider today.
+     */
+    private val preferredMode: () -> String? = { null },
     /** Streaming engine; null = standard (upload) dictation only. */
     private val realtimeEngine: RealtimeDictationEngine? = null,
 ) {
@@ -178,20 +217,21 @@ class DictationController(
     private var realtimeSession: RealtimeTranscriptionSession? = null
 
     /**
-     * The provider preference the cache was resolved under. A settings change
-     * (different stored id) invalidates the memoized provider so the next take
-     * re-resolves; unchanged preferences keep discovery to one call.
+     * The provider+mode preference the cache was resolved under. A settings
+     * change (different stored id or mode) invalidates the memoized provider
+     * so the next take re-resolves; unchanged preferences keep discovery to
+     * one call.
      */
-    private var cachedForPreference: String? = null
+    private var cachedForPreference: Pair<String?, String?>? = null
 
     private var job: Job? = null
     private var refreshingAvailability = false
 
     /** A changed settings preference invalidates the cached provider choice. */
     private fun invalidateCacheOnPreferenceChange() {
-        val preferred = preferredProviderId()
-        if (cachedForPreference != preferred) {
-            cachedForPreference = preferred
+        val preference = preferredProviderId() to preferredMode()
+        if (cachedForPreference != preference) {
+            cachedForPreference = preference
             cachedChoice = null
         }
     }
@@ -293,8 +333,9 @@ class DictationController(
         val engine = realtimeEngine ?: return startStandard()
         try {
             // Recording state lands via onConnected; connect failures throw
-            // here (engine contract) and surface as a start error.
-            realtimeSession = engine.start(providerId, null, realtimeCallbacks)
+            // here (engine contract) and surface as a start error. The
+            // language preference rides the listen URL like the web's.
+            realtimeSession = engine.start(providerId, languageCode(), realtimeCallbacks)
         } catch (cancellation: CancellationException) {
             runCatching { realtimeSession?.cancel() }
             realtimeSession = null
@@ -317,23 +358,21 @@ class DictationController(
             }
             return null
         }
-        // First realtime provider the engine can drive — streaming beats the
-        // upload round-trip (web useRealtimeDictation); fall back to the
-        // stored preference among standard entries (stack pick), else the
-        // hub's own order. `browser-local` (web-only) never qualifies.
-        val engine = realtimeEngine
-        val chosen = providers.firstOrNull {
-            it.modes.contains("realtime") && engine != null && engine.supportedProviders.contains(it.id)
-        } ?: resolveStandardProvider(preferredProviderId(), providers)
-        if (chosen == null && reportErrors) {
+        // Stored provider + stored mode resolve exactly like the web's
+        // `useVoiceInputPreferences` (resolveProvider + resolveMode): the
+        // preference wins while the hub still offers it, else the hub's own
+        // order; realtime requires BOTH the resolved mode and an engine that
+        // can drive the provider (`browser-local` never runs on Android).
+        val resolved = resolveProviderChoice(
+            preferredId = preferredProviderId(),
+            preferredMode = preferredMode(),
+            providers = providers,
+            engine = realtimeEngine,
+        )
+        if (resolved == null && reportErrors) {
             _events.tryEmit(DictationEvent.NoProvider)
         }
-        return chosen?.let { info ->
-            val realtime = engine != null &&
-                info.modes.contains("realtime") &&
-                engine.supportedProviders.contains(info.id)
-            ProviderChoice(info.id, realtime)
-        }
+        return resolved?.let { (id, realtime) -> ProviderChoice(id, realtime) }
     }
 
     private fun stopAndTranscribe() {

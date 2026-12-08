@@ -11,6 +11,7 @@ import app.hapi.companion.feature.sessions.ApiSessionExportFetcher
 import app.hapi.companion.feature.sessions.SessionExportFormatStore
 import app.hapi.companion.feature.sessions.SessionExportSupport
 import app.hapi.companion.feature.settings.isOwnerNamespace
+import app.hapi.companion.feature.telemetry.TelemetryService
 import app.hapi.data.HubSession
 import app.hapi.data.auth.AuthEvents
 import app.hapi.data.auth.CredentialStore
@@ -22,6 +23,8 @@ import app.hapi.data.sse.GlobalSsePipe
 import app.hapi.data.sse.AndroidNetworkMonitor
 import app.hapi.data.sse.NetworkRoute
 import app.hapi.data.sse.OkHttpSseTransport
+import app.hapi.data.telemetry.OkHttpTelemetryUplink
+import app.hapi.data.telemetry.TelemetryOutboxStore
 import app.hapi.data.network.NetworkProfileMonitor
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseSubscriptionKey
@@ -44,24 +47,35 @@ import app.hapi.data.store.StoreSyncTargets
 import app.hapi.data.store.UsageQuotaStore
 import app.hapi.data.store.WindowSnapshots
 import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.HubSettings
 import app.hapi.protocol.wire.SyncEvent
+import app.hapi.protocol.wire.TelemetryDeviceWire
+import app.hapi.protocol.wire.TelemetryLevel
 import app.hapi.protocol.wire.UpdateFeaturesRequest
 import coil.ImageLoader
 import coil.decode.SvgDecoder
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 
@@ -86,6 +100,10 @@ class HubGraph(
     fallbackUrls: List<String> = emptyList(),
     /** Export-dialog format choice; the app-wide [AppGraph] store, shared by every hub (web localStorage twin). */
     sessionExportFormatStore: SessionExportFormatStore? = null,
+    /** Telemetry device identity (once-per-install UUID); defaults to a fixed non-persisted id (tests). */
+    telemetryDevice: TelemetryDeviceWire = TelemetryDeviceWire(id = "test-device", kind = "berry", origin = "direct"),
+    /** Client build label for telemetry batches; defaults to a placeholder (tests). */
+    telemetryAppVersion: String = "unknown",
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) : Closeable {
 
@@ -242,6 +260,16 @@ class HubGraph(
 
     init { configureReadState() }
 
+    init {
+        // The hub-settings cadence follows the process lifecycle (web's
+        // refetchInterval pauses in a hidden tab).
+        scope.launch {
+            lifecycleForeground.collect { foreground ->
+                if (foreground) startHubSettingsLoop() else hubSettingsJob?.cancel()
+            }
+        }
+    }
+
     val messageWindows: MessageWindowStores = MessageWindowStores(
         api = session.api,
         scope = scope,
@@ -354,6 +382,40 @@ class HubGraph(
     /** Cached `GET /api/features` (`githubPrAwareness`, `prChipDisplay`, `inputTranslation`). */
     val features: StateFlow<FeaturesResponse?> = mutableFeatures.asStateFlow()
 
+    /**
+     * Shared `GET /api/hub-settings` state (web `HappyThread`'s
+     * `useQuery(hubSettings, staleTime 30s, refetchInterval 30s, retry false)`):
+     * one foreground-aware 30s poll per hub, shared by every chat — a refresh
+     * failure keeps the last success (react-query retains data on error), and
+     * `sessionSummaryInChat` flips hot across open chats like the web's.
+     */
+    private val mutableHubSettings = MutableStateFlow<HubSettings?>(null)
+    val hubSettings: StateFlow<HubSettings?> = mutableHubSettings.asStateFlow()
+
+    private var hubSettingsJob: Job? = null
+
+    private fun startHubSettingsLoop() {
+        if (hubSettingsJob?.isActive == true) return
+        hubSettingsJob = scope.launch {
+            while (isActive) {
+                runCatching { refreshHubSettings() }
+                delay(HUB_SETTINGS_REFRESH_MS)
+                // Background pauses the cadence; the next foreground edge
+                // restarts the loop (already-active no-ops).
+                lifecycleForeground.first { it }
+            }
+        }
+    }
+
+    /** One-shot refresh; a failure keeps the last success. Returns the current value. */
+    suspend fun refreshHubSettings(): HubSettings? = try {
+        session.api.getHubSettings().also { mutableHubSettings.value = it }
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: Exception) {
+        mutableHubSettings.value
+    }
+
     /** Refreshes `/api/features` into [features] (used on list refresh and Settings open). */
     suspend fun refreshFeatures(): FeaturesResponse =
         session.api.getFeatures().also { mutableFeatures.value = it }
@@ -366,6 +428,56 @@ class HubGraph(
     fun refreshFeaturesAsync() {
         scope.launch { runCatching { refreshFeatures() } }
     }
+
+    // ------------------------------------------------------------ telemetry --
+
+    /**
+     * Negotiated telemetry level from the hub's `/api/features` payload (the
+     * `telemetry: true` capability bit + `telemetryLevel`): an old hub
+     * without the bit reports OFF and the SDK self-disables, like the web.
+     */
+    val telemetryLevel: StateFlow<TelemetryLevel> = features
+        .map { response ->
+            if (response != null && response.telemetry == true) {
+                TelemetryLevel.fromValue(response.telemetryLevel)
+            } else {
+                TelemetryLevel.OFF
+            }
+        }
+        .stateIn(scope, SharingStarted.Eagerly, TelemetryLevel.OFF)
+
+    /**
+     * Stable account identity for the telemetry outbox: same hub URL with a
+     * different account must never replay the previous account's session
+     * events. Derived from the JWT's `uid`/`ns` (stable across token refresh);
+     * `anonymous` only before the first sign-in, when there is nothing to
+     * isolate yet.
+     */
+    private val telemetryAccountScope: String = runCatching {
+        credentialStore.get(normalizedPrimaryUrl)?.jwt?.let { token ->
+            JwtPeek.peek(token)?.let { claims -> "${claims.uid ?: 0}-${claims.ns ?: "default"}" }
+        }
+    }.getOrNull() ?: "anonymous"
+
+    /**
+     * The Android telemetry SDK (web `lib/telemetry` port): level-gated
+     * capture, threshold/age flushes, disk outbox, exponential backoff, and
+     * the self-header uplink. Fail-silent by contract; nothing here can
+     * surface as an app bug.
+     */
+    val telemetry: TelemetryService = TelemetryService(
+        scope = scope,
+        uplink = OkHttpTelemetryUplink(
+            baseUrl = session.hubUrl,
+            tokenProvider = { session.ensureFreshToken() },
+            client = terminalHttpClient,
+        ),
+        outbox = TelemetryOutboxStore(File(snapshotDir, "telemetry-outbox-$telemetryAccountScope.json")),
+        device = telemetryDevice,
+        appVersion = telemetryAppVersion,
+        level = telemetryLevel,
+        foreground = lifecycleForeground,
+    )
 
     val syncTargets: SyncTargets = StoreSyncTargets(
         sessions = sessionStore,
@@ -477,6 +589,9 @@ class HubGraph(
 
     private companion object {
         const val BACKGROUND_EVICT_THRESHOLD_MS: Long = 30_000L
+
+        /** Web `HappyThread` hub-settings cadence (`refetchInterval: 30_000`). */
+        const val HUB_SETTINGS_REFRESH_MS: Long = 30_000L
 
         /**
          * Filesystem-safe per-hub directory name. Distinct hubs must map to

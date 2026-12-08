@@ -147,12 +147,19 @@ object NewSessionLogic {
     /**
      * Capture of the form's launch defaults at spawn success (web builds
      * `preferredLaunchSettings` inline in `handleCreate`): the model/effort
-     * fields verbatim, the permission mode only for shared-mode flavors.
+     * fields verbatim, the cursor base row verbatim, the codex service tier
+     * only while the fast tier was visible, and the permission mode only for
+     * shared-mode flavors.
      */
-    fun launchPreferenceFrom(form: NewSessionForm): PreferredLaunchSettings = PreferredLaunchSettings(
+    fun launchPreferenceFrom(
+        form: NewSessionForm,
+        codexFastTierVisible: Boolean = false,
+    ): PreferredLaunchSettings = PreferredLaunchSettings(
         model = form.model,
+        cursorSelectedBase = form.cursorSelectedBase,
         effort = form.effort,
         modelReasoningEffort = form.modelReasoningEffort,
+        serviceTier = form.serviceTier.takeIf { form.agent == "codex" && codexFastTierVisible },
         permissionMode = form.permissionMode.takeIf { usesSharedPermissionModeState(form.agent) },
     )
 
@@ -165,6 +172,12 @@ object NewSessionLogic {
      *   offered as "no longer listed" ([FlavorModelOptions.claudeModelOptions]),
      *   as the web keeps a saved Claude model; the others go to the live
      *   catalog's reconciliation ([reconcileCodexSelections] and co.);
+     * - a stored cursor base degrades to `'auto'` unless it is a string (web:
+     *   non-string → 'auto'; the live catalog reconciliation resets unlisted
+     *   bases — [NewSessionViewModel.reconcileCursorSelections]);
+     * - the codex service tier is kept only for codex and only as
+     *   `fast`/`standard` (the live catalog reconciliation resets `fast` when
+     *   the model stops advertising it);
      * - opencode's reasoning effort validates against the static list minus
      *   `xhigh` (web drops that row for opencode);
      * - a stored permission mode that is absent from the flavor's launch
@@ -181,6 +194,7 @@ object NewSessionLogic {
         hubPermissionMode: String? = null,
     ): PreferredLaunchSettings {
         val model = stored?.model ?: "auto"
+        val cursorSelectedBase = stored?.cursorSelectedBase ?: "auto"
         val effort = if (agent == "claude") {
             stored?.effort?.takeIf { it in NewSessionCatalogs.CLAUDE_EFFORTS.map(OptionItem::value) } ?: "auto"
         } else {
@@ -193,6 +207,8 @@ object NewSessionLogic {
         } else {
             stored?.modelReasoningEffort ?: "default"
         }
+        val serviceTier = stored?.serviceTier
+            ?.takeIf { agent == "codex" && (it == "fast" || it == "standard") }
         // With nothing remembered the hub's default permission mode is the one (web `hubMode`): mapped onto the
         // flavor, when that is a mode of its own — the stock `yolo` is Claude's `bypassPermissions`.
         val permissionMode = if (usesSharedPermissionModeState(agent)) {
@@ -209,8 +225,10 @@ object NewSessionLogic {
         }
         return PreferredLaunchSettings(
             model = model,
+            cursorSelectedBase = cursorSelectedBase,
             effort = effort,
             modelReasoningEffort = modelReasoningEffort,
+            serviceTier = serviceTier,
             permissionMode = permissionMode,
         )
     }

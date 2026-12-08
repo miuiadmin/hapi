@@ -125,6 +125,7 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -192,7 +193,7 @@ fun BotLedgerBar(
     }
 }
 
-/** Full-screen modal ledger drawer on phone (`web/src/components/Bots/BotLedgerSheet.tsx`). */
+/** Modal on phones, otherwise a non-modal panel alongside the chat. */
 @Composable
 fun BotLedgerSheet(
     viewModel: BotLedgerViewModel,
@@ -200,8 +201,11 @@ fun BotLedgerSheet(
     onDismiss: () -> Unit,
     onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onBotGone: () -> Unit,
+    docked: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val state by viewModel.state.collectAsState()
+    val actionScope = rememberCoroutineScope()
 
     LaunchedEffect(viewModel, ledgerTick) {
         viewModel.refreshNow(showLoading = state.bot == null && state.loading)
@@ -214,7 +218,7 @@ fun BotLedgerSheet(
         }
     }
 
-    BotLedgerWindow(onDismiss = onDismiss) {
+    BotLedgerPresentation(docked = docked, onDismiss = onDismiss, modifier = modifier) {
         BotLedgerSheetContent(
             state = state,
             onDismiss = onDismiss,
@@ -236,6 +240,7 @@ fun BotLedgerSheet(
             onCommentItem = viewModel::commentItem,
             onExpandItem = viewModel::loadItemEvents,
             onDismissActionError = viewModel::dismissActionError,
+            actionScope = actionScope,
         )
     }
 }
@@ -257,9 +262,10 @@ internal fun BotLedgerSheetContent(
     onExpandItem: (String) -> Unit,
     onDismissActionError: () -> Unit,
     modifier: Modifier = Modifier,
+    actionScope: CoroutineScope = rememberCoroutineScope(),
 ) {
     val tokens = MaterialTheme.hapiTokens
-    val scope = rememberCoroutineScope()
+    val scope = actionScope
     val bot = state.bot
     val split = remember(state.items, state.needsYou) { splitBotItems(state.items, state.needsYou) }
     val workerNames = remember(state.workers) { state.workers.associate { it.sessionId to it.name } }

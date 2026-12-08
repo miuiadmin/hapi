@@ -19,8 +19,8 @@ import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -46,6 +46,7 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.SqliteStorageUsageResponse
 import kotlin.math.max
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Owner-only sqlite storage dashboard (web `routes/settings/storage.tsx` +
@@ -57,48 +58,74 @@ import kotlin.math.max
 fun StorageScreen(
     viewModel: StorageViewModel,
     onBack: () -> Unit,
+    scopeIdentity: Any = viewModel,
 ) {
-    LaunchedEffect(viewModel) { viewModel.start() }
-    val state by viewModel.state.collectAsState()
+    // Presentation-only retention. A holder/identity change destroys it; it is never saved
+    // across accounts, restored from saved state, or shared with another settings page.
+    key(viewModel, scopeIdentity) {
+        val state = rememberStoragePresentation(viewModel.state)
+        LaunchedEffect(viewModel) { viewModel.start() }
+        StorageDashboard(state = state, onRefresh = viewModel::refresh, onBack = onBack)
+    }
+}
 
+internal data class StoragePresentation(
+    val usage: SqliteStorageUsageResponse? = null,
+    val refreshing: Boolean = false,
+    val error: StorageUiState.Error? = null,
+) {
+    fun next(update: StorageUiState): StoragePresentation = when (update) {
+        is StorageUiState.Data -> StoragePresentation(
+            usage = update.usage,
+            refreshing = update.isRefreshing,
+            error = update.refreshError?.let { StorageUiState.Error(message = it, isForbidden = false) },
+        )
+        StorageUiState.Loading -> copy(refreshing = true, error = error.takeIf { usage != null })
+        is StorageUiState.Error -> StoragePresentation(usage.takeUnless { update.isForbidden }, error = update)
+    }
+}
+
+@Composable
+internal fun rememberStoragePresentation(source: StateFlow<StorageUiState>): StoragePresentation {
+    var presentation by remember(source) { mutableStateOf(StoragePresentation().next(source.value)) }
+    LaunchedEffect(source) {
+        source.collect { presentation = presentation.next(it) }
+    }
+    return presentation
+}
+
+@Composable
+internal fun StorageDashboard(state: StoragePresentation, onRefresh: () -> Unit, onBack: () -> Unit) {
     SettingsPage(
         title = stringResource(R.string.settings_storage),
         onBack = onBack,
         description = stringResource(R.string.settings_storage_description),
     ) {
-        // The web: a card that says it is loading or what went wrong — and the figure once it has one.
-        if (state is StorageUiState.Loading || state is StorageUiState.Error) {
+        val error = state.error
+        val isLoading = state.refreshing && state.usage == null
+        if (isLoading || error != null) {
             SettingsSection(title = null) {
-                when (val current = state) {
-                    is StorageUiState.Loading -> SettingsRow(label = stringResource(R.string.settings_storage_loading))
-                    is StorageUiState.Error -> SettingsRow(
+                if (isLoading) {
+                    SettingsRow(label = stringResource(R.string.settings_storage_loading))
+                }
+                if (error != null) {
+                    SettingsRow(
                         label = stringResource(R.string.settings_storage_error),
-                        description = if (current.isForbidden) {
-                            stringResource(R.string.settings_owner_only)
-                        } else {
-                            current.message
-                        },
-                        // The web has no retry of its own; the dashboard keeps its button, in the web's style.
-                        trailing = if (current.isForbidden) null else {
-                            { SettingsSmallButton(stringResource(R.string.settings_retry), onClick = viewModel::refresh) }
-                        },
+                        description = if (error.isForbidden) stringResource(R.string.settings_owner_only) else error.message,
                     )
-                    is StorageUiState.Data -> Unit
                 }
             }
         }
-        (state as? StorageUiState.Data)?.let { current ->
-            StorageUsageCard(usage = current.usage, modifier = Modifier.fillMaxWidth())
-            // web: `flex justify-end`
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                SettingsFilledButton(
-                    label = stringResource(
-                        if (current.isRefreshing) R.string.settings_storage_refreshing else R.string.settings_storage_refresh,
-                    ),
-                    enabled = !current.isRefreshing,
-                    onClick = viewModel::refresh,
-                )
-            }
+        state.usage?.let { StorageUsageCard(usage = it, modifier = Modifier.fillMaxWidth()) }
+        // Keep Refresh in the same place for initial loading, error and data (web storage.tsx).
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            SettingsFilledButton(
+                label = stringResource(
+                    if (state.refreshing) R.string.settings_storage_refreshing else R.string.settings_storage_refresh,
+                ),
+                enabled = !state.refreshing,
+                onClick = onRefresh,
+            )
         }
     }
 }

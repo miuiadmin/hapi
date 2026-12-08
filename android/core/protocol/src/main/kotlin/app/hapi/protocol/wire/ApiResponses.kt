@@ -936,6 +936,12 @@ data class FeaturesResponse(
     val prChipDisplay: PrChipDisplayProfile? = null,
     /** Developer-mode telemetry level (`0` = off, `>0` = on). */
     val telemetryLevel: Int = 0,
+    /**
+     * Telemetry capability bit (web `telemetry: true`): an old hub without
+     * the ingest endpoints omits it, and the client's telemetry SDK
+     * self-disables. Absent ⇒ not capable.
+     */
+    val telemetry: Boolean? = null,
 ) {
     val inputTranslationAvailable: Boolean get() = inputTranslation?.available == true
 }

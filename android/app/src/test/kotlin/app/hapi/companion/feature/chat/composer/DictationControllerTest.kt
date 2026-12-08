@@ -134,6 +134,9 @@ private class Harness(
     var preferredProvider: String? = null
     var language: String? = null
 
+    /** Settings-backed transcription mode (`hapi-transcription-mode` twin). */
+    var preferredMode: String? = null
+
     val controller = DictationController(
         api = api,
         recorder = recorder,
@@ -141,6 +144,7 @@ private class Harness(
         now = { 42_000L },
         preferredProviderId = { preferredProvider },
         languageCode = { language },
+        preferredMode = { preferredMode },
         realtimeEngine = engine,
     )
 
@@ -180,7 +184,7 @@ class DictationControllerTest {
         harness.controller.state.first { it is DictationState.Recording }
         harness.controller.refreshAvailability()
         assertTrue(harness.controller.isAvailable.value)
-        assertEquals(1, harness.api.providersCalls)
+        assertEquals(2, harness.api.providersCalls)
         harness.controller.cancel()
     }
 
@@ -465,15 +469,20 @@ class ResolveStandardProviderTest {
     // ------------------------------------------------ realtime (slice C-③) --
 
     @Test
-    fun `realtime provider is preferred and streams partials into the final transcript`() = runTest {
+    fun `stored realtime mode and provider stream partials into the final transcript`() = runTest {
         val engine = FakeRealtimeEngine()
         val harness = Harness(this, engine)
         harness.api.providersResult = TranscriptionProvidersResponse(
             providers = listOf(
                 TranscriptionProviderInfo(id = "groq", label = "Groq", modes = listOf("standard")),
-                TranscriptionProviderInfo(id = "deepgram", label = "Deepgram", modes = listOf("realtime")),
+                TranscriptionProviderInfo(id = "deepgram", label = "Deepgram", modes = listOf("realtime", "standard")),
             ),
         )
+        // The stored preference (web `hapi-transcription-mode` + provider id)
+        // asks for deepgram in realtime mode.
+        harness.preferredProvider = "deepgram"
+        harness.preferredMode = "realtime"
+        harness.language = "de-DE"
 
         harness.controller.toggle()
         val recording = harness.controller.state.first { it is DictationState.Recording } as DictationState.Recording
@@ -492,6 +501,63 @@ class ResolveStandardProviderTest {
         assertEquals(1, engine.sessions.single().stopCalls)
         assertEquals(0, harness.api.transcribeCalls.size)
         assertEquals(listOf<DictationEvent>(DictationEvent.Transcribed("hello there")), harness.events)
+    }
+
+    @Test
+    fun `a realtime-first provider streams without a stored mode`() = runTest {
+        val engine = FakeRealtimeEngine()
+        val harness = Harness(this, engine)
+        harness.api.providersResult = TranscriptionProvidersResponse(
+            providers = listOf(
+                TranscriptionProviderInfo(id = "deepgram", label = "Deepgram", modes = listOf("realtime")),
+            ),
+        )
+        // Web resolveMode default = the provider's own first mode.
+        harness.controller.toggle()
+        harness.controller.state.first { it is DictationState.Recording }
+
+        assertEquals(listOf("deepgram"), engine.starts)
+        assertEquals(0, harness.recorder.startCalls)
+        harness.controller.cancel()
+    }
+
+    @Test
+    fun `stored standard mode keeps the upload path even with a realtime engine`() = runTest {
+        val engine = FakeRealtimeEngine()
+        val harness = Harness(this, engine)
+        harness.api.providersResult = TranscriptionProvidersResponse(
+            providers = listOf(
+                TranscriptionProviderInfo(id = "deepgram", label = "Deepgram", modes = listOf("realtime", "standard")),
+            ),
+        )
+        harness.preferredMode = "standard"
+
+        val call = harness.recordAndStop()
+
+        assertTrue(engine.starts.isEmpty())
+        assertEquals("deepgram", call.provider)
+    }
+
+    @Test
+    fun `stored mode invalid for the provider falls back to the provider own order`() = runTest {
+        val engine = FakeRealtimeEngine()
+        val harness = Harness(this, engine)
+        harness.api.providersResult = TranscriptionProvidersResponse(
+            providers = listOf(
+                TranscriptionProviderInfo(id = "deepgram", label = "Deepgram", modes = listOf("realtime", "standard")),
+                TranscriptionProviderInfo(id = "groq", label = "Groq", modes = listOf("standard")),
+            ),
+        )
+        // Stored mode "realtime" names a mode the chosen provider (groq)
+        // lacks → the provider's own first mode ("standard") wins, like the
+        // web's resolveMode.
+        harness.preferredProvider = "groq"
+        harness.preferredMode = "realtime"
+
+        val call = harness.recordAndStop()
+
+        assertTrue(engine.starts.isEmpty())
+        assertEquals("groq", call.provider)
     }
 
     @Test

@@ -133,6 +133,7 @@ import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
 import app.hapi.protocol.wire.BotSummary
 import app.hapi.protocol.wire.FeaturesResponse
+import app.hapi.protocol.wire.HubSettings
 import app.hapi.protocol.wire.ForceStopRequest
 import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkPreviewResponse
@@ -231,8 +232,10 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import app.hapi.companion.feature.telemetry.SessionVisitTracker
 import app.hapi.protocol.wire.CreateSessionTaskRequest
 import app.hapi.protocol.wire.UpdateSessionTaskRequest
 import app.hapi.companion.feature.chat.tasks.TaskHistorySource
@@ -1215,6 +1218,20 @@ class ChatViewModel(
     /** Shared hub `/api/features` flow (`githubPrAwareness`, `prChipDisplay`). */
     sharedFeatures: StateFlow<FeaturesResponse?>? = null,
     private val refreshFeatures: (suspend () -> FeaturesResponse)? = null,
+    /**
+     * Shared hub `/api/hub-settings` flow (web `HappyThread`'s 30s
+     * `refetchInterval` query): when provided, `sessionSummaryInChat` follows
+     * it hot — one poll per hub, last success kept on failure. Null (tests)
+     * keeps the holder's own one-shot read.
+     */
+    private val sharedHubSettings: StateFlow<HubSettings?>? = null,
+    /**
+     * The telemetry SDK (web `useSessionVisitTelemetry` pipeline): when
+     * provided, this chat's visit emits `session_open` / `session_close` /
+     * `session_pause_resume` (hidden ≤ 15min splits the visit; longer closes
+     * it and a synthetic open resumes it). Null (tests) instruments nothing.
+     */
+    private val telemetry: app.hapi.companion.feature.telemetry.TelemetryService? = null,
     /** Hub bot store + REST api for BotLedgerBar + BotLedgerSheet on bot home chats. */
     private val botStore: BotStore? = null,
     private val botApi: BotApi? = null,
@@ -1928,6 +1945,9 @@ class ChatViewModel(
     private val sessionOpPending = MutableStateFlow(false)
     private val translateTogglePending = AtomicBoolean(false)
     private var featuresRequested = false
+
+    /** Collector over the shared hub-settings flow; null/absent in tests. */
+    private var hubSettingsJob: Job? = null
     private val mutableInputTranslationAvailable = MutableStateFlow(false)
     private val mutableTitleSuggestionAvailable = MutableStateFlow(false)
     private val mutableCodexModelsError = MutableStateFlow<String?>(null)
@@ -3234,6 +3254,65 @@ class ChatViewModel(
 
     // ------------------------------------------------------------ lifecycle --
 
+    /**
+     * Session-visit telemetry (web `useSessionVisitTelemetry`): open on chat
+     * start, close on stop, pause/resume on the process foreground edges —
+     * with the hidden-timeout visit semantics carried by
+     * [SessionVisitTracker].
+     */
+    private fun startVisitTelemetry(routeTarget: ChatOpenTarget?) {
+        val sdk = telemetry ?: return
+        if (visitTracker != null) return
+        val tracker = SessionVisitTracker(
+            sessionId = sessionId,
+            emit = { event -> sdk.capture(visitKindOf(event), visitDataOf(event), sessionId = sessionId) },
+            getSeenTail = { null },
+        )
+        visitTracker = tracker
+        tracker.open(
+            entry = if (routeTarget != null) "deep-link" else "list-click",
+            navTargetMessageId = routeTarget?.messageId,
+        )
+        visitForegroundJob = scope.launch {
+            lifecycleForeground.collect { foreground -> visitTracker?.onVisibleChange(foreground) }
+        }
+    }
+
+    private fun stopVisitTelemetry() {
+        visitForegroundJob?.cancel()
+        visitForegroundJob = null
+        visitTracker?.close(exit = "navigate-away")
+        visitTracker = null
+    }
+
+    private var visitTracker: SessionVisitTracker? = null
+    private var visitForegroundJob: Job? = null
+
+    private fun visitKindOf(event: SessionVisitTracker.VisitEvent): String = when (event) {
+        is SessionVisitTracker.VisitEvent.Open -> "session_open"
+        is SessionVisitTracker.VisitEvent.Close -> "session_close"
+        is SessionVisitTracker.VisitEvent.PauseResume -> "session_pause_resume"
+    }
+
+    private fun visitDataOf(event: SessionVisitTracker.VisitEvent): JsonObject = when (event) {
+        is SessionVisitTracker.VisitEvent.Open -> buildJsonObject {
+            put("entry", event.entry)
+            put("openedAt", now())
+            event.fromSessionId?.let { put("fromSessionId", it) }
+            event.navTargetMessageId?.let { put("navTargetMessageId", it) }
+        }
+        is SessionVisitTracker.VisitEvent.Close -> buildJsonObject {
+            put("wallDwellMs", event.wallDwellMs)
+            put("visibleDwellMs", event.visibleDwellMs)
+            put("exit", event.exit)
+            event.seenTail?.let { put("seenTail", it) }
+        }
+        is SessionVisitTracker.VisitEvent.PauseResume -> buildJsonObject {
+            put("kind", event.kind)
+            put("dwellSoFarMs", event.dwellSoFarMs)
+        }
+    }
+
     /** Idempotent; the conversation host starts this, the holder calls [stop] on exit. */
     @OptIn(ExperimentalCoroutinesApi::class)
     @MainThread
@@ -3249,6 +3328,7 @@ class ChatViewModel(
         startAgentQuotas()
         startSupersessionObserver()
         startHistoryThinkingObserver()
+        startVisitTelemetry(routeTarget)
 
         // What is said of this session's stopped sends — and what was said of them while this chat
         // was closed — is said here (web: the toast of the open page).
@@ -3353,6 +3433,16 @@ class ChatViewModel(
             if (!featuresRequested) {
                 featuresRequested = true
                 launch(workerContext) { loadFeatures() }
+            }
+            // The hub-wide `sessionSummaryInChat` flag follows the shared
+            // hub-settings flow (web: the 30s refetchInterval query flips it
+            // live across open chats); the last success stays on failure.
+            if (sharedHubSettings != null && hubSettingsJob == null) {
+                hubSettingsJob = launch(workerContext) {
+                    sharedHubSettings.collect { settings ->
+                        mutableShowSessionSummaryInChat.value = settings?.sessionSummaryInChat == true
+                    }
+                }
             }
             val detailJob = launch(workerContext) {
                 val detailStart = now()
@@ -3459,6 +3549,7 @@ class ChatViewModel(
     @MainThread
     fun stop() {
         started = false
+        stopVisitTelemetry()
         agentQuotaJob?.cancel()
         agentQuotaJob = null
         supersessionObserver?.cancel()
@@ -5629,14 +5720,25 @@ class ChatViewModel(
             val available = loaded.inputTranslationAvailable
             mutableInputTranslationAvailable.value = available
             mutableDeveloperMode.value = loaded.telemetryLevel > 0
-            // Sessions without an explicit choice follow the hub default;
-            // also sync hub-wide sessionSummaryInChat display flag (`GET /api/hub-settings`).
-            if (available) translateInputByDefault.value = api.getPublicHubSettings().translateInputByDefault
-            mutableShowSessionSummaryInChat.value = runCatching { api.getHubSettings()?.sessionSummaryInChat }.getOrNull() == true
+            // Sessions without an explicit choice follow the hub default
+            // (web parity). Independent fault tolerance: a failed
+            // translate-default read must not skip what follows it.
+            if (available) {
+                translateInputByDefault.value = runCatching {
+                    api.getPublicHubSettings().translateInputByDefault
+                }.getOrDefault(false)
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
             // Hidden unless the session already has translation on.
+        }
+        if (sharedHubSettings == null) {
+            // Without the shared flow (tests), the holder keeps its own
+            // one-shot read; failures keep the toggle hidden.
+            mutableShowSessionSummaryInChat.value = runCatching {
+                api.getHubSettings()?.sessionSummaryInChat
+            }.getOrNull() == true
         }
         // Separate from `/api/features`: an older hub without that route can still report `titleSuggestion` in `/health`.
         mutableTitleSuggestionAvailable.value = sessionStore.titleSuggestionAvailable()

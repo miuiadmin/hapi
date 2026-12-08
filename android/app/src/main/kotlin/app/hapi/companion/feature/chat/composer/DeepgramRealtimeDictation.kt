@@ -248,7 +248,7 @@ internal class DeepgramRealtimeDictationEngine(
     private val socketFactory: ProviderSocketFactory,
     private val audioFactory: () -> StreamingAudioSource,
 ) : RealtimeDictationEngine {
-    override val supportedProviders: Set<String> = setOf("deepgram")
+    override val supportedProviders: Set<String> = PRODUCTION_REALTIME_PROVIDERS
 
     override suspend fun start(
         provider: String,

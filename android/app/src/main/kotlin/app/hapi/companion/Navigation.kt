@@ -63,8 +63,11 @@ import app.hapi.companion.feature.chat.PendingHistoryAction
 import app.hapi.companion.feature.chat.InSessionMatchMemoryCache
 import app.hapi.companion.feature.chat.attachments.AttachmentPreparer
 import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
+import app.hapi.companion.feature.chat.composer.AudioRecordStreamingSource
+import app.hapi.companion.feature.chat.composer.DeepgramRealtimeDictationEngine
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.HapiDictationApi
+import app.hapi.companion.feature.chat.composer.OkHttpProviderSocketFactory
 import app.hapi.companion.feature.chat.voice.OkHttpVoiceAssistantSocketFactory
 import app.hapi.companion.feature.chat.voice.VoiceAssistantController
 import app.hapi.companion.feature.settings.DictationSettingsViewModel
@@ -92,6 +95,7 @@ import app.hapi.companion.feature.settings.VoiceSettingsViewModel
 import app.hapi.companion.feature.settings.isOwnerNamespace
 import app.hapi.companion.feature.chat.composer.MediaRecorderDictation
 import app.hapi.companion.feature.files.ApiFilesGateway
+import app.hapi.companion.feature.files.MissingFileViewerScreen
 import app.hapi.companion.di.hapiDataStore
 import app.hapi.companion.feature.files.DirectoryExpandPrefs
 import app.hapi.companion.feature.files.DirectorySortPrefs
@@ -416,6 +420,15 @@ fun HapiNavigation() {
                     launchSingleTop = true
                 }
             }
+        } else if (graph.pendingNewSessionShareBatchId.value == share.id &&
+            currentEntry?.destination?.route == Routes.NEW_SESSION
+        ) {
+            // The batch is routed through the new-session form (web
+            // `?shareTransferId=`): the picker armed it, so this effect must
+            // not yank the user back to the picker while the form is open.
+            // Leaving the form any other way (system back, navigation) falls
+            // through and re-surfaces the picker, like any unbound batch.
+            return@LaunchedEffect
         } else if (currentEntry?.destination?.route != Routes.SHARE ||
             currentEntry?.arguments?.getString("requestId") != share.id) {
             graph.runShareAction {
@@ -524,8 +537,16 @@ fun HapiNavigation() {
                 onRemoveFile = { id -> navigationScope.launch { graph.runShareAction { graph.shareInbox.removeFile(batch.id, id) } } },
                 onCancel = { navigationScope.launch { graph.runShareAction {
                     graph.shareInbox.discard(batch.id)
+                    graph.pendingNewSessionShareBatchId.value = null
                     navController.popBackStack()
                 } } },
+                // Web "+ new session": the transfer id rides the route; only a
+                // successful spawn may bind the batch (Route creation does not
+                // bind it — see NEW_SESSION's onCreated).
+                onNewSession = { batchId ->
+                    graph.pendingNewSessionShareBatchId.value = batchId
+                    navController.navigate(Routes.newSession()) { launchSingleTop = true }
+                },
             )
         }
         composable(Routes.HOME) {
@@ -766,13 +787,18 @@ fun HapiNavigation() {
 
         composable(Routes.SETTINGS_STORAGE) {
             val hubGraph = activeHubGraph ?: return@composable
+            // Keyed per hub GRAPH (not only URL): a same-URL re-pair (new
+            // credentials, e.g. an owner→non-owner namespace change) builds a
+            // fresh ViewModel, so a snapshot from the old authorization can
+            // never linger as stale `Data` (the URL-only key would reuse it).
             val holder = viewModel<StorageViewModelHolder>(
-                key = "settingsStorage:${hubGraph.hubUrl}",
+                key = "settingsStorage:${hubGraph.hubUrl}:${System.identityHashCode(hubGraph)}",
                 factory = viewModelFactory { StorageViewModelHolder(hubGraph) },
             )
             StorageScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
+                scopeIdentity = hubGraph,
             )
         }
 
@@ -922,9 +948,44 @@ fun HapiNavigation() {
                 key = "terminal:${hubGraph.hubUrl}:$sessionId",
                 factory = viewModelFactory { TerminalViewModelHolder(hubGraph, sessionId, appContext) },
             )
+            // "Quote into the composer" (web `appendTerminalExcerptToComposerDraft`):
+            // the excerpt lands in the live composer of the chat entry below this
+            // route — same holder key, that entry as owner — never a stale draft,
+            // and only when that entry is this session's; without it the
+            // affordance hides. Same-hub/session guard, append-only, no send.
+            val terminalChatHolder = remember(entry, sessionId, hubGraph.hubUrl) {
+                runCatching { navController.getBackStackEntry(Routes.CHAT) }.getOrNull()
+                    ?.takeIf { it.arguments?.getString("sessionId") == sessionId && it.isChatFromHub(hubGraph.hubUrl) }
+            }?.let { owner ->
+                viewModel<ChatViewModelHolder>(
+                    viewModelStoreOwner = owner,
+                    key = "chat:${hubGraph.hubUrl}:$sessionId",
+                    factory = viewModelFactory {
+                        val target = owner.chatOpenTarget()
+                        ChatViewModelHolder(
+                            hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext,
+                            initialTarget = target,
+                            targetState = target?.let { owner.savedStateHandle },
+                        )
+                    },
+                )
+            }
             TerminalScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
+                onAppendToComposer = terminalChatHolder?.let { chat ->
+                    { excerpt ->
+                        // Same hub-identity guard as the share/chat paths: an
+                        // exit-animation frame must not append into a chat
+                        // holder of a hub that is no longer active.
+                        if (graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
+                            graph.activeHubGraph.value === hubGraph
+                        ) {
+                            chat.viewModel.appendComposerParagraph(excerpt)
+                            navController.popBackStack()
+                        }
+                    }
+                },
             )
         }
 
@@ -982,7 +1043,17 @@ fun HapiNavigation() {
                 },
                 onBack = { navController.popBackStack() },
                 onOpenFile = { path, staged ->
-                    navController.navigate(Routes.fileViewer(sessionId, path, staged = staged))
+                    // Same browse-origin rule as the phone route: directory/
+                    // search rows open content mode; and the hub-identity
+                    // guard keeps an exit-animation tap from routing into the
+                    // newly-active hub.
+                    if (graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
+                        graph.activeHubGraph.value === hubGraph
+                    ) {
+                        navController.navigate(
+                            Routes.fileViewer(sessionId, path, staged = staged, mode = if (staged == null) "file" else null)
+                        )
+                    }
                 },
             )
         }
@@ -1015,8 +1086,15 @@ fun HapiNavigation() {
         ) { entry ->
             val sessionId = entry.arguments?.getString("sessionId") ?: return@composable
             val hubGraph = activeHubGraph ?: return@composable
-            val encodedPath = entry.arguments?.getString("path") ?: return@composable
-            val path = Routes.decodeFilePath(encodedPath) ?: return@composable
+            val encodedPath = entry.arguments?.getString("path")
+            // A missing/undecodable path keeps the page's back affordance
+            // instead of a blank route body (web renders its missing-file
+            // notice).
+            val path = encodedPath?.let(Routes::decodeFilePath)
+            if (path == null) {
+                MissingFileViewerScreen(onBack = { navController.popBackStack() })
+                return@composable
+            }
             val staged = entry.arguments?.getString("staged")?.toBooleanStrictOrNull()
             val mode = when (entry.arguments?.getString("mode")) {
                 "diff" -> ViewerMode.DIFF
@@ -1025,12 +1103,18 @@ fun HapiNavigation() {
             }
             val line = entry.arguments?.getString("line")?.toIntOrNull()
             val viewerContext = LocalContext.current
+            // Workspace root (web `useSession` metadata.path) for the markdown
+            // relative-link/image containment checks.
+            val workspacePath = remember(hubGraph, sessionId) {
+                hubGraph.sessionStore.currentDetail(sessionId)?.metadata?.path
+            }
             val holder = viewModel<FileViewerViewModelHolder>(
                 key = "file:${hubGraph.hubUrl}:$sessionId:$encodedPath:$staged:$mode",
                 factory = viewModelFactory {
                     FileViewerViewModelHolder(
                         hubGraph, sessionId, path, staged, mode, line,
                         fileViewerStrings(viewerContext),
+                        workspacePath = workspacePath,
                     )
                 },
             )
@@ -1038,6 +1122,19 @@ fun HapiNavigation() {
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
                 imageLoader = hubGraph.imageLoader,
+                // Markdown relative links from this file's preview open the
+                // same session's file viewer in content mode (the target is
+                // already containment-checked by the ViewModel's resolver).
+                // Same hub-identity guard as the chat/share paths: an
+                // exit-animation frame of the old hub's viewer must not route
+                // a link into the newly-active hub's session.
+                onOpenFile = { targetPath ->
+                    if (graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
+                        graph.activeHubGraph.value === hubGraph
+                    ) {
+                        navController.navigate(Routes.fileViewer(sessionId, targetPath, mode = "file"))
+                    }
+                },
             )
         }
 
@@ -1122,8 +1219,38 @@ fun HapiNavigation() {
             )
             NewSessionScreen(
                 viewModel = holder.viewModel,
-                onBack = { navController.popBackStack() },
+                onBack = {
+                    // Backing out of the form without creating: drop any share
+                    // batch routed through it (web handleCancel deletes the
+                    // transfer) and fall back to the picker below, which keeps
+                    // the batch selectable for an existing session.
+                    if (graph.pendingNewSessionShareBatchId.value != null) {
+                        graph.pendingNewSessionShareBatchId.value = null
+                    }
+                    navController.popBackStack()
+                },
                 onCreated = { sessionId ->
+                    val shareBatchId = graph.pendingNewSessionShareBatchId.value
+                    graph.pendingNewSessionShareBatchId.value = null
+                    if (shareBatchId != null &&
+                        graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
+                        graph.activeHubGraph.value === hubGraph
+                    ) {
+                        // Creation success is the only moment a share batch may
+                        // bind (web `handleSuccess` → setSharePendingTransfer):
+                        // bind, then let the top-level pending-share navigation
+                        // open the chat whose import effect seeds the composer
+                        // and consumes the batch exactly once.
+                        navigationScope.launch {
+                            // runShareAction serializes against the other share
+                            // mutations and maps a failure onto the intake
+                            // toast (a failed bind leaves the batch unbound,
+                            // selectable again on the picker below).
+                            graph.runShareAction {
+                                graph.shareInbox.setTarget(shareBatchId, ShareTarget(hubGraph.hubUrl, sessionId))
+                            }
+                        }
+                    }
                     // Navigate-replace: the form pops so back from the new
                     // chat lands on the session list, not a stale form.
                     openChatFromHub(hubGraph, sessionId) {
@@ -1340,7 +1467,15 @@ fun HapiNavigation() {
                         },
                         onBack = { wideFilesSessionId = null },
                         onOpenFile = { path, staged ->
-                            navController.navigate(Routes.fileViewer(panelSessionId, path, staged = staged))
+                            // Same browse-origin rule + hub-identity guard as
+                            // the phone route.
+                            if (graph.hubRegistry.activeHubUrl == wideHubGraph.hubUrl &&
+                                graph.activeHubGraph.value === wideHubGraph
+                            ) {
+                                navController.navigate(
+                                    Routes.fileViewer(panelSessionId, path, staged = staged, mode = if (staged == null) "file" else null)
+                                )
+                            }
                         },
                     )
                 }
@@ -1684,6 +1819,13 @@ private class ChatViewModelHolder(
         onSyncPi = hubGraph.session.api::importPiSessions,
         sharedFeatures = hubGraph.features,
         refreshFeatures = hubGraph::refreshFeatures,
+        // The hub-wide sessionSummaryInChat flag follows the shared
+        // hub-settings state (web: the 30s query flips it hot).
+        sharedHubSettings = hubGraph.hubSettings,
+        // Session-visit telemetry (web `useSessionVisitTelemetry`): the SDK
+        // is fail-silent; level 0 (old hub / collection off) captures
+        // nothing.
+        telemetry = hubGraph.telemetry,
         botStore = hubGraph.botStore,
         botApi = hubGraph.session.api,
         hubKey = hubGraph.hubUrl,
@@ -1701,13 +1843,40 @@ private class ChatViewModelHolder(
     }
 
     /**
+     * The dictation settings the controller re-resolves against (web
+     * `useVoiceInputPreferences`: provider, language, transcription mode),
+     * cached into sync getters — DataStore emissions land here once and the
+     * controller's preference cache invalidates on the next take.
+     */
+    @Volatile private var dictationProviderId: String? = null
+    @Volatile private var dictationLanguage: String? = null
+    @Volatile private var dictationMode: String? = null
+
+    init {
+        scope.launch { dictationPrefs.providerId.collect { dictationProviderId = it } }
+        scope.launch { dictationPrefs.language.collect { dictationLanguage = it } }
+        scope.launch { voicePrefs.settings.collect { dictationMode = it.transcriptionMode } }
+    }
+
+    /**
      * Holder-scoped so a recording survives rotation; [onCleared] discards
-     * any take still open when the screen goes away for good.
+     * any take still open when the screen goes away for good. The realtime
+     * engine (deepgram over the hub's realtime-token + OkHttp websocket with
+     * PCM16 mic capture) rides the same provider/mode/language resolution —
+     * the web's `useRealtimeDictation` plumbing, holder-injected.
      */
     val dictation = DictationController(
         api = HapiDictationApi(hubGraph.session.api),
         recorder = MediaRecorderDictation(appContext),
         scope = scope,
+        preferredProviderId = { dictationProviderId },
+        languageCode = { dictationLanguage },
+        preferredMode = { dictationMode },
+        realtimeEngine = DeepgramRealtimeDictationEngine(
+            api = hubGraph.session.api,
+            socketFactory = OkHttpProviderSocketFactory(hubGraph.terminalHttpClient),
+            audioFactory = { AudioRecordStreamingSource() },
+        ),
     )
 
     val voiceAssistant = VoiceAssistantController(
@@ -1846,6 +2015,7 @@ private class FileViewerViewModelHolder(
     mode: ViewerMode?,
     line: Int?,
     strings: FileViewerStrings,
+    workspacePath: String? = null,
 ) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1858,6 +2028,7 @@ private class FileViewerViewModelHolder(
         gateway = ApiFilesGateway(hubGraph.session.api),
         scope = scope,
         strings = strings,
+        workspacePath = workspacePath,
     )
 
     override fun onCleared() {

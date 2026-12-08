@@ -447,8 +447,9 @@ object MarkdownTransforms {
             return if (hasKnownFileExtension(target)) target else null
         }
         if (target.startsWith("/") && !target.startsWith("//")) return null
+        if (target.startsWith("~/")) return null
         if (target.contains(':')) return null
-        if (!shouldLinkPath(target)) return null
+        if (!hasKnownFileExtension(target)) return null
         return target
     }
 }

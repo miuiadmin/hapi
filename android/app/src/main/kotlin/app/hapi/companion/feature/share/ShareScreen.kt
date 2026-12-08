@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,6 +24,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import app.hapi.companion.ui.components.Text
@@ -66,6 +68,7 @@ fun ShareScreen(
     onRetryFile: (String) -> Unit,
     onRemoveFile: (String) -> Unit,
     onCancel: () -> Unit,
+    onNewSession: ((batchId: String) -> Unit)? = null,
 ) {
     val list by sessions.uiState.collectAsState()
     val selection by target.state.collectAsState()
@@ -102,8 +105,25 @@ fun ShareScreen(
                 },
             )
         },
+        bottomBar = {
+            if (onNewSession != null) {
+                ShareNewSessionAction(
+                    batch = batch,
+                    busy = selection.busy || selection.confirmSessionId != null || selection.resolvedSessionId != null,
+                    onNewSession = onNewSession,
+                )
+            }
+        },
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("share-picker")) {
+            item {
+                Text(
+                    stringResource(R.string.share_subtitle),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
             if (batch.text.isNotBlank()) item {
                 Text(batch.text.take(600), maxLines = 4, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(16.dp))
@@ -185,5 +205,19 @@ fun ShareScreen(
             },
             dismissButton = { HapiDialogDismissButton(stringResource(R.string.share_cancel), onClick = target::dismissConfirmation) },
         )
+    }
+}
+
+/** Route creation does not bind the batch; only a successful spawn can do that. */
+@Composable
+internal fun ShareNewSessionAction(batch: PendingShare, busy: Boolean, onNewSession: (String) -> Unit) {
+    OutlinedButton(
+        onClick = { onNewSession(batch.id) },
+        enabled = batch.canImport && batch.target == null && !busy,
+        modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .testTag("share-new-session"),
+    ) {
+        Text("+ ${stringResource(R.string.share_new_session)}")
     }
 }

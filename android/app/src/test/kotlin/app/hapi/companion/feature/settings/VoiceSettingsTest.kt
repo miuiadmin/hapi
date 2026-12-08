@@ -1,6 +1,8 @@
 package app.hapi.companion.feature.settings
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -150,14 +152,43 @@ class VoiceSettingsTest {
             }
         }
 
-        composeRule.onNodeWithText("Voice Assistant").assertIsDisplayed()
+        composeRule.onNodeWithText("Voice assistant").assertIsDisplayed()
         composeRule.onNodeWithText("Dictation").performClick()
         assertEquals(VoiceInputMode.DICTATION, modeSelected)
 
-        composeRule.onNodeWithText("Hub default").performScrollTo().performClick()
+        composeRule.onNodeWithText("Default").performScrollTo().performClick()
         assertTrue(openedVoices)
 
         composeRule.onNodeWithText("Voice & personality").performScrollTo().performClick()
         assertTrue(openedAdvanced)
+    }
+
+    @Test
+    fun `dictation modes follow provider capabilities and carry the Web hints`() {
+        val provider = mutableStateOf("unavailable")
+        val mode = mutableStateOf("old-mode")
+        val providers = nativeDictationProviders(listOf(
+            TranscriptionProviderInfo("deepgram", "Deepgram", listOf("realtime", "standard")),
+            TranscriptionProviderInfo("openai", "OpenAI", listOf("standard", "realtime")),
+            TranscriptionProviderInfo("browser-local", "Browser on-device", listOf("realtime")),
+        ))
+        composeRule.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                SettingsSection(title = null) {
+                    DictationSourceSettings(providers, provider.value, mode.value, { provider.value = it }, { mode.value = it })
+                }
+            }
+        }
+        composeRule.onNodeWithText("Deepgram").assertIsSelected()
+        composeRule.onNodeWithText("Browser on-device").assertDoesNotExist()
+        composeRule.onNodeWithText("Realtime").assertIsSelected()
+        composeRule.onNodeWithText("Record, then transcribe (default)").assertExists()
+        composeRule.onNodeWithText("Show live text while speaking; insert the final result when stopped").assertExists()
+        composeRule.onNodeWithText("OpenAI").performClick()
+        composeRule.onNodeWithText("Transcription mode").assertDoesNotExist()
+        composeRule.runOnIdle { assertEquals("standard", mode.value) }
+        composeRule.onNodeWithText("Deepgram").performClick()
+        composeRule.onNodeWithText("Standard").assertIsSelected()
+        composeRule.onNodeWithText("Realtime").performClick().assertIsSelected()
     }
 }
