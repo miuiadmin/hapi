@@ -106,6 +106,21 @@ describe('durable native DSH fork projection', () => {
         expect(() => projectDshNativeForkTurns(index([...fixture(), turnStart(3, input(3, 'queued'))[0]!]))).toThrow()
     })
 
+    it('ignores the Desktop launcher model selection and delivery receipt around the head', () => {
+        const events = index([
+            nativeRow('model/selection', { model: 'deepseek-flash', provider: 'deepseek-official', reasoningEffort: 'default' }),
+            ...fixture(),
+            nativeRow('session-log-deepseek/delivery-accepted', { sessionId: 'native', sessionFormatVersion: 4, throughSeq: 1 })
+        ])
+        const native = projectDshNativeForkTurns(events)
+        expect(native).toHaveLength(2)
+        expect(native[0]!.endSeq).toBe(events.filter(event => event.type === 'turn/end')[0]!.seq)
+        expect(proveDshCompletedTurn([
+            { inputDigest: digest('input', '  first\r\n🐇  '), outputDigest: digest('output', [' AB ', '', 'done']), toolCallIds: ['call-z', 'call-a'] },
+            { inputDigest: digest('input', 'second'), outputDigest: digest('output', ['tail']), toolCallIds: [] }
+        ], native, 1)).toBe(native[0]!.endSeq)
+    })
+
     it('rejects native batch/injections, attachments, retries and truncation', () => {
         const replace = (type: string, changed: ReturnType<typeof nativeRow>) => {
             const events = fixture()

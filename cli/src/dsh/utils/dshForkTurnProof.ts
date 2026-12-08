@@ -127,6 +127,10 @@ export function projectDshNativeForkTurns(events: readonly unknown[]): DshNative
             case 'approval/policy':
             case 'session/title':
             case 'request/context':
+            // Desktop-launched stock DSH appends a provider/model selection and
+            // its delivery receipt around the session head; neither belongs to a turn.
+            case 'model/selection':
+            case 'session-log-deepseek/delivery-accepted':
                 break
             case 'request/header':
                 if (!turn?.step || turn.step.assistantSeen || turn.step.requestHeaderSeen
