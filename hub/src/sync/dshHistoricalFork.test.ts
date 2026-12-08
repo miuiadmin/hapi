@@ -150,9 +150,10 @@ describe('DSH native historical fork', () => {
         const preview = await engine.forkPreview(source.id, 'default', 'message', 'u2')
         if (preview.type !== 'success') throw new Error(preview.message)
         expect(await engine.forkConversation(source.id, 'default', 'u2', false, preview.preview.boundary)).toMatchObject({ type: 'error' })
-        expect(engine.getSession(childId!)?.metadata?.dshForkPending).toBe(childNative)
+        if (!childId) throw new Error('The fake runner did not receive the expected child id')
+        expect(engine.getSession(childId)?.metadata?.dshForkPending).toBe(childNative)
         expect(await engine.forkConversation(source.id, 'default', 'u2', false, preview.preview.boundary)).toEqual({ type: 'success', sessionId: childId })
-        expect(engine.getSession(childId!)?.metadata?.dshForkPending).toBeUndefined()
+        expect(engine.getSession(childId)?.metadata?.dshForkPending).toBeUndefined()
         expect(spawns).toBe(1)
     })
 

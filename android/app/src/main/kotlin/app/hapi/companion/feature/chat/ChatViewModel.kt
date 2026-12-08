@@ -2392,6 +2392,7 @@ class ChatViewModel(
                 pending, fallback, refusal, paging ->
             HistoryConfirmSnapshot(pending, fallback, refusal, paging.phase != ChatHistoryPagingState.Phase.Exhausted)
         },
+        dshHistoricalFork,
     ) { prev, conf, dshHistorical ->
         ConversationHistoryUi(
             dialog = prev.dialog,
