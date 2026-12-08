@@ -66,6 +66,7 @@ export function projectDshForkProof(messages: readonly StoredMessage[], messageL
     let keptTurnCount: number | undefined
     let cut: number | undefined
     let turn: Turn | undefined
+    let readyAfterTurn = false
     const finishTurn = () => {
         if (!turn) return
         const output = turn.output.map(span => span.join(''))
@@ -106,13 +107,23 @@ export function projectDshForkProof(messages: readonly StoredMessage[], messageL
                 cut = invoked.length
             }
             turn = { input: text(body.text), output: [[]], toolCallIds: [], openCalls: new Set() }
+            readyAfterTurn = false
         } else if (envelope.role === 'agent') {
             if (body.type === 'event') {
                 // ACP ready is queue-level, not a turn counter. Other notices
                 // can be retries, aborts, truncation or undispatched prompts.
                 const event = record(body.data)
+                if (event.type === 'message' && event.message === 'Session aborted'
+                    && onlyKeys(event, ['type', 'message']) && readyAfterTurn) {
+                    // Archiving an idle DSH wrapper can append this notice even
+                    // though no model turn was interrupted. Never copy it into
+                    // the branch. A native interrupted turn still fails proof.
+                    continue
+                }
                 if (event.type !== 'ready' || !onlyKeys(event, ['type'])) unsupported()
+                readyAfterTurn = !!turn && turn.openCalls.size === 0 && !!turn.output.at(-1)?.join('').trim()
             } else {
+                readyAfterTurn = false
                 if (body.type !== AGENT_MESSAGE_PAYLOAD_TYPE || record(envelope.meta).sentFrom !== 'cli' || !turn) unsupported()
                 const data = record(body.data)
                 switch (data.type) {

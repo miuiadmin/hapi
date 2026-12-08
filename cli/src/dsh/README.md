@@ -28,6 +28,8 @@ In the HAPI transcript, open the fork action on a historical prompt to keep the 
 
 The source runner must be online and have the supported stock DSH runtime. HAPI verifies the selected boundary against DSH's durable history and uses DSH's native fork on that machine. The child is resumed by its new native ID and must confirm that binding before HAPI reports success. There is no fallback to a blank session or a prompt containing pasted history. Old wrappers need not be restarted to fork if their persisted history still matches exactly; some old or complex transcripts (for example pruned history, ambiguous retries or unsupported attachment forms) cannot be verified and show a preview error instead. Source and child have separate session IDs and message streams.
 
+If the configured `dsh` executable is a Desktop launcher instead of the official Node CLI package, set `HAPI_DSH_FORK_CLI` in the **runner** environment to the absolute path of a matching `@deepseek-ai/dsh` CLI `lib/bin.js`. The runner needs Node 24.9 or later on its PATH and must be restarted to advertise the changed capability. Keep the primary ACP command unchanged; the sidecar must see the same `DSH_HOME` and working directory as the primary runtime. Only DSH `0.2.2-rc.5` is currently enabled for native historical forks.
+
 ## Verification
 
 From `cli/`, run the DSH/ACP unit tests with `bun run test src/dsh src/agent/backends/acp/AcpSdkBackend.resume.test.ts` and `bun run typecheck`.

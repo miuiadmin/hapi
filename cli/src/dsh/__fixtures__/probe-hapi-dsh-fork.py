@@ -130,7 +130,7 @@ def kill_group(leader):
 
 
 class Probe:
-    def __init__(self, stack, home, bun, dsh):
+    def __init__(self, stack, home, bun, dsh, fork_cli=None):
         self.stack, self.home, self.bun = stack, home, bun
         self.sandbox = [SANDBOX, '-p', LOCAL_NET + '(deny file-write*)' +
                         f'(allow file-write* (subpath {json.dumps(str(home))}) (literal "/dev/null"))']
@@ -159,6 +159,8 @@ class Probe:
             DSH_PERMISSION_MODE='read-only', HAPI_DSH_ACP_COMMAND=dsh,
             HAPI_DSH_ACP_ARGS_JSON='["--profile","acp"]',
             DEEPSEEK_BASE_URL=f'http://127.0.0.1:{model_port}', DEEPSEEK_API_KEY=self.model_key)
+        if fork_cli is not None:
+            self.env['HAPI_DSH_FORK_CLI'] = fork_cli
         (home / 'dsh' / 'cordis.patch.yml').write_text('''- id: acp
   config:
     provider: deepseek-official
@@ -459,6 +461,7 @@ def main():
     parser.add_argument('--archive-reopen', action='store_true', help='also archive and reopen the child')
     parser.add_argument('--bun', default=shutil.which('bun'))
     parser.add_argument('--dsh', default=shutil.which('dsh'))
+    parser.add_argument('--fork-cli', help='absolute official DSH Node CLI for the fork sidecar')
     options = parser.parse_args()
     if not options.bun or not options.dsh or not Path(SANDBOX).is_file():
         parser.error('requires bun, real dsh and macOS sandbox-exec')
@@ -466,7 +469,7 @@ def main():
     # Run outside the checkout so dotenv discovery and provider workspace context
     # start at an empty synthetic workspace, never at the real user repository.
     with tempfile.TemporaryDirectory(prefix='hapi-dsh-fork-', dir='/tmp') as home, ExitStack() as stack:
-        probe = Probe(stack, Path(home).resolve(), bun, dsh)
+        probe = Probe(stack, Path(home).resolve(), bun, dsh, options.fork_cli)
         try:
             probe.execute(options.source_only, options.extras, options.archive_reopen)
         except Exception:

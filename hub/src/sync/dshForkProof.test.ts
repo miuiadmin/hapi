@@ -96,6 +96,16 @@ describe('HAPI historical DSH proof projection', () => {
         }
     })
 
+    it('does not copy the idle archive notice, but still rejects an interruption before a turn is ready', () => {
+        const archive = { role: 'agent', content: { type: 'event', data: { type: 'message', message: 'Session aborted' } } }
+        const complete = rows(user('first'), answer('first response'), ready, archive, user('second'), answer('second response'), ready, archive)
+        const proof = projectDshForkProof(complete, 'local-4')
+        expect(proof.turns).toHaveLength(2)
+        expect(proof.prefix).toEqual(complete.slice(0, 3))
+        expect(() => projectDshForkProof(rows(user('first'), answer('partial'), archive, user('second'), answer('later')), 'local-3'))
+            .toThrow('verifiable DSH turn shape')
+    })
+
     it('rejects unsupported shapes even when they occur beyond the selected prefix', () => {
         const messages = history()
         for (const changed of [
