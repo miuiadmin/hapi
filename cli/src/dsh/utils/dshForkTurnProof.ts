@@ -93,8 +93,8 @@ type Turn = {
     prompt: ReturnType<typeof operatorPrompt>
     inputSeen: boolean
     inboxDrained: boolean
-    runtimeContextSeen: boolean
-    agentInstructionsSeen: boolean
+    /** Runtime-injected user-role overlays already seen in this turn. */
+    injectedSeen: Set<string>
     lastStep: number
     stop: boolean
     step?: Step
@@ -157,7 +157,7 @@ export function projectDshNativeForkTurns(events: readonly unknown[]): DshNative
             case 'turn/start':
                 if (turn || !queued || data.turn !== turns.length + 1 || turns.length >= 10_000) unsupported()
                 turn = { number: turns.length + 1, prompt: queued, inputSeen: false, inboxDrained: false,
-                    runtimeContextSeen: false, agentInstructionsSeen: false, lastStep: 0, stop: false, output: [[]], toolCallIds: [] }
+                    injectedSeen: new Set(), lastStep: 0, stop: false, output: [[]], toolCallIds: [] }
                 queued = undefined
                 break
             case 'step/start':
@@ -177,20 +177,21 @@ export function projectDshNativeForkTurns(events: readonly unknown[]): DshNative
             }
             case 'user/message': {
                 if (!turn?.step || turn.step.number !== 1 || turn.step.assistantSeen) unsupported()
-                if (record(data.source).kind === 'runtime-context') {
-                    const source = record(data.source)
-                    if (!turn.inputSeen || turn.runtimeContextSeen || source.form !== 'snapshot' || data.role !== 'user') unsupported()
+                const kind = record(data.source).kind
+                if (kind === 'runtime-context') {
+                    if (!turn.inputSeen || turn.injectedSeen.has(kind) || record(data.source).form !== 'snapshot' || data.role !== 'user') unsupported()
                     addMessageId(data.id)
                     singleText(data.content)
-                    turn.runtimeContextSeen = true
-                } else if (record(data.source).kind === 'agent-instructions') {
+                    turn.injectedSeen.add(kind)
+                } else if (kind === 'agent-instructions' || kind === 'skill-catalog') {
                     // Desktop-launched DSH records the launcher's instruction
-                    // overlay in the first turn. Injected by the runtime, not
-                    // part of the operator prompt, and never copied to a child.
-                    if (turn.agentInstructionsSeen || turn.inputSeen || turn.number !== 1 || turn.step?.number !== 1) unsupported()
+                    // and skill overlays after the operator prompt of the first
+                    // turn. They are runtime injections, not part of the
+                    // operator prompt, and are never copied into a fork child.
+                    if (!turn.inputSeen || turn.number !== 1 || turn.injectedSeen.has(kind)) unsupported()
                     addMessageId(data.id)
                     singleText(data.content)
-                    turn.agentInstructionsSeen = true
+                    turn.injectedSeen.add(kind)
                 } else {
                     const prompt = operatorPrompt(data)
                     if (turn.inputSeen || prompt.id !== turn.prompt.id || prompt.text !== turn.prompt.text) unsupported()

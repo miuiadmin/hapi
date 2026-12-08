@@ -121,17 +121,17 @@ describe('durable native DSH fork projection', () => {
         ], native, 1)).toBe(native[0]!.endSeq)
     })
 
-    it('ignores a single Desktop agent-instructions overlay before the operator prompt', () => {
-        const instructions = nativeRow('user/message', {
-            id: 'agent-instructions', role: 'user',
-            source: { kind: 'agent-instructions', form: 'overlay', baseline: 'fixture', baselineIdentity: 'id', changes: [] },
-            content: [text('launcher instructions')]
+    it('ignores Desktop agent-instructions and skill-catalog overlays after the operator prompt', () => {
+        const overlay = (kind: string, id: string) => nativeRow('user/message', {
+            id, role: 'user', source: { kind, form: 'overlay', baseline: 'fixture', baselineIdentity: 'id', changes: [] },
+            content: [text(`launcher ${kind}`)]
         })
-        const head = fixture().slice(0, 5)
-        const tail = fixture().slice(5)
+        const head = fixture().slice(0, 6)
+        const tail = fixture().slice(6)
         const events = index([
             ...head,
-            instructions,
+            overlay('agent-instructions', 'agent-instructions'),
+            overlay('skill-catalog', 'skill-catalog'),
             ...tail
         ])
         const native = projectDshNativeForkTurns(events)
@@ -141,8 +141,15 @@ describe('durable native DSH fork projection', () => {
             nativeRow('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [input(2, 'second operator')] }),
             nativeRow('turn/start', { turn: 1 }),
             nativeRow('step/start', { turn: 1, step: 1 }),
-            instructions,
-            instructions,
+            overlay('agent-instructions', 'agent-instructions'),
+            overlay('agent-instructions', 'agent-instructions-2'),
+            nativeRow('user/message', input(2, 'second operator'))
+        ]))).toThrow()
+        expect(() => projectDshNativeForkTurns(index([
+            nativeRow('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [input(2, 'second operator')] }),
+            nativeRow('turn/start', { turn: 1 }),
+            nativeRow('step/start', { turn: 1, step: 1 }),
+            overlay('skill-catalog', 'skill-catalog'),
             nativeRow('user/message', input(2, 'second operator'))
         ]))).toThrow()
     })
