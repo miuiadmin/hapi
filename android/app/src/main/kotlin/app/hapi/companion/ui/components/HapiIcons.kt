@@ -50,6 +50,8 @@ object HapiIcons {
     val Chevron: ImageVector by lazy { webIcon(Specs.Chevron) }
     val X: ImageVector by lazy { webIcon(Specs.X) }
     val PinnedSection: ImageVector by lazy { webIcon(Specs.PinnedSection) }
+    val ScopeMetadata: ImageVector by lazy { webIcon(Specs.ScopeMetadata) }
+    val ScopeContent: ImageVector by lazy { webIcon(Specs.ScopeContent) }
     val Bot: ImageVector by lazy { webIcon(Specs.Bot) }
     val Bulb: ImageVector by lazy { webIcon(Specs.Bulb) }
     val TaskRepeat: ImageVector by lazy { webIcon(Specs.TaskRepeat) }
@@ -158,6 +160,8 @@ object HapiIcons {
         "chevron" to Specs.Chevron,
         "x" to Specs.X,
         "pinned-section" to Specs.PinnedSection,
+        "scope-metadata" to Specs.ScopeMetadata,
+        "scope-content" to Specs.ScopeContent,
         "bot" to Specs.Bot,
         "bulb" to Specs.Bulb,
         "task-repeat" to Specs.TaskRepeat,
@@ -467,6 +471,26 @@ object HapiIcons {
                 shape("M12 17v5", fill = false, stroke = true, strokeWidth = 2f, cap = StrokeCap.Round),
                 shape("M5 17h14", fill = false, stroke = true, strokeWidth = 2f, cap = StrokeCap.Round),
                 shape("M7 4V2h10v2l-2 5v4l2 2H7l2-2V9Z"),
+            ),
+        )
+
+        /** `ScopeMetadataIcon` — `components/SessionList.tsx`. */
+        val ScopeMetadata = spec(
+            "ScopeMetadata", stroke = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round,
+            shapes = arrayOf(
+                shape("M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2z"),
+                shape("M6.7 10a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z"),
+                shape("M5.5 16.6c.5-1.3 1.6-2 3-2s2.5.7 3 2"),
+                shape("M14.5 9.5h4M14.5 13.5h4"),
+            ),
+        )
+
+        /** `ScopeContentIcon` — `components/SessionList.tsx`. */
+        val ScopeContent = spec(
+            "ScopeContent", stroke = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round,
+            shapes = arrayOf(
+                shape("M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2Z"),
+                shape("M8 8.5h9M8 12.5h6"),
             ),
         )
 

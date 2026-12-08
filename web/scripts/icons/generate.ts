@@ -116,6 +116,9 @@ export const ICONS: readonly IconSource[] = [
     { id: 'chevron', file: LIST, component: 'ChevronIcon' },
     { id: 'x', file: LIST, component: 'XIcon' },
     { id: 'pinned-section', file: LIST, component: 'PinnedSectionIcon' },
+    // The search field's scope toggle: session details (an ID card) or message text (a speech bubble).
+    { id: 'scope-metadata', file: LIST, component: 'ScopeMetadataIcon' },
+    { id: 'scope-content', file: LIST, component: 'ScopeContentIcon' },
     { id: 'bot', file: 'components/Bots/BotIcon.tsx', component: 'BotIcon' },
     // The session row's todo count and its repeat-task mark.
     { id: 'bulb', file: 'components/SessionRowSummary.tsx', component: 'BulbIcon' },

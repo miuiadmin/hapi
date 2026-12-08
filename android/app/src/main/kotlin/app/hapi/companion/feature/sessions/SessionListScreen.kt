@@ -96,7 +96,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -213,7 +215,12 @@ fun SessionListScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val botListState by viewModel.botListState.collectAsState()
-    val showBotsSection = !state.isSearching && !state.hasActiveFilters && state.activeMachineFilter == null
+    // The content search is on (web `contentSearchActive`): content scope
+    // with a non-blank query — the state whose banners and empty state this
+    // screen draws. The bots' shortcut hides under any text query, either
+    // scope (web `isFiltering` includes the query).
+    val contentSearchActive = isContentSearchActive(state.searchMode, state.searchQuery)
+    val showBotsSection = !state.isTextQueryActive && !state.hasActiveFilters && state.activeMachineFilter == null
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
     // Said into the app's toasts, as the web's are (web `addToast`); what the web reports to its
     // failure dialog — an archive or a reopen that failed — goes to the app's one queue of those.
@@ -335,49 +342,41 @@ fun SessionListScreen(
                     .fillMaxWidth()
                     .weight(1f),
             ) {
-                if (state.rows.isEmpty()) {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        if (showBotsSection) {
-                            BotsSection(
-                                state = botListState,
-                                onOpenSession = { sessionId ->
-                                    viewModel.onSessionOpened(sessionId)
-                                    onOpenSession(sessionId)
-                                },
-                                onArchiveBot = viewModel::archiveBot,
-                                onRetry = viewModel::refreshBots,
-                                modifier = Modifier.padding(horizontal = 6.dp),
-                            )
-                        }
-                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                            when {
-                                state.isSearching -> SearchEmptyState(query = state.searchQuery)
-                                state.showUnreadOnly -> UnreadEmptyState()
-                                state.showActiveOnly -> ActiveEmptyState()
-                                else -> EmptyState(
-                                    hasLoaded = state.hasLoaded,
-                                    isOffline = state.isOffline,
-                                    hasDateFilter = state.dateRange != null,
-                                    hasFilters = state.hasActiveFilters,
+                Column(modifier = Modifier.fillMaxSize()) {
+                    // The content-search status, between the toolbar and the
+                    // rows (web `SessionList.tsx:3843–3868`), rendered whatever
+                    // the rows are: a quiet line while it searches or when it
+                    // failed, and the rounded card when the index is
+                    // incomplete. Loading and Error never replace the list —
+                    // the web keeps showing rows (or the filtered remainder)
+                    // under the line, and so does this. Gated on the store
+                    // having sessions at all, as the web's
+                    // `sessions.length > 0` is (a hub with nothing needs no
+                    // "no results" over its plain empty state).
+                    if (state.hasLoaded) {
+                        val contentSearch = state.contentSearch
+                        if (contentSearchActive) {
+                            when (contentSearch) {
+                                ContentSearchState.Loading -> ContentSearchNotice(
+                                    text = stringResource(R.string.sessions_search_content_loading),
+                                    tag = "session-content-search-loading",
                                 )
+                                ContentSearchState.Error -> ContentSearchNotice(
+                                    text = stringResource(R.string.sessions_search_content_error),
+                                    tag = "session-content-search-error",
+                                )
+                                is ContentSearchState.Ready -> if (contentSearch.hasPotentiallyIncompleteResults) {
+                                    ContentSearchIncompleteBanner(contentSearch.results.isNotEmpty())
+                                } else {
+                                    Unit
+                                }
+                                ContentSearchState.Idle, ContentSearchState.TooShort -> Unit
                             }
                         }
                     }
-                } else {
-                    SessionRows(
-                        sections = state.sections,
-                        previewLimit = state.sessionPreviewLimit,
-                        selectedSessionId = state.selectedSessionId,
-                        detailedStatus = state.detailedStatus,
-                        searching = state.isSearching,
-                        activeFirst = state.order.activeFirst,
-                        showPrChip = state.githubPrAwarenessEnabled,
-                        prChipDisplay = state.prChipDisplay,
-                        keepUnreadSessionsVisible = state.keepUnreadSessionsVisible,
-                        compactRows = state.compactRows,
-                        showPresenceBadge = state.showPresenceBadge,
-                        botsHeader = if (showBotsSection) {
-                            {
+                    if (state.rows.isEmpty()) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            if (showBotsSection) {
                                 BotsSection(
                                     state = botListState,
                                     onOpenSession = { sessionId ->
@@ -386,28 +385,88 @@ fun SessionListScreen(
                                     },
                                     onArchiveBot = viewModel::archiveBot,
                                     onRetry = viewModel::refreshBots,
+                                    modifier = Modifier.padding(horizontal = 6.dp),
                                 )
                             }
-                        } else {
-                            null
-                        },
-                        onOpen = { sessionId ->
-                            viewModel.onSessionOpened(sessionId)
-                            onOpenSession(sessionId)
-                        },
-                        onLongPress = { row, at ->
-                            // Seed the Cursor reopen gate before the menu
-                            // opens (web probes on menu open).
-                            viewModel.beginCursorReopenProbe(row.summary)
-                            menuAt = at.takeIf { it != Offset.Unspecified }
-                            sheetRow = row
-                        },
-                        onToggleGroup = viewModel::toggleDirectoryGroup,
-                        onGroupLongPress = { key, title, directory, at ->
-                            groupMenuAt = at.takeIf { it != Offset.Unspecified }
-                            groupMenu = GroupMenuTarget(key = key, title = title, directory = directory)
-                        },
-                    )
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                val contentSearch = state.contentSearch
+                                val showContentEmpty = contentSearchActive && (
+                                    contentSearch is ContentSearchState.TooShort ||
+                                        (
+                                            contentSearch is ContentSearchState.Ready &&
+                                                !contentSearch.hasPotentiallyIncompleteResults
+                                            )
+                                    )
+                                when {
+                                    state.isSearching -> SearchEmptyState(query = state.searchQuery)
+                                    contentSearchActive -> if (showContentEmpty) {
+                                        ContentSearchEmptyState(contentSearch)
+                                    } else {
+                                        // Loading/error/incomplete already have their
+                                        // banner above; the web shows no empty text there.
+                                        Box(Modifier)
+                                    }
+                                    state.showUnreadOnly -> UnreadEmptyState()
+                                    state.showActiveOnly -> ActiveEmptyState()
+                                    else -> EmptyState(
+                                        hasLoaded = state.hasLoaded,
+                                        isOffline = state.isOffline,
+                                        hasDateFilter = state.dateRange != null,
+                                        hasFilters = state.hasActiveFilters,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        SessionRows(
+                            sections = state.sections,
+                            previewLimit = state.sessionPreviewLimit,
+                            selectedSessionId = state.selectedSessionId,
+                            detailedStatus = state.detailedStatus,
+                            // A text query in either scope unfolds what folds
+                            // and hides stop times (web `isFiltering`'s
+                            // hasTextQuery part): content mode too, since
+                            // `isSearching` is metadata-only now.
+                            searching = state.isTextQueryActive,
+                            activeFirst = state.order.activeFirst,
+                            showPrChip = state.githubPrAwarenessEnabled,
+                            prChipDisplay = state.prChipDisplay,
+                            keepUnreadSessionsVisible = state.keepUnreadSessionsVisible,
+                            compactRows = state.compactRows,
+                            showPresenceBadge = state.showPresenceBadge,
+                            botsHeader = if (showBotsSection) {
+                                {
+                                    BotsSection(
+                                        state = botListState,
+                                        onOpenSession = { sessionId ->
+                                            viewModel.onSessionOpened(sessionId)
+                                            onOpenSession(sessionId)
+                                        },
+                                        onArchiveBot = viewModel::archiveBot,
+                                        onRetry = viewModel::refreshBots,
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            onOpen = { sessionId ->
+                                viewModel.onSessionOpened(sessionId)
+                                onOpenSession(sessionId)
+                            },
+                            onLongPress = { row, at ->
+                                // Seed the Cursor reopen gate before the menu
+                                // opens (web probes on menu open).
+                                viewModel.beginCursorReopenProbe(row.summary)
+                                menuAt = at.takeIf { it != Offset.Unspecified }
+                                sheetRow = row
+                            },
+                            onToggleGroup = viewModel::toggleDirectoryGroup,
+                            onGroupLongPress = { key, title, directory, at ->
+                                groupMenuAt = at.takeIf { it != Offset.Unspecified }
+                                groupMenu = GroupMenuTarget(key = key, title = title, directory = directory)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -1454,6 +1513,7 @@ private fun SessionRow(
         Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime, showPrChip, prChipDisplay)
+            row.contentHit?.let { hit -> ContentHitLine(hit) }
             row.runningJob?.let { AttachedJobLine(it, now) }
             if (!meta.isNullOrEmpty()) MetaLine(meta)
         }
@@ -1770,6 +1830,36 @@ private fun MetaLine(text: String) {
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier.testTag("session-meta"),
     )
+}
+
+/**
+ * The content-search hit under a row's title (web `SessionRowSummary.tsx`:
+ * `line-clamp-2 text-xs text-[fg]/80`): the matched message's snippet, two
+ * lines at most. A snippet the hub truncated for indexing wears the web's
+ * 12px Info mark in the warning color, named for what it means — content may
+ * be missing that the search never saw.
+ */
+@Composable
+private fun ContentHitLine(hit: ContentHitUi) {
+    Row(verticalAlignment = Alignment.Bottom) {
+        Text(
+            text = hit.snippet,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.hapiTokens.fg.copy(alpha = 0.8f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false).testTag("session-content-hit"),
+        )
+        if (hit.truncated) {
+            Spacer(modifier = Modifier.width(4.dp))
+            Icon(
+                imageVector = HapiIcons.Info,
+                contentDescription = stringResource(R.string.sessions_search_content_truncated),
+                tint = MaterialTheme.hapiTokens.badgeWarningText,
+                modifier = Modifier.size(12.dp).testTag("session-content-hit-truncated"),
+            )
+        }
+    }
 }
 
 /**
@@ -2109,6 +2199,98 @@ private fun SearchEmptyState(query: String) {
             text = stringResource(R.string.sessions_search_no_results_hint),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/**
+ * One line of the content-search states (`px-4 py-8 text-center text-sm
+ * text-[hint]`, web `:3843–3853`): it is searching, or it failed. The
+ * failure is a quiet line like the loading one — the web retries on the
+ * next keystroke, with no button to press.
+ */
+@Composable
+internal fun ContentSearchNotice(text: String, tag: String) {
+    Box(modifier = Modifier.fillMaxWidth().testTag(tag), contentAlignment = Alignment.Center) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 32.dp),
+        )
+    }
+}
+
+/**
+ * The web's incomplete-index status card (`:3855–3868`): a rounded border
+ * box, the Info mark, and a line that says results may be missing. Live for
+ * assistive technology, as the web's `aria-live=polite` is. Which line it
+ * says depends on whether any results came back at all.
+ */
+@Composable
+internal fun ContentSearchIncompleteBanner(hasResults: Boolean) {
+    val text = stringResource(
+        if (hasResults) R.string.sessions_search_content_incomplete else R.string.sessions_search_content_no_results_incomplete,
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .border(1.dp, MaterialTheme.hapiTokens.divider, RoundedCornerShape(6.dp))
+            .background(MaterialTheme.hapiTokens.subtleBg, RoundedCornerShape(6.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .testTag("session-content-search-incomplete")
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Icon(
+            imageVector = HapiIcons.Info,
+            contentDescription = null,
+            tint = MaterialTheme.hapi.hint,
+            modifier = Modifier.size(14.dp).align(Alignment.Top).padding(top = 1.dp),
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.hapi.hint,
+        )
+    }
+}
+
+/**
+ * Content search active with nothing to show (web `:3870–3879`): the empty
+ * state's own words, chosen by the search's own state — too short to run,
+ * no messages matched, or no *indexed* messages matched because some long
+ * ones were cut. Never the metadata empty state's words.
+ */
+@Composable
+internal fun ContentSearchEmptyState(contentSearch: ContentSearchState) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        val text = when (contentSearch) {
+            ContentSearchState.TooShort -> stringResource(R.string.sessions_search_content_min_query)
+            is ContentSearchState.Ready -> stringResource(
+                if (contentSearch.hasPotentiallyIncompleteResults) {
+                    R.string.sessions_search_content_no_results_incomplete
+                } else {
+                    R.string.sessions_search_content_no_results
+                },
+            )
+            // The empty branch is only reached with the search not yet
+            // settled; it falls to the no-results wording.
+            else -> stringResource(R.string.sessions_search_content_no_results)
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.testTag("session-content-search-empty"),
         )
     }
 }

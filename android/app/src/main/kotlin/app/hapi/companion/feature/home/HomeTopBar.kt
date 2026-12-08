@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.HomeConnectionStatus
+import app.hapi.companion.feature.sessions.SessionSearchMode
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.ui.components.HapiIcons
@@ -83,6 +84,11 @@ internal fun HomeTopBar(
     searchQuery: String,
     onOpenSearch: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
+    /** Which pool the query searches (web's scope toggle); null-safe default keeps old callers. */
+    searchMode: SessionSearchMode = SessionSearchMode.METADATA,
+    onSearchModeChange: (SessionSearchMode) -> Unit = {},
+    /** Whether the content scope exists here at all (null gateway hides the toggle). */
+    contentSearchAvailable: Boolean = false,
     onCloseSearch: () -> Unit,
     onOpenFilters: () -> Unit,
     onSwitchHub: (String) -> Unit,
@@ -140,7 +146,15 @@ internal fun HomeTopBar(
         label = "home-search",
     ) { searching ->
         if (searching) {
-            HomeSearchField(searchQuery, onSearchQueryChange, hideKeyboard, closeSearch)
+            HomeSearchField(
+                query = searchQuery,
+                onQueryChange = onSearchQueryChange,
+                onSearch = hideKeyboard,
+                onClose = closeSearch,
+                searchMode = searchMode,
+                onSearchModeChange = onSearchModeChange,
+                contentSearchAvailable = contentSearchAvailable,
+            )
         } else {
             // The web header (`SessionList.tsx`): a row of glyph buttons — search
             // at 40px, then sort & filter, new session and the overflow menu at
@@ -160,9 +174,16 @@ internal fun HomeTopBar(
                         onClick = onOpenSearch,
                         size = 40.dp,
                         glyph = {
-                            // web `SearchIcon`: a 20px stroked magnifier.
+                            // web `SearchIcon`: a 20px stroked magnifier. While a
+                            // content-scoped query is in effect, the glyph keeps the
+                            // scope (the bubble) so the applying chip stays readable
+                            // once the field collapses (web `:1290–1310`).
                             Icon(
-                                HapiIcons.Search,
+                                if (contentSearchAvailable && searchMode == SessionSearchMode.CONTENT && searchQuery.isNotEmpty()) {
+                                    HapiIcons.ScopeContent
+                                } else {
+                                    HapiIcons.Search
+                                },
                                 contentDescription = stringResource(R.string.sessions_search_open),
                                 modifier = Modifier.size(20.dp),
                             )
@@ -334,10 +355,20 @@ private fun HeaderGlyph(
 }
 
 @Composable
-private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSearch: () -> Unit, onClose: () -> Unit) {
+private fun HomeSearchField(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onSearch: () -> Unit,
+    onClose: () -> Unit,
+    searchMode: SessionSearchMode = SessionSearchMode.METADATA,
+    onSearchModeChange: (SessionSearchMode) -> Unit = {},
+    contentSearchAvailable: Boolean = false,
+) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val hint = stringResource(R.string.sessions_search_hint)
+    val hint = stringResource(
+        if (searchMode == SessionSearchMode.CONTENT) R.string.sessions_search_content_hint else R.string.sessions_search_hint,
+    )
 
     // The field keeps its own text and caret, and is handed back exactly what it reported, the
     // same frame. `query` is the ViewModel's copy, which comes back through a StateFlow some
@@ -367,12 +398,16 @@ private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSe
     }
 
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(
-            HapiIcons.Search,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 4.dp, end = 12.dp).size(20.dp),
-        )
+        if (contentSearchAvailable) {
+            SearchScopeLeadingButton(searchMode, onSearchModeChange)
+        } else {
+            Icon(
+                HapiIcons.Search,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, end = 12.dp).size(20.dp),
+            )
+        }
         BasicTextField(
             value = field,
             onValueChange = { next ->
@@ -409,6 +444,60 @@ private fun HomeSearchField(query: String, onQueryChange: (String) -> Unit, onSe
             // web `XIcon`, 20px.
             Icon(HapiIcons.X, stringResource(R.string.sessions_search_close), modifier = Modifier.size(20.dp))
         }
+    }
+}
+
+/**
+ * The search field's scope endcap (web `renderSearchScope`, `SessionList.tsx`):
+ * a 48×48 tap target — the same as the clear button beside it — that swaps
+ * the pool the query runs against. The glyph names the pool in effect; the
+ * whole button's description says what searching that pool covers and that
+ * tapping it switches to the other one. Content mode is highlighted: the
+ * link color on the subtle fill, like the web's pressed-in look.
+ */
+@Composable
+private fun SearchScopeLeadingButton(
+    searchMode: SessionSearchMode,
+    onSearchModeChange: (SessionSearchMode) -> Unit,
+) {
+    val other = if (searchMode == SessionSearchMode.CONTENT) SessionSearchMode.METADATA else SessionSearchMode.CONTENT
+    val otherName = stringResource(
+        if (other == SessionSearchMode.CONTENT) R.string.sessions_search_scope_content else R.string.sessions_search_scope_metadata,
+    )
+    val scopeDescription = stringResource(
+        if (searchMode == SessionSearchMode.CONTENT) {
+            R.string.sessions_search_scope_content_desc
+        } else {
+            R.string.sessions_search_scope_metadata_desc
+        },
+    )
+    val switchLabel = stringResource(R.string.sessions_search_scope_switch, otherName)
+    val content = scopeDescription + ". " + switchLabel
+    val tokens = MaterialTheme.hapiTokens
+    val contentMode = searchMode == SessionSearchMode.CONTENT
+    IconButton(
+        onClick = { onSearchModeChange(other) },
+        modifier = Modifier
+            .size(48.dp)
+            .then(
+                // Content mode: the web's pressed-in look — the link color on
+                // the subtle fill (`bg-subtle text-link`).
+                if (contentMode) Modifier.background(tokens.subtleBg) else Modifier,
+            )
+            .testTag("home-search-scope")
+            .semantics {
+                // The whole scope hint, as the web's single aria-label: what
+                // this pool covers, then that tapping switches to the other.
+                this.contentDescription = content
+                selected = contentMode
+            },
+    ) {
+        Icon(
+            if (contentMode) HapiIcons.ScopeContent else HapiIcons.ScopeMetadata,
+            contentDescription = null,
+            tint = if (contentMode) tokens.link else MaterialTheme.hapi.hint,
+            modifier = Modifier.size(20.dp),
+        )
     }
 }
 

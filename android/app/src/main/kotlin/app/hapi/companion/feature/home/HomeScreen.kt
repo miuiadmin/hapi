@@ -79,6 +79,11 @@ fun HomeScreen(
                 searchQuery = state.searchQuery,
                 onOpenSearch = { searchExpanded = true },
                 onSearchQueryChange = viewModel::setSearchQuery,
+                // The search's scope toggle (web's metadata/content switch):
+                // the mode rides in uiState, switching keeps the query text.
+                searchMode = state.searchMode,
+                onSearchModeChange = viewModel::setSearchMode,
+                contentSearchAvailable = viewModel.contentSearchAvailable,
                 onCloseSearch = {
                     viewModel.setSearchQuery("")
                     searchExpanded = false

@@ -582,6 +582,20 @@
     <string name="sessions_search_close">关闭搜索</string>
     <string name="sessions_search_no_results">没有匹配“%1$s”的会话</string>
     <string name="sessions_search_no_results_hint">换个关键词，或清除搜索。</string>
+    <!-- web `sessions.search.scope.*` / `sessions.search.content.*` -->
+    <string name="sessions_search_scope_metadata">会话信息</string>
+    <string name="sessions_search_scope_content">消息正文</string>
+    <string name="sessions_search_scope_switch">切换到%1$s</string>
+    <string name="sessions_search_scope_metadata_desc">搜索会话信息：标题、摘要、路径、Agent、机器名、ID</string>
+    <string name="sessions_search_scope_content_desc">搜索会话内的消息正文</string>
+    <string name="sessions_search_content_hint">搜索消息内容</string>
+    <string name="sessions_search_content_loading">正在搜索消息内容…</string>
+    <string name="sessions_search_content_error">消息内容搜索失败。</string>
+    <string name="sessions_search_content_min_query">搜索消息内容至少需要输入 2 个字符。</string>
+    <string name="sessions_search_content_no_results">没有消息匹配搜索内容。</string>
+    <string name="sessions_search_content_no_results_incomplete">没有已索引的消息匹配搜索内容。部分长消息被截断，结果可能不完整。</string>
+    <string name="sessions_search_content_incomplete">部分长消息被截断，搜索结果可能不完整。</string>
+    <string name="sessions_search_content_truncated">此消息过长，搜索索引已截断，部分内容可能未被搜索。</string>
     <string name="sessions_group_expand">展开分组</string>
     <string name="sessions_group_collapse">折叠分组</string>
     <string name="sessions_group_more">更多操作</string>

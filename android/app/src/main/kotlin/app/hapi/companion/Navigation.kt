@@ -116,6 +116,7 @@ import app.hapi.companion.feature.scratchlist.ContentResolverAttachmentImporter
 import app.hapi.companion.feature.scratchlist.ScratchlistMedia
 import app.hapi.companion.feature.scratchlist.ScratchlistScreen
 import app.hapi.companion.feature.scratchlist.ScratchlistViewModel
+import app.hapi.companion.feature.sessions.ApiSessionContentSearchGateway
 import app.hapi.companion.feature.sessions.InMemorySessionListOrderStore
 import app.hapi.companion.feature.sessions.SessionListOrderStore
 import app.hapi.companion.feature.sessions.SessionGroupCollapsePrefs
@@ -1339,6 +1340,9 @@ private class SessionListViewModelHolder : ViewModel() {
             fetchScratchlistSessionIds = hubGraph.session.api::getScratchlistSessionIds,
             onSyncCodex = hubGraph.session.api::syncCodexSession,
             onSyncPi = hubGraph.session.api::importPiSessions,
+            // The list's message-content search rides this hub's own client;
+            // the share picker deliberately stays metadata-only.
+            contentSearchGateway = ApiSessionContentSearchGateway(hubGraph.session.api),
         ).also { model = it }
     }
 

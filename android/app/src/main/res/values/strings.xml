@@ -576,6 +576,20 @@
     <string name="sessions_search_close">Close search</string>
     <string name="sessions_search_no_results">No sessions matching “%1$s”</string>
     <string name="sessions_search_no_results_hint">Try another term, or clear the search.</string>
+    <!-- web `sessions.search.scope.*` / `sessions.search.content.*` -->
+    <string name="sessions_search_scope_metadata">Session details</string>
+    <string name="sessions_search_scope_content">Message text</string>
+    <string name="sessions_search_scope_switch">Switch to %1$s</string>
+    <string name="sessions_search_scope_metadata_desc">Searching session details: title, summary, path, Agent, machine, ID</string>
+    <string name="sessions_search_scope_content_desc">Searching message text inside sessions</string>
+    <string name="sessions_search_content_hint">Search message content</string>
+    <string name="sessions_search_content_loading">Searching message content…</string>
+    <string name="sessions_search_content_error">Message content search failed.</string>
+    <string name="sessions_search_content_min_query">Enter at least 2 characters to search message content.</string>
+    <string name="sessions_search_content_no_results">No messages match your search.</string>
+    <string name="sessions_search_content_no_results_incomplete">No indexed messages match your search. Some long messages were truncated, so results may be incomplete.</string>
+    <string name="sessions_search_content_incomplete">Some long messages were truncated, so results may be incomplete.</string>
+    <string name="sessions_search_content_truncated">This message was truncated for search; some content may be missing.</string>
     <string name="sessions_group_expand">Expand group</string>
     <string name="sessions_group_collapse">Collapse group</string>
     <!-- web `sessions.group.more` / `pin` / `unpin` / `rename` / `copyPath` -->

@@ -3,6 +3,7 @@ package app.hapi.data.api
 import app.hapi.protocol.wire.MessageContextResponse
 import app.hapi.protocol.wire.MessagesResponse
 import app.hapi.protocol.wire.QueuedStateResponse
+import app.hapi.protocol.wire.SessionContentMatchesResponse
 import app.hapi.protocol.wire.SingleMessageResponse
 
 /**
@@ -96,4 +97,15 @@ interface MessagesApi {
      * degrade gracefully without change.
      */
     suspend fun getMessage(sessionId: String, messageId: String): SingleMessageResponse? = null
+
+    /**
+     * `GET /api/sessions/:id/content-search?query&limit` — a non-null set of
+     * matches for one session. Stand-ins that do not support search fail
+     * explicitly instead of returning an empty result.
+     */
+    suspend fun searchSessionContentMatches(
+        sessionId: String,
+        query: String,
+        limit: Int = 500,
+    ): SessionContentMatchesResponse = throw UnsupportedOperationException("searchSessionContentMatches not wired")
 }

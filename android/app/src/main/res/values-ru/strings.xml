@@ -576,6 +576,20 @@
     <string name="sessions_search_close">Закрыть поиск</string>
     <string name="sessions_search_no_results">Нет сессий, подходящих под запрос «%1$s»</string>
     <string name="sessions_search_no_results_hint">Попробуйте другой запрос или очистите поиск.</string>
+    <!-- web `sessions.search.scope.*` / `sessions.search.content.*` -->
+    <string name="sessions_search_scope_metadata">Сведения о сессии</string>
+    <string name="sessions_search_scope_content">Текст сообщений</string>
+    <string name="sessions_search_scope_switch">Переключить на %1$s</string>
+    <string name="sessions_search_scope_metadata_desc">Поиск по сведениям о сессии: название, сводка, путь, Agent, машина, ID</string>
+    <string name="sessions_search_scope_content_desc">Поиск по тексту сообщений внутри сессий</string>
+    <string name="sessions_search_content_hint">Поиск по тексту сообщений</string>
+    <string name="sessions_search_content_loading">Поиск по тексту сообщений…</string>
+    <string name="sessions_search_content_error">Не удалось выполнить поиск по тексту сообщений.</string>
+    <string name="sessions_search_content_min_query">Введите не менее 2 символов для поиска по тексту сообщений.</string>
+    <string name="sessions_search_content_no_results">Нет сообщений, соответствующих поиску.</string>
+    <string name="sessions_search_content_no_results_incomplete">Нет проиндексированных сообщений, соответствующих поиску. Некоторые длинные сообщения усечены, результаты могут быть неполными.</string>
+    <string name="sessions_search_content_incomplete">Некоторые длинные сообщения усечены, результаты могут быть неполными.</string>
+    <string name="sessions_search_content_truncated">Сообщение усечено для поиска, часть содержимого может отсутствовать.</string>
     <string name="sessions_group_expand">Развернуть группу</string>
     <string name="sessions_group_collapse">Свернуть группу</string>
     <string name="sessions_group_more">Ещё действия</string>

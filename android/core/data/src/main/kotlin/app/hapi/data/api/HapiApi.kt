@@ -132,6 +132,9 @@ import app.hapi.protocol.wire.ScratchlistLimitsResponse
 import app.hapi.protocol.wire.ScratchlistUploadResponse
 import app.hapi.protocol.wire.SESSION_EXPORT_SCHEMA_VERSION
 import app.hapi.protocol.wire.SendMessageRequest
+import app.hapi.protocol.wire.SessionContentMatchesResponse
+import app.hapi.protocol.wire.SessionContentSearchRequest
+import app.hapi.protocol.wire.SessionContentSearchResponse
 import app.hapi.protocol.wire.SessionExportResponse
 import app.hapi.protocol.wire.SessionResponse
 import app.hapi.protocol.wire.SessionsResponse
@@ -170,10 +173,15 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -351,16 +359,13 @@ class HapiApi internal constructor(
         body: RequestBody?,
         baseClient: OkHttpClient,
         tier: CallTimeoutTier,
+        cancellableBodyRead: Boolean = false,
     ): String {
         val (callClient, timeoutMs) = resolveClientAndTimeout(method, baseClient, tier)
         val request = Request.Builder().url(url).method(method, body).build()
         val call = callClient.newCall(request)
         try {
-            return call.await().use { response ->
-                val text = response.body?.string().orEmpty()
-                if (!response.isSuccessful) throw ApiError.from(response.code, text)
-                text
-            }
+            return if (cancellableBodyRead) call.awaitResponseText() else call.await().use(::readResponseText)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: IOException) {
@@ -389,8 +394,9 @@ class HapiApi internal constructor(
         body: RequestBody? = null,
         client: OkHttpClient = this.client,
         tier: CallTimeoutTier = CallTimeoutTier.DEFAULT,
+        cancellableBodyRead: Boolean = false,
     ): T {
-        val text = executeRaw(method, url, body, client, tier)
+        val text = executeRaw(method, url, body, client, tier, cancellableBodyRead)
         return if (T::class == Unit::class) Unit as T else HapiJson.decodeFromString(text)
     }
 
@@ -487,6 +493,42 @@ class HapiApi internal constructor(
             order?.let { addQueryParameter("order", it) }
         }
         return request("GET", target.build())
+    }
+
+    /** `POST /api/sessions/content-search` — scoped search, batched for large scopes. */
+    suspend fun searchSessionContent(query: String, limit: Int, sessionIds: List<String>): SessionContentSearchResponse {
+        val normalizedQuery = query.trim()
+        val scope = sessionIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val chunks = SessionContentSearchChunking.chunkSessionIds(scope)
+        val target = url("api", "sessions", "content-search").build()
+        suspend fun postChunk(ids: List<String>): SessionContentSearchResponse =
+            request(
+                "POST",
+                target,
+                SessionContentSearchRequest(normalizedQuery, limit, ids).toJsonBody(),
+                cancellableBodyRead = true,
+            )
+
+        if (chunks.size <= 1) return postChunk(chunks.firstOrNull().orEmpty())
+
+        val responses = coroutineScope {
+            val permits = Semaphore(4)
+            chunks.map { chunk -> async { permits.withPermit { postChunk(chunk) } } }.awaitAll()
+        }
+        // Apply the hub's limit bounds to the combined result, not just to each chunk.
+        return SessionContentSearchChunking.merge(responses, limit.coerceIn(1, 100))
+    }
+
+    override suspend fun searchSessionContentMatches(
+        sessionId: String,
+        query: String,
+        limit: Int,
+    ): SessionContentMatchesResponse {
+        val target = url("api", "sessions", sessionId, "content-search").apply {
+            addQueryParameter("query", query.trim())
+            addQueryParameter("limit", limit.toString())
+        }
+        return request("GET", target.build(), cancellableBodyRead = true)
     }
 
     /** `GET /api/sessions/:id`. */
@@ -2128,6 +2170,26 @@ internal data class HapiCallTimeouts(
 
         val DEFAULT = HapiCallTimeouts()
     }
+}
+
+private fun readResponseText(response: Response): String {
+    val text = response.body?.string().orEmpty()
+    if (!response.isSuccessful) throw ApiError.from(response.code, text)
+    return text
+}
+
+/** Keep the cancellation hook active during the blocking body read, not just until headers arrive. */
+private suspend fun Call.awaitResponseText(): String = suspendCancellableCoroutine { continuation ->
+    continuation.invokeOnCancellation { cancel() }
+    enqueue(object : Callback {
+        override fun onResponse(call: Call, response: Response) {
+            continuation.resumeWith(runCatching { response.use(::readResponseText) })
+        }
+
+        override fun onFailure(call: Call, e: IOException) {
+            if (!continuation.isCancelled) continuation.resumeWithException(e)
+        }
+    })
 }
 
 /** Suspends over [Call.enqueue]; cancelling the coroutine cancels the call. */

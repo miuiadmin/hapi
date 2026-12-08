@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -37,12 +38,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -82,6 +85,13 @@ data class SessionRowUi(
      * (web `machineLabel`).
      */
     val machine: MachineFilterUi? = null,
+    /**
+     * Message-content hit for this row (web `SessionRowSummary`'s snippet
+     * line and jump target): present only while a content search is settled.
+     * The b version opens the chat at [ContentHitUi.messageId] with
+     * [ContentHitUi.messageQuery].
+     */
+    val contentHit: ContentHitUi? = null,
 ) {
     val id: String get() = summary.id
     val presence: SessionPresence get() = SessionPresence.of(summary)
@@ -258,6 +268,10 @@ data class SessionListUiState(
      * so routine foreground reconnects never flash; null while connected.
      */
     val connectionStatus: HomeConnectionStatus? = null,
+    /** Search-box scope (web `searchMode`); switching keeps the query text. */
+    val searchMode: SessionSearchMode = SessionSearchMode.METADATA,
+    /** Message-content search state (web `contentSearch*` + the response). */
+    val contentSearch: ContentSearchState = ContentSearchState.Idle,
 ) {
     val hasMachineFilters: Boolean get() = machineFilters.size >= 2
     val hasActiveFilters: Boolean
@@ -270,7 +284,22 @@ data class SessionListUiState(
 
     /** Filters or a non-default order: the toolbar button carries a dot (web). */
     val isCustomized: Boolean get() = hasActiveFilters || !order.isDefault
-    val isSearching: Boolean get() = searchQuery.isNotBlank()
+
+    /**
+     * A metadata-scope text query is active. The content scope is not
+     * "searching" for the empty-state branches: its own banner (TooShort /
+     * no results / incomplete) comes from [contentSearch], and the web's
+     * `hasTextQuery` is likewise false while content search runs.
+     */
+    val isSearching: Boolean get() = searchQuery.isNotBlank() && searchMode == SessionSearchMode.METADATA
+
+    /**
+     * A text query is active in EITHER scope (web `isSearchFiltering`'s
+     * query term). The list chrome that must react to filtering itself —
+     * sections forced open, the bots block hidden — keys on this, not on
+     * [isSearching]: a content query keeps groups and sections open too.
+     */
+    val isTextQueryActive: Boolean get() = searchQuery.isNotBlank()
 }
 
 /** Grouping inputs that travel together through the uiState combine. */
@@ -283,6 +312,40 @@ private data class SelectionSnapshot(
     val activeSessionsOnly: Boolean = false,
     val statusFilter: SessionListStatus = SessionListStatus.All,
     val unreadOnly: Boolean = false,
+    val searchMode: SessionSearchMode = SessionSearchMode.METADATA,
+    val contentSearch: ContentSearchState = ContentSearchState.Idle,
+)
+
+/** Search-box inputs that travel together (scope, text, content state). */
+private data class SearchSelection(
+    val machineFilter: String?,
+    val query: String,
+    val selectedSessionId: String?,
+    val searchMode: SessionSearchMode,
+    val contentSearch: ContentSearchState,
+)
+
+/** Store-side inputs to the content-search candidate scope. */
+private data class CandidateCorpus(
+    val sessions: List<SessionSummary>,
+    val machineFilter: String?,
+    val selectedSessionId: String?,
+    val lastSeen: LastSeenState,
+)
+
+/** Sheet lenses applied to the content-search candidate scope. */
+private data class CandidateLenses(
+    val workingOnly: Boolean,
+    val activeOnly: Boolean,
+    val scratchlistOnly: Boolean,
+    val scratchlistSessionIds: Set<String>,
+)
+
+/** One content-search execution's inputs. */
+private data class ContentSearchInputs(
+    val mode: SessionSearchMode,
+    val query: String,
+    val candidates: List<String>,
 )
 
 /** Toolbar/toggle lenses that travel together through the uiState combine. */
@@ -384,6 +447,15 @@ class SessionListViewModel(
     private val fetchScratchlistSessionIds: (suspend () -> List<String>)? = null,
     private val onSyncCodex: (suspend (app.hapi.protocol.wire.CodexDesktopSyncRequest) -> app.hapi.protocol.wire.CodexDesktopScriptResponse)? = null,
     private val onSyncPi: (suspend (app.hapi.protocol.wire.PiImportSessionsRequest) -> app.hapi.protocol.wire.PiImportSessionsResponse)? = null,
+    /**
+     * Message-content search transport (`POST /api/sessions/content-search`).
+     * Null keeps the content scope unavailable — tests, previews, and the
+     * share picker stay metadata-only (web gates its scope toggle on `api`;
+     * Android gates it on this).
+     */
+    private val contentSearchGateway: SessionContentSearchGateway? = null,
+    /** Debounce before a content-search request fires (web 180 ms); tests inject a controlled window. */
+    private val contentSearchDebounceMs: Long = CONTENT_SEARCH_DEBOUNCE_MS,
 ) {
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
@@ -423,6 +495,73 @@ class SessionListViewModel(
 
     /** Live clock zone; a timezone broadcast re-resolves it and re-derives dates. */
     private val timeZone = MutableStateFlow(zoneProvider())
+
+    // ------------------------------------ message-content search (2a) --
+
+    private val _searchMode = MutableStateFlow(SessionSearchMode.METADATA)
+
+    /** Search-box scope (web `searchMode`); switching keeps the query text. */
+    val searchMode: StateFlow<SessionSearchMode> = _searchMode.asStateFlow()
+
+    private val contentSearchState = MutableStateFlow<ContentSearchState>(ContentSearchState.Idle)
+
+    /** Message-content search state, one shape per query (see [ContentSearchState]). */
+    val contentSearch: StateFlow<ContentSearchState> = contentSearchState.asStateFlow()
+
+    /** True when the content scope is wired — drives the scope toggle's visibility. */
+    val contentSearchAvailable: Boolean get() = contentSearchGateway != null
+
+    /**
+     * Serializes the content-search generation against its guarded writes,
+     * so a superseded execution's late settle can never land after the
+     * newer state (the web gets this atomicity from its single thread; the
+     * `AbortController` check is the same idea).
+     */
+    private val contentSearchGate = Any()
+
+    /** Bumped on every input change and on screen exit; older settles are dropped. */
+    private var contentSearchGeneration = 0
+
+    /** The execution (per-value `collectLatest` coroutine) `stop` may cancel. */
+    private var contentSearchExecution: Job? = null
+
+    /** Screen-exit/re-entry signal: re-runs a search interrupted by [stop] (web remounts its effect). */
+    private val contentSearchRestarts = MutableStateFlow(0L)
+
+    /**
+     * Content-search scope (web `contentSearchCandidateSessions`): the ids
+     * the list would show under the current lenses — machine, status,
+     * unread, active-only, working, scratchlist, date range — derived
+     * BEFORE any text query, so the request only ever carries the filtered
+     * list (audit 1 P0). Same lens semantics as [buildUiState] but an
+     * independent flow: the response feeds the uiState combine as an input
+     * and never flows back into this scope (no cycle). The live zone is a
+     * source, so a timezone broadcast re-derives the date-range scope; and
+     * content-equal ids do not re-fire the request (web re-derives on every
+     * lastSeen bump and re-requests anyway; skipping no-op churn is
+     * invisible externally).
+     */
+    private val contentSearchCandidateIds: Flow<List<String>> = combine(
+        combine(sessionStore.sessions, machineFilter, selectedSessionId, lastSeenStore.state) { sessions, machine, selected, lastSeen ->
+            CandidateCorpus(sessions, machine, selected, lastSeen)
+        },
+        combine(statusFilter, dateRange, unreadOnly) { status, range, unread -> Triple(status, range, unread) },
+        combine(workingOnly, showActiveOnly, scratchlistOnly, scratchlistSessionIds) { working, activeOnly, scratchOnly, scratchIds ->
+            CandidateLenses(working, activeOnly, scratchOnly, scratchIds)
+        },
+        showActiveSessionsOnly,
+        timeZone,
+    ) { corpus, (status, range, unread), lenses, appActiveOnly, zone ->
+        contentSearchCandidateSessionIds(
+            corpus = corpus,
+            statusFilter = status,
+            dateRange = range,
+            unreadOnly = unread,
+            lenses = lenses,
+            appActiveSessionsOnly = appActiveOnly,
+            zone = zone,
+        )
+    }.distinctUntilChanged()
 
     private val _errors = MutableSharedFlow<SessionListError>(extraBufferCapacity = 8)
 
@@ -638,18 +777,40 @@ class SessionListViewModel(
         scope.launch {
             runCatching { _titleSuggestionAvailable.value = sessionStore.titleSuggestionAvailable() }
         }
+        // Message-content search — the web `SessionList.tsx` effect, ported.
+        // Every input change settles the state at once (blank → Idle, under
+        // the code-point floor → TooShort, empty scope → a local empty Ready,
+        // valid scope → Loading for the whole debounce window so no previous
+        // target stays clickable); then the debounce elapses and the request
+        // fires. A newer input cancels the previous execution — its delay, or
+        // the in-flight request (the gateway's socket closes) — and a settle
+        // from a superseded generation is dropped; `stop()` cancels the
+        // execution outright and refuses a racing answer, and [start]
+        // re-runs a search that was interrupted that way.
+        scope.launch {
+            combine(_searchMode, searchQuery, contentSearchCandidateIds, contentSearchRestarts) { mode, query, candidates, _ ->
+                ContentSearchInputs(mode, query, candidates)
+            }
+                // The bump rides the emission itself, before collectLatest
+                // cancels the previous execution: a response that already
+                // returned and is racing to settle finds itself superseded
+                // even inside the cancel-and-join window.
+                .onEach { beginContentSearchGeneration() }
+                .collectLatest { inputs -> runContentSearch(inputs) }
+        }
     }
 
     val uiState: StateFlow<SessionListUiState> = combine(
         combine(sessionStore.sessions, machineStore.machines, lastSeenStore.state) { sessions, machines, lastSeen ->
             Triple(sessions, machines, lastSeen)
         },
-        // Selection inputs (typed arity): machine filter + search + open row,
-        // the display lenses (group-collapse overrides, app-wide active-only),
-        // and the upstream sheet conditions (status, unread-only).
+        // Selection inputs (typed arity): machine filter + search + open row
+        // + the content-search scope and its settled state, the display
+        // lenses (group-collapse overrides, app-wide active-only), and the
+        // upstream sheet conditions (status, unread-only).
         combine(
-            combine(machineFilter, searchQuery, selectedSessionId) { filter, query, selected ->
-                Triple(filter, query, selected)
+            combine(machineFilter, searchQuery, selectedSessionId, _searchMode, contentSearchState) { filter, query, selected, mode, content ->
+                SearchSelection(filter, query, selected, mode, content)
             },
             combine(
                 combine(collapseOverrides, groupDisplay) { overrides, display -> overrides to display },
@@ -660,8 +821,19 @@ class SessionListViewModel(
             combine(statusFilter, unreadOnly) { status, unread ->
                 status to unread
             },
-        ) { (filter, query, selected), (overrides, display, displayActiveOnly), (status, unread) ->
-            SelectionSnapshot(filter, query, selected, overrides, display, displayActiveOnly, status, unread)
+        ) { search, (overrides, display, displayActiveOnly), (status, unread) ->
+            SelectionSnapshot(
+                search.machineFilter,
+                search.query,
+                search.selectedSessionId,
+                overrides,
+                display,
+                displayActiveOnly,
+                status,
+                unread,
+                search.searchMode,
+                search.contentSearch,
+            )
         },
         // Chrome quad carries the transient date-range lens alongside the
         // refresh/offline flags (batch13 C: web reads the unpersisted
@@ -741,6 +913,8 @@ class SessionListViewModel(
             order = order,
             sessionPreviewLimit = lenses.sessionPreviewLimit,
             detailedStatus = lenses.detailedStatus,
+            searchMode = selection.searchMode,
+            contentSearch = selection.contentSearch,
         ).copy(
             lastRefreshedAt = chrome.lastRefreshedAt,
             connectionStatus = chrome.connectionStatus,
@@ -779,11 +953,31 @@ class SessionListViewModel(
      */
     fun start() {
         refresh(showIndicator = false)
+        // Re-entry after an interrupted content search re-runs it (web
+        // remounts its effect); settled results survive screen exit, as the
+        // web sidebar's do. The restart signal also cancels a request that
+        // `stop()` left running (its settle was already rejected).
+        if (isContentSearchActive(_searchMode.value, searchQuery.value) &&
+            contentSearchState.value == ContentSearchState.Loading
+        ) {
+            contentSearchRestarts.value += 1
+        }
     }
 
     /** Screen exit. The hub-lifetime global pipe stays up by design. */
     fun stop() {
         refreshJob?.cancel()
+        synchronized(contentSearchGate) {
+            contentSearchGeneration += 1
+            // Web unmount aborts: cancel the execution outright — a delayed
+            // request never fires, an in-flight one dies at its socket, and
+            // the collector itself survives for the next entry (verified:
+            // cancelling a collectLatest action coroutine from outside does
+            // not cancel the collector). The generation bump still refuses
+            // an answer that already returned and is racing to settle.
+            contentSearchExecution?.cancel()
+            contentSearchExecution = null
+        }
     }
 
     /**
@@ -842,6 +1036,14 @@ class SessionListViewModel(
         searchQuery.value = query
     }
 
+    /**
+     * Search-box scope toggle (web `setSearchMode`): keeps the query text,
+     * so switching scope re-runs the other search on the same words.
+     */
+    fun setSearchMode(mode: SessionSearchMode) {
+        _searchMode.value = mode
+    }
+
     /** Unread-lens toggle; transient — resets with the process like the web's. */
     fun setShowUnreadLens(enabled: Boolean) {
         showUnreadOnly.value = enabled
@@ -884,7 +1086,10 @@ class SessionListViewModel(
             key = key,
             rows = section.rows,
             selectedSessionId = selectedSessionId.value,
-            searching = uiState.value.isSearching,
+            // The same "a text query is active" the sections use — in either
+            // scope, so a tap under a content search flips the same state the
+            // header renders from.
+            searching = uiState.value.searchQuery.isNotBlank(),
             overrides = collapseOverrides.value,
         )
         collapseOverrides.value = collapseOverrides.value + (key to next)
@@ -1127,6 +1332,125 @@ class SessionListViewModel(
         return counts
     }
 
+    // ---------------------------------------- content search (2a) body --
+
+    /**
+     * The candidate scope, with the same lenses the list body uses (web
+     * `contentSearchCandidateSessions`): dedup + stub hiding, the app-wide
+     * active-only lens, date range, the transient active-only lens, machine,
+     * status, unread, working, scratchlist — each keeping the open session,
+     * as the list's lenses do. [zone] is the live zone, so a timezone
+     * broadcast re-derives the date-range scope.
+     */
+    private fun contentSearchCandidateSessionIds(
+        corpus: CandidateCorpus,
+        statusFilter: SessionListStatus,
+        dateRange: SessionDateRange?,
+        unreadOnly: Boolean,
+        lenses: CandidateLenses,
+        appActiveSessionsOnly: Boolean,
+        zone: ZoneId,
+    ): List<String> {
+        val prepared = SessionListFilters.prepareSidebarSessions(corpus.sessions, corpus.selectedSessionId)
+        val appActiveLensed = if (appActiveSessionsOnly) {
+            prepared.filter { it.active || it.id == corpus.selectedSessionId }
+        } else {
+            prepared
+        }
+        val timeScoped = if (dateRange == null) {
+            appActiveLensed
+        } else {
+            appActiveLensed.filter { SessionDateRangeFilter.matches(it.updatedAt, dateRange, zone) }
+        }
+        // The transient active-only lens narrows the REQUEST scope too (web
+        // applies `filterActiveSessionsOnly` to the candidates): filtering
+        // it only at display time would spend the request limit on sessions
+        // the list then hides.
+        val activeOnlyScoped = if (lenses.activeOnly) {
+            SessionListFilters.filterActiveSessionsOnly(timeScoped, corpus.selectedSessionId)
+        } else {
+            timeScoped
+        }
+        val machineScoped = if (corpus.machineFilter == null) {
+            activeOnlyScoped
+        } else {
+            activeOnlyScoped.filter { (it.metadata?.machineId ?: UNKNOWN_MACHINE_ID) == corpus.machineFilter }
+        }
+        val visible = machineScoped.filter { summary ->
+            summary.id == corpus.selectedSessionId || (
+                statusFilter.includes(summary) &&
+                    (!unreadOnly || LastSeenStore.isUnread(summary, corpus.lastSeen)) &&
+                    (!lenses.workingOnly || summary.thinking) &&
+                    (!lenses.scratchlistOnly || summary.id in lenses.scratchlistSessionIds)
+                )
+        }
+        return visible.map { it.id }
+    }
+
+    /**
+     * One content-search execution — the web effect body, as a
+     * `collectLatest` action. The immediate settles (Idle, TooShort, the
+     * local empty Ready, Loading) run before the first suspension, exactly
+     * where the web effect body runs before arming its timer; a newer input
+     * cancels this execution at its suspension point — the debounce delay,
+     * or the in-flight request, whose socket then closes. [stop] cancels
+     * this same coroutine from outside (safe for the collector) and bumps
+     * the generation: an answer that already returned and is racing to
+     * settle is refused, not just awaited.
+     */
+    private suspend fun runContentSearch(inputs: ContentSearchInputs) {
+        val gateway = contentSearchGateway
+        val normalized = normalizeContentSearchQuery(inputs.query)
+        val execution = currentCoroutineContext()[Job]
+        val generation = synchronized(contentSearchGate) {
+            contentSearchExecution = execution
+            contentSearchGeneration
+        }
+        when {
+            gateway == null || !isContentSearchActive(inputs.mode, normalized) ->
+                settleContentSearch(generation, ContentSearchState.Idle)
+            normalized.codePoints().count() < CONTENT_SEARCH_MIN_QUERY_CODE_POINTS ->
+                settleContentSearch(generation, ContentSearchState.TooShort)
+            inputs.candidates.isEmpty() ->
+                // An empty scope answers locally: no request, zero results.
+                settleContentSearch(generation, ContentSearchState.Ready(emptyList(), hasPotentiallyIncompleteResults = false, query = normalized))
+            else -> {
+                // Clear the previous query's targets for the whole debounce
+                // window (web resets the response before arming the timer):
+                // nothing stays clickable while the new query settles.
+                settleContentSearch(generation, ContentSearchState.Loading)
+                delay(contentSearchDebounceMs)
+                val response = try {
+                    gateway.search(normalized, contentSearchLimit(inputs.candidates.size), inputs.candidates)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // Transport failure ≠ zero results; the next debounce
+                    // window retries, as on web.
+                    settleContentSearch(generation, ContentSearchState.Error)
+                    return
+                }
+                settleContentSearch(
+                    generation,
+                    ContentSearchState.Ready(response.results, response.hasPotentiallyIncompleteResults, normalized),
+                )
+            }
+        }
+    }
+
+    /** Bumps the generation; every settle from an older one is dropped. */
+    private fun beginContentSearchGeneration(): Int = synchronized(contentSearchGate) {
+        contentSearchGeneration += 1
+        contentSearchGeneration
+    }
+
+    /** Writes [state] only while [generation] is still the current one. */
+    private fun settleContentSearch(generation: Int, state: ContentSearchState) {
+        synchronized(contentSearchGate) {
+            if (generation == contentSearchGeneration) contentSearchState.value = state
+        }
+    }
+
     /** `POST /sessions/:id/archive` with optimistic removal; failures surface on [errors] (web `formatArchiveError`). */
     fun archiveSession(sessionId: String) {
         val title = sessionStore.sessions.value.firstOrNull { it.id == sessionId }?.let(::sessionTitle)
@@ -1316,6 +1640,8 @@ class SessionListViewModel(
         order: SessionListOrder = SessionListOrder.Base,
         sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
         detailedStatus: Boolean = false,
+        searchMode: SessionSearchMode = SessionSearchMode.METADATA,
+        contentSearch: ContentSearchState = ContentSearchState.Idle,
     ): SessionListUiState {
         val names = machines.mapNotNull { machine ->
             val metadata = machine.metadata ?: return@mapNotNull null
@@ -1371,6 +1697,18 @@ class SessionListViewModel(
             preparedEarly
         }
 
+        // Content search (web `visibleSessions`' content branch): the rows
+        // are the response's sessions, prepared like any corpus — then the
+        // whole regular pipeline below re-applies (status, unread, date,
+        // machine, active-only, the unread lens) and regroups them; the
+        // hits never render as a global flat list. The machine chips and
+        // the calendar hints keep deriving from the full corpus above, as
+        // on web.
+        val contentActive = isContentSearchActive(searchMode, searchQuery)
+        val contentReady = if (contentActive) contentSearch as? ContentSearchState.Ready else null
+        val contentResults = contentReady?.results ?: emptyList()
+        val contentHits = if (contentActive) contentResults.associateBy { it.session.id } else emptyMap()
+
         // Web pipeline order (`SessionList.tsx`): the activity-day set and the
         // date-range lens both apply BEFORE the machine scope — the picker
         // keeps marking days that the date range or the machine filter would
@@ -1380,10 +1718,15 @@ class SessionListViewModel(
         val activityDays = corpus
             .map { SessionDateRangeFilter.activityEpochDay(it.updatedAt, timeZone.value) }
             .toSet()
-        val timeScoped = if (dateRange == null) {
-            corpus
+        val searchedCorpus = if (contentActive) {
+            sortSessionSummaries(SessionListFilters.prepareSidebarSessions(contentResults.map { it.session }, selectedSessionId))
         } else {
-            corpus.filter { SessionDateRangeFilter.matches(it.updatedAt, dateRange, timeZone.value) }
+            corpus
+        }
+        val timeScoped = if (dateRange == null) {
+            searchedCorpus
+        } else {
+            searchedCorpus.filter { SessionDateRangeFilter.matches(it.updatedAt, dateRange, timeZone.value) }
         }
 
         val machineScoped = if (activeFilter == null) {
@@ -1420,8 +1763,11 @@ class SessionListViewModel(
 
         // Text search: relevance ranking over the already-prepared corpus,
         // pins kept contiguous ahead of ordinary rows, base-order ties (web
-        // keeps the default order while a query is active).
-        val searched = if (searchQuery.isBlank()) {
+        // keeps the default order while a query is active). The content
+        // scope is not ranked by the box's text — its rows are the response,
+        // kept in the persisted order like a query-less list (web passes its
+        // `listView` comparator there, and its `hasTextQuery` is false).
+        val searched = if (contentActive || searchQuery.isBlank()) {
             if (order == SessionListOrder.Base) activeLensed else sortSessionSummaries(activeLensed, order)
         } else {
             val machineLabels = filters.associate { it.id to it.label }
@@ -1452,6 +1798,7 @@ class SessionListViewModel(
         val machineLabels = if (showMachine) filters.associate { it.id to it.label } else emptyMap()
 
         val rows = lensed.map { summary ->
+            val hit = if (contentActive) contentHits[summary.id] else null
             SessionRowUi(
                 summary = summary,
                 title = sessionTitle(summary),
@@ -1460,6 +1807,19 @@ class SessionListViewModel(
                 flavor = summary.metadata?.flavor,
                 unread = LastSeenStore.isUnread(summary, lastSeen),
                 machine = if (showMachine) filters.find { it.id == (summary.metadata?.machineId ?: UNKNOWN_MACHINE_ID) } else null,
+                contentHit = hit?.let { result ->
+                    ContentHitUi(
+                        messageId = result.match.messageId,
+                        // The Ready's own query, not the live box text: the
+                        // two are independent hot flows, and while a new
+                        // query is settling the uiState can meet the stale
+                        // Ready for one emission — the hit must carry the
+                        // query its snippets actually answer.
+                        messageQuery = contentReady?.query ?: normalizeContentSearchQuery(searchQuery),
+                        snippet = result.match.snippet,
+                        truncated = result.match.truncated,
+                    )
+                },
             )
         }
 
@@ -1470,6 +1830,7 @@ class SessionListViewModel(
                 pinInProgressMode = pinInProgressMode,
                 grouped = grouped,
                 isSearching = searchQuery.isNotBlank(),
+                searchOrdered = searchQuery.isNotBlank() && !contentActive,
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
                 groupDisplay = groupDisplay,
@@ -1481,6 +1842,8 @@ class SessionListViewModel(
             machineFilters = filters,
             activeMachineFilter = activeFilter,
             searchQuery = searchQuery,
+            searchMode = searchMode,
+            contentSearch = contentSearch,
             showUnreadOnly = showUnreadOnly,
             showActiveOnly = showActiveOnly,
             pinInProgress = pinInProgressMode != PinInProgressMode.OFF,
@@ -1501,17 +1864,23 @@ class SessionListViewModel(
 
     /**
      * Group the rendered rows into screen sections. Ungrouped (Android's flat
-     * list; the web always groups): the pinned section, the in-progress
-     * section when the preference is on, then the plain body. Grouped — the
+     * list; the web has none) the plain body keeps its old look. Grouped — the
      * web's list: a pinned section, the in-progress section, then directory
      * groups, in pinned-group → active-group → latest-updated order, or
-     * search-relevance (first-encounter) order while searching.
+     * search-relevance (first-encounter) order while the metadata search
+     * orders rows; the content scope groups with the regular order (web
+     * passes its `listView` comparator there).
+     *
+     * [isSearching] is "any text query is active" (either scope) — it keeps
+     * groups open while filtering, like the web's `ephemeralFilter`.
+     * [searchOrdered] additionally says the rows carry relevance order.
      */
     private fun buildSessionSections(
         rows: List<SessionRowUi>,
         pinInProgressMode: PinInProgressMode,
         grouped: Boolean,
         isSearching: Boolean,
+        searchOrdered: Boolean,
         selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean> = emptyMap(),
         groupDisplay: GroupDisplaySettings = GroupDisplaySettings(),
@@ -1524,6 +1893,7 @@ class SessionListViewModel(
                 rows = rows,
                 pinInProgressMode = pinInProgressMode,
                 isSearching = isSearching,
+                searchOrdered = searchOrdered,
                 selectedSessionId = selectedSessionId,
                 collapseOverrides = collapseOverrides,
                 groupDisplay = groupDisplay,
@@ -1583,6 +1953,7 @@ class SessionListViewModel(
         rows: List<SessionRowUi>,
         pinInProgressMode: PinInProgressMode,
         isSearching: Boolean,
+        searchOrdered: Boolean,
         selectedSessionId: String?,
         collapseOverrides: Map<String, Boolean>,
         groupDisplay: GroupDisplaySettings,
@@ -1599,13 +1970,14 @@ class SessionListViewModel(
         val floated = buckets?.let { floatedRowsFor(it, pinInProgressMode) }.orEmpty()
         val remaining = rows - globalPinned.toSet() - floated.toSet()
 
-        val groups = if (isSearching) {
-            // Rows carry relevance order; groups keep first-encounter order.
+        val groups = if (searchOrdered) {
+            // Metadata search: rows carry relevance order; groups keep first-encounter order.
             SessionDirectoryGroups.groupRowsInEncounterOrder(remaining)
         } else {
-            // Search keeps its own contract: relevance first, then the stable
-            // last-message order for ties, whatever the list view says.
-            SessionDirectoryGroups.groupRows(remaining, if (isSearching) SessionListOrder.Base else order)
+            // Otherwise — no query, or the content scope — the stable order:
+            // content rows are response order re-sorted by the persisted
+            // order, and groups follow it (web `hasTextQuery ? relevance : listView`).
+            SessionDirectoryGroups.groupRows(remaining, order)
         }
         // Web `applyGroupDisplayNames` + `sortPinnedGroupsFirst`: a renamed
         // group says its name, a pinned one floats to the top, both keeping
