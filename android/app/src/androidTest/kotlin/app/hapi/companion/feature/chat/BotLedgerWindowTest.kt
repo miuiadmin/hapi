@@ -146,7 +146,7 @@ class BotLedgerWindowTest {
                             dismissals++
                             showLedger.value = false
                         },
-                        onOpenSession = { error("Unexpected worker navigation: $it") },
+                        onOpenSession = { sessionId, _ -> error("Unexpected worker navigation: $sessionId") },
                         onBotGone = { error("Synthetic bot should not disappear") },
                     )
                 }

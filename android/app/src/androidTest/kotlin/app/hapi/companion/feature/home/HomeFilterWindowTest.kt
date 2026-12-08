@@ -227,7 +227,7 @@ class HomeFilterWindowTest {
                             viewModel = viewModel,
                             activeHubUrl = "https://hub.example",
                             pairedHubs = listOf("https://hub.example"),
-                            onSwitchHub = {}, onPairAnotherHub = {}, onSignOut = {}, onOpenSession = {},
+                            onSwitchHub = {}, onPairAnotherHub = {}, onSignOut = {}, onOpenSession = { _, _ -> },
                         )
                     }
                 }

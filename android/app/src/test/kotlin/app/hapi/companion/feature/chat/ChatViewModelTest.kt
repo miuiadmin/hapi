@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.chat
 
 import app.hapi.companion.feature.chat.composer.AGENT_QUOTA_REFRESH_MS
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.ChatSettings
@@ -421,6 +422,7 @@ internal class Harness(
     chatPrefs: ChatPrefs? = null,
     agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
     val lifecycleForeground: MutableStateFlow<Boolean> = MutableStateFlow(true),
+    initialTarget: ChatOpenTarget? = null,
 ) {
     val sessionStore = FakeSessionStore().apply { detailToLoad = detailSession() }
     val machineStore = FakeMachineStore()
@@ -448,6 +450,7 @@ internal class Harness(
         lifecycleForeground = lifecycleForeground,
         chatPrefs = chatPrefs,
         agentQuotas = agentQuotas,
+        initialTarget = initialTarget,
     )
 }
 

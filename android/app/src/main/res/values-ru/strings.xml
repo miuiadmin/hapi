@@ -1499,6 +1499,9 @@
     <string name="new_session_error_no_available_agents">На этой машине не установлены поддерживаемые агенты.</string>
     <string name="new_session_error_selected_agent_unavailable">Выбранный агент больше недоступен на этой машине. Обновите список и выберите другого агента.</string>
     <string name="chat_back_to_latest">К последним</string>
+    <string name="chat_search_target_unavailable">Найденное сообщение больше не доступно.</string>
+    <string name="chat_search_locating">Поиск сообщения…</string>
+    <string name="chat_search_locate_failed">Не удалось загрузить сообщение. Нажмите, чтобы повторить.</string>
     <string name="chat_history_retry">Не удалось загрузить историю. Нажмите, чтобы повторить.</string>
     <string name="chat_history_continue">Продолжить загрузку истории</string>
     <string name="chat_history_load">Загрузить старые сообщения</string>

@@ -1484,6 +1484,9 @@
     <string name="new_session_error_no_available_agents">此机器上没有安装受支持的 Agent。</string>
     <string name="new_session_error_selected_agent_unavailable">所选 Agent 在此机器上已不可用，请刷新后选择其他 Agent。</string>
     <string name="chat_back_to_latest">回到最新</string>
+    <string name="chat_search_target_unavailable">搜索到的消息已不存在。</string>
+    <string name="chat_search_locating">正在定位消息…</string>
+    <string name="chat_search_locate_failed">消息加载失败，点按可重试。</string>
     <string name="chat_history_retry">历史加载失败，点此重试</string>
     <string name="chat_history_continue">继续加载历史</string>
     <string name="chat_history_load">加载更早的消息</string>

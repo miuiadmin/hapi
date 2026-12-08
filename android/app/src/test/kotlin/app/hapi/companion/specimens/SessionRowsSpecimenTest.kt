@@ -431,7 +431,7 @@ class SessionRowsSpecimenTest {
                             previewLimit = 8,
                             detailedStatus = detailed,
                             nowMs = now,
-                            onOpen = {},
+                            onOpen = { _, _ -> },
                             onLongPress = { _, _ -> },
                             onToggleGroup = {},
                         )

@@ -1,5 +1,6 @@
 package app.hapi.protocol.window
 
+import app.hapi.protocol.wire.MessageContextPage
 import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.hasExplicitNullInvokedAt
 import app.hapi.protocol.wire.stringOrNull
@@ -243,8 +244,10 @@ object MessageWindowLogic {
      * cursors/flags on overflow (web `mergeIntoWindow`): an append-side trim
      * flips `hasMore` and recomputes the older cursor from the oldest kept
      * row; a prepend-side trim drops tail rows, so the window no longer
-     * reaches the live bottom — flag `requiresLatestReset` and pull the
-     * newest cursor back to the newest kept row.
+     * reaches the live bottom — flag `requiresLatestReset` and, for an
+     * ordinary history window, pull the newest cursor back to the newest kept
+     * row (a context window instead keeps the live head in `newestPosition`
+     * and clamps its forward cursor; see below).
      */
     fun mergeIntoWindow(
         previous: MessageWindowState,
@@ -275,6 +278,31 @@ object MessageWindowLogic {
             return next.copy(
                 hasMore = true,
                 oldestPosition = oldest ?: next.oldestPosition,
+            )
+        }
+        val forwardCursor = previous.contextNewestPosition
+        // A hit already inside the rendered window skips `loadMessageContext`,
+        // so it has no cursor yet; the web seeds one here from what is retained
+        // whenever the session is search-locked. That lock is app-layer state
+        // this port does not hold, so only the clamp half applies.
+        if (forwardCursor != null) {
+            // A context window deliberately keeps the authoritative session head
+            // in newestPosition. Replacing it with the retained boundary (as the
+            // ordinary tail case below does) would make forward reading believe
+            // it had caught up with itself. Clamp the forward cursor instead, so
+            // any caller that trims from the newest end — older pages and live
+            // SSE alike — stays consistent.
+            val contiguousNewest = derivePosition(
+                kept.filter { !it.isQueuedForInvocation && !it.isOptimistic },
+                PositionEnd.Newest,
+            )
+            val clamped =
+                if (contiguousNewest != null && contiguousNewest < forwardCursor) contiguousNewest else forwardCursor
+            val head = previous.newestPosition
+            return next.copy(
+                requiresLatestReset = true,
+                contextNewestPosition = clamped,
+                hasMoreNewer = clamped != null && head != null && clamped < head,
             )
         }
         val newest = derivePosition(kept, PositionEnd.Newest)
@@ -341,6 +369,9 @@ object MessageWindowLogic {
             newestPosition = newest,
             tailRevision = previous.tailRevision + 1,
             requiresLatestReset = false,
+            // An authoritative latest window replaces the context entirely.
+            contextNewestPosition = if (replaceServerRows) null else previous.contextNewestPosition,
+            hasMoreNewer = if (replaceServerRows) false else previous.hasMoreNewer,
             isLoadingMore = if (replaceServerRows) false else previous.isLoadingMore,
             olderGeneration = if (replaceServerRows) previous.olderGeneration + 1 else previous.olderGeneration,
             warning = null,
@@ -416,6 +447,12 @@ object MessageWindowLogic {
             epoch = if (forceLatest) null else previous.epoch,
             oldestPosition = oldest,
             newestPosition = if (forceLatest) null else previous.newestPosition,
+            // The context window is being left behind; its forward cursor must
+            // not outlive it, or a later hit that is already inside the latest
+            // window would page from the old historical position and splice
+            // disconnected messages in ahead of the tail.
+            contextNewestPosition = null,
+            hasMoreNewer = false,
         )
     }
 
@@ -555,6 +592,88 @@ object MessageWindowLogic {
                 warning = null,
             )
         }
+
+    // -------------------------------------------------------- context loads --
+
+    /**
+     * The web's literal warning when a searched message no longer resolves
+     * (`loadMessageContext`, message-window-store.ts): the store keeps the
+     * English literal for parity; the app layer localizes it.
+     */
+    const val CONTEXT_TARGET_UNAVAILABLE_WARNING = "The searched message is no longer available"
+
+    /**
+     * A `200 null` context response, or one whose target row is missing from
+     * the retained set (web `loadMessageContext`'s two unavailable paths).
+     * The cached window may predate appends or a rewind, so force the next
+     * tail sync to replace it instead of leaving a stale suffix rendered
+     * behind the dismissed jump — but only when there are rows to replace.
+     * [warning] is null for the bare-null response and
+     * [CONTEXT_TARGET_UNAVAILABLE_WARNING] for the missing target.
+     */
+    fun finishContextLoadUnavailable(
+        previous: MessageWindowState,
+        generation: Long,
+        warning: String?,
+    ): MessageWindowState =
+        if (previous.olderGeneration != generation) {
+            previous
+        } else {
+            previous.copy(
+                requiresLatestReset = previous.messages.isNotEmpty() || previous.requiresLatestReset,
+                isLoadingMore = false,
+                warning = warning,
+            )
+        }
+
+    /**
+     * Replace the server portion of the window with a bounded context around
+     * a search hit (web `loadMessageContext`'s apply updater). [retained] is
+     * the response's rows already filtered by [shouldRetainWindowMessage] and
+     * verified to contain the target row.
+     *
+     * Merge order: local optimistic/queued rows survive, then the retained
+     * context, then rows whose **identity** changed since [requestBaseline]
+     * (concurrent SSE) — merged after the retained block — and the result is
+     * trimmed to [OLDER_LOAD_WINDOW_SIZE] from the newest end.
+     *
+     * Cursor split: `oldestPosition` takes the page's `nextBefore` (older
+     * paging), `newestPosition` stays on the page's snapshot head (tail sync),
+     * and [contextNewestPosition] derives from the contiguous context rows
+     * only — queued/optimistic rows and rows that arrived while the request
+     * was in flight must not advance the forward cursor, or the history in
+     * between would be stranded past it.
+     */
+    fun applyMessageContextResponse(
+        previous: MessageWindowState,
+        retained: List<WindowMessage>,
+        page: MessageContextPage,
+        requestBaseline: Map<String, WindowMessage>,
+    ): MessageWindowState {
+        val preservedLocalMessages = previous.messages.filter { it.isOptimistic || it.isQueuedForInvocation }
+        val concurrentMessages = previous.messages.filter { requestBaseline[it.id] !== it }
+        val merged = MessageMerge.mergeMessages(
+            MessageMerge.mergeMessages(preservedLocalMessages, retained),
+            concurrentMessages,
+        )
+        val kept = trimPreservingQueued(merged, OLDER_LOAD_WINDOW_SIZE, TrimMode.Prepend).kept
+        val contiguous = retained.filter { !it.isQueuedForInvocation && !it.isOptimistic }
+        val contextNewest = derivePosition(contiguous, PositionEnd.Newest)
+        val snapshotHead = pagePosition(page.snapshotHeadAt, page.snapshotHeadSeq)
+        return previous.withMessages(kept).copy(
+            hasMore = page.hasMore,
+            epoch = page.epoch,
+            viewMode = MessageViewMode.History,
+            oldestPosition = pagePosition(page.nextBeforeAt, page.nextBeforeSeq),
+            newestPosition = snapshotHead,
+            contextNewestPosition = contextNewest,
+            hasMoreNewer = contextNewest != null && snapshotHead != null && contextNewest < snapshotHead,
+            requiresLatestReset = true,
+            isLoadingMore = false,
+            historyVersion = previous.historyVersion + 1,
+            warning = null,
+        )
+    }
 
     // ------------------------------------------------------------ live rows --
 
@@ -723,6 +842,20 @@ object MessageWindowLogic {
 
     // ---------------------------------------------------------- persistence --
 
+    /**
+     * A live context/history window ([applyMessageContextResponse] left its
+     * forward cursor set): its rows deliberately stop short of the head
+     * recorded in `newestPosition`. [PersistedMessageWindow] can carry
+     * neither that forward cursor nor the reset flag, so [toPersisted]
+     * degrades the persisted head for such a window — hydration then demands
+     * an authoritative latest page (which also replaces the stale context
+     * rows) instead of a cursor catch-up that would strand the skipped
+     * interval. The rows themselves stay durable throughout: local sends,
+     * queued state and removals must survive a kill mid-context.
+     */
+    fun isContextHistoryWindow(state: MessageWindowState): Boolean =
+        state.contextNewestPosition != null
+
     /** Web `shouldPersistState`. */
     fun shouldPersist(state: MessageWindowState): Boolean =
         state.messages.isNotEmpty()
@@ -743,13 +876,20 @@ object MessageWindowLogic {
         } else {
             state.oldestPosition
         }
+        // A context window's rows stop short of the head it records in
+        // newestPosition; persisting that head would rehydrate as an ordinary
+        // tail window whose After catch-up starts past the skipped interval,
+        // stranding the rows in between. Degrade the head to null so
+        // hydration demands the authoritative latest page instead — while the
+        // rows themselves (local sends, queued state, removals) persist.
+        val newest = if (isContextHistoryWindow(state)) null else state.newestPosition
         return PersistedMessageWindow(
             messages = persistedMessages,
             hasMore = state.hasMore || trimmed,
             oldestPositionAt = oldest?.at,
             oldestPositionSeq = oldest?.seq,
-            newestPositionAt = state.newestPosition?.at,
-            newestPositionSeq = state.newestPosition?.seq,
+            newestPositionAt = newest?.at,
+            newestPositionSeq = newest?.seq,
             epoch = state.epoch,
         )
     }

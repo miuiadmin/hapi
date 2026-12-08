@@ -87,6 +87,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
@@ -197,7 +198,7 @@ fun BotLedgerSheet(
     viewModel: BotLedgerViewModel,
     ledgerTick: Long,
     onDismiss: () -> Unit,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onBotGone: () -> Unit,
 ) {
     val state by viewModel.state.collectAsState()
@@ -217,9 +218,9 @@ fun BotLedgerSheet(
         BotLedgerSheetContent(
             state = state,
             onDismiss = onDismiss,
-            onOpenSession = { sid ->
+            onOpenSession = { sid, target ->
                 onDismiss()
-                onOpenSession(sid)
+                onOpenSession(sid, target)
             },
             onRetry = { viewModel.refresh(showLoading = true) },
             onSelectTab = viewModel::setTab,
@@ -243,7 +244,7 @@ fun BotLedgerSheet(
 internal fun BotLedgerSheetContent(
     state: BotLedgerUiState,
     onDismiss: () -> Unit,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onRetry: () -> Unit,
     onSelectTab: (BotItemTab) -> Unit,
     onTogglePaused: () -> Unit,
@@ -925,7 +926,7 @@ private fun LazyListScope.needsYouItems(
     busyItems: Set<String>,
     failedComments: Map<String, FailedLedgerComment>,
     sessionLabel: (String) -> String,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onSetDraft: (String, String) -> Unit,
     onComment: (String, String) -> Unit,
     onPatchItem: (String, LedgerItemAction) -> Unit,
@@ -942,7 +943,7 @@ private fun LazyListScope.needsYouItems(
             RequestEntryCard(
                 entry = req,
                 sessionLabel = sessionLabel(req.sessionId.orEmpty()),
-                onOpenSession = { req.sessionId?.let(onOpenSession) },
+                onOpenSession = onOpenSession,
             )
         }
     }
@@ -993,7 +994,7 @@ private fun LedgerEmpty(message: Int) {
 private fun RequestEntryCard(
     entry: NeedsYouEntry,
     sessionLabel: String,
-    onOpenSession: () -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1014,7 +1015,12 @@ private fun RequestEntryCard(
             }
             HapiButton(
                 label = stringResource(R.string.bots_ledger_go_answer),
-                onClick = onOpenSession,
+                onClick = {
+                    entry.sessionId?.let { sessionId ->
+                        val target = entry.requestId?.takeIf { it.isNotBlank() }?.let { ChatOpenTarget(pendingRequestId = it) }
+                        onOpenSession(sessionId, target)
+                    }
+                },
                 enabled = entry.sessionId != null,
                 size = HapiButtonSize.Small,
                 variant = HapiButtonVariant.Outline,
@@ -1033,7 +1039,7 @@ private fun QuestionCard(
     busy: Boolean,
     commentError: FailedLedgerComment?,
     sessionLabel: (String) -> String,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onDraftChange: (String) -> Unit,
     onComment: (String) -> Unit,
     onPatch: (LedgerItemAction) -> Unit,
@@ -1066,7 +1072,7 @@ private fun QuestionCard(
                         )
                     }
                     entry.workerSessionId?.let { wid ->
-                        LedgerWorkerLink(sessionLabel(wid)) { onOpenSession(wid) }
+                        LedgerWorkerLink(sessionLabel(wid)) { onOpenSession(wid, null) }
                     }
                 }
             }
@@ -1114,7 +1120,7 @@ private fun LazyListScope.ledgerItems(
     createError: String?,
     failedComments: Map<String, FailedLedgerComment>,
     sessionLabel: (String) -> String,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onAddingChange: (Boolean) -> Unit,
     onSetDraft: (String, String) -> Unit,
     onCreateItem: (String, String?) -> Unit,
@@ -1266,7 +1272,7 @@ private fun BotItemCardView(
     busy: Boolean,
     commentError: FailedLedgerComment?,
     sessionLabel: (String) -> String,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onExpand: () -> Unit,
     onDraftChange: (String) -> Unit,
     onComment: (String) -> Unit,
@@ -1319,7 +1325,7 @@ private fun BotItemCardView(
                     if (item.detail.isNotBlank()) {
                         Text(item.detail, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
                     }
-                    item.workerSessionId?.let { wid -> LedgerWorkerLink(sessionLabel(wid)) { onOpenSession(wid) } }
+                    item.workerSessionId?.let { wid -> LedgerWorkerLink(sessionLabel(wid)) { onOpenSession(wid, null) } }
                     BotItemActionsRow(item, busy, snoozed, onPatch)
                     LedgerSectionHeading(stringResource(R.string.bots_ledger_item_activity))
                     ItemActivity(item.id, eventsUi, onExpand)
@@ -1557,7 +1563,7 @@ private fun BotWorkersFooter(
     listMaxHeight: Dp,
     listState: LazyListState,
     sessionLabel: (String) -> String,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
 ) {
     val tokens = MaterialTheme.hapiTokens
     val workersLabel = stringResource(R.string.bots_ledger_workers)
@@ -1615,7 +1621,7 @@ private fun BotWorkersFooter(
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     items(workers, key = { it.sessionId }) { worker ->
-                        LedgerWorkerRow(worker, sessionLabel(worker.sessionId)) { onOpenSession(worker.sessionId) }
+                        LedgerWorkerRow(worker, sessionLabel(worker.sessionId)) { onOpenSession(worker.sessionId, null) }
                     }
                 }
             }

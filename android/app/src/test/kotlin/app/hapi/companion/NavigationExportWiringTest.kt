@@ -246,14 +246,14 @@ class NavigationExportWiringTest {
                             ChatHost(
                                 viewModel = chat, media = ChatMedia(null, { null }),
                                 onBack = {}, onNavigateToSession = {}, dictation = null,
-                                onOpenFiles = {}, onOpenFile = { _, _ -> }, onOpenSession = {},
+                                onOpenFiles = {}, onOpenFile = { _, _ -> }, onOpenSession = { _, _ -> },
                                 onOpenScratchlist = null, onOpenTerminal = null, sessionExport = support,
                             )
                         } else {
                             HomeScreen(
                                 viewModel = list, activeHubUrl = HUB_URL, pairedHubs = listOf(HUB_URL),
                                 onSwitchHub = {}, onPairAnotherHub = {}, onSignOut = {},
-                                onOpenSession = { id -> if (id == CHAT_SESSION) chatOpen.value = true },
+                                onOpenSession = { id, _ -> if (id == CHAT_SESSION) chatOpen.value = true },
                                 sessionExport = support,
                             )
                         }

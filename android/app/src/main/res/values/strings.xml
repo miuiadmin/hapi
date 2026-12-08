@@ -1492,6 +1492,9 @@
     <string name="new_session_error_no_available_agents">No supported Agents are installed on this machine.</string>
     <string name="new_session_error_selected_agent_unavailable">The selected Agent is no longer available on this machine. Refresh and choose another Agent.</string>
     <string name="chat_back_to_latest">Back to latest</string>
+    <string name="chat_search_target_unavailable">The searched message is no longer available.</string>
+    <string name="chat_search_locating">Locating message…</string>
+    <string name="chat_search_locate_failed">Could not load the message. Tap to retry.</string>
     <string name="chat_history_retry">Couldn\'t load history. Tap to retry.</string>
     <string name="chat_history_continue">Continue loading history</string>
     <string name="chat_history_load">Load older messages</string>

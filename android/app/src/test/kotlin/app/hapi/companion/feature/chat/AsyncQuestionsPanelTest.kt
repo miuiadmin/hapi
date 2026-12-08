@@ -66,8 +66,11 @@ class AsyncQuestionsPanelTest {
         AgentStateRequest(tool = tool, arguments = HapiJson.parseToJsonElement(arguments), createdAt = createdAt)
 
     /** The panel where the composer strip is: 12 in at either side (web `px-3`), over the bottom of the screen. */
-    private inner class Mount(questions: List<AsyncQuestion>, enabled: Boolean = true) {
+    private inner class Mount(questions: List<AsyncQuestion>, enabled: Boolean = true, initialTarget: String? = null) {
         var override by mutableStateOf<PermissionRowOverride?>(null)
+        var targetId by mutableStateOf(initialTarget)
+        var targetVersion by mutableStateOf(1)
+        var targetsConsumed = 0
         val sent = mutableListOf<Pair<String, PermissionAction>>()
         /** The window's height, as the panel reads it for its cap. */
         var windowHeight = 0.dp
@@ -90,6 +93,9 @@ class AsyncQuestionsPanelTest {
                             enabled = enabled,
                             overrides = override?.let { mapOf(THEME to it) } ?: emptyMap(),
                             onAction = { id, action -> sent += id to action },
+                            targetRequestId = targetId,
+                            targetVersion = targetVersion,
+                            onTargetConsumed = { targetsConsumed++ },
                         )
                     }
                 }
@@ -157,6 +163,35 @@ class AsyncQuestionsPanelTest {
         assertNull(tool.description)
         // No time given: none, as on the web.
         assertEquals(0L, asyncQuestionTool(AsyncQuestion("x", request("request_user_input", theme))).createdAt)
+    }
+
+    @Test
+    fun `a targeted request opens only that question and consumes each version once`() {
+        val panel = Mount(two, initialTarget = NAME)
+        node("async-question-$THEME-marker").assertTextEquals("▸")
+        node("async-question-$NAME-marker").assertTextEquals("▼")
+        compose.runOnIdle {
+            assertEquals(1, panel.targetsConsumed)
+            assertTrue(panel.sent.isEmpty())
+        }
+
+        // The still-supplied request must not undo a manual fold.
+        openQuestion(NAME)
+        node("async-question-$NAME-marker").assertTextEquals("▸")
+        compose.runOnIdle { assertEquals(1, panel.targetsConsumed) }
+        compose.runOnIdle { panel.targetVersion++ }
+        node("async-question-$NAME-marker").assertTextEquals("▼")
+        compose.runOnIdle { assertEquals(2, panel.targetsConsumed) }
+    }
+
+    @Test
+    fun `a stale request opens neither the panel nor another question`() {
+        val panel = Mount(two, initialTarget = "missing")
+        compose.onNodeWithTag("async-questions-header").assertTextContains("▸")
+        compose.runOnIdle {
+            assertEquals(0, panel.targetsConsumed)
+            assertTrue(panel.sent.isEmpty())
+        }
     }
 
     // ---------------------------------------------------------------- as drawn --

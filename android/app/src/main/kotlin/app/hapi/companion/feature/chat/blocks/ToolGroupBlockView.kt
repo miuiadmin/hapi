@@ -18,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
@@ -40,6 +41,7 @@ import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInspection
 import app.hapi.companion.feature.chat.ToolCardPresentation
+import app.hapi.companion.feature.chat.TranscriptCardTarget
 import app.hapi.companion.feature.chat.toolCardPresentation
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.theme.HapiPalette
@@ -62,13 +64,31 @@ import kotlinx.coroutines.delay
  * searched instead). A row opens the tool's inspector.
  */
 @Composable
-fun ToolGroupBlockView(block: ToolGroupBlock, basePath: String?, modifier: Modifier = Modifier) {
+fun ToolGroupBlockView(block: ToolGroupBlock, basePath: String?, modifier: Modifier = Modifier) =
+    ToolGroupBlockView(block, basePath, modifier, target = null)
+
+@Composable
+internal fun ToolGroupBlockView(
+    block: ToolGroupBlock,
+    basePath: String?,
+    modifier: Modifier,
+    target: TranscriptCardTarget?,
+) {
     val inspection = LocalChatInspection.current
     val resources = LocalContext.current.resources
     val exploration = block.presentationMode == "codex-exploration"
-    // The header only folds or unfolds the rows; the initial state is the
-    // block's own (`defaultOpen`).
     var open by rememberSaveable(block.id) { mutableStateOf(block.defaultOpen) }
+    // A new navigation can repeat the same target after this row is disposed.
+    var revealedTarget by remember(block.id) { mutableStateOf<String?>(null) }
+    val revealKey = target?.revealKey
+    val reveal = revealKey != null && revealedTarget != revealKey
+    // Compose an unopened group's member on its first locate measure, rather
+    // than scrolling to a collapsed card and waiting for another layout pass.
+    val expanded = open || reveal
+    if (reveal) SideEffect {
+        open = true
+        revealedTarget = revealKey
+    }
     val title = remember(block, resources) { groupHeaderTitle(block, resources) }
     // On a phone the detail line is a badge with the count of actions; it is
     // only there when the group has a detail line to summarise.
@@ -96,7 +116,7 @@ fun ToolGroupBlockView(block: ToolGroupBlock, basePath: String?, modifier: Modif
                     // web `DetailsIcon`: the tool-card accent colour; it has
                     // turned a quarter turn once the card is open.
                     Icon(
-                        imageVector = if (open) HapiIcons.ChevronDown else HapiIcons.ToolDetails,
+                        imageVector = if (expanded) HapiIcons.ChevronDown else HapiIcons.ToolDetails,
                         contentDescription = null,
                         tint = MaterialTheme.hapiTokens.toolCardAccent,
                         modifier = Modifier.size(14.dp).testTag("tool-group-chevron"),
@@ -133,21 +153,32 @@ fun ToolGroupBlockView(block: ToolGroupBlock, basePath: String?, modifier: Modif
                     }
                 }
             }
-            if (open) {
+            if (expanded) {
                 // web: `CardContent px-3 pb-3 pt-1`.
                 Column(
                     Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (exploration) {
-                        block.tools.forEach { tool ->
-                            codexActionLabels(tool, resources).forEach { (name, detail) ->
-                                ExplorationRow(name, detail, Modifier.testTag("tool-group-row-${tool.id}")) { inspection?.openTool(tool.id) }
+                    block.tools.forEach { tool ->
+                        val memberMarker = target?.takeIf { it.memberId == tool.id }?.modifier
+                        if (exploration) {
+                            val actions = codexActionLabels(tool, resources)
+                            if (memberMarker != null && actions.isNotEmpty()) {
+                                // One Codex tool can show several action lines: locate their card as a unit.
+                                Column(memberMarker.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    actions.forEach { (name, detail) ->
+                                        ExplorationRow(name, detail, Modifier.testTag("tool-group-row-${tool.id}")) { inspection?.openTool(tool.id) }
+                                    }
+                                }
+                            } else {
+                                actions.forEach { (name, detail) ->
+                                    ExplorationRow(name, detail, Modifier.testTag("tool-group-row-${tool.id}")) { inspection?.openTool(tool.id) }
+                                }
                             }
-                        }
-                    } else {
-                        block.tools.forEach { tool ->
-                            GroupToolRow(tool, basePath, Modifier.testTag("tool-group-row-${tool.id}")) { inspection?.openTool(tool.id) }
+                        } else {
+                            GroupToolRow(tool, basePath, Modifier.testTag("tool-group-row-${tool.id}"), memberMarker ?: Modifier) {
+                                inspection?.openTool(tool.id)
+                            }
                         }
                     }
                 }
@@ -179,7 +210,13 @@ private fun Pill(text: String, modifier: Modifier = Modifier, content: Color = M
  * that is not done.
  */
 @Composable
-private fun GroupToolRow(tool: ToolCallBlock, basePath: String?, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun GroupToolRow(
+    tool: ToolCallBlock,
+    basePath: String?,
+    modifier: Modifier = Modifier,
+    cardModifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val resources = LocalContext.current.resources
     val tokens = MaterialTheme.hapiTokens
     val presentation: ToolCardPresentation = remember(tool, basePath, resources) {
@@ -201,7 +238,7 @@ private fun GroupToolRow(tool: ToolCallBlock, basePath: String?, modifier: Modif
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = tokens.bg,
-        modifier = Modifier
+        modifier = cardModifier
             .fillMaxWidth()
             .border(1.dp, tokens.border, RoundedCornerShape(16.dp))
             .padding(1.dp)

@@ -1474,6 +1474,9 @@
     <string name="new_session_error_no_available_agents">このマシンには対応する Agent がインストールされていません。</string>
     <string name="new_session_error_selected_agent_unavailable">選択した Agent はこのマシンで利用できなくなりました。更新して別の Agent を選択してください。</string>
     <string name="chat_back_to_latest">最新へ戻る ↓</string>
+    <string name="chat_search_target_unavailable">検索対象のメッセージは既に存在しません。</string>
+    <string name="chat_search_locating">メッセージを特定中…</string>
+    <string name="chat_search_locate_failed">メッセージを読み込めませんでした。タップで再試行。</string>
     <string name="chat_history_retry">履歴を読み込めませんでした。タップして再試行してください。</string>
     <string name="chat_history_continue">履歴の読み込みを続ける</string>
     <string name="chat_history_load">以前のメッセージを読み込む</string>

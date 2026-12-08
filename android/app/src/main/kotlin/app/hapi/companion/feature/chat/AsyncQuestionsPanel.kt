@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,6 +24,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -29,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
@@ -50,6 +54,7 @@ import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.chat.ToolPermission
 import app.hapi.protocol.chat.isAsyncRequestUserInput
 import app.hapi.protocol.wire.AgentStateRequest
+import kotlinx.coroutines.flow.first
 
 /**
  * One of the panel's questions: the request's key in `agentState.requests`,
@@ -129,11 +134,31 @@ internal fun AsyncQuestionsPanel(
     overrides: Map<String, PermissionRowOverride>,
     onAction: (requestId: String, action: PermissionAction) -> Unit,
     modifier: Modifier = Modifier,
+    targetRequestId: String? = null,
+    targetVersion: Int = 0,
+    onTargetConsumed: () -> Unit = {},
 ) {
     // Said before the early return: a panel whose questions all went and new ones came back keeps its fold.
     var expanded by rememberSaveable { mutableStateOf(false) }
     var openIds by rememberSaveable(stateSaver = listSaver<List<String>, String>(save = { it }, restore = { it })) {
         mutableStateOf(emptyList())
+    }
+    val targetAvailable = targetRequestId != null && questions.any { it.id == targetRequestId }
+    val targetRequester = remember { BringIntoViewRequester() }
+    var consumedTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var targetPlaced by remember(targetRequestId, targetVersion) { mutableStateOf(false) }
+    LaunchedEffect(targetRequestId, targetVersion, targetAvailable) {
+        val id = targetRequestId ?: return@LaunchedEffect
+        val target = id to targetVersion
+        if (!targetAvailable || consumedTarget == target) return@LaunchedEffect
+        expanded = true
+        if (id !in openIds) openIds = openIds + id
+        // The panel is height-capped: an open form below the fold still needs
+        // its header brought into view. Never focus a field or submit an answer.
+        snapshotFlow { targetPlaced }.first { it }
+        targetRequester.bringIntoView()
+        consumedTarget = target
+        onTargetConsumed()
     }
     if (questions.isEmpty()) return
 
@@ -220,6 +245,11 @@ internal fun AsyncQuestionsPanel(
                             onToggle = { openIds = if (question.id in openIds) openIds - question.id else openIds + question.id },
                             onAction = onAction,
                             modifier = Modifier.padding(top = 8.dp),
+                            summaryModifier = if (expanded && question.id == targetRequestId && question.id in openIds) {
+                                Modifier.bringIntoViewRequester(targetRequester).onGloballyPositioned { targetPlaced = true }
+                            } else {
+                                Modifier
+                            },
                         )
                     }
                 }
@@ -249,6 +279,7 @@ private fun AsyncQuestionItem(
     onToggle: () -> Unit,
     onAction: (requestId: String, action: PermissionAction) -> Unit,
     modifier: Modifier = Modifier,
+    summaryModifier: Modifier = Modifier,
 ) {
     val tool = remember(question.id, question.request) { asyncQuestionTool(question) }
     val summary = asyncQuestionSummary(question)
@@ -269,7 +300,7 @@ private fun AsyncQuestionItem(
             .padding(1.dp),
     ) {
         Row(
-            modifier = Modifier
+            modifier = summaryModifier
                 .fillMaxWidth()
                 .clickable(role = Role.Button, onClick = onToggle)
                 .testTag("async-question-${question.id}-summary")

@@ -15,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import app.hapi.companion.R
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.CreateBotDialog
 import app.hapi.companion.feature.sessions.MarkAllReadDialog
 import app.hapi.companion.feature.sessions.SessionExportSupport
@@ -37,7 +38,7 @@ fun HomeScreen(
     onSwitchHub: (String) -> Unit,
     onPairAnotherHub: () -> Unit,
     onSignOut: () -> Unit,
-    onOpenSession: (sessionId: String) -> Unit,
+    onOpenSession: (sessionId: String, target: ChatOpenTarget?) -> Unit,
     /** "+" FAB on the session list → new-session form (B-M3d). */
     onNewSession: (() -> Unit)? = null,
     onNewSessionInGroup: ((machineId: String?, directory: String) -> Unit)? = null,
@@ -155,7 +156,7 @@ fun HomeScreen(
             onCreateBot = viewModel::createBot,
             onCreated = { bot ->
                 createBotOpen = false
-                bot.homeChatSessionId?.let(onOpenSession)
+                bot.homeChatSessionId?.let { onOpenSession(it, null) }
             },
             onDismiss = { createBotOpen = false },
         )

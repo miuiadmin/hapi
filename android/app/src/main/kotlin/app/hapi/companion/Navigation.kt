@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -30,12 +31,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavHostController
+import androidx.navigation.NavOptionsBuilder
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -117,6 +121,7 @@ import app.hapi.companion.feature.scratchlist.ScratchlistMedia
 import app.hapi.companion.feature.scratchlist.ScratchlistScreen
 import app.hapi.companion.feature.scratchlist.ScratchlistViewModel
 import app.hapi.companion.feature.sessions.ApiSessionContentSearchGateway
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.InMemorySessionListOrderStore
 import app.hapi.companion.feature.sessions.SessionListOrderStore
 import app.hapi.companion.feature.sessions.SessionGroupCollapsePrefs
@@ -149,6 +154,7 @@ import kotlinx.serialization.json.JsonObject
 import java.util.Base64
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -169,9 +175,24 @@ object Routes {
     fun share(requestId: String) = "share/$requestId"
 
     /** Read-only chat (B-M2d2). */
-    const val CHAT = "chat/{sessionId}"
+    const val CHAT = "chat/{sessionId}?messageId={messageId}&messageQuery={messageQuery}&pendingRequestId={pendingRequestId}"
 
-    fun chat(sessionId: String) = "chat/$sessionId"
+    fun chat(sessionId: String, target: ChatOpenTarget? = null): String = buildString {
+        append("chat/").append(sessionId)
+        val destination = target?.normalized() ?: return@buildString
+        destination.messageId?.let { id ->
+            append("?messageId=").append(encodeChatArgument(id))
+            append("&messageQuery=").append(encodeChatArgument(checkNotNull(destination.messageQuery)))
+        }
+        destination.pendingRequestId?.let { id ->
+            append(if (destination.messageId == null) '?' else '&')
+            append("pendingRequestId=").append(encodeChatArgument(id))
+        }
+    }
+
+    // StringType reserves the literal "null". Padding survives its parser and
+    // is then stripped by target normalization, preserving a search for “null”.
+    private fun encodeChatArgument(value: String): String = Uri.encode(if (value == "null") "$value " else value)
 
     /** Session files browser (B-M4c): Changes / Browse / Search tabs. */
     const val FILES = "chat/{sessionId}/files"
@@ -282,6 +303,17 @@ fun HapiNavigation() {
     val currentEntry by navController.currentBackStackEntryAsState()
     val navigationScope = rememberCoroutineScope()
     val composedChat = remember { mutableStateOf<ComposedChat?>(null) }
+
+    fun openChatFromHub(
+        source: HubGraph,
+        sessionId: String,
+        target: ChatOpenTarget? = null,
+        options: NavOptionsBuilder.() -> Unit = {},
+    ) {
+        if (graph.hubRegistry.activeHubUrl != source.hubUrl || graph.activeHubGraph.value !== source) return
+        navController.navigateHubChat(source.hubUrl, sessionId, target, options)
+    }
+
     val startDestination = remember {
         if (graph.hubRegistry.activeHubUrl == null) Routes.PAIRING else Routes.HOME
     }
@@ -325,8 +357,8 @@ fun HapiNavigation() {
         }
         graph.pendingOpenSessionId.value = null
         graph.pendingOpenSessionHubUrl.value = null
-        if (graph.hubRegistry.activeHubUrl != null) {
-            navController.navigate(Routes.chat(sessionId)) {
+        graph.hubRegistry.activeHubUrl?.let { hubUrl ->
+            navController.navigateHubChat(hubUrl, sessionId) {
                 // Keep the stack shallow: back always lands on the list.
                 popUpTo(Routes.HOME)
                 launchSingleTop = true
@@ -358,11 +390,16 @@ fun HapiNavigation() {
                 return@LaunchedEffect
             }
             if (activeHubGraph?.hubUrl != hubUrl) return@LaunchedEffect
-            if (currentEntry?.arguments?.getString("sessionId") == target.sessionId) return@LaunchedEffect
+            val current = currentEntry
+            if (current != null && current.arguments?.getString("sessionId") == target.sessionId &&
+                (current.destination.route != Routes.CHAT || current.isChatFromHub(hubUrl))
+            ) return@LaunchedEffect
             // In particular, return to the very same chat holder when sharing
             // to the chat that was already open: preserve its attachment tray.
-            if (!navController.popBackStack(Routes.chat(target.sessionId), inclusive = false)) {
-                navController.navigate(Routes.chat(target.sessionId)) {
+            val chatRoute = Routes.chat(target.sessionId)
+            val existing = runCatching { navController.getBackStackEntry(chatRoute) }.getOrNull()
+            if (existing?.isChatFromHub(hubUrl) != true || !navController.popBackStack(chatRoute, inclusive = false)) {
+                navController.navigateHubChat(hubUrl, target.sessionId) {
                     popUpTo(Routes.HOME)
                     launchSingleTop = true
                 }
@@ -511,7 +548,7 @@ fun HapiNavigation() {
                         onSwitchHub = { hub -> scope.launch { graph.hubRegistry.setActiveHub(hub) } },
                         onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
                         onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
-                        onOpenSession = { sessionId -> navController.navigate(Routes.chat(sessionId)) },
+                        onOpenSession = { sessionId, target -> openChatFromHub(hubGraph, sessionId, target) },
                         onNewSession = { navController.navigate(Routes.newSession()) },
                         onNewSessionInGroup = { machineId, directory ->
                             navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
@@ -692,11 +729,19 @@ fun HapiNavigation() {
 
         composable(
             route = Routes.CHAT,
-            arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+            arguments = chatNavArguments,
         ) { entry ->
             val sessionId = entry.arguments?.getString("sessionId") ?: return@composable
             val hubGraph = activeHubGraph?.takeIf { it.hubUrl == registryState.activeHubUrl } ?: return@composable
+            // NavHost can still compose the outgoing chat after the Hub graph
+            // swapped. Never build a holder (or fetch a route target) in that Hub.
+            if (!entry.isChatFromHub(hubGraph.hubUrl)) return@composable
+            if (entry.chatSourceHub() == null) {
+                if (navController.currentBackStackEntry !== entry) return@composable
+                SideEffect { entry.bindChatSourceHub(hubGraph.hubUrl) }
+            }
             val appContext = LocalContext.current.applicationContext
+            val routeTarget = entry.chatOpenTarget()
 
             // Feed the FCM suppress-when-open rule: while this chat is on
             // screen, its session's pushes stay silent (SSE already shows
@@ -712,8 +757,20 @@ fun HapiNavigation() {
             }
             val holder = viewModel<ChatViewModelHolder>(
                 key = "chat:${hubGraph.hubUrl}:$sessionId",
-                factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
+                factory = viewModelFactory {
+                    ChatViewModelHolder(
+                        hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext,
+                        initialTarget = routeTarget,
+                        targetState = routeTarget?.let { entry.savedStateHandle },
+                    )
+                },
             )
+            val targetConsumed by holder.viewModel.initialTargetConsumed.collectAsState()
+            LaunchedEffect(entry, currentEntry, targetConsumed) {
+                if (routeTarget != null && targetConsumed && graph.activeHubGraph.value === hubGraph) {
+                    navController.replaceConsumedChatTarget(entry, sessionId)
+                }
+            }
             val voiceSettings by graph.voicePrefs.settings.collectAsState(initial = app.hapi.companion.feature.settings.VoiceSettings())
             val chatShortcuts by graph.chatShortcutsPrefs.shortcuts.collectAsState(initial = app.hapi.companion.feature.settings.ChatShortcuts.DEFAULT)
             DisposableEffect(holder) {
@@ -777,7 +834,7 @@ fun HapiNavigation() {
                     onNavigateToSession = { supersededId ->
                         // Resume/reopen handed the conversation to a different id:
                         // replace this chat entry with the superseding session.
-                        navController.navigate(Routes.chat(supersededId)) {
+                        openChatFromHub(hubGraph, supersededId) {
                             popUpTo(Routes.CHAT) { inclusive = true }
                         }
                     },
@@ -798,7 +855,7 @@ fun HapiNavigation() {
                         navController.navigate(Routes.fileViewer(sessionId, path, mode = "file", line = line))
                     },
                     onOpenScratchlist = { navController.navigate(Routes.scratchlist(sessionId)) },
-                    onOpenSession = { targetId -> navController.navigate(Routes.chat(targetId)) },
+                    onOpenSession = { targetId, target -> openChatFromHub(hubGraph, targetId, target) },
                     onOpenTerminal = { navController.navigate(Routes.terminal(sessionId)) },
                     sessionExport = hubGraph.sessionExportSupport,
                 )
@@ -843,14 +900,21 @@ fun HapiNavigation() {
             // drops into the live composer: both come from the chat ViewModel of the entry below this route (the
             // scratchlist route's way: same holder key, the chat entry as owner). Only when that entry is this
             // session's; without it the page has a plain header and no such menu item.
-            val chatHolder = remember(entry, sessionId) {
+            val chatHolder = remember(entry, sessionId, hubGraph.hubUrl) {
                 runCatching { navController.getBackStackEntry(Routes.CHAT) }.getOrNull()
-                    ?.takeIf { it.arguments?.getString("sessionId") == sessionId }
+                    ?.takeIf { it.arguments?.getString("sessionId") == sessionId && it.isChatFromHub(hubGraph.hubUrl) }
             }?.let { owner ->
                 viewModel<ChatViewModelHolder>(
                     viewModelStoreOwner = owner,
                     key = "chat:${hubGraph.hubUrl}:$sessionId",
-                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
+                    factory = viewModelFactory {
+                        val target = owner.chatOpenTarget()
+                        ChatViewModelHolder(
+                            hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext,
+                            initialTarget = target,
+                            targetState = target?.let { owner.savedStateHandle },
+                        )
+                    },
                 )
             }
             // Only the header of the conversation is read, not its whole state: the conversation may be streaming
@@ -943,14 +1007,22 @@ fun HapiNavigation() {
             // this route (same holder key + the chat entry as owner), so the
             // inserted text lands in the live composer state, not a stale
             // draft. Guarded: without a chat below, the affordance hides.
-            val chatEntry = remember(entry) {
+            val chatEntry = remember(entry, sessionId, hubGraph.hubUrl) {
                 runCatching { navController.getBackStackEntry(Routes.CHAT) }.getOrNull()
+                    ?.takeIf { it.arguments?.getString("sessionId") == sessionId && it.isChatFromHub(hubGraph.hubUrl) }
             }
             val chatHolder = chatEntry?.let { owner ->
                 viewModel<ChatViewModelHolder>(
                     viewModelStoreOwner = owner,
                     key = "chat:${hubGraph.hubUrl}:$sessionId",
-                    factory = viewModelFactory { ChatViewModelHolder(hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext) },
+                    factory = viewModelFactory {
+                        val target = owner.chatOpenTarget()
+                        ChatViewModelHolder(
+                            hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext,
+                            initialTarget = target,
+                            targetState = target?.let { owner.savedStateHandle },
+                        )
+                    },
                 )
             }
             ScratchlistScreen(
@@ -1005,7 +1077,7 @@ fun HapiNavigation() {
                 onCreated = { sessionId ->
                     // Navigate-replace: the form pops so back from the new
                     // chat lands on the session list, not a stale form.
-                    navController.navigate(Routes.chat(sessionId)) {
+                    openChatFromHub(hubGraph, sessionId) {
                         popUpTo(Routes.HOME)
                         launchSingleTop = true
                     }
@@ -1146,8 +1218,8 @@ fun HapiNavigation() {
                         onSwitchHub = { hub -> sidebarScope.launch { graph.hubRegistry.setActiveHub(hub) } },
                         onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
                         onSignOut = { sidebarScope.launch { graph.signOut(wideHubUrl) } },
-                        onOpenSession = { sessionId ->
-                            navController.navigate(Routes.chat(sessionId)) {
+                        onOpenSession = { sessionId, target ->
+                            openChatFromHub(wideHubGraph, sessionId, target) {
                                 popUpTo(Routes.HOME)
                                 launchSingleTop = true
                             }
@@ -1353,6 +1425,58 @@ private class SessionListViewModelHolder : ViewModel() {
     }
 }
 
+private const val CHAT_TARGET_CONSUMED = "chatTargetConsumed"
+private const val CHAT_SOURCE_HUB = "chatSourceHub"
+
+internal val chatNavArguments = listOf(
+    navArgument("sessionId") { type = NavType.StringType },
+) + listOf("messageId", "messageQuery", "pendingRequestId").map { name ->
+    navArgument(name) {
+        type = NavType.StringType
+        nullable = true
+        defaultValue = null
+    }
+}
+
+internal fun NavBackStackEntry.chatOpenTarget(): ChatOpenTarget? = arguments?.let {
+    ChatOpenTarget(it.getString("messageId"), it.getString("messageQuery"), it.getString("pendingRequestId")).normalized()
+}
+
+internal fun NavHostController.navigateHubChat(
+    hubUrl: String,
+    sessionId: String,
+    target: ChatOpenTarget? = null,
+    options: NavOptionsBuilder.() -> Unit = {},
+) {
+    navigate(Routes.chat(sessionId, target)) {
+        options()
+        // popUpTo(Home) may do nothing after a notification opened chat over
+        // pairing. A new target must not reuse the old holder's consumed state.
+        if (target != null) launchSingleTop = false
+    }
+    currentBackStackEntry?.takeIf { it.destination.route == Routes.CHAT }?.bindChatSourceHub(hubUrl)
+}
+
+private fun NavBackStackEntry.chatSourceHub(): String? = savedStateHandle.get<String>(CHAT_SOURCE_HUB)
+
+private fun NavBackStackEntry.bindChatSourceHub(hubUrl: String) {
+    savedStateHandle[CHAT_SOURCE_HUB] = hubUrl
+}
+
+internal fun NavBackStackEntry.isChatFromHub(hubUrl: String): Boolean {
+    if (lifecycle.currentState == Lifecycle.State.DESTROYED) return false
+    // Plain routes from older saved stacks / Hub toasts can claim the active
+    // Hub on their first render. Never invent a source for an existing target.
+    return chatSourceHub()?.let { it == hubUrl } ?: (chatOpenTarget() == null)
+}
+
+/** Replace only the current entry's arguments, preserving its ViewModel and reader. */
+internal fun NavHostController.replaceConsumedChatTarget(entry: NavBackStackEntry, sessionId: String) {
+    if (currentBackStackEntry !== entry || entry.chatOpenTarget() == null) return
+    val hubUrl = entry.chatSourceHub() ?: return
+    navigateHubChat(hubUrl, sessionId) { launchSingleTop = true }
+}
+
 /** Same shell for the per-session [ChatViewModel] (+ its dictation controller). */
 private class ChatViewModelHolder(
     hubGraph: HubGraph,
@@ -1360,6 +1484,8 @@ private class ChatViewModelHolder(
     dictationPrefs: app.hapi.companion.feature.chat.composer.DictationPrefs,
     sessionId: String,
     appContext: Context,
+    initialTarget: ChatOpenTarget? = null,
+    targetState: SavedStateHandle? = null,
 ) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1387,7 +1513,17 @@ private class ChatViewModelHolder(
         refreshFeatures = hubGraph::refreshFeatures,
         botStore = hubGraph.botStore,
         botApi = hubGraph.session.api,
+        initialTarget = initialTarget?.takeUnless { targetState?.get<Boolean>(CHAT_TARGET_CONSUMED) == true },
     )
+
+    init {
+        // A target can go stale while Files or another destination covers this entry.
+        // Remember consumption even if a state save beats the visible route replacement.
+        if (targetState != null) scope.launch(Dispatchers.Main) {
+            viewModel.initialTargetConsumed.first { it }
+            targetState[CHAT_TARGET_CONSUMED] = true
+        }
+    }
 
     /**
      * Holder-scoped so a recording survives rotation; [onCleared] discards
@@ -1846,17 +1982,19 @@ internal fun HandleActiveHubNavigation(navController: NavHostController, activeH
     LaunchedEffect(activeHubUrl) {
         val hubChanged = lastHandledHubUrl != activeHubUrl
         lastHandledHubUrl = activeHubUrl
+        val currentEntry = navController.currentBackStackEntry
+        val currentRoute = currentEntry?.destination?.route
         if (activeHubUrl == null) {
             val onPairing = navController.currentDestination
                 ?.hierarchy?.any { it.route == Routes.PAIRING } == true
             if (!onPairing) {
                 navController.navigateClearingBackStack(Routes.PAIRING)
             }
-        } else if (hubChanged) {
-            val currentEntry = navController.currentBackStackEntry
-            val currentRoute = currentEntry?.destination?.route
+        } else if (hubChanged || (currentRoute == Routes.CHAT && currentEntry?.isChatFromHub(activeHubUrl) != true)) {
             if (currentRoute in hubScopedSessionRoutes) {
-                navController.popBackStack(Routes.HOME, inclusive = false)
+                if (!navController.popBackStack(Routes.HOME, inclusive = false)) {
+                    navController.navigateClearingBackStack(Routes.HOME)
+                }
             } else if (
                 currentRoute == Routes.SHARE &&
                 navController.previousBackStackEntry?.destination?.route in hubScopedSessionRoutes

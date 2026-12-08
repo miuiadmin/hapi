@@ -206,7 +206,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun SessionListScreen(
     viewModel: SessionListViewModel,
-    onOpenSession: (sessionId: String) -> Unit,
+    onOpenSession: (sessionId: String, target: ChatOpenTarget?) -> Unit,
     modifier: Modifier = Modifier,
     /** null ⇒ no export entry in the actions sheet (tests / previews). */
     sessionExport: SessionExportSupport? = null,
@@ -323,7 +323,7 @@ fun SessionListScreen(
     LaunchedEffect(viewModel) {
         viewModel.reopened.collect { sessionId ->
             viewModel.onSessionOpened(sessionId)
-            onOpenSession(sessionId)
+            onOpenSession(sessionId, null)
         }
     }
 
@@ -381,7 +381,7 @@ fun SessionListScreen(
                                     state = botListState,
                                     onOpenSession = { sessionId ->
                                         viewModel.onSessionOpened(sessionId)
-                                        onOpenSession(sessionId)
+                                        onOpenSession(sessionId, null)
                                     },
                                     onArchiveBot = viewModel::archiveBot,
                                     onRetry = viewModel::refreshBots,
@@ -440,7 +440,7 @@ fun SessionListScreen(
                                         state = botListState,
                                         onOpenSession = { sessionId ->
                                             viewModel.onSessionOpened(sessionId)
-                                            onOpenSession(sessionId)
+                                            onOpenSession(sessionId, null)
                                         },
                                         onArchiveBot = viewModel::archiveBot,
                                         onRetry = viewModel::refreshBots,
@@ -449,9 +449,9 @@ fun SessionListScreen(
                             } else {
                                 null
                             },
-                            onOpen = { sessionId ->
+                            onOpen = { sessionId, target ->
                                 viewModel.onSessionOpened(sessionId)
-                                onOpenSession(sessionId)
+                                onOpenSession(sessionId, target)
                             },
                             onLongPress = { row, at ->
                                 // Seed the Cursor reopen gate before the menu
@@ -841,7 +841,7 @@ private const val FOLD = "fold"
 @Composable
 internal fun SessionRows(
     sections: List<SessionSectionUi>,
-    onOpen: (String) -> Unit,
+    onOpen: (String, ChatOpenTarget?) -> Unit,
     onLongPress: (SessionRowUi, Offset) -> Unit,
     onToggleGroup: (String) -> Unit,
     /** A group header long-pressed: its key, the name it shows, the directory it stands for, and where. */
@@ -1098,7 +1098,7 @@ private fun SessionRowsBlock(
     showStoppedTime: Boolean,
     showPrChip: Boolean,
     prChipDisplay: PrChipDisplayProfile?,
-    onOpen: (String) -> Unit,
+    onOpen: (String, ChatOpenTarget?) -> Unit,
     onLongPress: (SessionRowUi, Offset) -> Unit,
 ) {
     Column(
@@ -1435,7 +1435,7 @@ internal fun sessionRowMarks(row: SessionRowUi, detailedStatus: Boolean, inRunni
 @Composable
 private fun SessionRow(
     row: SessionRowUi,
-    onOpen: (String) -> Unit,
+    onOpen: (String, ChatOpenTarget?) -> Unit,
     onLongPress: (SessionRowUi, Offset) -> Unit,
     inRunningSection: Boolean = false,
     /** Inside a directory group: the header names the project, so the row shows a worktree's name at most. */
@@ -1497,7 +1497,9 @@ private fun SessionRow(
                 }
             }
             .combinedClickable(
-                onClick = { onOpen(row.id) },
+                onClick = {
+                    onOpen(row.id, row.contentHit?.let { ChatOpenTarget(messageId = it.messageId, messageQuery = it.messageQuery) })
+                },
                 onLongClick = {
                     val pressed = pressedAt
                     val at = if (position != null && pressed != Offset.Unspecified) position?.localToWindow(pressed) else null
@@ -1512,7 +1514,13 @@ private fun SessionRow(
         AgentIconWithPresence(row, compact = compact, showPresenceBadge = rowPrefs.showPresenceBadge)
         Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            SessionRowHeaderLine(row, inRunningSection, detailedStatus, now, showStoppedTime, showPrChip, prChipDisplay)
+            val pendingRequestId = summary.pendingRequests.firstOrNull()?.id?.takeIf { it.isNotBlank() }
+            SessionRowHeaderLine(
+                row, inRunningSection, detailedStatus, now, showStoppedTime, showPrChip, prChipDisplay,
+                onOpenPending = pendingRequestId?.let { requestId ->
+                    { onOpen(row.id, ChatOpenTarget(pendingRequestId = requestId)) }
+                },
+            )
             row.contentHit?.let { hit -> ContentHitLine(hit) }
             row.runningJob?.let { AttachedJobLine(it, now) }
             if (!meta.isNullOrEmpty()) MetaLine(meta)
@@ -1630,6 +1638,7 @@ private fun SessionRowHeaderLine(
     showStoppedTime: Boolean,
     showPrChip: Boolean = false,
     prChipDisplay: PrChipDisplayProfile? = null,
+    onOpenPending: (() -> Unit)? = null,
 ) {
     val summary = row.summary
     val tokens = MaterialTheme.hapiTokens
@@ -1654,10 +1663,21 @@ private fun SessionRowHeaderLine(
         // 14px in the warning color: what asks for the operator.
         marks.requestKind?.let { kind ->
             Spacer(modifier = Modifier.width(8.dp))
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                val label = stringResource(
-                    if (kind == RequestKind.Permission) R.string.sessions_item_permission else R.string.sessions_item_needs_input,
-                )
+            val label = stringResource(
+                if (kind == RequestKind.Permission) R.string.sessions_item_permission else R.string.sessions_item_needs_input,
+            )
+            val badgeModifier = if (onOpenPending != null) {
+                Modifier.clickable(role = Role.Button, onClick = onOpenPending)
+                    .semantics { if (marks.pendingWord) contentDescription = label }
+                    .testTag("session-pending-request")
+            } else {
+                Modifier
+            }
+            Row(
+                modifier = badgeModifier,
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
                 Icon(
                     imageVector = if (kind == RequestKind.Permission) HapiIcons.Hand else HapiIcons.Message,
                     contentDescription = if (marks.pendingWord) null else label,
@@ -2457,7 +2477,7 @@ private fun SessionRowsPreview() {
                     ),
                 ),
                 nowMs = now,
-                onOpen = {},
+                onOpen = { _, _ -> },
                 onLongPress = { _, _ -> },
                 onToggleGroup = {},
             )

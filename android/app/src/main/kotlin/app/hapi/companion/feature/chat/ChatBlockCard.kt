@@ -80,22 +80,37 @@ fun ChatBlockCard(
     basePath: String?,
     modifier: Modifier = Modifier,
     processSteps: Int? = null,
+) = ChatBlockCard(block, basePath, modifier, processSteps, target = null)
+
+/** The transcript can mark a single card, including a target nested in a group. */
+internal data class TranscriptCardTarget(val memberId: String?, val revealKey: String?, val modifier: Modifier)
+
+@Composable
+internal fun ChatBlockCard(
+    block: VisibleChatBlock,
+    basePath: String?,
+    modifier: Modifier,
+    processSteps: Int?,
+    target: TranscriptCardTarget?,
 ) {
+    val cardMarker = target?.takeIf { it.memberId == null }?.modifier ?: Modifier
+    val cardModifier = modifier.then(cardMarker)
     when (block) {
-        is UserTextBlock -> UserTextBlockView(block, modifier)
-        is AgentTextBlock -> AgentTextBlockView(block, modifier)
-        is AgentReasoningBlock -> AgentReasoningBlockView(block, modifier)
-        is AgentEventBlock -> AgentEventBlockView(block, modifier)
-        is CliOutputBlock -> CliOutputBlockView(block, modifier)
-        is GeneratedImageBlock -> GeneratedImageBlockView(block, modifier)
-        is CodexReviewBlock -> CodexReviewBlockView(block, modifier)
-        is ToolCallBlock -> ToolCallBlockView(block, basePath, modifier, processSteps)
+        is UserTextBlock -> UserTextBlockView(block, modifier, bubbleModifier = cardMarker)
+        is AgentTextBlock -> AgentTextBlockView(block, cardModifier)
+        is AgentReasoningBlock -> AgentReasoningBlockView(block, cardModifier)
+        is AgentEventBlock -> AgentEventBlockView(block, cardModifier)
+        is CliOutputBlock -> CliOutputBlockView(block, cardModifier)
+        is GeneratedImageBlock -> GeneratedImageBlockView(block, cardModifier)
+        is CodexReviewBlock -> CodexReviewBlockView(block, cardModifier)
+        is ToolCallBlock -> ToolCallBlockView(block, basePath, cardModifier, processSteps)
         is ToolGroupBlock -> if (LocalChatSettings.current.toolCardDisplayMode == ToolCardDisplayMode.GROUPED) {
-            ToolGroupBlockView(block, basePath, modifier)
+            ToolGroupBlockView(block, basePath, cardModifier, target?.takeIf { it.memberId != null })
         } else {
-            Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(modifier = cardModifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 block.tools.forEach { tool ->
-                    ToolCallBlockView(tool, basePath)
+                    val memberModifier = target?.takeIf { it.memberId == tool.id }?.modifier ?: Modifier
+                    ToolCallBlockView(tool, basePath, memberModifier)
                 }
             }
         }

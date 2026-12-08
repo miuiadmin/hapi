@@ -20,6 +20,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import app.hapi.companion.R
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.wire.BotCounts
 import app.hapi.protocol.wire.BotItem
@@ -147,7 +148,7 @@ class BotLedgerTest {
                 BotLedgerSheetContent(
                     state = state,
                     onDismiss = {},
-                    onOpenSession = {},
+                    onOpenSession = { _, _ -> },
                     onRetry = {},
                     onSelectTab = vm::setTab,
                     onTogglePaused = vm::togglePaused,
@@ -291,18 +292,40 @@ class BotLedgerTest {
     }
 
     @Test
+    fun `ledger Answer opens the session at the request`() {
+        val gateway = FakeLedgerGateway(
+            sampleBot(),
+            needsYou = mutableListOf(NeedsYouEntry(kind = "request", sessionId = "worker", requestId = "req-42")),
+        )
+        val opened = mutableListOf<Pair<String, ChatOpenTarget?>>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val viewModel = BotLedgerViewModel("b1", gateway, scope, initialBot = gateway.bot)
+            runBlocking { viewModel.refreshNow() }
+            mountContent(viewModel, onOpenSession = { id, target -> opened += id to target })
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            compose.onNodeWithText(context.getString(R.string.bots_ledger_go_answer)).performClick()
+            compose.runOnIdle {
+                assertEquals(listOf<Pair<String, ChatOpenTarget?>>("worker" to ChatOpenTarget(pendingRequestId = "req-42")), opened)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun `large worker list scrolls in a compact ledger without blocking item creation`() {
         val workers = List(40) { index -> BotWorker(sessionId = "worker-$index", name = "Worker $index", active = true) }
         val items = MutableList(24) { index ->
             BotItem("work-$index", "b1", "s-home", index + 1, "Queued fixture $index", "working")
         }
         val gateway = FakeLedgerGateway(sampleBot().copy(counts = BotCounts(workers = workers.size)), items, workers = workers)
-        val openedSessions = mutableListOf<String>()
+        val openedSessions = mutableListOf<Pair<String, ChatOpenTarget?>>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
             val viewModel = BotLedgerViewModel("b1", gateway, scope, initialBot = gateway.bot)
             runBlocking { viewModel.refreshNow() }
-            mountContent(viewModel, modifier = Modifier.size(width = 360.dp, height = 560.dp), onOpenSession = { openedSessions += it })
+            mountContent(viewModel, modifier = Modifier.size(width = 360.dp, height = 560.dp), onOpenSession = { id, target -> openedSessions += id to target })
             compose.onNodeWithTag("bot-tab-in-progress").performClick().assertIsSelected()
             compose.onNodeWithTag("bot-workers-footer").assertIsDisplayed().performClick()
 
@@ -331,7 +354,7 @@ class BotLedgerTest {
             compose.onNodeWithTag("bot-new-item-submit").performScrollTo().assertIsDisplayed().performClick()
             compose.onNodeWithTag("bot-new-item-form").assertDoesNotExist()
             compose.runOnIdle {
-                assertEquals(listOf(workers.last().sessionId), openedSessions)
+                assertEquals(listOf<Pair<String, ChatOpenTarget?>>(workers.last().sessionId to null), openedSessions)
                 assertEquals(listOf(CreateBotItemRequest(title = "Inspect short layout")), gateway.created)
             }
         } finally {
@@ -342,7 +365,7 @@ class BotLedgerTest {
     private fun mountContent(
         viewModel: BotLedgerViewModel,
         modifier: Modifier = Modifier,
-        onOpenSession: (String) -> Unit = {},
+        onOpenSession: (String, ChatOpenTarget?) -> Unit = { _, _ -> },
     ) {
         compose.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {

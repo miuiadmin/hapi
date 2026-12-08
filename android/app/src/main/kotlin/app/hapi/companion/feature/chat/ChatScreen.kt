@@ -114,6 +114,7 @@ import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.DeleteSessionDialog
 import app.hapi.companion.feature.sessions.LinkPrDialog
 import app.hapi.companion.feature.sessions.LinkedPrMenuInfo
@@ -142,6 +143,7 @@ import app.hapi.protocol.chat.ConversationOutlineItem
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.buildMessageMetadataLabels
 import app.hapi.protocol.chat.messageMetadataForBlock
+import app.hapi.protocol.window.MessageWindowLogic.CONTEXT_TARGET_UNAVAILABLE_WARNING
 import app.hapi.protocol.wire.SessionTaskDeleteResponse
 import java.io.File
 
@@ -210,7 +212,7 @@ internal fun ChatScreen(
     /** Markdown file citations → file viewer (full mode; optional line hint). */
     onOpenFile: (path: String, line: Int?) -> Unit = { _, _ -> },
     /** Markdown session citations → push that session's chat (web SessionPathAnchor parity). */
-    onOpenSession: (String) -> Unit = {},
+    onOpenSession: (String, ChatOpenTarget?) -> Unit = { _, _ -> },
     /** null ⇒ no scratchlist top-bar entry (tests / previews). */
     onOpenScratchlist: (() -> Unit)? = null,
     /** null ⇒ no export entry in the overflow menu (tests / previews). */
@@ -236,6 +238,13 @@ internal fun ChatScreen(
     val historyPaging by viewModel.historyPaging.collectAsState()
     val jumpToken by viewModel.jumpToken.collectAsState()
     val jumpingLatest by viewModel.jumpingLatest.collectAsState()
+    val location by viewModel.locateTarget.collectAsState()
+    val destination = (location as? LocateTarget.Resolving)?.destination
+    val asyncTarget = destination as? LocateTarget.Destination.AsyncQuestion
+    val locationVersion = location?.version ?: 0
+    val targetMessageId = location.messageAnchorId
+    val locatingMessage = targetMessageId != null && location !is LocateTarget.Applied
+    val locateFailure = location as? LocateTarget.Failed
     val composerState by viewModel.composer.collectAsState()
     val pendingSchedule by viewModel.pendingSchedule.collectAsState()
     val codexPlanActions by viewModel.codexPlanActions.collectAsState()
@@ -296,6 +305,15 @@ internal fun ChatScreen(
     // works, sends scheduled ahead — opens over the conversation from its right
     // edge. Closed every time the session is opened.
     var pendingOpen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(locationVersion, asyncTarget, locatingMessage) {
+        // Same-session ledger picks can arrive while a saved overlay hides the
+        // transcript or the async-question panel that needs to take the target.
+        if (asyncTarget != null || locatingMessage) {
+            pendingOpen = false
+            outlineSheetOpen = false
+            if (locatingMessage) agentTerminalVisible = false
+        }
+    }
     // The panel is drawn from under the header's notices to the bottom of the
     // screen, and its tab is centred in the thread alone: all read off what is
     // laid out.
@@ -780,6 +798,9 @@ internal fun ChatScreen(
                             enabled = state.header.active,
                             overrides = state.permissionOverrides,
                             onAction = viewModel::resolvePermission,
+                            targetRequestId = asyncTarget?.requestId,
+                            targetVersion = locationVersion,
+                            onTargetConsumed = { viewModel.consumeLocateTarget(locationVersion) },
                         )
                         // A send that failed because the session was stopped and
                         // would not resume (the notice for a stopped session
@@ -897,7 +918,10 @@ internal fun ChatScreen(
         CompositionLocalProvider(
             LocalMarkdownRenderCache provides viewModel.markdownCache,
             LocalChatMedia provides media,
-            LocalMarkdownLinkHandler provides rememberChatLinkHandler(onOpenFile = onOpenFile, onOpenSession = onOpenSession),
+            LocalMarkdownLinkHandler provides rememberChatLinkHandler(
+                onOpenFile = onOpenFile,
+                onOpenSession = { onOpenSession(it, null) },
+            ),
             LocalChatInteractions provides interactions,
         ) {
             Column(
@@ -998,26 +1022,33 @@ internal fun ChatScreen(
                                 null
                             },
                             waitingRow = threadWaiting,
+                            targetMessageId = targetMessageId,
+                            targetVersion = locationVersion,
+                            targetScrollPending = (destination as? LocateTarget.Destination.Message)?.blockId != null,
+                            onTargetConsumed = { viewModel.consumeLocateTarget(locationVersion) },
                             onOpenWaitingActions = if (threadWaiting != null && threadWaiting.key == waiting.inThread?.key) {
                                 { pendingOpen = true; outlineSheetOpen = false }
                             } else null,
                         )
                     }
-                    if (!state.loadFailed) state.warning?.let { warning ->
-                        Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
-                            DegradedBanner(warning, viewModel::retry)
+                    val windowWarning = state.warning?.takeUnless { state.loadFailed || it == CONTEXT_TARGET_UNAVAILABLE_WARNING }
+                    when {
+                        locateFailure != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
+                            DegradedBanner(
+                                R.string.chat_search_locate_failed,
+                                onRetry = { viewModel.retryLocateTarget(locateFailure.version) },
+                            )
                         }
-                    } else Unit
-                    if (
-                        !state.isInitialLoading &&
-                        !state.loadFailed &&
-                        state.isSyncingTail &&
-                        state.blocks.isNotEmpty() &&
-                        state.warning == null
-                    ) {
-                        Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) {
-                            SyncingTailPill()
+                        locatingMessage -> Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) {
+                            SyncingTailPill(R.string.chat_search_locating, "chat-search-locating")
                         }
+                        windowWarning != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
+                            DegradedBanner(localizedWindowWarningRes(windowWarning), viewModel::retry)
+                        }
+                        !state.isInitialLoading && !state.loadFailed && state.isSyncingTail &&
+                            state.blocks.isNotEmpty() && state.warning == null ->
+                            Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) { SyncingTailPill() }
+                        else -> Unit
                     }
                 }
             }
@@ -1235,9 +1266,11 @@ internal fun ChatScreen(
             viewModel = ledgerVm,
             ledgerTick = botLedgerTicks[ledgerVm.botId] ?: 0L,
             onDismiss = { if (openLedgerBotId == ledgerVm.botId) openLedgerBotId = null },
-            onOpenSession = { sessionId ->
-                // The sheet has already closed. Don't push another copy of this chat.
-                if (sessionId != viewModel.sessionId) onOpenSession(sessionId)
+            onOpenSession = { sessionId, target ->
+                // The sheet has already closed. Locate within this holder rather than
+                // pushing another copy of the same conversation, draft and SSE pipe.
+                if (sessionId != viewModel.sessionId) onOpenSession(sessionId, target)
+                else if (target != null) viewModel.openLocateTarget(target)
             },
             onBotGone = {
                 toasts.showNotice(goneMsg)
@@ -1683,14 +1716,17 @@ internal fun headerSecondaryText(item: HeaderSecondary, showLabels: Boolean, now
 }
 
 @Composable
-private fun SyncingTailPill() {
+private fun SyncingTailPill(
+    @androidx.annotation.StringRes label: Int = R.string.chat_syncing_latest_messages,
+    tag: String = "chat-syncing-tail-pill",
+) {
     Surface(
         shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
         tonalElevation = 2.dp,
         shadowElevation = 2.dp,
-        modifier = Modifier.testTag("chat-syncing-tail-pill"),
+        modifier = Modifier.testTag(tag),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1702,7 +1738,7 @@ private fun SyncingTailPill() {
                 modifier = Modifier.size(12.dp),
             )
             Text(
-                text = stringResource(R.string.chat_syncing_latest_messages),
+                text = stringResource(label),
                 style = MaterialTheme.typography.labelSmall,
             )
         }
@@ -1735,7 +1771,7 @@ internal fun localizedWindowWarningRes(rawWarning: String): Int {
 }
 
 @Composable
-private fun DegradedBanner(warning: String, onRetry: () -> Unit) {
+private fun DegradedBanner(@androidx.annotation.StringRes warningRes: Int, onRetry: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.errorContainer,
         contentColor = MaterialTheme.colorScheme.onErrorContainer,
@@ -1743,7 +1779,7 @@ private fun DegradedBanner(warning: String, onRetry: () -> Unit) {
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                text = stringResource(localizedWindowWarningRes(warning)),
+                text = stringResource(warningRes),
                 style = MaterialTheme.typography.labelMedium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,

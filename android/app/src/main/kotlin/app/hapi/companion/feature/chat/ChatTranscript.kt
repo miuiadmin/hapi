@@ -1,7 +1,10 @@
 package app.hapi.companion.feature.chat
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -44,8 +48,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -78,7 +86,10 @@ import app.hapi.protocol.chat.visibleBlockRole
 import app.hapi.protocol.wire.SessionReadState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 
 private const val HISTORY_KEY = "chat-history-control"
 
@@ -88,7 +99,7 @@ private data class TranscriptItem(val block: VisibleChatBlock) {
 }
 
 /** Positive-order keys preserve the TOP reading anchor, including tall rows
- * whose bottom is still streaming. No prepend invokes scrollToItem. */
+ * whose bottom is still streaming. Ordinary prepends never request a jump. */
 @Composable
 internal fun ChatTranscript(
     state: ChatUiState,
@@ -115,10 +126,36 @@ internal fun ChatTranscript(
      */
     waitingRow: ThreadWaitingRow? = null,
     onOpenWaitingActions: (() -> Unit)? = null,
+    targetMessageId: String? = null,
+    targetVersion: Int = 0,
+    targetScrollPending: Boolean = true,
+    onTargetConsumed: () -> Unit = {},
 ) {
     val rowState = rememberSaveableStateHolder()
     val stateKeys = remember(state.sessionId) { mutableSetOf<String>() }
     val rows = remember(state.blocks) { state.blocks.map(::TranscriptItem) }
+    val targetRow = remember(rows, targetMessageId) {
+        targetMessageId?.let { id ->
+            rows.withIndex().firstNotNullOfOrNull { (index, row) ->
+                when {
+                    row.id == id -> LocateRow(index + 1, row.key, memberId = null)
+                    (row.block as? ToolGroupBlock)?.tools?.any { it.id == id } == true -> LocateRow(index + 1, row.key, id)
+                    else -> null
+                }
+            }
+        }
+    }
+    val currentTargetId by rememberUpdatedState(targetMessageId)
+    val targetPending by rememberUpdatedState(targetScrollPending)
+    var targetHandled by remember(state.sessionId, listState, targetMessageId, targetVersion) { mutableStateOf(false) }
+    // Pending can turn on after the raw ID is resolved to the same block ID.
+    // Keep the effect alive when successful consumption then turns pending off.
+    val locateRequested = targetScrollPending || targetHandled
+    var targetCancelled by remember(state.sessionId, listState, targetMessageId, targetVersion) { mutableStateOf(false) }
+    var targetBounds by remember(state.sessionId, listState, targetMessageId, targetVersion, targetRow?.key) {
+        mutableStateOf<LocateBounds?>(null)
+    }
+    var viewportTop by remember(listState) { mutableStateOf<Float?>(null) }
     val heights = remember(state.sessionId) { mutableMapOf<String, Int>() }
     // The history row's own height, as last laid out (the 1px anchor while it draws nothing).
     var historyHeight by remember(state.sessionId) { mutableIntStateOf(0) }
@@ -135,6 +172,7 @@ internal fun ChatTranscript(
     var followsTail by readingState::followsTail
     var consumedJumpToken by rememberSaveable(state.sessionId) { mutableLongStateOf(0) }
     var correctingTail by remember(state.sessionId) { mutableStateOf(false) }
+    var correctingTarget by remember(state.sessionId) { mutableStateOf(false) }
     var renderedHistoryVersion by remember(state.sessionId) { mutableLongStateOf(-1) }
     var renderedMessagesVersion by remember(state.sessionId) { mutableLongStateOf(-1) }
     val currentRows by rememberUpdatedState(rows)
@@ -157,7 +195,9 @@ internal fun ChatTranscript(
     SideEffect {
         val firstContent = hasTimelineContent && !entryPositionRequested
         val newWaiting = waitingItemKey != null && waitingItemKey != previousPendingKey
-        if ((firstContent || newWaiting) && readingState.followsTail && !isDragged && !listState.isScrollInProgress) {
+        if (targetMessageId != null) readingState.followsTail = false
+        if (targetMessageId == null && (firstContent || newWaiting) && readingState.followsTail &&
+            !isDragged && !listState.isScrollInProgress) {
             // A new optimistic bubble lands at its final position at once.
             // An echo or acknowledgement never asks the list to move again.
             listState.requestScrollToItem(lastItemIndex, Int.MAX_VALUE)
@@ -208,8 +248,9 @@ internal fun ChatTranscript(
                 nearTop = !listState.canScrollBackward || distance <= height,
                 atBottom = !listState.canScrollForward,
                 scrolling = listState.isScrollInProgress,
-                ownScroll = correctingTail,
-                following = followsTail,
+                ownScroll = correctingTail || correctingTarget,
+                following = followsTail && currentTargetId == null,
+                locating = currentTargetId != null && targetPending && !targetHandled,
                 ids = currentIDs,
                 visibleHeight = info.visibleItemsInfo.sumOf { it.size },
             )
@@ -228,15 +269,16 @@ internal fun ChatTranscript(
                 readerWasScrolling = true
                 followsTail = false
             } else if (!report.scrolling && readerWasScrolling) {
-                followsTail = report.atBottom
+                followsTail = currentTargetId == null && report.atBottom
                 readerWasScrolling = false
             }
-            val demand = followsTail to (report.short || (!followsTail && report.nearTop))
+            val following = followsTail && currentTargetId == null
+            val demand = following to (!report.locating && (report.short || (!following && report.nearTop)))
             if (demand != lastReadingDemand) {
                 lastReadingDemand = demand
                 reportViewport(demand.first, demand.second)
             }
-            if (report.readRevision != null && followsTail && report.atBottom && !report.scrolling &&
+            if (report.readRevision != null && following && report.atBottom && !report.scrolling &&
                 report.readRevision != lastDisplayedRevision) {
                 lastDisplayedRevision = report.readRevision
                 reportTail(report.readRevision, currentState.renderedReadState)
@@ -261,7 +303,8 @@ internal fun ChatTranscript(
             // do not cancel a valid near-top load on every new finger-down.
         }
     }
-    LaunchedEffect(state.sessionId, jumpToken) {
+    LaunchedEffect(state.sessionId, jumpToken, targetMessageId != null) {
+        if (targetMessageId != null) return@LaunchedEffect
         if (jumpToken > 0 && jumpToken != consumedJumpToken) followsTail = true
         // Tokens are scoped to the ViewModel; it may restart at zero after
         // process recreation. Rebase without treating zero as a jump.
@@ -275,7 +318,7 @@ internal fun ChatTranscript(
     // immediately when a reader takes over the scroll.
     LaunchedEffect(state.sessionId, listState) {
         snapshotFlow {
-            if (!followsTail || isDragged) null else {
+            if (currentTargetId != null || !followsTail || isDragged) null else {
                 val info = listState.layoutInfo
                 // The waiting row, when there is one, is what the tail follows to.
                 val lastIndex = currentRows.size + (if (currentWaiting != null) 1 else 0)
@@ -296,7 +339,7 @@ internal fun ChatTranscript(
             // Geometry notifications can arrive during placement. Queue the
             // correction outside that pass; scrollToItem forces remeasurement.
             withContext(Dispatchers.Main) {
-                if (!followsTail || isDragged) return@withContext
+                if (currentTargetId != null || !followsTail || isDragged) return@withContext
                 correctingTail = true
                 try {
                     // Includes the fixed history header. The large offset
@@ -307,6 +350,68 @@ internal fun ChatTranscript(
                 }
             }
         }
+    }
+    LaunchedEffect(state.sessionId, listState, targetMessageId, targetVersion, locateRequested) {
+        if (targetMessageId == null || !targetPending) return@LaunchedEffect
+        // Observe the start itself, not just a sampled isDragged flag: a short
+        // finger gesture must still cancel a pending recenter after remeasure.
+        if (!isDragged) listState.interactionSource.interactions.first { it is DragInteraction.Start }
+        targetCancelled = true
+    }
+    LaunchedEffect(state.sessionId, listState, targetMessageId, targetVersion, targetRow, targetCancelled, locateRequested) {
+        val row = targetRow ?: return@LaunchedEffect
+        if (targetHandled || !targetPending) return@LaunchedEffect
+        if (targetCancelled || isDragged) {
+            targetHandled = true
+            onTargetConsumed()
+            return@LaunchedEffect
+        }
+        // Context can replace a bounded window with a same-size page. Wait for
+        // its keys, not just the item count, before addressing a row by index.
+        snapshotFlow {
+            renderedHistoryVersion == currentState.historyVersion && renderedMessagesVersion == currentState.messagesVersion &&
+                layoutMatchesTranscript(listState.layoutInfo, currentRows, currentWaiting?.presentationKey)
+        }.first { it }
+
+        suspend fun locateScroll(scroll: suspend () -> Unit) {
+            if (targetCancelled || isDragged) return
+            correctingTarget = true
+            try {
+                scroll()
+            } finally {
+                correctingTarget = false
+            }
+        }
+        if (listState.layoutInfo.visibleItemsInfo.none { it.index == row.index && it.key == row.key }) {
+            locateScroll { listState.scrollToItem(row.index) }
+        }
+        // For a grouped tool the lazy item is the whole group. Measure the
+        // expanded member itself, not the group's header or total height.
+        val measurements = snapshotFlow {
+            val bounds = targetBounds
+            val top = viewportTop
+            val info = listState.layoutInfo
+            if (bounds == null || !bounds.coordinates.isAttached || top == null || info.viewportSize.height == 0 ||
+                info.visibleItemsInfo.none { it.index == row.index && it.key == row.key }) null
+            else {
+                val height = info.viewportSize.height
+                val desiredTop = if (bounds.height <= height) (height - bounds.height) / 2f else info.beforeContentPadding.toFloat()
+                LocateGeometry(height, bounds.height, bounds.top - top - desiredTop)
+            }
+        }.filterNotNull()
+        val initial = measurements.first()
+        if (!targetPending || targetCancelled || isDragged) return@LaunchedEffect
+        if (abs(initial.scrollBy) >= 1f) locateScroll { listState.scrollBy(initial.scrollBy) }
+        if (targetCancelled || isDragged) return@LaunchedEffect
+        targetHandled = true
+        onTargetConsumed()
+
+        // Markdown/media or the composer can settle at a different height
+        // once. Do not fight the reader or follow a streaming card forever.
+        val changed = measurements.first {
+            (it.viewportHeight != initial.viewportHeight || it.cardHeight != initial.cardHeight) && abs(it.scrollBy) >= 1f
+        }
+        locateScroll { listState.scrollBy(changed.scrollBy) }
     }
     LaunchedEffect(rows) {
         val live = rows.mapTo(mutableSetOf()) { it.key }
@@ -328,7 +433,7 @@ internal fun ChatTranscript(
                 // history position). After entry the latch stays open: never
                 // blink the list on streaming, pagination, or layout changes.
                 if (firstViewportReady || !hasTimelineContent ||
-                    ((!readingState.followsTail || !listState.canScrollForward) &&
+                    ((targetMessageId != null || !readingState.followsTail || !listState.canScrollForward) &&
                         renderedHistoryVersion == state.historyVersion && renderedMessagesVersion == state.messagesVersion &&
                         layoutMatchesTranscript(listState.layoutInfo, rows, waitingItemKey))
                 ) drawContent()
@@ -344,7 +449,7 @@ internal fun ChatTranscript(
                     renderedHistoryVersion = version
                     renderedMessagesVersion = messagesVersion
                 }
-            },
+            }.onGloballyPositioned { viewportTop = it.positionInRoot().y },
             // web: the thread's content box is `p-3`, and its messages sit
             // 12px apart (`happy-thread-messages gap-3`), the first right under
             // the padding.
@@ -413,12 +518,22 @@ internal fun ChatTranscript(
                             horizontalAlignment =
                                 if (historyRole == "user") Alignment.End else Alignment.Start,
                         ) {
+                            val cardTarget = targetRow?.takeIf { it.key == row.key }?.let { match ->
+                                TranscriptCardTarget(
+                                    memberId = match.memberId,
+                                    revealKey = if (targetScrollPending && !targetHandled) "$targetVersion:$targetMessageId" else null,
+                                    modifier = locatedCardModifier().onGloballyPositioned {
+                                        targetBounds = LocateBounds(it, it.positionInRoot().y, it.size.height)
+                                    },
+                                )
+                            }
                             ChatBlockCard(
                                 block = row.block,
                                 basePath = state.basePath,
                                 // A tool part's own padding (`py-1`).
                                 modifier = if (row.block.isToolPart()) Modifier.padding(vertical = 4.dp) else Modifier,
                                 processSteps = state.processSteps[row.id],
+                                target = cardTarget,
                             )
                             // One row under the message (web `MessageActions`):
                             // copy, the history actions, share-a-turn, details
@@ -506,7 +621,7 @@ internal fun ChatTranscript(
                 }
             }
         }
-        if (!followsTail || state.requiresLatestReset || jumpingLatest) {
+        if (targetMessageId != null || !followsTail || state.requiresLatestReset || jumpingLatest) {
             JumpToLatestButton(
                 jumping = jumpingLatest,
                 onClick = onJumpToLatest,
@@ -615,9 +730,29 @@ private data class LayoutReport(
     val scrolling: Boolean,
     val ownScroll: Boolean,
     val following: Boolean,
+    val locating: Boolean,
     val ids: Set<String>,
     val visibleHeight: Int,
 )
+
+private data class LocateRow(val index: Int, val key: String, val memberId: String?)
+private data class LocateBounds(val coordinates: LayoutCoordinates, val top: Float, val height: Int)
+private data class LocateGeometry(val viewportHeight: Int, val cardHeight: Int, val scrollBy: Float)
+
+@Composable
+private fun locatedCardModifier(): Modifier {
+    val tokens = MaterialTheme.hapiTokens
+    val corner = 8.dp
+    // A light wash also shows over opaque user/tool surfaces; no reflow or
+    // change to text rendering, links, or the card's hit area.
+    val tint = tokens.searchMatchBg.copy(alpha = minOf(tokens.searchMatchBg.alpha, 0.3f))
+    return Modifier.testTag("chat-located-card")
+        .border(1.dp, tokens.searchMatchOutline, RoundedCornerShape(corner))
+        .drawWithContent {
+            drawContent()
+            drawRoundRect(tint, cornerRadius = CornerRadius(corner.toPx()))
+        }
+}
 
 private data class TailLayout(
     val lastIndex: Int,

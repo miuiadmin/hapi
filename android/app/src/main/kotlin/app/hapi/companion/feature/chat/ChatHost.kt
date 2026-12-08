@@ -37,6 +37,7 @@ import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.ui.components.LocalHapiToasts
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.LocalSessionActionFailures
 import app.hapi.companion.feature.sessions.SessionActionFailure
 import app.hapi.companion.feature.chat.blocks.*
@@ -67,7 +68,7 @@ internal fun ChatHost(
     dictation: DictationController?,
     onOpenFiles: () -> Unit,
     onOpenFile: (String, Int?) -> Unit,
-    onOpenSession: (String) -> Unit,
+    onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onOpenScratchlist: (() -> Unit)?,
     /** null ⇒ no export entry in the chat overflow menu (tests / previews). */
     sessionExport: SessionExportSupport? = null,
@@ -84,6 +85,7 @@ internal fun ChatHost(
     val transcriptList = rememberLazyListState()
     val keyboard = LocalSoftwareKeyboardController.current
     val state by viewModel.uiState.collectAsState()
+    val location by viewModel.locateTarget.collectAsState()
     val reset by viewModel.inspection.reset.collectAsState()
     var handledReset by rememberSaveable(viewModel.sessionId) { mutableLongStateOf(0L) }
     val latestDictation by rememberUpdatedState(dictation)
@@ -96,6 +98,14 @@ internal fun ChatHost(
     // every page — `AppToasts`), so what is said here is up wherever the user goes next, for its time.
     val toasts = LocalHapiToasts.current
     val failures = LocalSessionActionFailures.current
+
+    val missingLocation = location as? LocateTarget.Missing
+    LaunchedEffect(viewModel, missingLocation) {
+        val missing = missingLocation ?: return@LaunchedEffect
+        if (viewModel.locateTarget.value != missing) return@LaunchedEffect
+        if (missing.messageUnavailable) toasts.showNotice(context.getString(R.string.chat_search_target_unavailable))
+        viewModel.consumeLocateTarget(missing.version)
+    }
 
     // Keep session events alive while any inspector is covering the conversation.
     LaunchedEffect(viewModel, context) {
@@ -183,7 +193,7 @@ internal fun ChatHost(
         LocalMarkdownRenderCache provides viewModel.markdownCache,
         LocalMarkdownLinkHandler provides rememberChatLinkHandler(
             onOpenFile = openFile,
-            onOpenSession = { pauseReading(); latestOpenSession(it) },
+            onOpenSession = { pauseReading(); latestOpenSession(it, null) },
         ),
     ) {
         NeutralChatSurfaces {
@@ -204,7 +214,7 @@ internal fun ChatHost(
                             voiceInputMode = voiceInputMode,
                             chatShortcuts = chatShortcuts,
                             onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
-                            onOpenSession = { pauseReading(); onOpenSession(it) },
+                            onOpenSession = { sessionId, target -> pauseReading(); latestOpenSession(sessionId, target) },
                             onOpenScratchlist = onOpenScratchlist?.let { open -> { pauseReading(); open() } },
                             sessionExport = sessionExport,
                             onOpenTerminal = onOpenTerminal?.let { open -> { pauseReading(); open() } },

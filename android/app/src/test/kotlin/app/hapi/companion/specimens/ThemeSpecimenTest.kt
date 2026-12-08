@@ -298,7 +298,7 @@ class ThemeSpecimenTest {
                                 collapsed = true,
                             ),
                         ),
-                            onOpen = {},
+                            onOpen = { _, _ -> },
                             onLongPress = { _, _ -> },
                             onToggleGroup = {},
                         )

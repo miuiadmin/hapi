@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -12,11 +13,13 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import app.hapi.data.sse.ConnectionState
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
 import app.hapi.protocol.wire.Machine
+import app.hapi.protocol.wire.PendingRequest
 import app.hapi.protocol.wire.SessionContentMatch
 import app.hapi.protocol.wire.SessionContentSearchResponse
 import app.hapi.protocol.wire.SessionContentSearchResult
@@ -50,8 +53,8 @@ import org.robolectric.annotation.GraphicsMode
  * inside the debounce window shows Loading; a failed request shows the
  * error line (distinct from zero results); settled hits carry their snippet
  * and the truncated mark on the row; and an incomplete index shows the
- * rounded card over real hits. A tap on a hit row still opens the session
- * plainly (a-version semantics: no jump target yet).
+ * rounded card over real hits. A tap on a hit carries the message ID and
+ * query; a pending badge carries the first request ID.
  *
  * The fake store serves one live session; the fake gateway answers — or
  * throws — per test. The VM runs on `Dispatchers.Default` (a real
@@ -70,7 +73,7 @@ class SessionListContentResultsTest {
     private lateinit var scope: CoroutineScope
     private lateinit var sessions: ContentResultsSessionStore
     private val gateway = FakeContentSearchGateway()
-    private val opened = mutableListOf<String>()
+    private val opened = mutableListOf<Pair<String, ChatOpenTarget?>>()
     private var viewModel: SessionListViewModel? = null
 
     private val summary = SessionSummary(
@@ -109,7 +112,7 @@ class SessionListContentResultsTest {
                 Surface(Modifier.fillMaxSize()) {
                     SessionListScreen(
                         viewModel = model,
-                        onOpenSession = { opened += it },
+                        onOpenSession = { id, target -> opened += id to target },
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -203,19 +206,37 @@ class SessionListContentResultsTest {
     }
 
     @Test
-    fun `a tap on a hit row opens the session plainly`() {
+    fun `a tap on a hit row opens the matched message with its query`() {
         gateway.respondWith = response(match = match(snippet = "命中片段", truncated = false))
         mount(debounceMs = 0L)
         typeContentQuery("你好")
 
         compose.waitUntil(5_000L) {
-            compose.onAllNodesWithTag("session-row-s-hit").fetchSemanticsNodes().isNotEmpty()
+            compose.onAllNodesWithText("命中片段").fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("session-row-s-hit").performClick()
-        compose.waitForIdle()
-        // The a-version semantics: no message target rides along — the row
-        // opens the conversation at its tail, as every row does.
-        assertEquals(listOf("s-hit"), opened)
+        compose.runOnIdle {
+            assertEquals(listOf<Pair<String, ChatOpenTarget?>>("s-hit" to ChatOpenTarget("m-1", "你好")), opened)
+        }
+    }
+
+    @Test
+    fun `a pending badge opens only the first request and an ordinary row click has no target`() {
+        sessions.set(summary.copy(
+            pendingRequestsCount = 2,
+            pendingRequestKinds = listOf("input"),
+            pendingRequests = listOf("first", "second").map { PendingRequest(it, "input", "request_user_input", 0) },
+        ))
+        mount()
+        compose.waitUntil(5_000L) {
+            compose.onAllNodesWithTag("session-pending-request", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("session-pending-request", useUnmergedTree = true).performTouchInput { click() }
+        compose.onNodeWithTag("session-title", useUnmergedTree = true).performTouchInput { click() }
+        compose.runOnIdle {
+            val expected = listOf<Pair<String, ChatOpenTarget?>>("s-hit" to ChatOpenTarget(pendingRequestId = "first"), "s-hit" to null)
+            assertEquals(expected, opened)
+        }
     }
 
     // --------------------------------------------------------- incomplete --

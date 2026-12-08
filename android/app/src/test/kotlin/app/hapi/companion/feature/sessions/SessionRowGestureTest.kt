@@ -58,7 +58,7 @@ class SessionRowGestureTest {
                         previewLimit = 8,
                         detailedStatus = false,
                         nowMs = 0L,
-                        onOpen = { opened += it },
+                        onOpen = { id, _ -> opened += id },
                         onLongPress = { row, _: Offset -> longPressed += row.id },
                         onToggleGroup = {},
                     )
@@ -144,7 +144,7 @@ class SessionRowGestureTest {
                         previewLimit = 8,
                         detailedStatus = false,
                         nowMs = 0L,
-                        onOpen = { opened += it },
+                        onOpen = { id, _ -> opened += id },
                         onLongPress = { _, _: Offset -> },
                         onToggleGroup = {},
                     )

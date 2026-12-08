@@ -39,6 +39,7 @@ import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.AgentReasoningBlock
 import app.hapi.protocol.chat.AggregatedAssistantMeta
 import app.hapi.companion.feature.home.GlobalConnectionNotice
+import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.apiErrorMessage
 import app.hapi.companion.feature.sessions.configChangeRefusal
@@ -58,6 +59,7 @@ import app.hapi.companion.feature.settings.ChatSettings
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
 import app.hapi.data.sse.ConnectionState
+import app.hapi.data.sse.EngineEvent
 import app.hapi.data.sse.OutageNotice
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseSubscriptionKey
@@ -103,9 +105,11 @@ import app.hapi.protocol.chat.filterConciseChatBlocks
 import app.hapi.protocol.chat.findLatestCompletedBoundaryKey
 import app.hapi.protocol.chat.buildSessionStatusData
 import app.hapi.protocol.chat.getInputStringAny
+import app.hapi.protocol.chat.isAsyncRequestUserInput
 import app.hapi.protocol.chat.normalizeDecryptedMessage
 import app.hapi.protocol.chat.reduceChatBlocks
 import app.hapi.protocol.chat.toTeamRosterModel
+import app.hapi.protocol.window.MessageContextLoadResult
 import app.hapi.protocol.window.MessageStatus
 import app.hapi.protocol.window.MessageWindowState
 import app.hapi.protocol.window.MessageViewMode
@@ -216,6 +220,35 @@ import kotlinx.serialization.json.put
 import app.hapi.protocol.wire.CreateSessionTaskRequest
 import app.hapi.protocol.wire.UpdateSessionTaskRequest
 import app.hapi.companion.feature.chat.tasks.TaskHistorySource
+
+/** No route arguments survive completion, but an applied message keeps its highlight until dismissed. */
+internal sealed interface LocateTarget {
+    val version: Int
+
+    data class Pending(val target: ChatOpenTarget, override val version: Int) : LocateTarget
+    data class Resolving(
+        override val version: Int,
+        val destination: Destination? = null,
+        val pendingRequestId: String? = null,
+    ) : LocateTarget
+    data class Applied(override val version: Int, val messageBlockId: String?) : LocateTarget
+    data class Missing(override val version: Int, val messageUnavailable: Boolean) : LocateTarget
+    /** Retry budget exhausted; the route has been consumed, but the user can try again. */
+    data class Failed(override val version: Int, val target: ChatOpenTarget) : LocateTarget
+
+    sealed interface Destination {
+        data class Message(val id: String, val blockId: String? = null) : Destination
+        data class AsyncQuestion(val requestId: String) : Destination
+    }
+}
+
+internal val LocateTarget?.messageAnchorId: String?
+    get() = when (this) {
+        is LocateTarget.Pending -> target.messageId
+        is LocateTarget.Resolving -> (destination as? LocateTarget.Destination.Message)?.let { it.blockId ?: it.id }
+        is LocateTarget.Applied -> messageBlockId
+        else -> null
+    }
 
 /** Chat top-bar model: title cascade + status + meta line. */
 data class ChatHeaderUi(
@@ -895,7 +928,7 @@ class ChatViewModel(
     private val lastSeenStore: LastSeenStore,
     private val messageWindows: MessageWindowStores,
     private val sseEngine: SseEngine,
-    syncTargets: SyncTargets,
+    private val syncTargets: SyncTargets,
     private val scope: CoroutineScope,
     private val drafts: ChatDrafts? = null,
     /** Attachment-reference drafts; null ⇒ tray never persists (tests/previews). */
@@ -970,6 +1003,7 @@ class ChatViewModel(
     /** Hub bot store + REST api for BotLedgerBar + BotLedgerSheet on bot home chats. */
     private val botStore: BotStore? = null,
     private val botApi: BotApi? = null,
+    initialTarget: ChatOpenTarget? = null,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
     // executor. Share its lifetime, but serialize all history/lifecycle state
@@ -1024,6 +1058,28 @@ class ChatViewModel(
 
     private val windowStore = MutableStateFlow<MessageWindowStore?>(null)
     private val detailLoadFailed = MutableStateFlow(false)
+
+    private val mutableLocateTarget = MutableStateFlow<LocateTarget?>(
+        initialTarget?.normalized()?.let { LocateTarget.Pending(it, version = 1) },
+    )
+    private val initialLocationVersion = mutableLocateTarget.value?.version
+    internal val locateTarget: StateFlow<LocateTarget?> = mutableLocateTarget.asStateFlow()
+    private val mutableInitialTargetConsumed = MutableStateFlow(initialLocationVersion == null)
+    internal val initialTargetConsumed: StateFlow<Boolean> = mutableInitialTargetConsumed.asStateFlow()
+    private var locationVersion = initialLocationVersion ?: 0
+    private var locateJob: Job? = null
+    private var openingDetailJob: Job? = null
+    private var openingTailJob: Job? = null
+    @Volatile private var deferredInitialTailSync = false
+
+    private data class LocateProjection(
+        val version: Int,
+        val generation: Long,
+        val messagesVersion: Long,
+        val historyVersion: Long,
+        val blockId: String?,
+    )
+    private val locateProjection = MutableStateFlow<LocateProjection?>(null)
 
     private var sseJob: Job? = null
     private var initJob: Job? = null
@@ -1142,7 +1198,7 @@ class ChatViewModel(
     @MainThread
     internal fun markDisplayed(revision: Long?, serverState: SessionReadState?) {
         val rendered = uiState.value
-        if (!started || !transcriptVisible || !readerFollowsTail || revision == null ||
+        if (!started || !transcriptVisible || !readerFollowsTail || locateTarget.value.messageAnchorId != null || revision == null ||
             rendered.isSyncingTail || rendered.isInitialLoading || rendered.loadFailed ||
             rendered.warning != null || rendered.requiresLatestReset) return
         scope.launch {
@@ -1607,6 +1663,7 @@ class ChatViewModel(
         val translateInputByDefault: Boolean,
         /** The concise view is on (web `conciseChatMode`). */
         val conciseView: Boolean,
+        val locateTarget: LocateTarget?,
     )
 
     /** What [chatPrefs] holds; the defaults while there is no store. */
@@ -1628,6 +1685,7 @@ class ChatViewModel(
                 headerMetadata,
                 translateInputByDefault,
                 chatSettings,
+                locateTarget,
             ) { values: Array<Any?> -> pipelineInputs(values) }
         }
         // The web samples pipeline runs through React batching; here: emit the
@@ -2320,6 +2378,187 @@ class ChatViewModel(
         }
     }
 
+    // ---------------------------------------------------------- open target --
+
+    /** The ledger can also point back into the chat already on screen. */
+    @MainThread
+    internal fun openLocateTarget(target: ChatOpenTarget) {
+        val normalized = target.normalized() ?: return
+        locateTarget.value?.let { markInitialTargetConsumed(it.version) }
+        mutableLocateTarget.value = LocateTarget.Pending(normalized, ++locationVersion)
+        if (started && openingDetailJob != null) windowStore.value?.let(::resolvePendingLocation)
+    }
+
+    @MainThread
+    internal fun retryLocateTarget(version: Int) {
+        val failure = locateTarget.value as? LocateTarget.Failed ?: return
+        if (failure.version == version) openLocateTarget(failure.target)
+    }
+
+    private sealed interface MessageLocationResult {
+        data class Found(val blockId: String) : MessageLocationResult
+        data object Missing : MessageLocationResult
+        data object RetryExhausted : MessageLocationResult
+    }
+
+    private fun resolvePendingLocation(store: MessageWindowStore) {
+        val pending = locateTarget.value as? LocateTarget.Pending ?: return
+        val previous = locateJob
+        previous?.cancel()
+        locateJob = uiScope.launch {
+            previous?.join()
+            if (locateTarget.value != pending) return@launch
+            val version = pending.version
+            val requestId = pending.target.pendingRequestId
+            val directTarget = pending.target.messageId?.takeIf { requestId == null }
+                ?.let { LocateTarget.Destination.Message(it) }
+            mutableLocateTarget.value = LocateTarget.Resolving(version, directTarget)
+            if (requestId != null) openingDetailJob?.join()
+            val request = requestId?.let { currentDetail()?.agentState?.requests?.get(it) }
+            if (requestId != null && request != null && isAsyncRequestUserInput(request.tool, request.arguments)) {
+                mutableLocateTarget.value = LocateTarget.Resolving(version, LocateTarget.Destination.AsyncQuestion(requestId), requestId)
+                // If a link carried both targets, a live question wins and the
+                // ordinary transcript still needs its deferred first tail.
+                if (deferredInitialTailSync) resetReaderToLatest()
+                awaitRequestConsumption(version, requestId)
+                return@launch
+            }
+            val liveRequestId = requestId.takeIf { request != null }
+            val messageId = liveRequestId?.let { "tool-call:${request?.toolCallId ?: it}" } ?: pending.target.messageId
+            if (messageId == null) {
+                finishMissingLocation(version, messageUnavailable = false)
+                return@launch
+            }
+            // When opening from a permission, the initial tail can carry its tool card.
+            // Let it settle before locking the history reader or asking for older context.
+            openingTailJob?.join()
+            jumpJob?.join()
+            if (locateTarget.value?.version != version) return@launch
+            if (!locationRequestIsLive(liveRequestId)) {
+                finishMissingLocation(version, messageUnavailable = false)
+                return@launch
+            }
+
+            val destination = LocateTarget.Destination.Message(messageId)
+            val resolving = LocateTarget.Resolving(version, destination, liveRequestId)
+            mutableLocateTarget.value = resolving
+            readerFollowsTail = false
+            historyDemand = false
+            cancelHistory()
+            historyCancellation?.join()
+            windowModeJob?.join()
+            withContext(workerContext) { store.setViewMode(MessageViewMode.History) }
+            val result = locateMessageWithRetries(store, resolving, messageId)
+            if (locateTarget.value != resolving) return@launch
+            if (!locationRequestIsLive(liveRequestId)) {
+                finishMissingLocation(version, messageUnavailable = false)
+                return@launch
+            }
+            when (result) {
+                is MessageLocationResult.Found -> {
+                    mutableLocateTarget.value = resolving.copy(destination = destination.copy(blockId = result.blockId))
+                    if (liveRequestId != null) awaitRequestConsumption(version, liveRequestId)
+                }
+                MessageLocationResult.Missing -> finishMissingLocation(version, messageUnavailable = true)
+                MessageLocationResult.RetryExhausted -> finishLocationWithoutAnchor(LocateTarget.Failed(version, pending.target))
+            }
+        }
+    }
+
+    private suspend fun locateMessageWithRetries(
+        store: MessageWindowStore,
+        resolving: LocateTarget.Resolving,
+        messageId: String,
+    ): MessageLocationResult {
+        for (attempt in 0..CONTEXT_RETRY_DELAYS_MS.size) {
+            if (locateTarget.value != resolving || !locationRequestIsLive(resolving.pendingRequestId)) {
+                return MessageLocationResult.Missing
+            }
+            // A busy load or an SSE update may have supplied the row while we backed off.
+            awaitLocationProjection(resolving.version, store.state.value)?.let { return MessageLocationResult.Found(it) }
+            when (val outcome = withContext(workerContext) { store.loadMessageContext(messageId) }) {
+                is MessageContextLoadResult.Loaded -> {
+                    val applied = store.state.value
+                    if (applied.historyVersion >= outcome.historyVersion) {
+                        awaitLocationProjection(resolving.version, applied)?.let { return MessageLocationResult.Found(it) }
+                        if (store.state.value.olderGeneration == applied.olderGeneration) return MessageLocationResult.Missing
+                    }
+                }
+                MessageContextLoadResult.Unavailable -> return MessageLocationResult.Missing
+                MessageContextLoadResult.Busy, MessageContextLoadResult.Stale, is MessageContextLoadResult.Failed -> Unit
+            }
+            if (!locationRequestIsLive(resolving.pendingRequestId)) return MessageLocationResult.Missing
+            val backoff = CONTEXT_RETRY_DELAYS_MS.getOrNull(attempt) ?: break
+            delay(backoff)
+        }
+        return MessageLocationResult.RetryExhausted
+    }
+
+    private fun locationRequestIsLive(requestId: String?): Boolean =
+        requestId == null || currentDetail()?.agentState?.requests?.containsKey(requestId) == true
+
+    private suspend fun awaitLocationProjection(version: Int, window: MessageWindowState): String? =
+        locateProjection.filterNotNull().first {
+            it.version == version && (it.generation > window.olderGeneration ||
+                (it.generation == window.olderGeneration && it.messagesVersion >= window.messagesVersion &&
+                    it.historyVersion >= window.historyVersion))
+        }.blockId
+
+    /** A request can settle between the REST detail and the panel/card actually opening. */
+    private suspend fun awaitRequestConsumption(version: Int, requestId: String) {
+        val expired = combine(sessionStore.sessionDetail(sessionId), locateTarget) { detail, location ->
+            when {
+                location !is LocateTarget.Resolving || location.version != version -> false
+                detail != null && detail.agentState?.requests?.containsKey(requestId) != true -> true
+                else -> null
+            }
+        }.filterNotNull().first()
+        if (expired) finishMissingLocation(version, messageUnavailable = false)
+    }
+
+    @MainThread
+    internal fun consumeLocateTarget(version: Int) {
+        val current = locateTarget.value?.takeIf { it.version == version } ?: return
+        when (current) {
+            is LocateTarget.Resolving -> {
+                val blockId = when (val destination = current.destination) {
+                    is LocateTarget.Destination.Message -> destination.blockId ?: return
+                    is LocateTarget.Destination.AsyncQuestion -> null
+                    null -> return
+                }
+                if (!locationRequestIsLive(current.pendingRequestId)) {
+                    finishMissingLocation(version, messageUnavailable = false)
+                    return
+                }
+                mutableLocateTarget.value = LocateTarget.Applied(version, blockId)
+                markInitialTargetConsumed(version)
+            }
+            is LocateTarget.Missing -> mutableLocateTarget.value = null
+            else -> Unit
+        }
+    }
+
+    private fun finishMissingLocation(version: Int, messageUnavailable: Boolean) =
+        finishLocationWithoutAnchor(LocateTarget.Missing(version, messageUnavailable))
+
+    private fun finishLocationWithoutAnchor(outcome: LocateTarget) {
+        val current = locateTarget.value as? LocateTarget.Resolving ?: return
+        if (current.version != outcome.version) return
+        mutableLocateTarget.value = outcome
+        markInitialTargetConsumed(outcome.version)
+        if (current.messageAnchorId == null) return
+        val window = windowStore.value?.state?.value ?: return
+        // Keep retained history available with its explicit latest-reset affordance.
+        // An empty window has no transcript to jump from, so open the ordinary tail.
+        if (!window.requiresLatestReset || window.messages.none { !it.isQueuedForInvocation }) {
+            resetReaderToLatest()
+        }
+    }
+
+    private fun markInitialTargetConsumed(version: Int) {
+        if (version == initialLocationVersion) mutableInitialTargetConsumed.value = true
+    }
+
     // ------------------------------------------------------------ lifecycle --
 
     /** Idempotent; the conversation host starts this, the holder calls [stop] on exit. */
@@ -2328,6 +2567,9 @@ class ChatViewModel(
     fun start() {
         if (started) return
         val preservingHistory = everStarted && (!readerFollowsTail || windowStore.value?.state?.value?.requiresLatestReset == true)
+        val routeTarget = (locateTarget.value as? LocateTarget.Pending)?.target
+        val skipInitialTailSync = !everStarted && routeTarget?.messageId != null
+        deferredInitialTailSync = deferredInitialTailSync || skipInitialTailSync
         started = true
         everStarted = true
         frontReleased = false
@@ -2347,7 +2589,7 @@ class ChatViewModel(
         initJob = uiScope.launch {
             val store = withContext(workerContext) {
                 messageWindows.open(sessionId).also {
-                    if (preservingHistory) it.setViewMode(MessageViewMode.History) else it.activate()
+                    if (preservingHistory || skipInitialTailSync) it.setViewMode(MessageViewMode.History) else it.activate()
                 }
             }
             val initialSnapshot = store.state.value
@@ -2372,7 +2614,7 @@ class ChatViewModel(
                     if (epoch != null) {
                         if (lastHistoryEpoch != null && lastHistoryEpoch != epoch) {
                             cancelHistory()
-                            mutableJumpToken.value += 1
+                            if (locateTarget.value.messageAnchorId == null) mutableJumpToken.value += 1
                         }
                         lastHistoryEpoch = epoch
                     }
@@ -2392,13 +2634,27 @@ class ChatViewModel(
             // collector registers before `subscribe` because the engine's
             // SharedFlow has zero replay.
             sseJob = scope.launch {
+                var hadHandshake = false
                 sseEngine.events(subscriptionKey)
                     .onSubscription { sseEngine.subscribe(subscriptionKey) }
-                    .collect { router.route(subscriptionKey, it) }
+                    .collect { event ->
+                        if (event is EngineEvent.Handshake && event.resume == EngineEvent.Resume.Gap &&
+                            !hadHandshake && skipInitialTailSync && deferredInitialTailSync
+                        ) {
+                            // With no replay cursor the first handshake would fetch the
+                            // tail ahead of the cold context. Later gaps still validate
+                            // the epoch and queued sends; the History window keeps its anchor.
+                            syncTargets.onHandshake(subscriptionKey, event.subscriptionId)
+                        } else {
+                            router.route(subscriptionKey, event)
+                        }
+                        if (event is EngineEvent.Handshake) hadHandshake = true
+                    }
             }
 
             val tailSyncJob = launch(workerContext) {
-                if (preservingHistory) return@launch
+                // reconcileQueuedState would eagerly sync the tail as well.
+                if (preservingHistory || skipInitialTailSync) return@launch
                 val syncStart = now()
                 val hadMessages = initialSnapshot.messages.isNotEmpty()
                 val syncResult = runCatching { store.syncTail() }
@@ -2420,7 +2676,7 @@ class ChatViewModel(
                 featuresRequested = true
                 launch(workerContext) { loadFeatures() }
             }
-            withContext(workerContext) {
+            val detailJob = launch(workerContext) {
                 val detailStart = now()
                 val detailResult = runCatching { loadDetail() }
                 openTraceTracker.recordLeg(
@@ -2429,6 +2685,10 @@ class ChatViewModel(
                     failed = detailResult.isFailure,
                 )
             }
+            openingDetailJob = detailJob
+            openingTailJob = tailSyncJob
+            resolvePendingLocation(store)
+            detailJob.join()
             tailSyncJob.join()
             openTraceTracker.finish(store.state.value.messages.size)
             launch(workerContext) { observeAttachmentDrafts() }
@@ -2538,6 +2798,15 @@ class ChatViewModel(
         sseJob?.cancel()
         sseJob = null
         initJob?.cancel()
+        openingDetailJob = null
+        openingTailJob = null
+        locateJob?.cancel()
+        locateJob = null
+        val location = locateTarget.value
+        if (location is LocateTarget.Pending || location is LocateTarget.Resolving) {
+            markInitialTargetConsumed(location.version)
+            mutableLocateTarget.value = null
+        }
         cursorProbeJob?.cancel()
         cursorProbeJob = null
         // A new open re-probes (web staleTime 5s): never carry a settled
@@ -2635,7 +2904,7 @@ class ChatViewModel(
         window: MessageWindowState,
         detailFailed: Boolean,
     ) {
-        if (!started || coldOpenRetryDelaysMs.isEmpty()) {
+        if (!started || coldOpenRetryDelaysMs.isEmpty() || locateTarget.value.messageAnchorId != null) {
             coldRetryJob?.cancel()
             coldRetryJob = null
             return
@@ -2684,6 +2953,8 @@ class ChatViewModel(
     @MainThread
     fun readingViewportChanged(followsTail: Boolean, needsOlder: Boolean) {
         if (!transcriptVisible) return
+        val location = locateTarget.value
+        if (location.messageAnchorId != null && (followsTail || location !is LocateTarget.Applied)) return
         val changed = readerFollowsTail != followsTail
         readerFollowsTail = followsTail
         historyDemand = needsOlder
@@ -2732,6 +3003,8 @@ class ChatViewModel(
     private fun pumpHistory() {
         val store = windowStore.value ?: return
         val window = store.state.value
+        val location = locateTarget.value
+        if (location.messageAnchorId != null && location !is LocateTarget.Applied) return
         if (!started || !transcriptVisible || mutableJumpingLatest.value || !historyDemand || !window.hasMore ||
             window.isSyncingTail || window.isLoadingMore || olderJob != null ||
             mutableHistoryPaging.value.phase != ChatHistoryPagingState.Phase.Idle) return
@@ -2770,12 +3043,16 @@ class ChatViewModel(
     private fun cancelHistory() {
         historyGate?.set(false)
         historyGate = null
+        val hadOlderLoad = olderJob != null
         olderJob?.cancel()
         olderJob = null
         historyRetryJob?.cancel()
         historyRetryJob = null
         mutableHistoryPaging.value = mutableHistoryPaging.value.cancel()
         lastHistoryLayout = null
+        // A context lookup shares the store's older-load slot but isn't a
+        // viewport paging request. Covering the transcript must not cancel it.
+        if (!hadOlderLoad) return
         windowStore.value?.let { store ->
             val previous = historyCancellation
             historyCancellation = uiScope.launch {
@@ -2787,6 +3064,17 @@ class ChatViewModel(
 
     @MainThread
     fun jumpToLatest() {
+        val active = locateTarget.value
+        val locating = if (active is LocateTarget.Pending || active is LocateTarget.Resolving) locateJob else null
+        if (active != null) {
+            markInitialTargetConsumed(active.version)
+            mutableLocateTarget.value = null
+        }
+        locating?.cancel()
+        resetReaderToLatest(locating)
+    }
+
+    private fun resetReaderToLatest(waitForLocation: Job? = null) {
         if (!started || mutableJumpingLatest.value) return
         val store = windowStore.value ?: return
         cancelHistory()
@@ -2795,10 +3083,12 @@ class ChatViewModel(
         val cancellation = historyCancellation
         val modeChange = windowModeJob
         jumpJob = uiScope.launch {
+            waitForLocation?.join()
             cancellation?.join()
             modeChange?.join()
-            if (store.state.value.requiresLatestReset) {
+            if (store.state.value.requiresLatestReset || deferredInitialTailSync) {
                 withContext(workerContext) { store.syncTail(ensureAfterCurrent = true, allowingHistoryReset = true) }
+                if (store.state.value.warning == null) deferredInitialTailSync = false
             }
             if (!started) return@launch
             if (store.state.value.requiresLatestReset) {
@@ -6272,6 +6562,7 @@ class ChatViewModel(
             headerMetadata = values[8] as SessionHeaderMetadata,
             translateInputByDefault = values[9] as Boolean,
             conciseView = (values[10] as ChatSettings).conciseView,
+            locateTarget = values[11] as LocateTarget?,
         )
     }
 
@@ -6292,6 +6583,40 @@ class ChatViewModel(
         warning = null,
         tailRevision = 0,
     )
+
+    private fun findLocationBlock(
+        messageId: String,
+        normalized: List<NormalizedMessage>,
+        blocks: List<VisibleChatBlock>,
+    ): String? {
+        val ids = buildSet {
+            add(messageId)
+            if (messageId.startsWith("tool-call:")) add(messageId.removePrefix("tool-call:"))
+            // A wire message can render as one or more indexed blocks or a
+            // stable stream block whose key is not the database message ID.
+            val source = normalized.firstOrNull { it.id == messageId } as? NormalizedMessage.Agent
+            source?.content?.forEachIndexed { index, part ->
+                add("$messageId:$index")
+                val stableId = when (part) {
+                    is NormalizedAgentContent.Text -> part.streamId
+                    is NormalizedAgentContent.Reasoning -> part.streamId
+                    is NormalizedAgentContent.ToolUse -> part.id
+                    is NormalizedAgentContent.ToolResult -> part.toolUseId
+                    else -> null
+                }
+                if (!stableId.isNullOrBlank()) add(stableId)
+            }
+        }
+        fun ChatBlock.containsTarget(): Boolean = id in ids ||
+            (this is ToolCallBlock && children.any { it.containsTarget() })
+        for (block in blocks) {
+            when (block) {
+                is ChatBlock -> if (block.containsTarget()) return block.stableId
+                is ToolGroupBlock -> block.tools.firstOrNull { it.containsTarget() }?.let { return it.stableId }
+            }
+        }
+        return null
+    }
 
     private fun buildUiState(inputs: PipelineInputs): ChatUiState {
         val window = inputs.window
@@ -6398,11 +6723,20 @@ class ChatViewModel(
         // may be grouped is, Codex's exploration commands included.
         // Web `filterConciseChatBlocks`: the concise view filters the thread
         // before grouping; the status and the outline above keep the whole thread.
-        val thread = if (inputs.conciseView) filterConciseChatBlocks(reduced.blocks) else reduced.blocks
+        val concise = inputs.conciseView && inputs.locateTarget.messageAnchorId == null
+        val thread = if (concise) filterConciseChatBlocks(reduced.blocks) else reduced.blocks
         val visibleBlocks = buildVisibleChatBlocks(
             filterEmptyReasoning(thread),
             ToolGroupingOptions(hasMoreMessages = window.hasMore, previousGroups = previousGroups, groupingMode = "grouped"),
         )
+        val resolving = inputs.locateTarget as? LocateTarget.Resolving
+        val destination = resolving?.destination
+        if (resolving != null && destination is LocateTarget.Destination.Message) {
+            locateProjection.value = LocateProjection(
+                resolving.version, window.olderGeneration, window.messagesVersion, window.historyVersion,
+                findLocationBlock(destination.id, normalized, visibleBlocks),
+            )
+        }
         previousGroups = visibleBlocks.filterIsInstance<ToolGroupBlock>()
         inspection.update(visibleBlocks, window.epoch)
         val sources = visibleBlocks.mapNotNull { block ->
@@ -6696,6 +7030,9 @@ class ChatViewModel(
     private companion object {
         /** Web-equivalent render batching for the pipeline (the "sample(100ms)"). */
         const val PIPELINE_INTERVAL_MS: Long = 100
+
+        /** Three automatic retries after the first context attempt (web HappyThread). */
+        val CONTEXT_RETRY_DELAYS_MS = listOf(250L, 500L, 1_000L)
 
         /** Web `RPC_TARGET_MISSING_ERROR_CODE`: nobody is registered to take the request that way. */
         const val RPC_TARGET_MISSING = "rpc_target_missing"

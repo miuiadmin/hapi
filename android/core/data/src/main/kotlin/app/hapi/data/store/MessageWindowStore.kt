@@ -3,6 +3,7 @@ package app.hapi.data.store
 import app.hapi.data.api.MessagesApi
 import app.hapi.data.api.MessagesQuery
 import app.hapi.protocol.chat.AGENT_MESSAGE_PAYLOAD_TYPE
+import app.hapi.protocol.window.MessageContextLoadResult
 import app.hapi.protocol.window.MessageMerge
 import app.hapi.protocol.window.MessagePosition
 import app.hapi.protocol.window.MessageStatus
@@ -31,6 +32,7 @@ import kotlinx.serialization.json.put
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.NonCancellable
@@ -621,6 +623,122 @@ class MessageWindowStore(
         update { MessageWindowLogic.cancelOlderLoad(it) }
     }
 
+    // -------------------------------------------------------- context loads --
+
+    /**
+     * Replace the server portion of the window with a bounded context around
+     * one message (web `loadMessageContext`) — a search jump lands mid-history
+     * without walking hundreds of older pages, while queued/optimistic local
+     * rows stay visible. Shares the older-load generation and `isLoadingMore`
+     * reservation, so it is mutually exclusive with [fetchOlder] exactly like
+     * the web's single `pageLoadRequests` slot.
+     *
+     * Waits for an in-flight tail sync to drain first (the initial `setTimeout`
+     * yield the web needs for React layout effects has no coroutine
+     * equivalent: callers start the tail sync before jumping). The rows are
+     * only replaced on [MessageContextLoadResult.Loaded]; every other outcome
+     * leaves the window untouched — [MessageContextLoadResult.Busy] while a
+     * sync or page load still holds it, [MessageContextLoadResult.Unavailable]
+     * for a `200 null` answer or a target row missing from the retained
+     * response, [MessageContextLoadResult.Stale] when a newer generation
+     * invalidated the request, [MessageContextLoadResult.Failed] on a
+     * transport error.
+     */
+    suspend fun loadMessageContext(messageId: String): MessageContextLoadResult {
+        // Web order: read the state first, then the controller — a sync that
+        // starts in between is caught by either half of the condition.
+        var initial = _state.value
+        val activeRun = synchronized(controllerLock) { running?.job }
+        if (initial.isSyncingTail || activeRun != null) {
+            activeRun?.let { drainTailSync(it) }
+            initial = _state.value
+        }
+        if (initial.isSyncingTail || initial.isLoadingMore) {
+            return MessageContextLoadResult.Busy
+        }
+
+        val reservation = stateMutex.withLock {
+            // Reserve atomically: a load that slipped in between the drain and
+            // this lock must not be overwritten by a stale generation number.
+            val state = _state.value
+            if (state.isSyncingTail || state.isLoadingMore) {
+                null
+            } else {
+                val generation = state.olderGeneration + 1
+                _state.value = MessageWindowLogic.beginOlderLoad(state, generation)
+                state.messages.associateBy { it.id } to generation
+            }
+        } ?: return MessageContextLoadResult.Busy
+        val (requestBaseline, generation) = reservation
+
+        try {
+            // A UI-initiated jump: the request itself runs off the caller's
+            // dispatcher (the gap-recovery sweep shares the endpoint but keeps
+            // its existing call path).
+            val response = withContext(Dispatchers.IO) {
+                api.getMessageContext(sessionId, messageId)
+            }
+            if (_state.value.olderGeneration != generation) {
+                return MessageContextLoadResult.Stale
+            }
+
+            if (response == null) {
+                update { MessageWindowLogic.finishContextLoadUnavailable(it, generation, warning = null) }
+                persist()
+                return MessageContextLoadResult.Unavailable
+            }
+
+            val retained = response.messages.map { it.asWindowMessage() }
+                .filter { MessageWindowLogic.shouldRetainWindowMessage(it) }
+            if (retained.none { it.id == response.targetMessageId }) {
+                update {
+                    MessageWindowLogic.finishContextLoadUnavailable(
+                        it,
+                        generation,
+                        MessageWindowLogic.CONTEXT_TARGET_UNAVAILABLE_WARNING,
+                    )
+                }
+                persist()
+                return MessageContextLoadResult.Unavailable
+            }
+
+            var applied = false
+            val next = update { previous ->
+                if (previous.olderGeneration != generation) return@update previous
+                applied = true
+                MessageWindowLogic.applyMessageContextResponse(
+                    previous,
+                    retained,
+                    response.page,
+                    requestBaseline,
+                )
+            }
+            persist()
+            return if (applied) MessageContextLoadResult.Loaded(next.historyVersion)
+            else MessageContextLoadResult.Stale
+        } catch (cancellation: CancellationException) {
+            withContext(NonCancellable) {
+                update {
+                    if (it.olderGeneration == generation) MessageWindowLogic.cancelOlderLoad(it) else it
+                }
+            }
+            throw cancellation
+        } catch (error: Throwable) {
+            if (_state.value.olderGeneration != generation) {
+                return MessageContextLoadResult.Stale
+            }
+            update {
+                MessageWindowLogic.failOlderLoad(
+                    it,
+                    generation,
+                    error.message ?: "Failed to load the searched message",
+                )
+            }
+            persist()
+            return MessageContextLoadResult.Failed(error)
+        }
+    }
+
     // ----------------------------------------------------------- SSE ingest --
 
     /**
@@ -1107,6 +1225,10 @@ class MessageWindowStore(
     private suspend fun persist() {
         val snapshotStore = snapshots ?: return
         val state = _state.value
+        // A context/history window persists too — local rows and queued-state
+        // changes must survive a kill mid-context — but toPersisted degrades
+        // its head so hydration demands an authoritative latest page instead
+        // of a cursor catch-up past the interval the window skipped.
         if (MessageWindowLogic.shouldPersist(state)) {
             snapshotStore.save(sessionId, MessageWindowLogic.toPersisted(state))
         } else {
