@@ -8,12 +8,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
@@ -111,6 +115,29 @@ class ComposerSendErrorSpecimenTest {
         assertClose(388.dp, action.right, "at the end of the line's content")
         assertTrue(action.right - action.left in 50.dp..80.dp, "about as wide as its word: ${action.right - action.left}")
         compose.onNodeWithText("重新打开", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test fun `the reopen action stays visible but is disabled until the request settles`() {
+        val pending = mutableStateOf(false)
+        var reopenCount = 0
+        compose.setContent {
+            HapiTheme(dynamicColor = false) {
+                ComposerSendErrorLine(
+                    error = ComposerSendError(SendErrorWords.Resume(inactive), reopen = true),
+                    reopenPending = pending.value,
+                    onReopen = { reopenCount++; pending.value = true },
+                )
+            }
+        }
+        val action = compose.onNodeWithTag("composer-send-error-action", useUnmergedTree = true)
+        action.assertIsDisplayed().assertIsEnabled().performClick()
+        action.assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("此会话已归档。请先重新打开再发送消息。", useUnmergedTree = true).assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(1, reopenCount)
+            pending.value = false
+        }
+        action.assertIsEnabled()
     }
 
     /**

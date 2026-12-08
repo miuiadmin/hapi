@@ -61,6 +61,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.ui.components.HapiIcons
@@ -613,7 +614,7 @@ internal fun ChatTranscript(
                                     modifier = Modifier.testTag("chat-waiting-row"),
                                 )
                                 MessageActionsRow(alignEnd = true, sendStatus = {
-                                    WaitingMessageStatus(waiting.phase, onOpenWaitingActions)
+                                    WaitingMessageStatus(waiting, onOpenWaitingActions)
                                 })
                             }
                         }
@@ -680,27 +681,29 @@ internal fun JumpToLatestButton(
     }
 }
 
-/** A quiet clock in the message metadata row, not a separate cancel control in the bubble. */
+/** Web `PendingUserMessage`: words and the actions affordance share the settled message's footer. */
 @Composable
-private fun WaitingMessageStatus(phase: SendPhase, onOpenActions: (() -> Unit)?) {
-    val status = stringResource(when (phase) {
-        SendPhase.Failed -> R.string.send_status_failed
-        SendPhase.Sending -> R.string.send_status_sending
-        SendPhase.Waiting -> R.string.pending_row_waiting
-        SendPhase.Parked -> R.string.pending_row_parked
-    })
-    val ink = MaterialTheme.hapiTokens.hint
-    if (onOpenActions != null) {
-        MessageActionButton(
-            onClick = onOpenActions,
-            tag = "chat-waiting-actions",
-            description = "$status · ${stringResource(R.string.pending_title)}",
+private fun WaitingMessageStatus(waiting: ThreadWaitingRow, onOpenActions: (() -> Unit)?) {
+    val uncertain = waiting.row.indeterminate && !waiting.row.sending
+    val status = stringResource(if (uncertain) R.string.pending_row_unknown else waiting.phase.label)
+    val ink = sendLineInk(SendLineSurface.Panel)
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f, fill = false).testTag("chat-waiting-status"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(HapiIcons.QueueClock, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+            SendStatusIcon(if (uncertain) SendPhase.Waiting else waiting.phase, ink)
+            Text(text = status, style = sendLineStyle, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-    } else {
-        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-            Icon(HapiIcons.QueueClock, contentDescription = status, tint = ink, modifier = Modifier.size(14.dp))
+        if (onOpenActions != null) {
+            MessageActionButton(
+                onClick = onOpenActions,
+                tag = "chat-waiting-actions",
+                description = stringResource(R.string.pending_row_actions),
+            ) {
+                Icon(HapiIcons.MoreHorizontal, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
+            }
         }
     }
 }

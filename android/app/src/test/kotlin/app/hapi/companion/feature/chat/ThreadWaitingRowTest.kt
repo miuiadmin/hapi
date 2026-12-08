@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -41,7 +42,7 @@ import kotlin.test.assertTrue
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w412dp-h915dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "en-rUS-w412dp-h915dp-xxhdpi")
 class ThreadWaitingRowTest {
     @get:Rule val compose = createComposeRule()
 
@@ -220,14 +221,17 @@ class ThreadWaitingRowTest {
     }
 
     @Test
-    fun `a send that failed is said again, handed back or dropped from its row`() {
+    fun `a restored failed send shows its reason when known and can be retried edited or dropped`() {
         val session = Session()
+        // An expired attempt is restored as failed without a reason; a send that had
+        // already failed keeps exactly what the server or network said.
+        val reasons = MutableStateFlow(mapOf("l-1" to ""))
         val interactions = ChatInteractions(
             flavor = "claude", permissionOverrides = emptyMap(), resolvePermission = { _, _ -> },
             retryFailedMessage = { session.retried += it },
             dropFailedMessage = { session.dropped += it },
             editFailedMessage = { session.edited += it },
-            sendFailures = MutableStateFlow(mapOf("l-1" to "Failed to fetch")),
+            sendFailures = reasons,
         )
         compose.setContent {
             CompositionLocalProvider(LocalChatInteractions provides interactions) {
@@ -238,7 +242,10 @@ class ThreadWaitingRowTest {
                 }
             }
         }
-        compose.waitForIdle()
+        val words = compose.onNodeWithTag("user-send-words", useUnmergedTree = true)
+        words.assertIsDisplayed().assertContentDescriptionEquals("Not sent")
+        compose.runOnIdle { reasons.value = mapOf("l-1" to "Failed to fetch") }
+        words.assertIsDisplayed().assertContentDescriptionEquals("Not sent · Failed to fetch")
         compose.onNodeWithTag("send-retry", useUnmergedTree = true).performClick()
         compose.waitForIdle()
         assertEquals(listOf("l-1"), session.retried)

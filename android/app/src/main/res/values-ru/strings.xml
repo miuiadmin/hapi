@@ -1099,6 +1099,11 @@
     <string name="send_status_failed">Не отправлено</string>
     <string name="send_action_retry">Повторить</string>
     <string name="send_action_cancel_sending">Отменить отправку</string>
+    <string name="pending_row_actions">Действия с сообщением</string>
+    <string name="send_blocked_title">Не удаётся отправить сообщение</string>
+    <string name="send_blocked_outbox_full">В этой вкладке слишком много неотправленных сообщений. Сначала повторите или удалите часть из них; это сообщение не отправлено.</string>
+    <string name="send_blocked_outbox_full_kept">В этой вкладке слишком много неотправленных сообщений. Сначала повторите или удалите часть из них; это сообщение осталось в поле ввода.</string>
+    <string name="chat_outbox_history_load_failed">Не удалось загрузить сообщения</string>
     <!-- What a failed row kept for an edit of a stopped send says while the hub has not answered for the original (web `queuedMessages.editAwaitingCancel`). -->
     <string name="send_awaiting_cancel">Не отправлено — можно отправить снова, только когда подтвердится отмена исходного</string>
     <string name="send_action_dismiss_failed">Удалить это сообщение</string>

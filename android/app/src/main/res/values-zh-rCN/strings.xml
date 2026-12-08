@@ -1105,6 +1105,11 @@
     <string name="send_status_failed">发送失败</string>
     <string name="send_action_retry">重试</string>
     <string name="send_action_cancel_sending">取消发送</string>
+    <string name="pending_row_actions">消息操作</string>
+    <string name="send_blocked_title">无法发送消息</string>
+    <string name="send_blocked_outbox_full">这个标签页里没发出去的消息太多了，先重试或删掉几条再发；这一条没有发。</string>
+    <string name="send_blocked_outbox_full_kept">这个标签页里没发出去的消息太多了，先重试或删掉几条再发；这一条还留在输入框里。</string>
+    <string name="chat_outbox_history_load_failed">消息没能加载出来</string>
     <!-- What a failed row kept for an edit of a stopped send says while the hub has not answered for the original (web `queuedMessages.editAwaitingCancel`). -->
     <string name="send_awaiting_cancel">没发出去，等确认原来那条已取消后才能再发</string>
     <string name="send_action_dismiss_failed">删掉这条消息</string>

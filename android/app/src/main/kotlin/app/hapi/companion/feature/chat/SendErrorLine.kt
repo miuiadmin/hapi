@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -116,6 +117,7 @@ private fun ReopenWordButton(pending: Boolean, onClick: () -> Unit) {
         color = HapiPalette.red700,
         modifier = Modifier
             .testTag("composer-send-error-action")
+            .alpha(if (pending) 0.6f else 1f)
             .clip(RoundedCornerShape(6.dp))
             .border(1.dp, HapiPalette.red300, RoundedCornerShape(6.dp))
             .clickable(enabled = !pending, onClick = onClick)

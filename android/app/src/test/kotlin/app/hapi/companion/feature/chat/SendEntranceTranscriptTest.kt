@@ -8,10 +8,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.data.store.ChatHistoryPagingState
@@ -30,7 +33,7 @@ import kotlin.test.assertTrue
 /** Compare the actual bubble and footer footprints throughout a send, not just the final frame. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w412dp-h915dp-xxhdpi")
+@Config(sdk = [35], qualifiers = "en-rUS-w412dp-h915dp-xxhdpi")
 class SendEntranceTranscriptTest {
     @get:Rule val compose = createComposeRule()
 
@@ -106,15 +109,35 @@ class SendEntranceTranscriptTest {
 
     private fun lastKey() = compose.runOnIdle { list.layoutInfo.visibleItemsInfo.last().key }
 
-    @Test fun `short thread pending and delivered bubbles have the same footprint`() {
+    @Test fun `a restored send shows its status and settles without moving the bubble`() {
         mount(0)
-        update { waiting.value = WaitingModel(pending(LOCAL), emptyList()) }
+        update { waiting.value = WaitingModel(pending(LOCAL).copy(arrived = false), emptyList()) }
+        compose.onNodeWithText("Sending…", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("send-spinner", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("chat-waiting-actions").assertContentDescriptionEquals("Message actions")
         val before = footprint(WAITING)
         update { waiting.value = WaitingModel(null, emptyList(), mapOf(LOCAL to 3L)) }
         assertEquals(before, footprint(WAITING), "consumption cannot hide the bubble while history is still catching up")
         update { rendered.value = rendered.value.copy(blocks = listOf(block(SERVER, invokedAt = 2)), messagesVersion = 3L) }
         assertEquals(before, footprint("chat-row-$SERVER"))
         compose.onNodeWithTag(WAITING).assertDoesNotExist()
+        compose.onNodeWithText("Sending…", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun `the footer distinguishes queued and uncertain delivery from an in-flight send`() {
+        mount(0)
+        val echoed = pending(SERVER)
+        update {
+            waiting.value = WaitingModel(echoed.copy(row = echoed.row.copy(queued = true), phase = SendPhase.Waiting), emptyList())
+        }
+        compose.onNodeWithText("Queued · waiting for the agent", useUnmergedTree = true).assertIsDisplayed()
+        val before = footprint(WAITING)
+        update { waiting.value = WaitingModel(echoed.copy(row = echoed.row.copy(indeterminate = true)), emptyList()) }
+        compose.onNodeWithText("Delivery outcome unknown — retry or cancel explicitly", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("send-spinner", useUnmergedTree = true).assertDoesNotExist()
+        compose.onNodeWithTag("chat-waiting-actions").performClick()
+        compose.runOnIdle { assertEquals(1, menusOpened) }
+        assertEquals(before, footprint(WAITING))
     }
 
     @Test fun `long thread stays pinned through echo and delayed render with no inline cancel`() {

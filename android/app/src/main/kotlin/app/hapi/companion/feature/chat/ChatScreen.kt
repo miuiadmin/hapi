@@ -819,20 +819,17 @@ internal fun ChatScreen(
                         // send as `session_inactive` and the session can come back.
                         val sendError = viewModel.composerSendError.collectAsState().value
                         // Where the web draws it: under the status line and 8 above the card (web `composer-send-error`).
-                        // Reopen is the ViewModel's to offer (web: the line's action for a send the hub refused as
-                        // `session_inactive`, while the session can come back); it turns while the reopen is on its way.
-                        val sendErrorLine: (@Composable () -> Unit)? = sendError
-                            ?.takeIf { !state.isInitialLoading && !state.loadFailed }
-                            ?.let { line ->
-                                {
-                                    ComposerSendErrorLine(
-                                        error = line,
-                                        reopenPending = reopenCard.reopenPending,
-                                        onReopen = { viewModel.reopenSession(fromSendFailure = true) }
-                                            .takeIf { line.reopen && !reopenCard.reopenPending },
-                                    )
-                                }
+                        // A session-inactive error keeps its Reopen action visible, disabled while the request is out.
+                        // The composer can report an error even while the history can't load.
+                        val sendErrorLine: (@Composable () -> Unit)? = sendError?.let { line ->
+                            {
+                                ComposerSendErrorLine(
+                                    error = line,
+                                    reopenPending = reopenCard.reopenPending,
+                                    onReopen = { viewModel.reopenSession(fromSendFailure = true) },
+                                )
                             }
+                        }
                         // The line above the composer carries the context meter,
                         // the effort and the permission mode (web `StatusBar`); the
                         // first and the last open the config sheet, which hosts
@@ -843,7 +840,7 @@ internal fun ChatScreen(
                         val codexModelsError by viewModel.codexModelsError.collectAsState()
                         if (codexModelsError != null) CodexModelsErrorLine(codexModelsError.orEmpty())
                         CompositionLocalProvider(
-                            LocalComposerSendError provides (sendError != null && !state.isInitialLoading && !state.loadFailed),
+                            LocalComposerSendError provides (sendError != null),
                         ) {
                         ChatComposer(
                             state = composerState,
@@ -1012,10 +1009,20 @@ internal fun ChatScreen(
                             .padding(horizontal = 12.dp, vertical = 4.dp),
                     )
                 }
+                // Web keeps the pending row under the history notice even when no server row has loaded.
+                val showWaitingWithHistoryNotice = threadWaiting != null && (agentTerminal == null || !agentTerminalVisible)
+                if (showWaitingWithHistoryNotice) {
+                    when {
+                        state.loadFailed -> DegradedBanner(R.string.chat_outbox_history_load_failed, viewModel::retry)
+                        state.isInitialLoading -> Box(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 4.dp)) {
+                            SyncingTailPill(R.string.chat_loading_messages, "chat-outbox-history-loading")
+                        }
+                    }
+                }
                 Box(modifier = Modifier.weight(1f)) {
                     when {
-                        state.isInitialLoading -> InitialLoading()
-                        state.loadFailed -> LoadFailed(onRetry = viewModel::retry)
+                        state.isInitialLoading && !showWaitingWithHistoryNotice -> InitialLoading()
+                        state.loadFailed && !showWaitingWithHistoryNotice -> LoadFailed(onRetry = viewModel::retry)
                         // Web parity: the visible agent terminal REPLACES the
                         // transcript (web hides the thread with display:none);
                         // the composer below stays for chat.
@@ -2059,6 +2066,11 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         is ChatNotice.SyncFailed -> failedOrThat(R.string.chat_sync_failed, notice.detail)
         ChatNotice.SyncPiDiverged -> says(R.string.chat_sync_pi_diverged)
         ChatNotice.SyncPiActive -> says(R.string.chat_sync_pi_active)
+        // Web `tellRefused` when the composer kept its draft, `tellBlocked` otherwise.
+        is ChatNotice.SendOutboxFull -> HapiToastWords(
+            title = context.getString(R.string.send_blocked_title),
+            body = context.getString(if (notice.kept) R.string.send_blocked_outbox_full_kept else R.string.send_blocked_outbox_full),
+        )
         ChatNotice.SendCancelled -> says(R.string.chat_notice_send_cancelled)
         ChatNotice.SendCancelledUnconfirmed -> says(R.string.chat_notice_send_cancelled_unconfirmed)
         ChatNotice.SendCancelBusy -> says(R.string.chat_notice_send_cancel_busy)

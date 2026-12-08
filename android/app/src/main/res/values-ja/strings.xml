@@ -1095,6 +1095,11 @@
     <string name="send_status_failed">送信失敗</string>
     <string name="send_action_retry">再試行</string>
     <string name="send_action_cancel_sending">送信をキャンセル</string>
+    <string name="pending_row_actions">メッセージ操作</string>
+    <string name="send_blocked_title">メッセージを送信できません</string>
+    <string name="send_blocked_outbox_full">このタブには未送信のメッセージが多すぎます。先にいくつか再送か削除してください。このメッセージは送信されていません。</string>
+    <string name="send_blocked_outbox_full_kept">このタブには未送信のメッセージが多すぎます。先にいくつか再送か削除してください。このメッセージは入力欄に残っています。</string>
+    <string name="chat_outbox_history_load_failed">メッセージを読み込めませんでした</string>
     <!-- What a failed row kept for an edit of a stopped send says while the hub has not answered for the original (web `queuedMessages.editAwaitingCancel`). -->
     <string name="send_awaiting_cancel">未送信 — 元のメッセージのキャンセルが確認されるまで再送信できません</string>
     <string name="send_action_dismiss_failed">このメッセージを削除</string>

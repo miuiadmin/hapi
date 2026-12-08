@@ -73,6 +73,9 @@ import app.hapi.data.send.AbortedSendSaying
 import app.hapi.data.send.AbortedSends
 import app.hapi.data.send.AbortedSendWord
 import app.hapi.data.send.KeptSend
+import app.hapi.data.send.OutboxSendInput
+import app.hapi.data.send.OutboxedSend
+import app.hapi.data.send.SendOutbox
 import app.hapi.data.sse.SyncTargets
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
@@ -545,6 +548,11 @@ data class ComposerUiState(
     /** A stop is under way (web `isAborting`): the Stop button spins and does nothing. */
     val aborting: Boolean = false,
     /**
+     * This hub carries as many sends as it keeps (web `outboxIsFull`): another
+     * is refused before it leaves the composer, so the Send button waits too.
+     */
+    val outboxFull: Boolean = false,
+    /**
      * Where the caret rests after a VM-driven text change (mention insert,
      * draft prefill, send-clear) — consumed by the composer when it adopts
      * external text. `-1` ⇒ the text tail; tracks the live caret otherwise.
@@ -858,6 +866,15 @@ sealed interface ChatNotice {
 
     /** The hub could not be reached, so the cancel is not confirmed; the message is kept as not sent (`editNotReachedKept`). */
     data object SendEditNotReachedKept : ChatNotice
+
+    /**
+     * This hub carries as many sends as it keeps (web `send.blocked.outboxFull` / `outboxFullKept`):
+     * one more could only be carried by letting the oldest go, which may be a message the user
+     * has no other copy of. [kept]: the composer still holds this one's text (it never left);
+     * false when what would have carried it keeps its own state instead (a voice note, a
+     * scratchlist promote).
+     */
+    data class SendOutboxFull(val kept: Boolean) : ChatNotice
     data class TranslateInputFailed(val detail: String?) : ChatNotice
 }
 
@@ -1110,6 +1127,13 @@ class ChatViewModel(
      * ⇒ a send on its wire cannot be stopped (tests and previews without it).
      */
     private val abortedSends: AbortedSends? = null,
+    /**
+     * Sends that left the composer and are not the hub's yet (web
+     * `lib/sendOutbox`): what this device still carries of them, kept across
+     * process death and brought back as rows on recovery. null ⇒ nothing is
+     * carried across restarts (tests and previews without a hub's store).
+     */
+    private val sendOutbox: SendOutbox? = null,
     /** Serialized UI event loop; JVM tests inject their UI dispatcher. */
     uiDispatcher: CoroutineDispatcher = Dispatchers.Main,
     /** What a send's request runs on; it outlives [scope] (tests inject their dispatcher). */
@@ -1454,6 +1478,13 @@ class ChatViewModel(
         val composerTouch: Int = 0,
         /** The schedule's revision when it left: a pick made or cleared since is the user's (web `userScheduleGeneration`). */
         val scheduleRevision: Long = 0,
+        /** It left this screen's composer: a full outbox refuses it by handing its text back there. */
+        val fromComposer: Boolean = false,
+        /**
+         * The session its outbox entry is carried under, when a resume moved it to another id
+         * (web: `input.sessionId` is the resumed one); null ⇒ this conversation's own.
+         */
+        val entrySession: String? = null,
     ) {
         /** The user stopped it: it is not to go out, and what comes back of it is not its row's business. */
         @Volatile var stopped = false
@@ -1954,6 +1985,11 @@ class ChatViewModel(
     )
 
     /** Composer bar state (text is VM-owned so drafts and edit-prefill flow through it). */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val outboxFull: Flow<Boolean> = sendOutbox?.let { carried ->
+        carried.version.map { carried.isFull() }.distinctUntilChanged()
+    } ?: flowOf(false)
+
     val composer: StateFlow<ComposerUiState> = combine(
         composerDraft,
         wire,
@@ -1962,6 +1998,7 @@ class ChatViewModel(
         scratchlistMode,
         importingShare,
         stopFlow.progress,
+        outboxFull,
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         ComposerUiState(
@@ -1972,6 +2009,7 @@ class ChatViewModel(
             routesToScratchlist = scratchlistSendRouting(values[4] as Boolean, schedulePending = false),
             isImportingShare = values[5] as Boolean,
             aborting = (values[6] as StopProgress).busy,
+            outboxFull = values[7] as Boolean,
             caretPosition = (values[0] as ComposerDraft).selectionEnd,
         )
     }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
@@ -2305,6 +2343,7 @@ class ChatViewModel(
             }
         }
         uiScope.launch { healStalledEchoes() }
+        uiScope.launch { healEchoedOutboxRows() }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -2320,6 +2359,41 @@ class ChatViewModel(
                     stalledLocalIds.remove(lid)
                     if (row.status == MessageStatus.Failed) {
                         store.updateStatus(lid, successStatus())
+                    }
+                    // The request had reached the hub after all: the send is not this device's
+                    // to carry any more (web `rightRow`'s forget).
+                    sendOutbox?.forget(sessionId, lid)
+                }
+            }
+        }
+    }
+
+    /**
+     * The hub's echo of a row this device had marked failed (web `rightEchoedFailedRows`,
+     * subscribed to every window change): its request did reach the hub after all, whenever
+     * the echo lands — over SSE, or in a tail-sync that raced the chat's open, which the
+     * one-shot recovery pass never saw. The row is set right, the failure is forgotten, and
+     * the outbox lets go of it, or the entry would squat on the outbox's room and come back
+     * after a restart as a failed row of a message the hub has.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun healEchoedOutboxRows() {
+        val outbox = sendOutbox ?: return
+        outbox.whenLoaded()
+        windowStore.filterNotNull().flatMapLatest { store ->
+            store.state.map { state -> store to state.messages }
+        }.collect { (store, messages) ->
+            for (send in outbox.list(sessionId)) {
+                val failedReason = send.failed ?: continue
+                val localId = send.input.localId
+                val row = messages.firstOrNull { it.localId == localId } ?: continue
+                if (row.id != localId || row.invokedAtOrNull != null) {
+                    if (row.status == MessageStatus.Failed) {
+                        store.updateStatus(localId, successStatus())
+                    }
+                    outbox.forget(sessionId, localId)
+                    if (failedReason.isNotBlank()) {
+                        sendFailuresState.value = sendFailuresState.value - localId
                     }
                 }
             }
@@ -3006,6 +3080,11 @@ class ChatViewModel(
                 runCatching { sends.bringBackKeptCopies(sessionId, store) }
                 sends.attach(sessionId, store)
             }
+            // What a process before this one left unsent is not lost with it (web
+            // `recoverSends`): failed ones come back as their failed rows, on-their-way ones
+            // are sent again in their order — the hub asked first about those whose request
+            // had already left a process.
+            launch(workerContext) { recoverOutboxedSends(store) }
             historyObserver?.cancel()
             historyObserver = uiScope.launch {
                 store.state.collect { window ->
@@ -3687,6 +3766,12 @@ class ChatViewModel(
     suspend fun sendScratchlistEntryToQueue(entry: ScratchlistEntry): Boolean {
         val text = entry.text.trim()
         if (text.isEmpty() && entry.attachments.isEmpty()) return false
+        // A full outbox refuses this too (web `send.blocked.outboxFull`): the entry stays on
+        // the scratchlist, retryable.
+        if (sendOutbox?.isFull() == true) {
+            notice(ChatNotice.SendOutboxFull(kept = false))
+            return false
+        }
         val fetcher = scratchlistBlobFetcher
         val staged = if (entry.attachments.isEmpty() || fetcher == null) {
             null
@@ -3722,6 +3807,12 @@ class ChatViewModel(
     suspend fun sendVoiceMessage(text: String): Boolean {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return false
+        // A full outbox refuses this too (web `send.blocked.outboxFull`): the transcript is
+        // not the composer's to keep, and the caller keeps what it holds of it.
+        if (sendOutbox?.isFull() == true) {
+            notice(ChatNotice.SendOutboxFull(kept = false))
+            return false
+        }
         val localId = localIdGenerator()
         val next = SendAttempt(
             localId = localId,
@@ -3996,6 +4087,14 @@ class ChatViewModel(
             parkComposerDraft()
             return
         }
+        // This hub carries as many sends as it keeps (web `outboxIsFull`): one more could only
+        // be carried by letting the oldest go, which may be a message the user has no other
+        // copy of. Refused before anything is consumed — the text, the tray and a pending
+        // schedule all stay exactly as they are (web `send.blocked.outboxFullKept`).
+        if (sendOutbox?.isFull() == true) {
+            notice(ChatNotice.SendOutboxFull(kept = true))
+            return
+        }
         val text = composerDraft.value.text.trim()
         val scheduledAt = ScheduleSend.resolvePendingSchedule(mutablePendingSchedule.value, now())
         // Mutual exclusion, checked BEFORE the draft clears or the tray
@@ -4031,6 +4130,7 @@ class ChatViewModel(
             createdAt = now(),
             repeated = false,
             live = currentSessionState().active,
+            fromComposer = true,
             // After the send's own clear of the pick above: what moves them from here is the user's.
             composerTouch = composerTouches.get(),
             scheduleRevision = pendingScheduleRevision.get(),
@@ -4038,11 +4138,6 @@ class ChatViewModel(
         leaving += 1
         scope.launch {
             try {
-                drafts?.let { runCatching { it.clear(sessionId) } }
-                // Sent content is not a draft: consume the tray references
-                // too (web `clearDraftsAfterSend` clears both stores).
-                attachmentDrafts?.let { runCatching { it.clear(sessionId) } }
-                draftSnapshots?.remove(sessionId)
                 // A scheduled /clear|/new goes out as a queued message like any
                 // other scheduled text (web gates the shortcut the same way).
                 if (attachmentMetadata == null && scheduledAt == null &&
@@ -4060,7 +4155,15 @@ class ChatViewModel(
                     } finally { shortcutOut = false }
                     return@launch
                 }
+                // A send leaves this device first — row up, and carried on disk — before the
+                // draft stores let go of its text: a death between the composer clearing and
+                // the write would otherwise leave the message in neither place (web
+                // `rememberSend` answers synchronously, and the clears follow it).
                 dispatchSend(awaitWindowStore(), next)
+                // Sent content is not a draft (web `clearDraftsAfterSend` clears both stores).
+                drafts?.let { runCatching { it.clear(sessionId) } }
+                attachmentDrafts?.let { runCatching { it.clear(sessionId) } }
+                draftSnapshots?.remove(sessionId)
             } finally {
                 leaving -= 1
                 queueTick.value += 1
@@ -4097,6 +4200,10 @@ class ChatViewModel(
                 .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
                 ?: return@launch
             val payload = sendPayloadOf(row) ?: return@launch
+            // Its entry takes its place at the end of the line, behind what was typed since
+            // (web `putSendBehindTheLine`): that is where the wire posts it, and where a
+            // process that comes after a restart finds it.
+            sendOutbox?.putBehindTheLine(sessionId, localId)
             dispatchSend(
                 store,
                 SendAttempt(
@@ -4210,6 +4317,12 @@ class ChatViewModel(
         forgetSendFailure(next.localId)
         setComposerText(next.request.text)
         next.request.scheduledAt?.let { setPendingSchedule(PendingSchedule.Absolute(it)) }
+        // The composer has the text where a death can see it too: the draft store is written
+        // now, not on its debounce — the outbox is let go of only after that, and a death
+        // before the write brings the message back as its failed row instead of losing it
+        // (web keeps the entry until the composer is seen to hold it, `restoredHandedSend`).
+        runCatching { drafts?.save(sessionId, next.request.text) }
+        draftJob?.cancel()
         composerSendErrorState.value = ComposerSendError(words = words, reopen = reopen)
         return true
     }
@@ -4259,6 +4372,8 @@ class ChatViewModel(
         // A retry of this message still on this device is stopped first, as ✕ does.
         val stopped = stopSend(localId)
         forgetSendFailure(localId)
+        // Dropped by the user's hand: the outbox need not carry it any more (web `dropFailedRow`).
+        sendOutbox?.forget(sessionId, localId)
         store.removeMessage(row.id)
         val ledger = abortedSends?.ledger ?: return
         if (ledger.keptOf(localId) != null) {
@@ -4349,20 +4464,31 @@ class ChatViewModel(
      * the agent every prompt waiting in its queue as one turn, so two posted
      * back to back can both be in that queue before the turn starts, and
      * reach the agent as a single prompt.
+     *
+     * The queue is [typedBehind], taken from its front — so a send found in
+     * outbox recovery, which goes ahead of anything typed since (web
+     * `sentAgain`), is posted first even when it was dispatched while another
+     * was already waiting. [sendQueue] is only the wire's wakeup: every
+     * dispatch sends one, and each drains the queue as far as it goes.
      */
     private suspend fun runTheWire() {
         try {
-            for (next in sendQueue) {
-                synchronized(typedBehind) {
-                    typedBehind.remove(next)
-                    if (!next.stopped) wire.value = next
-                }
+            while (true) {
+                // The outbox's recovery holds the wire while it asks the hub about what a
+                // process before left (web `pipeline.recovery`): nothing this chat sends is
+                // posted until it has answered, and what that process sends again — already
+                // waiting at the front — goes out ahead of what was typed since. Awaited
+                // BEFORE the front is taken, or a send pulled while the hub was being asked
+                // would post ahead of the recovery's own.
+                outboxRecoveryGate?.await()
+                val next = synchronized(typedBehind) { typedBehind.removeFirstOrNull() } ?: break
                 queueTick.value += 1
                 if (next.stopped) {
                     // Dropped while it waited here: whoever waits on its answer is told it did not go.
                     next.settled.complete(false)
                     continue
                 }
+                wire.value = next
                 val store = awaitWindowStore()
                 // A fresh attempt (first send or retry) retires the send-failure reopen card; a repeat
                 // inactive failure re-raises it in [resumeAndRetry].
@@ -4375,6 +4501,8 @@ class ChatViewModel(
                 } catch (error: Exception) {
                     // Nothing of a send is left to chance: what went wrong with it is its row's to say.
                     failSend(store, next.localId, error)
+                    // And the outbox carries it as the failed one it now is.
+                    sendOutbox?.markFailed(sessionId, next.localId, outboxFailureReason(error))
                 } finally {
                     wire.value = null
                     queueTick.value += 1
@@ -4392,8 +4520,20 @@ class ChatViewModel(
         }
     }
 
-    /** A send leaves this device (web `dispatchSend`): its row goes up here and now, before anything is asked of the hub. */
-    private suspend fun dispatchSend(store: MessageWindowStore, next: SendAttempt) {
+    /**
+     * While outbox recovery asks the hub about what a process before this one left: nothing
+     * else is posted (web `pipeline.recovery`). Completed — and cleared — when recovery is
+     * done; the screen going for good leaves the hold behind (web: the unmounting page
+     * releases the wire, [finishWhatIsLeft] sends the rest).
+     */
+    @Volatile private var outboxRecoveryGate: CompletableDeferred<Unit>? = null
+
+    /**
+     * A send leaves this device (web `dispatchSend`): its row goes up here and now, before
+     * anything is asked of the hub. [ahead]: one sent again by outbox recovery, which goes out
+     * before anything typed since this chat opened (web `sentAgain`).
+     */
+    private suspend fun dispatchSend(store: MessageWindowStore, next: SendAttempt, ahead: Boolean = false) {
         // Wire constraint (SendMessageRequestSchema): scheduled sends exclude attachments (and steer).
         // No Android surface can produce the combo today — this trips loudly if a scheduled-send UI
         // ever forgets it.
@@ -4403,10 +4543,22 @@ class ChatViewModel(
         forgetSendFailure(next.localId)
         if (next.repeated) {
             // A retry keeps the row it already has, and takes its place at the end of the line — where
-            // the thread shows it too (web `putSendBehindTheLine`): its time is the moment it is sent again.
+            // the thread shows it too (web `putSendBehindTheLine`): its time is the moment it is sent
+            // again. One whose row is gone — the window lost it, or it was replayed from the outbox —
+            // gets a fresh one, as any send does (web: `findMessageByLocalId === null` appends).
             val row = store.state.value.messages.firstOrNull { it.localId == next.localId }
-            if (row == null) store.updateStatus(next.localId, MessageStatus.Sending)
-            else store.appendOptimistic(row.copy(wire = row.wire.copy(createdAt = next.createdAt), status = MessageStatus.Sending))
+            if (row == null) {
+                store.appendOptimistic(
+                    localId = next.localId,
+                    text = next.request.text,
+                    attachments = next.request.attachments,
+                    scheduledAt = next.request.scheduledAt,
+                    deliveryMode = next.request.deliveryMode ?: "queue",
+                    createdAt = next.createdAt,
+                )
+            } else {
+                store.appendOptimistic(row.copy(wire = row.wire.copy(createdAt = next.createdAt), status = MessageStatus.Sending))
+            }
         } else {
             store.appendOptimistic(
                 localId = next.localId,
@@ -4416,6 +4568,40 @@ class ChatViewModel(
                 deliveryMode = next.request.deliveryMode ?: "queue",
                 createdAt = next.createdAt,
             )
+        }
+        // Until the hub answers, this device is the only one holding the message: it is kept
+        // here, and on disk when this returns, before its request may leave (web
+        // `rememberSend`). Said again — a retry, or one found in the outbox — it stays where it
+        // was in the line, and what its earlier attempt left here stays with it. Nothing is
+        // dropped to make room for a new one: a full outbox refuses it instead, the composer's
+        // own guard outrun by a breath (two sends racing the check).
+        val carried = sendOutbox?.remember(
+            OutboxSendInput(
+                sessionId = sessionId,
+                text = next.request.text,
+                localId = next.localId,
+                createdAt = next.createdAt,
+                attachments = next.request.attachments,
+                scheduledAt = next.request.scheduledAt,
+                deliveryMode = next.request.deliveryMode ?: "queue",
+                live = next.live,
+            ),
+        )
+        if (sendOutbox != null && carried == false) {
+            if (next.fromComposer && composerIsEmpty()) {
+                // The composer was cleared a breath ago and holds nothing of the user's since:
+                // the text goes back to it, and the row goes (web's kept variant).
+                setComposerText(next.request.text)
+                store.removeMessage(next.localId)
+                notice(ChatNotice.SendOutboxFull(kept = true))
+            } else {
+                // Nothing can take the text back: the row stays as a failed one, to be retried
+                // once room is made (web's not-sent variant).
+                store.updateStatus(next.localId, MessageStatus.Failed)
+                notice(ChatNotice.SendOutboxFull(kept = false))
+            }
+            next.settled.complete(false)
+            return
         }
         synchronized(typedBehind) {
             if (next.repeated) {
@@ -4428,7 +4614,12 @@ class ChatViewModel(
                     }
                 }
             }
-            typedBehind.addLast(next)
+            if (ahead) {
+                // Keep recovered sends in their own order while still ahead of anything typed since.
+                if (typedBehind.firstOrNull()?.repeated == true) typedBehind.addLast(next) else typedBehind.addFirst(next)
+            } else {
+                typedBehind.addLast(next)
+            }
         }
         queueTick.value += 1
         sendQueue.trySend(next)
@@ -4455,6 +4646,7 @@ class ChatViewModel(
                     // The hub took nothing in: it had been told of a cancel for a message of this id before
                     // this request arrived. The row goes as it does for a cancel, and nothing is left to carry.
                     !taken -> {
+                        sendOutbox?.forget(next.entrySession ?: sessionId, localId)
                         store.removeMessage(localId)
                         false
                     }
@@ -4466,6 +4658,9 @@ class ChatViewModel(
                         if (next.repeated && abortedSends?.ledger?.keptOf(localId) != null) {
                             abortedSends?.ledger?.letGoOfKept(sessionId, localId)
                         }
+                        // The hub has the message now: it is no longer this device's to carry (web
+                        // `forgetSend`).
+                        sendOutbox?.forget(next.entrySession ?: sessionId, localId)
                         true
                     }
                 }
@@ -4479,6 +4674,7 @@ class ChatViewModel(
                 if (!next.stopped && next.gaveUp) {
                     val existing = store.state.value.messages.firstOrNull { it.localId == localId }
                     if (existing != null && existing.id != localId) {
+                        sendOutbox?.forget(next.entrySession ?: sessionId, localId)
                         store.updateStatus(localId, successStatus())
                         return@answer true
                     }
@@ -4493,12 +4689,26 @@ class ChatViewModel(
                 // why — and, to a session that was not live, the text goes back to the composer as the web's does.
                 val hadItAfterAll = failedSend(store, localId, error)
                 if (!hadItAfterAll) {
-                    handBackToTheComposer(store, next, words = ownWords(error), reopen = false, refusedInactive = false, leaving = leaving)
+                    // The row is the user's only copy now: it is carried here, as a failed one, so that a
+                    // process death meanwhile does not lose it (web `markSendFailed`).
+                    sendOutbox?.markFailed(next.entrySession ?: sessionId, localId, outboxFailureReason(error))
+                    if (handBackToTheComposer(store, next, words = ownWords(error), reopen = false, refusedInactive = false, leaving = leaving)) {
+                        // The composer has the text now — and the draft store is written with it
+                        // before the outbox lets go of it, or a death inside the debounce would
+                        // leave it in neither place (web `restoredHandedSend`).
+                        sendOutbox?.forget(next.entrySession ?: sessionId, localId)
+                    }
+                } else {
+                    sendOutbox?.forget(next.entrySession ?: sessionId, localId)
                 }
                 hadItAfterAll
             }
         }
     }
+
+    /** Why a failed send failed, for the outbox to carry with it (web `markSendFailed`'s reason). */
+    private fun outboxFailureReason(error: Exception?): String =
+        error?.let { apiErrorMessage(it, it.message.orEmpty()) }?.trim().orEmpty()
 
     /**
      * Web `SEND_WATCHDOG_MS`: a POST that never settles would leave its row
@@ -4510,12 +4720,16 @@ class ChatViewModel(
      * Nothing when there is no screen left whose row it could turn: what waits
      * then goes out unseen ([finishWhatIsLeft]).
      */
-    private fun watchForAStall(store: MessageWindowStore, next: SendAttempt): Job? {
+    private fun watchForAStall(store: MessageWindowStore, next: SendAttempt, entrySession: String = sessionId): Job? {
         if (!scope.isActive) return null
         return scope.launch {
             delay(SEND_WATCHDOG_MS)
             if (next.sayItIsNotSent(store)) {
                 stalledLocalIds += next.localId
+                // The row says it was not sent; what became of the message is not known, so the
+                // send is carried here as a failed one with no reason (web: the watchdog's own
+                // branch of `onError`, `markSendFailed(…, '')`).
+                sendOutbox?.markFailed(entrySession, next.localId, "")
                 next.call?.cancel()
             }
         }
@@ -4527,11 +4741,16 @@ class ChatViewModel(
      * Its row is watched while it is out ([watchForAStall]).
      */
     private suspend fun putOnTheWire(store: MessageWindowStore, target: String, request: SendMessageRequest, next: SendAttempt): Boolean {
+        // Its request is about to leave this device, and this must be on disk before it does:
+        // a process dying between the two would leave the send looking like no request of it
+        // had ever left, and the recovery after it would post the message again without asking
+        // the hub first (web `markSendAttempted`, before `fetch`).
+        sendOutbox?.markAttempted(target, next.localId)
         val call = wireScope.async { api.postMessage(target, request) }
         next.call = call
         // Stopped in the ticks between its request starting and its handle being noted.
         if (next.stopped) call.cancel()
-        val watchdog = watchForAStall(store, next)
+        val watchdog = watchForAStall(store, next, target)
         return try {
             call.await()
         } finally {
@@ -4578,6 +4797,9 @@ class ChatViewModel(
                 post(store, next, leaving = true)
             } catch (error: Exception) {
                 failSend(store, next.localId, error)
+                // Its row stays as the failed one: the outbox carries it that way too, so a
+                // process that comes after finds its failed row, not a send to make again.
+                sendOutbox?.markFailed(sessionId, next.localId, outboxFailureReason(error))
                 false
             }
             next.settled.complete(taken)
@@ -4587,6 +4809,213 @@ class ChatViewModel(
     /** Queued while a turn is active, sent otherwise (web `onMutate` successStatus). */
     private fun successStatus(): MessageStatus =
         if (currentSessionState().thinking) MessageStatus.Queued else MessageStatus.Sent
+
+    // ---------------------------------------------------------- the outbox --
+
+    /** Whether a send is already on this device's hands: on the wire, or waiting for it (web `spokenFor`). */
+    private fun spokenFor(localId: String): Boolean =
+        wire.value?.localId == localId || synchronized(typedBehind) { typedBehind.any { it.localId == localId && !it.stopped } }
+
+    /**
+     * The conversation is opened: what a process before this one left in the outbox is dealt
+     * with (web `recoverSends`). What was on its way goes out again, in the order it was sent;
+     * what had failed comes back as its failed row, with what it failed by. A send whose
+     * request had left a process before is not simply sent again — the hub is asked first what
+     * became of it ([askBeforeReplaying]) — and the ones behind it wait with it, so that they
+     * reach the agent in the order the user sent them.
+     */
+    private suspend fun recoverOutboxedSends(store: MessageWindowStore) {
+        val outbox = sendOutbox ?: return
+        outbox.whenLoaded()
+        val sends = outbox.list(sessionId)
+        if (sends.isEmpty()) return
+        // The wire is the recovery's while it runs (web `pipeline.recovery`): the hub is asked
+        // about each send whose request had left a process before, and nothing this chat sends
+        // is posted until it has answered — what that process sends again goes ahead of
+        // anything typed since (see [runTheWire]).
+        val gate = CompletableDeferred<Unit>()
+        outboxRecoveryGate = gate
+        try {
+            for (send in sends) {
+                // Dealt with below, in their order and one after another.
+                val failedReason = send.failed
+                if (failedReason == null) continue
+                val input = send.input
+                if (spokenFor(input.localId)) continue
+                val row = store.state.value.messages.firstOrNull { it.localId == input.localId }
+                if (row != null && row.id != input.localId) {
+                    // The hub's row: the hub had it after all. Left failed, it said "not sent" and
+                    // offered a retry that could do nothing — it is set right, and it is no longer
+                    // this device's to carry (web `rightRow`).
+                    if (row.status == MessageStatus.Failed) {
+                        store.appendOptimistic(row.copy(status = MessageStatus.Sent))
+                    }
+                    outbox.forget(sessionId, input.localId)
+                    continue
+                }
+                // Its failed row: brought back, or put back as failed if the window kept it as
+                // something on its way (the window restores a row that was like that).
+                if (row == null) {
+                    store.appendOptimistic(
+                        buildOptimisticMessage(
+                            localId = input.localId,
+                            text = input.text,
+                            createdAt = input.createdAt,
+                            attachments = input.attachments,
+                            scheduledAt = input.scheduledAt,
+                            deliveryMode = input.deliveryMode,
+                            status = MessageStatus.Failed,
+                        ),
+                    )
+                } else {
+                    store.updateStatus(input.localId, MessageStatus.Failed)
+                }
+                if (failedReason.isNotBlank()) {
+                    sendFailuresState.value = sendFailuresState.value + (input.localId to failedReason)
+                }
+            }
+            for (send in sends) {
+                if (send.failed != null) continue
+                try {
+                    askBeforeReplaying(store, send)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (ignored: Exception) {
+                    // One recovery question failing leaves the send carried: the next open asks again.
+                }
+            }
+        } finally {
+            if (outboxRecoveryGate === gate) outboxRecoveryGate = null
+            gate.complete(Unit)
+        }
+    }
+
+    /**
+     * A send whose request had left a process before this one: the hub is asked what became of
+     * it before it is sent again (web `askBeforeReplaying`). Had by the hub or taken by the
+     * agent, it is not sent again, and what the window holds of the message stays; nor is one
+     * sent again when the hub remembers a cancel of it, or when the ledger of stopped sends
+     * says it was cancelled in flight — there what the window holds of it goes, the hub having
+     * no row of it. Had by no one, it goes out again while it is young enough for a cancel of
+     * it to be remembered were there one; once it is not, it comes back as a failed row, to be
+     * retried by hand. A hub that cannot be asked is taken as having nothing: it cannot take
+     * the send either, and the send fails its own way if it stays unreachable.
+     *
+     * A send whose request never left a process is not asked of the hub: nobody else can have
+     * it. The ledger is read for it all the same, before it goes — and for every send again
+     * once the hub has answered: the ledger is shared by the chats of this hub, and a cancel
+     * made in another one while the hub was being asked stands here too.
+     */
+    private suspend fun askBeforeReplaying(store: MessageWindowStore, send: OutboxedSend) {
+        val outbox = sendOutbox ?: return
+        val input = send.input
+        val localId = input.localId
+        if (abortedSends?.ledger?.isAborted(sessionId, localId) == true) {
+            dropRecovered(store, input)
+            return
+        }
+        if (send.attemptedAt == null) {
+            replayOutboxedSend(store, send)
+            return
+        }
+        var state: app.hapi.protocol.wire.QueuedStateResponse? = null
+        try {
+            state = api.getQueuedState(sessionId, listOf(localId))
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (ignored: Exception) {
+            // Not answered: as the hub having nothing, see above.
+        }
+        // The chat is gone, or the send is being seen to from somewhere else meanwhile.
+        if (!scope.isActive || spokenFor(localId)) return
+        if (outbox.list(sessionId).none { it.input.localId == localId }) return
+        // Cancelled while the hub was being asked, in another chat of this hub.
+        if (abortedSends?.ledger?.isAborted(sessionId, localId) == true) {
+            dropRecovered(store, input)
+            return
+        }
+        val hubHasIt = state != null && (
+            localId in state.queuedLocalIds ||
+                localId in state.indeterminateLocalIds ||
+                state.invokedLocalMessages.any { it.localId == localId }
+            )
+        if (hubHasIt) {
+            // The hub has the message: not this device's to carry any more. What the window
+            // holds of it stays, whatever it is.
+            outbox.forget(sessionId, localId)
+            return
+        }
+        if (state != null && localId in state.cancelledBeforeArrivalLocalIds) {
+            dropRecovered(store, input)
+            return
+        }
+        if (now() - (send.attemptedAt ?: 0L) > SEND_REPLAY_MAX_AGE_MS) {
+            // Too long after its request left to be sure that no one cancelled it on the way.
+            bringBackFailed(store, input)
+            outbox.markFailed(sessionId, localId, "")
+            return
+        }
+        replayOutboxedSend(store, send)
+    }
+
+    /**
+     * Not this device's to carry any more, and nothing of it the hub's: its row goes, whatever
+     * the window still shows of it — the message was cancelled, or the hub remembers a cancel
+     * of it and took nothing in (web `dropRecovered`).
+     */
+    private suspend fun dropRecovered(store: MessageWindowStore, input: OutboxSendInput) {
+        sendOutbox?.forget(sessionId, input.localId)
+        store.removeMessage(input.localId)
+    }
+
+    /** A send comes back as its failed row: brought back, or put back as failed if the window kept it as something on its way. */
+    private suspend fun bringBackFailed(store: MessageWindowStore, input: OutboxSendInput) {
+        val row = store.state.value.messages.firstOrNull { it.localId == input.localId }
+        if (row == null) {
+            store.appendOptimistic(
+                buildOptimisticMessage(
+                    localId = input.localId,
+                    text = input.text,
+                    createdAt = input.createdAt,
+                    attachments = input.attachments,
+                    scheduledAt = input.scheduledAt,
+                    deliveryMode = input.deliveryMode,
+                    status = MessageStatus.Failed,
+                ),
+            )
+        } else if (row.id == input.localId) {
+            store.updateStatus(input.localId, MessageStatus.Failed)
+        }
+    }
+
+    /**
+     * A send on its way again, as it went the first time: its row is back until the hub's echo
+     * replaces it (web `replaySend`). Its place in the line is where the outbox had it, and
+     * what its earlier attempt left there stays with it, so a process that dies again asks the
+     * hub about it once more before sending it.
+     */
+    private suspend fun replayOutboxedSend(store: MessageWindowStore, send: OutboxedSend) {
+        val input = send.input
+        // Ahead: it was sent before anything typed since this chat opened, and goes out first
+        // (web `sentAgain`).
+        dispatchSend(
+            store,
+            SendAttempt(
+                localId = input.localId,
+                request = SendMessageRequest(
+                    text = input.text,
+                    localId = input.localId,
+                    attachments = input.attachments,
+                    scheduledAt = input.scheduledAt,
+                    deliveryMode = input.deliveryMode,
+                ),
+                createdAt = input.createdAt,
+                repeated = true,
+                live = input.live,
+            ),
+            ahead = true,
+        )
+    }
 
     /**
      * `session_inactive` recovery (web `resolveSessionId` semantics,
@@ -4616,18 +5045,27 @@ class ChatViewModel(
                 cursorChatOnDisk = (cursorChatStoreProbe.value as? CursorChatStoreProbe.Loaded)?.onDisk,
             )
         ) {
-            if (!stoppedNow()) next.answer { failSend(store, localId, null) }
+            if (!stoppedNow()) next.answer {
+                failSend(store, localId, null)
+                // Kept as a failed one, with no reason of its own, until the composer is seen to
+                // hold its text — or left as that failed row (web `markSendFailed`).
+                sendOutbox?.markFailed(sessionId, localId, "")
+            }
             // Web `resolveSessionId` throws its own `session_inactive` here, before any request: the composer
             // says so — the text comes back with the page's sentence and no Reopen (the session cannot come
             // back, as this check just said) — and nothing is asked of the hub, so there is no toast (web:
             // `useSendMessage`'s catch reports it to the composer only).
             sendResumeFailuresState.value = sendResumeFailuresState.value + (localId to ResumeFailure.SessionInactive)
-            handBackToTheComposer(
-                store, next,
-                words = SendErrorWords.Resume(ResumeFailure.SessionInactive),
-                reopen = false,
-                refusedInactive = true,
-            )
+            if (handBackToTheComposer(
+                    store, next,
+                    words = SendErrorWords.Resume(ResumeFailure.SessionInactive),
+                    reopen = false,
+                    refusedInactive = true,
+                )
+            ) {
+                // The composer has the text now: the outbox lets go of it.
+                sendOutbox?.forget(sessionId, localId)
+            }
             return false
         }
 
@@ -4636,7 +5074,12 @@ class ChatViewModel(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            if (!stoppedNow()) next.answer { failSend(store, localId, error) }
+            if (!stoppedNow()) next.answer {
+                failSend(store, localId, error)
+                // Kept as a failed one, with what the error said, until the composer is seen
+                // to hold its text — or left as that failed row (web `markSendFailed`).
+                sendOutbox?.markFailed(sessionId, localId, outboxFailureReason(error))
+            }
             // The persistent reopen card (web: the inline error's action; the toast says the rest).
             sendReopenFailure.value = true
             val failure = resumeFailure(error)
@@ -4646,17 +5089,22 @@ class ChatViewModel(
             // the hub refused the send itself as `session_inactive` — the line says that, with Reopen while
             // the session can come back (web `chat.sendError.sessionInactive` + `canOfferInactiveReopen`).
             val wasLive = next.live
-            handBackToTheComposer(
-                store, next,
-                words = SendErrorWords.Resume(if (wasLive) ResumeFailure.SessionInactive else failure),
-                reopen = wasLive,
-                refusedInactive = true,
-            )
+            if (handBackToTheComposer(
+                    store, next,
+                    words = SendErrorWords.Resume(if (wasLive) ResumeFailure.SessionInactive else failure),
+                    reopen = wasLive,
+                    refusedInactive = true,
+                )
+            ) {
+                // The composer has the text now: the outbox lets go of it.
+                sendOutbox?.forget(sessionId, localId)
+            }
             return false
         }
 
         val optimisticRow = store.state.value.messages.firstOrNull { it.localId == localId }
         var targetStore = store
+        var entrySession = sessionId
         if (targetSessionId != sessionId) {
             messageWindows.seed(sessionId, targetSessionId)
             targetStore = messageWindows.open(targetSessionId)
@@ -4667,6 +5115,26 @@ class ChatViewModel(
                 store.removeMessage(localId)
             }
             carryComposerDraftsTo(targetSessionId)
+            // A send belongs to the session it goes to (web: `input.sessionId` is the resumed
+            // one): what is carried of it moves with it, as one move that keeps everything the
+            // entry already carries — its attempt, its failure, its kept-from — so that
+            // session's chat is the one a process death leaves it to.
+            sendOutbox?.rekey(
+                fromSessionId = sessionId,
+                toSessionId = targetSessionId,
+                localId = localId,
+                input = OutboxSendInput(
+                    sessionId = targetSessionId,
+                    text = request.text,
+                    localId = localId,
+                    createdAt = next.createdAt,
+                    attachments = request.attachments,
+                    scheduledAt = request.scheduledAt,
+                    deliveryMode = request.deliveryMode ?: "queue",
+                    live = next.live,
+                ),
+            )
+            entrySession = targetSessionId
         }
 
         // Resume succeeded: reflect activity locally, refresh the list row.
@@ -4674,19 +5142,40 @@ class ChatViewModel(
         sessionStore.scheduleRefresh()
 
         var taken = false
+        var hubTookNothing = false
         try {
             // Stopped by the user while the session was coming back: it does not go out. The session
             // it was to go to is the hub's to say of, whatever became of the message.
-            if (!stoppedNow()) taken = putOnTheWire(targetStore, targetSessionId, request, next)
+            if (!stoppedNow()) {
+                taken = putOnTheWire(targetStore, targetSessionId, request, next)
+                hubTookNothing = !taken
+            }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: Exception) {
-            if (!stoppedNow()) taken = next.answer { failedSend(targetStore, localId, error) }
+            if (!stoppedNow()) taken = next.answer {
+                val hadItAfterAll = failedSend(targetStore, localId, error)
+                if (hadItAfterAll) sendOutbox?.forget(entrySession, localId)
+                else sendOutbox?.markFailed(entrySession, localId, outboxFailureReason(error))
+                hadItAfterAll
+            }
+        }
+        if (hubTookNothing && !next.stopped) {
+            next.answer {
+                // The hub took nothing in: it had been told of a cancel for a message of this
+                // id before the request arrived. The row goes as it does for a cancel, and
+                // nothing of the message is carried (web `onSuccess`'s cancelledBeforeArrival).
+                sendOutbox?.forget(entrySession, localId)
+                targetStore.removeMessage(localId)
+                false
+            }
         }
         var accepted = false
         if (taken && !next.stopped) {
             next.answer {
                 targetStore.updateStatus(localId, successStatus())
+                // The hub has the message now: it is no longer this device's to carry.
+                sendOutbox?.forget(entrySession, localId)
                 accepted = true
             }
         }
@@ -5494,7 +5983,16 @@ class ChatViewModel(
         if (waitingHere != null) {
             queueTick.value += 1
             forgetSendFailure(localId)
-            awaitWindowStore().removeMessage(localId)
+            // Its fate is no longer this device's to carry: it is not to go out (web
+            // `dropStopped`'s `forgetSend`). A send a resume moved to another session id is
+            // carried there — its row too — so that is where both are let go of.
+            val entrySession = waitingHere.entrySession
+            sendOutbox?.forget(entrySession ?: sessionId, localId)
+            if (entrySession != null) {
+                messageWindows.open(entrySession).removeMessage(localId)
+            } else {
+                awaitWindowStore().removeMessage(localId)
+            }
             // Sent before — a retry: an earlier request of the message may be on its way to the hub, or
             // already there and not yet a row. The cancel is remembered, and is the reconciler's to settle.
             if (waitingHere.repeated) abortedSends?.ledger?.mark(sessionId, localId, again = true)
@@ -5503,10 +6001,18 @@ class ChatViewModel(
         val current = wire.value?.takeIf { it.localId == localId && !it.stopped } ?: return null
         current.stopped = true
         forgetSendFailure(localId)
-        val store = awaitWindowStore()
         // The row goes now. Aborting the request stops the wait here only; whether the hub was
         // already holding it is settled afterwards, and its echo cancelled if it turns up.
-        store.removeMessage(localId)
+        val entrySession = current.entrySession
+        if (entrySession != null) {
+            messageWindows.open(entrySession).removeMessage(localId)
+        } else {
+            awaitWindowStore().removeMessage(localId)
+        }
+        // From here the ledger of stopped sends is what watches for a row the hub may still
+        // hold: the outbox lets go of it — under the session its entry is carried by (web
+        // `stopSend`'s `forgetSend`).
+        sendOutbox?.forget(entrySession ?: sessionId, localId)
         abortedSends?.ledger?.mark(sessionId, localId, again = current.repeated)
         // Its request, if it is out; one that is about to be finds the send stopped, and does not go.
         current.call?.cancel()
@@ -5969,6 +6475,21 @@ class ChatViewModel(
      * parked; the judging itself reads them without, so that it never reads
      * what it is about to change.
      */
+    /**
+     * Where a row still without a sequence number stands in the line this device posts from
+     * (web `placeInLine`): answered by the hub but not echoed yet first (no entry, web
+     * `ANSWERED`), then on their way by their place in the outbox, and a failed one last
+     * (`NOT_ON_ITS_WAY`) — where its retry is posted from, behind everything. Asked without
+     * an outbox, nothing knows of the line: one place for all, and creation time decides.
+     */
+    private fun outboxPlaceOf(row: WindowMessage): Int {
+        val line = sendOutbox?.line(sessionId) ?: return 0
+        val localId = row.localId ?: return Int.MAX_VALUE
+        if (localId in line.failed) return Int.MAX_VALUE
+        val rank = line.onTheirWay.indexOf(localId)
+        return if (rank >= 0) rank + 1 else 0
+    }
+
     private fun buildQueuedRows(
         window: MessageWindowState,
         opPending: Boolean,
@@ -5980,7 +6501,11 @@ class ChatViewModel(
         val queued = window.messages.filter { it.isQueuedForInvocation && !(ledger?.isAborted(sessionId, it.localId) == true) }
         val sorted = queued.sortedWith(
             compareBy<WindowMessage> { it.wire.scheduledAt != null }
-                .thenBy { it.wire.scheduledAt ?: it.createdAt },
+                .thenBy { it.wire.scheduledAt ?: 0L }
+                .thenBy { it.seq == null }
+                .thenBy { it.seq ?: 0L }
+                .thenBy { outboxPlaceOf(it) }
+                .thenBy { it.createdAt },
         )
         return sorted.map { row ->
             val preview = queuedPreview(row)
@@ -7630,6 +8155,14 @@ class ChatViewModel(
 
         /** How long an edit of a send on its wire waits for the hub's word before its copy is kept as not sent (web `EDIT_CONFIRM_WAIT_MS`). */
         const val EDIT_CONFIRM_WAIT_MS: Long = 8_000
+
+        /**
+         * How long after its request left this device a send is sent again on recovery without
+         * asking more of the user (web `SEND_REPLAY_MAX_AGE_MS`): as long as the hub remembers
+         * a cancel, so that one made by then is still the hub's to tell of. Older than that, it
+         * comes back as a failed row, for the user to retry by hand.
+         */
+        const val SEND_REPLAY_MAX_AGE_MS: Long = 10 * 60_000
 
         const val DRAFT_SAVE_DEBOUNCE_MS: Long = 300
 

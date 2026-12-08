@@ -1105,6 +1105,12 @@
     <string name="send_status_failed">Not sent</string>
     <string name="send_action_retry">Retry</string>
     <string name="send_action_cancel_sending">Cancel sending</string>
+    <string name="pending_row_actions">Message actions</string>
+    <!-- `send.blocked.title`, `send.blocked.outboxFull`, `send.blocked.outboxFullKept` on the web. -->
+    <string name="send_blocked_title">Cannot send message</string>
+    <string name="send_blocked_outbox_full">Too many messages of this tab are still unsent. Retry or remove some of them first; this one was not sent.</string>
+    <string name="send_blocked_outbox_full_kept">Too many messages of this tab are still unsent. Retry or remove some of them first; this one is still in the composer.</string>
+    <string name="chat_outbox_history_load_failed">Messages could not be loaded</string>
     <!-- What a failed row kept for an edit of a stopped send says while the hub has not answered for the original (web `queuedMessages.editAwaitingCancel`). -->
     <string name="send_awaiting_cancel">Not sent — waiting to hear whether the original was cancelled before it can be sent again</string>
     <string name="send_action_dismiss_failed">Remove this message</string>

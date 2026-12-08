@@ -33,6 +33,8 @@ import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineStore
 import app.hapi.data.send.AbortedSendStore
 import app.hapi.data.send.AbortedSends
+import app.hapi.data.send.SendOutbox
+import app.hapi.data.send.SendOutboxStore
 import app.hapi.data.store.MessageWindowStores
 import app.hapi.data.store.ScratchlistStore
 import app.hapi.data.store.SessionStore
@@ -272,6 +274,17 @@ class HubGraph(
         store = AbortedSendStore.OnDisk(File(snapshotDir, "aborted-sends.json")),
         scope = scope,
     ).also { it.start() }
+
+    /**
+     * Sends that left the composer and are not the hub's yet (web `lib/sendOutbox`): one for
+     * every chat of this hub, written through to disk on every change, so a process death —
+     * anywhere, without a goodbye — leaves no unsent message lost. What is carried comes back
+     * as rows when the chat is opened again.
+     */
+    val sendOutbox: SendOutbox = SendOutbox(
+        store = SendOutboxStore.OnDisk(File(snapshotDir, "send-outbox.json")),
+        scope = scope,
+    )
 
     private val mutableToasts = MutableSharedFlow<SyncEvent.Toast>(extraBufferCapacity = 16)
 

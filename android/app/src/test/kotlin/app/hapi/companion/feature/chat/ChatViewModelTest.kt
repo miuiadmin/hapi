@@ -23,6 +23,7 @@ import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.MessageWindowStores
 import app.hapi.data.store.SessionDetailStore
 import app.hapi.data.store.StoreSyncTargets
+import app.hapi.data.send.SendOutbox
 import app.hapi.protocol.chat.AgentTextBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.UserTextBlock
@@ -493,6 +494,12 @@ internal class Harness(
     val lifecycleForeground: MutableStateFlow<Boolean> = MutableStateFlow(true),
     initialTarget: ChatOpenTarget? = null,
     botApi: FakeChatBotApi? = null,
+    /** The hub's persistent send outbox; null ⇒ nothing is carried across restarts. */
+    val sendOutbox: SendOutbox? = null,
+    /** The wall clock the model reads (tests of the outbox's replay age inject theirs). */
+    now: () -> Long = System::currentTimeMillis,
+    /** The local id maker; the outbox tests want deterministic ids. */
+    localIdGenerator: () -> String = { "local-${java.util.UUID.randomUUID()}" },
 ) {
     val sessionStore = FakeSessionStore().apply { detailToLoad = detailSession() }
     val machineStore = FakeMachineStore()
@@ -523,6 +530,9 @@ internal class Harness(
         agentQuotas = agentQuotas,
         initialTarget = initialTarget,
         botStore = botStore,
+        sendOutbox = sendOutbox,
+        now = now,
+        localIdGenerator = localIdGenerator,
     )
 
     /** Loads the scripted list, which need not contain a bot that owns this session. */

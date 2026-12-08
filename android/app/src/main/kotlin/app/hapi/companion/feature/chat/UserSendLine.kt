@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,15 +53,15 @@ import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapiTokens
 
 /** What is happening to a row the agent does not have yet (web `UserSendPhase`, and `parked`). */
-internal enum class SendPhase {
+internal enum class SendPhase(@StringRes val label: Int) {
     /** The send failed on the way (a failed row is a message of the thread, not a waiting one). */
-    Failed,
+    Failed(R.string.send_status_failed),
     /** On its way: until the agent takes it, "sending" is the honest word. */
-    Sending,
+    Sending(R.string.send_status_sending),
     /** The agent is working on a turn that was already under way when the hub took it. */
-    Waiting,
+    Waiting(R.string.pending_row_waiting),
     /** The agent is free and has not taken it: it is not on its way, and goes out only when it is sent. */
-    Parked,
+    Parked(R.string.pending_row_parked),
 }
 
 /**
@@ -134,36 +135,15 @@ internal fun UserSendLine(
 ) {
     val failed = phase == SendPhase.Failed
     val colour = if (failed) HapiPalette.red500 else sendLineInk(surface)
-    val words = stringResource(
-        when (phase) {
-            SendPhase.Failed -> R.string.send_status_failed
-            SendPhase.Sending -> R.string.send_status_sending
-            SendPhase.Waiting -> R.string.pending_row_waiting
-            SendPhase.Parked -> R.string.pending_row_parked
-        },
-    )
+    val words = stringResource(phase.label)
     // One run of text that truncates as a whole: the word, then — at 70% — why.
+    // A recovered send can have an empty reason (e.g. it was too old to replay).
     val said = buildAnnotatedString {
         append(words)
-        if (failure != null) withStyle(SpanStyle(color = colour.copy(alpha = 0.7f))) { append(" · "); append(failure) }
+        if (!failure.isNullOrEmpty()) withStyle(SpanStyle(color = colour.copy(alpha = 0.7f))) { append(" · "); append(failure) }
     }
     // The parts, in the order the web's flex row holds them.
-    val mark: @Composable () -> Unit = {
-        when (phase) {
-            // The web's failure mark: its own svg.
-            SendPhase.Failed -> Icon(
-                HapiIcons.SendFailed, contentDescription = null, tint = colour,
-                modifier = Modifier.size(14.dp).testTag("send-status-icon"),
-            )
-            // Its spinner while the message is on its way: a ring at 30% and a quarter of it whole, turning.
-            SendPhase.Sending -> SendingSpinner(Modifier.size(12.dp).testTag("send-spinner"), colour)
-            // The clock once it waits for the agent or is parked.
-            SendPhase.Waiting, SendPhase.Parked -> Icon(
-                HapiIcons.QueueClock, contentDescription = null, tint = colour,
-                modifier = Modifier.size(14.dp).testTag("send-status-icon"),
-            )
-        }
-    }
+    val mark: @Composable () -> Unit = { SendStatusIcon(phase, colour) }
     val saidSlot: @Composable () -> Unit = {
         Text(
             text = said,
@@ -233,6 +213,22 @@ internal fun UserSendLine(
             }
             doneP.placeRelative(width - doneP.width, (height - doneP.height) / 2)
         }
+    }
+}
+
+/** The mark next to the words (`UserSendStatus` on the web). */
+@Composable
+internal fun SendStatusIcon(phase: SendPhase, ink: Color) {
+    when (phase) {
+        SendPhase.Failed -> Icon(
+            HapiIcons.SendFailed, contentDescription = null, tint = ink,
+            modifier = Modifier.size(14.dp).testTag("send-status-icon"),
+        )
+        SendPhase.Sending -> SendingSpinner(Modifier.size(12.dp).testTag("send-spinner"), ink)
+        SendPhase.Waiting, SendPhase.Parked -> Icon(
+            HapiIcons.QueueClock, contentDescription = null, tint = ink,
+            modifier = Modifier.size(14.dp).testTag("send-status-icon"),
+        )
     }
 }
 
