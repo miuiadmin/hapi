@@ -198,6 +198,74 @@ fun RenameSessionDialog(
 }
 
 /**
+ * Web `ArchiveSessionDialog`: ask before taking the conversation away, then
+ * wait for both the session request and any linked bot archive. Losing the
+ * connection is progress, not the hub's confirmation that cleanup finished.
+ */
+@Composable
+internal fun ArchiveSessionDialog(
+    sessionTitle: String,
+    active: Boolean,
+    botName: String?,
+    /** Runs in the ViewModel's scope and reports a session failure to the app's failure dialog. */
+    onConfirm: suspend () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var pending by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val cleaning = pending && !active
+    HapiAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.sessions_archive_title)) },
+        text = {
+            val description = when {
+                cleaning -> stringResource(R.string.sessions_archive_cleaning_message)
+                pending -> stringResource(R.string.sessions_archive_pending_message)
+                else -> {
+                    val asking = stringResource(R.string.sessions_archive_message, sessionTitle)
+                    if (botName != null) "$asking " + stringResource(R.string.sessions_bot_home_archive_warning, botName)
+                    else asking
+                }
+            }
+            Box(Modifier.padding(top = 8.dp)) {
+                Text(description, style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start))
+            }
+        },
+        confirmButton = {
+            HapiDialogConfirmButton(
+                label = stringResource(
+                    when {
+                        cleaning -> R.string.sessions_archive_cleaning
+                        pending -> R.string.sessions_archive_pending
+                        else -> R.string.sessions_action_archive
+                    },
+                ),
+                onClick = {
+                    if (pending) return@HapiDialogConfirmButton
+                    pending = true
+                    scope.launch {
+                        try {
+                            onConfirm()
+                            onDismiss()
+                        } finally {
+                            pending = false
+                        }
+                    }
+                },
+                enabled = !pending,
+                variant = HapiButtonVariant.Destructive,
+            )
+        },
+        dismissButton = {
+            HapiDialogDismissButton(
+                label = stringResource(if (pending) R.string.dialog_close else R.string.sessions_cancel),
+                onClick = onDismiss,
+            )
+        },
+    )
+}
+
+/**
  * Delete confirmation — destructive and irreversible on the hub.
  *
  * Web `SessionHeader`: when the session holds scratchlist entries the
@@ -222,6 +290,7 @@ fun DeleteSessionDialog(
     onConfirm: suspend () -> Unit,
     onDismiss: () -> Unit,
     scratchlistCount: Int = 0,
+    botName: String? = null,
 ) {
     var pending by remember { mutableStateOf(false) }
     var refusal by remember { mutableStateOf<DialogRefusal?>(null) }
@@ -232,18 +301,14 @@ fun DeleteSessionDialog(
         title = { Text(stringResource(R.string.sessions_delete_title)) },
         text = {
             val base = stringResource(R.string.sessions_delete_message, sessionTitle)
+            val scratchlistWarning = if (scratchlistCount > 0) {
+                pluralStringResource(R.plurals.sessions_delete_scratchlist_entries, scratchlistCount, scratchlistCount)
+            } else null
+            val botWarning = botName?.let { stringResource(R.string.sessions_bot_home_delete_warning, it) }
             // The web's description sits 8px under the title and reads from the left.
             Box(Modifier.padding(top = 8.dp)) {
                 Text(
-                    text = if (scratchlistCount > 0) {
-                        "$base " + pluralStringResource(
-                            R.plurals.sessions_delete_scratchlist_entries,
-                            scratchlistCount,
-                            scratchlistCount,
-                        )
-                    } else {
-                        base
-                    },
+                    text = listOfNotNull(base, scratchlistWarning, botWarning).joinToString(" "),
                     style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start),
                 )
             }

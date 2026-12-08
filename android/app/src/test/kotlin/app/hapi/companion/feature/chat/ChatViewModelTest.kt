@@ -13,6 +13,9 @@ import app.hapi.data.sse.SseEngine
 import app.hapi.data.sse.SseRawEvent
 import app.hapi.data.sse.SseTransport
 import app.hapi.data.sse.TransportEvent
+import app.hapi.data.store.BotApi
+import app.hapi.data.store.BotListState
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.ChatHistoryPagingState
 import app.hapi.protocol.window.MessageViewMode
 import app.hapi.data.store.LastSeenStore
@@ -28,7 +31,20 @@ import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.AgentQuotaAccount
 import app.hapi.protocol.wire.AgentQuotaBucket
 import app.hapi.protocol.wire.AgentStateRequest
+import app.hapi.protocol.wire.BotDeletedResponse
+import app.hapi.protocol.wire.BotItemCommentRequest
+import app.hapi.protocol.wire.BotItemEventsResponse
+import app.hapi.protocol.wire.BotItemListResponse
+import app.hapi.protocol.wire.BotListResponse
+import app.hapi.protocol.wire.BotResponse
+import app.hapi.protocol.wire.BotSummary
+import app.hapi.protocol.wire.BotWorkersResponse
+import app.hapi.protocol.wire.CreateBotItemRequest
+import app.hapi.protocol.wire.CreateBotRequest
 import app.hapi.protocol.wire.MachineAgentQuotasResponse
+import app.hapi.protocol.wire.NeedsYouResponse
+import app.hapi.protocol.wire.UpdateBotItemRequest
+import app.hapi.protocol.wire.UpdateBotRequest
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.CodexModelsResponse
 import app.hapi.protocol.wire.DecryptedMessage
@@ -60,6 +76,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
@@ -146,9 +163,17 @@ internal class FakeSessionStore : SessionDetailStore {
         record("event:${event::class.simpleName}")
 
     override suspend fun setPinMode(sessionId: String, mode: String) = record("pin")
-    override suspend fun archiveSession(sessionId: String) = record("archive")
+    var archiveFailure: Exception? = null
+    override suspend fun archiveSession(sessionId: String) {
+        record("archive")
+        archiveFailure?.let { throw it }
+    }
     override suspend fun renameSession(sessionId: String, name: String) = record("rename")
-    override suspend fun deleteSession(sessionId: String) = record("delete")
+    var deleteFailure: Exception? = null
+    override suspend fun deleteSession(sessionId: String) {
+        record("delete")
+        deleteFailure?.let { throw it }
+    }
     override suspend fun reopenSession(sessionId: String): app.hapi.protocol.wire.ReopenSessionResponse {
         record("reopen")
         return app.hapi.protocol.wire.ReopenSessionResponse(sessionId = sessionId, resumed = true)
@@ -166,6 +191,47 @@ internal class FakeMachineStore : MachineListStore {
     override fun scheduleRefresh() {}
     override fun applyMachineEvent(event: SyncEvent.MachineUpdated) {}
 }
+
+/** Scripted `/api/bots` surface for the bot-home-chat linkage (`deleteBot` is the archive). */
+internal class FakeChatBotApi : BotApi {
+    var listed: List<BotSummary> = emptyList()
+    val archivedIds = MutableStateFlow<List<String>>(emptyList())
+    var archiveFailure: Exception? = null
+
+    override suspend fun listBots(): BotListResponse = BotListResponse(listed)
+    override suspend fun archiveBot(botId: String): BotDeletedResponse {
+        archiveFailure?.let { throw it }
+        archivedIds.value = archivedIds.value + botId
+        // A hub that answers the list as it stands: an archived bot is gone from it.
+        listed = listed.filterNot { it.id == botId }
+        return BotDeletedResponse(ok = true)
+    }
+    override suspend fun createBot(request: CreateBotRequest): BotResponse = error("not scripted")
+    override suspend fun getBot(botId: String): BotResponse = error("not scripted")
+    override suspend fun updateBot(botId: String, request: UpdateBotRequest): BotResponse = error("not scripted")
+    override suspend fun listBotItems(botId: String): BotItemListResponse = error("not scripted")
+    override suspend fun createBotItem(botId: String, request: CreateBotItemRequest) = error("not scripted")
+    override suspend fun updateBotItem(botId: String, itemId: String, request: UpdateBotItemRequest) = error("not scripted")
+    override suspend fun commentBotItem(botId: String, itemId: String, request: BotItemCommentRequest) = error("not scripted")
+    override suspend fun listBotItemEvents(botId: String, itemId: String): BotItemEventsResponse = error("not scripted")
+    override suspend fun getBotNeedsYou(botId: String): NeedsYouResponse = error("not scripted")
+    override suspend fun listBotWorkers(botId: String): BotWorkersResponse = error("not scripted")
+}
+
+internal fun chatHomeBot(
+    id: String = "b1",
+    name: String = "Release manager",
+    homeChatSessionId: String? = SESSION_ID,
+    state: String = "active",
+): BotSummary = BotSummary(
+    id = id,
+    name = name,
+    machineId = "m1",
+    homeDir = "~/.hapi/bots/release-manager",
+    agent = "claude",
+    homeChatSessionId = homeChatSessionId,
+    state = state,
+)
 
 /** Scripted [ChatSessionApi]: `latest`/`after` serve [tailResponses] in order, `before` serves [beforePage]. */
 internal open class FakeMessagesApi : ChatSessionApi {
@@ -423,6 +489,7 @@ internal class Harness(
     agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
     val lifecycleForeground: MutableStateFlow<Boolean> = MutableStateFlow(true),
     initialTarget: ChatOpenTarget? = null,
+    botApi: FakeChatBotApi? = null,
 ) {
     val sessionStore = FakeSessionStore().apply { detailToLoad = detailSession() }
     val machineStore = FakeMachineStore()
@@ -434,6 +501,7 @@ internal class Harness(
         tokenProvider = { "jwt" },
         scope = scope,
     )
+    val botStore: BotStore? = botApi?.let { BotStore(it, scope, coalesceDelayMs = 0L) }
     val viewModel = ChatViewModel(
         sessionId = SESSION_ID,
         api = api,
@@ -451,7 +519,15 @@ internal class Harness(
         chatPrefs = chatPrefs,
         agentQuotas = agentQuotas,
         initialTarget = initialTarget,
+        botStore = botStore,
     )
+
+    /** Loads the scripted list, which need not contain a bot that owns this session. */
+    suspend fun botsLoaded(): List<BotSummary> {
+        val store = checkNotNull(botStore)
+        store.refresh()
+        return assertIs<BotListState.Loaded>(store.bots.value).bots
+    }
 }
 
 // ------------------------------------------------------------------ tests --
@@ -1306,6 +1382,173 @@ class ChatViewModelTest {
             "full reasoning details expanded on demand",
             expandedState.blocks.filterIsInstance<app.hapi.protocol.chat.AgentReasoningBlock>().single().text,
         )
+
+        harness.viewModel.stop()
+    }
+
+    // ------------------------------------- a bot lives in its home chat --
+
+    @Test
+    fun `deleting the conversation archives the bot that lived in it, and only then does the screen leave`() = runTest {
+        val botApi = FakeChatBotApi().apply { listed = listOf(chatHomeBot()) }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), botApi = botApi)
+        harness.botsLoaded()
+        val events = mutableListOf<ChatEvent>()
+        backgroundScope.launch { harness.viewModel.events.collect { events += it } }
+
+        harness.viewModel.deleteSession()
+
+        assertTrue(harness.sessionStore.calls.value.contains("delete"))
+        // The conversation first; only once it is gone does the bot go with it.
+        assertEquals(listOf("b1"), botApi.archivedIds.value)
+        // And only after the bot's request settles does the screen leave (web:
+        // onSessionDeleted runs after archiveBotAfterRemoval).
+        assertEquals(1, events.filterIsInstance<ChatEvent.SessionDeleted>().size)
+    }
+
+    @Test
+    fun `a bot the hub would not archive is said in a toast and the delete that succeeded is not a failure`() = runTest {
+        val botApi = FakeChatBotApi().apply {
+            listed = listOf(chatHomeBot())
+            archiveFailure = RuntimeException("bot is busy")
+        }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), botApi = botApi)
+        harness.botsLoaded()
+        val events = mutableListOf<ChatEvent>()
+        backgroundScope.launch { harness.viewModel.events.collect { events += it } }
+
+        val resolved = runCatching { harness.viewModel.deleteSession() }
+
+        assertTrue(resolved.isSuccess)
+        val botFailed = events.filterIsInstance<ChatEvent.Notice>()
+            .map { it.notice }
+            .filterIsInstance<ChatNotice.BotArchiveFailed>()
+            .singleOrNull()
+        assertEquals("Release manager", botFailed?.botName)
+        // The screen still leaves: the conversation is gone either way.
+        assertEquals(1, events.filterIsInstance<ChatEvent.SessionDeleted>().size)
+    }
+
+    @Test
+    fun `a delete the hub refused throws for the dialog and leaves the bot with its conversation`() = runTest {
+        val botApi = FakeChatBotApi().apply { listed = listOf(chatHomeBot()) }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), botApi = botApi)
+        harness.botsLoaded()
+        val refusal = app.hapi.data.api.ApiError(409, code = "session_active")
+        harness.sessionStore.deleteFailure = refusal
+        val events = mutableListOf<ChatEvent>()
+        backgroundScope.launch { harness.viewModel.events.collect { events += it } }
+
+        val thrown = runCatching { harness.viewModel.deleteSession() }.exceptionOrNull()
+
+        assertEquals(refusal, thrown)
+        assertTrue(botApi.archivedIds.value.isEmpty())
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun `archiving from the header keeps the page and archives the bot that lived in it`() = runTest {
+        val botApi = FakeChatBotApi().apply { listed = listOf(chatHomeBot()) }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), botApi = botApi)
+        harness.botsLoaded()
+        runCurrent()
+        assertEquals("b1", harness.viewModel.homeBot.value?.id, "the bot ledger is attached before archive")
+        val events = mutableListOf<ChatEvent>()
+        backgroundScope.launch { harness.viewModel.events.collect { events += it } }
+
+        harness.viewModel.archiveSession()
+        runCurrent()
+
+        assertTrue(harness.sessionStore.calls.value.contains("archive"))
+        // The page stays on the session: the detail is reloaded to the archived
+        // state, and no navigation event fires.
+        assertTrue(harness.sessionStore.calls.value.any { it.startsWith("loadDetail:") })
+        assertEquals(listOf("b1"), botApi.archivedIds.value)
+        assertNull(harness.viewModel.homeBot.value, "the ledger that lived here is gone")
+        assertTrue(events.isEmpty())
+    }
+
+    @Test
+    fun `a header archive the hub refused is the failure dialog's to say`() = runTest {
+        val botApi = FakeChatBotApi().apply { listed = listOf(chatHomeBot()) }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), botApi = botApi)
+        harness.botsLoaded()
+        harness.sessionStore.archiveFailure = app.hapi.data.api.ApiError(500, body = """{"error":"archive cleanup failed"}""")
+        val events = mutableListOf<ChatEvent>()
+        backgroundScope.launch { harness.viewModel.events.collect { events += it } }
+
+        val resolved = runCatching { harness.viewModel.archiveSession() }
+
+        assertTrue(resolved.isSuccess, "the refusal is said, not thrown for the dialog to reword")
+        val refusal = events.filterIsInstance<ChatEvent.Notice>()
+            .map { it.notice }
+            .filterIsInstance<ChatNotice.ArchiveRefused>()
+            .singleOrNull()
+        assertEquals("archive cleanup failed", refusal?.message)
+        assertEquals(false, refusal?.neverAnswered)
+        assertTrue(botApi.archivedIds.value.isEmpty(), "the conversation is still there; the bot stays in it")
+        // The page and the sidebar are reconciled with server truth: the hub
+        // may have archived the session even though its answer never came
+        // back (web invalidates the session and the list on error).
+        assertTrue(harness.sessionStore.calls.value.any { it.startsWith("loadDetail:") })
+        assertTrue("scheduleRefresh" in harness.sessionStore.calls.value)
+    }
+
+    @Test
+    fun `a loaded bot whose home is another session is not archived with this conversation`() = runTest {
+        val otherBot = chatHomeBot(homeChatSessionId = "other-session")
+        val botApi = FakeChatBotApi().apply { listed = listOf(otherBot) }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), botApi = botApi)
+        assertEquals(listOf(otherBot), harness.botsLoaded())
+        runCurrent()
+        assertNull(harness.viewModel.homeBot.value)
+
+        harness.viewModel.archiveSession()
+        harness.viewModel.deleteSession()
+
+        assertTrue(harness.sessionStore.calls.value.containsAll(listOf("archive", "delete")))
+        assertTrue(botApi.archivedIds.value.isEmpty())
+    }
+
+    @Test
+    fun `archive and delete do not cascade while the bot list has not answered`() = runTest {
+        val botApi = FakeChatBotApi().apply { listed = listOf(chatHomeBot()) }
+        val harness = Harness(this, ScriptedTransport(listOf("ok")), botApi = botApi)
+        assertEquals(BotListState.Loading, harness.botStore?.bots?.value)
+
+        harness.viewModel.archiveSession()
+        harness.viewModel.deleteSession()
+
+        assertTrue(harness.sessionStore.calls.value.containsAll(listOf("archive", "delete")))
+        assertTrue(botApi.archivedIds.value.isEmpty())
+    }
+
+    @Test
+    fun `the header's archive gate follows the live lifecycle values`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.viewModel.start()
+
+        // A CLI still owns the session (web `canArchive`): connected…
+        harness.sessionStore.setDetail(detailSession().copy(active = true))
+        assertTrue(harness.viewModel.uiState.first { it.header.canArchive }.header.canArchive)
+
+        // …or a live lifecycle value, transport or not.
+        harness.sessionStore.setDetail(
+            detailSession().copy(
+                active = false,
+                metadata = SessionMetadata(path = "/repo/app", host = "box", lifecycleState = "idle"),
+            ),
+        )
+        assertTrue(harness.viewModel.uiState.first { !it.header.active }.header.canArchive)
+
+        // A closed session is not archivable.
+        harness.sessionStore.setDetail(
+            detailSession().copy(
+                active = false,
+                metadata = SessionMetadata(path = "/repo/app", host = "box", lifecycleState = "archived"),
+            ),
+        )
+        assertFalse(harness.viewModel.uiState.first { !it.header.active && !it.header.canArchive }.header.canArchive)
 
         harness.viewModel.stop()
     }

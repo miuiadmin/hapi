@@ -801,7 +801,17 @@
     <string name="sessions_pin_failed">Could not update pin</string>
     <!-- web `session.archived.title` -->
     <string name="sessions_archived_title">Session archived</string>
-    <!-- web `dialog.archive.error` -->
+    <!-- web `dialog.archive.*` and `session.botHomeChat.*Warning` -->
+    <string name="sessions_archive_title">Archive Session</string>
+    <string name="sessions_archive_message">Are you sure you want to archive \"%1$s\"? This will disconnect active session.</string>
+    <string name="sessions_archive_pending">Archiving…</string>
+    <string name="sessions_archive_pending_message">Archiving this session. You can close this window; archiving will continue in the background.</string>
+    <string name="sessions_archive_cleaning">Confirming cleanup…</string>
+    <string name="sessions_archive_cleaning_message">Session disconnected. Confirming archive and background cleanup. You can close this window; archiving will continue.</string>
+    <string name="sessions_bot_home_archive_warning">This conversation is where the bot “%1$s” lives. Archiving it archives the bot too: it stops working and leaves the bots list. Its other conversations are kept; this cannot be undone.</string>
+    <string name="sessions_bot_home_delete_warning">This conversation is where the bot “%1$s” lives. Deleting it archives the bot too: it stops working and leaves the bots list. This cannot be undone.</string>
+    <!-- web `useBotHomeChatGuard` toast title (`bots.ledger.archiveFailed`) -->
+    <string name="sessions_bot_home_archive_failed">The bot could not be archived.</string>
     <string name="dialog_archive_error">Archive could not be confirmed</string>
     <!-- web `dialog.reopen.errorTitle` -->
     <string name="dialog_reopen_error_title">Could not reopen session</string>

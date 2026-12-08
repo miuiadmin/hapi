@@ -797,7 +797,17 @@
     <string name="sessions_pin_failed">Не удалось изменить закрепление</string>
     <!-- web `session.archived.title` -->
     <string name="sessions_archived_title">Сессия архивирована</string>
-    <!-- web `dialog.archive.error` -->
+    <!-- web `dialog.archive.*` and `session.botHomeChat.*Warning` -->
+    <string name="sessions_archive_title">Архивировать сессию</string>
+    <string name="sessions_archive_message">Вы уверены, что хотите архивировать «%1$s»? Активная сессия будет отключена.</string>
+    <string name="sessions_archive_pending">Архивирование…</string>
+    <string name="sessions_archive_pending_message">Архивируем сессию. Это окно можно закрыть: архивирование продолжится в фоне.</string>
+    <string name="sessions_archive_cleaning">Проверка завершения…</string>
+    <string name="sessions_archive_cleaning_message">Сессия отключена. Проверяем архивирование и завершение фоновых процессов. Это окно можно закрыть: архивирование продолжится.</string>
+    <string name="sessions_bot_home_archive_warning">Это главный диалог бота «%1$s». Его архивация архивирует и самого бота: он перестаёт работать и исчезает из списка ботов. Остальные его разговоры сохраняются; отменить это нельзя.</string>
+    <string name="sessions_bot_home_delete_warning">Это главный диалог бота «%1$s». Его удаление архивирует и самого бота: он перестаёт работать и исчезает из списка ботов. Отменить это нельзя.</string>
+    <!-- web `useBotHomeChatGuard` toast title (`bots.ledger.archiveFailed`) -->
+    <string name="sessions_bot_home_archive_failed">Не удалось архивировать бота.</string>
     <string name="dialog_archive_error">Не удалось подтвердить архивирование</string>
     <!-- web `dialog.reopen.errorTitle` -->
     <string name="dialog_reopen_error_title">Не удалось открыть сессию заново</string>

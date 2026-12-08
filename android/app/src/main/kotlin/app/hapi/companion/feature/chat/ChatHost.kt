@@ -113,14 +113,15 @@ internal fun ChatHost(
             when (event) {
                 is ChatEvent.SessionSuperseded -> latestNavigate(event.sessionId)
                 ChatEvent.SessionDeleted -> latestBack()
-                is ChatEvent.Notice -> {
-                    val notice = event.notice
-                    // A reopen the hub refused is the app's failure dialog (web `reportSessionActionFailure`), wherever the user is by then.
-                    if (notice is ChatNotice.ReopenRefused) {
-                        failures.report(SessionActionFailure.Reopen(viewModel.sessionId, notice.message, notice.neverAnswered))
-                    } else {
-                        chatNoticeToast(context, notice)?.let { toasts.show(it) }
-                    }
+                is ChatEvent.Notice -> when (val notice = event.notice) {
+                    // Web `reportSessionActionFailure`: the primary operation failure stays distinct from a Bot toast.
+                    is ChatNotice.ArchiveRefused -> failures.report(
+                        SessionActionFailure.Archive(viewModel.sessionId, notice.message, notice.neverAnswered),
+                    )
+                    is ChatNotice.ReopenRefused -> failures.report(
+                        SessionActionFailure.Reopen(viewModel.sessionId, notice.message, notice.neverAnswered),
+                    )
+                    else -> chatNoticeToast(context, notice)?.let { toasts.show(it) }
                 }
             }
         }

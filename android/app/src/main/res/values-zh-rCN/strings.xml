@@ -803,7 +803,17 @@
     <string name="sessions_pin_failed">无法更新置顶状态</string>
     <!-- web `session.archived.title` -->
     <string name="sessions_archived_title">会话已归档</string>
-    <!-- web `dialog.archive.error` -->
+    <!-- web `dialog.archive.*` and `session.botHomeChat.*Warning` -->
+    <string name="sessions_archive_title">归档会话</string>
+    <string name="sessions_archive_message">确定要归档 \"%1$s\" 吗？这将断开活动会话。</string>
+    <string name="sessions_archive_pending">归档中…</string>
+    <string name="sessions_archive_pending_message">正在归档会话。关闭此窗口后，归档将在后台继续。</string>
+    <string name="sessions_archive_cleaning">正在确认清理…</string>
+    <string name="sessions_archive_cleaning_message">会话已断开，正在确认归档和后台清理。关闭此窗口不会取消归档。</string>
+    <string name="sessions_bot_home_archive_warning">这个对话是 bot「%1$s」的主对话。归档它，这个 bot 也会一并归档：它不再干活，从机器人列表里消失；它的其他会话都保留，这里没有撤销。</string>
+    <string name="sessions_bot_home_delete_warning">这个对话是 bot「%1$s」的主对话。删除它，这个 bot 也会一并归档：它不再干活，从机器人列表里消失；这里没有撤销。</string>
+    <!-- web `useBotHomeChatGuard` toast title (`bots.ledger.archiveFailed`) -->
+    <string name="sessions_bot_home_archive_failed">归档没有成功。</string>
     <string name="dialog_archive_error">归档尚未确认完成</string>
     <!-- web `dialog.reopen.errorTitle` -->
     <string name="dialog_reopen_error_title">无法重新打开会话</string>

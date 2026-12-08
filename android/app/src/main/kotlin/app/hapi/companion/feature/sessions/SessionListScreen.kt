@@ -133,7 +133,9 @@ import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.data.store.BotListState
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.botOwningSession
 import app.hapi.protocol.wire.PrChipDisplayProfile
 import app.hapi.protocol.wire.getPrimaryGithubPrRef
 import app.hapi.protocol.wire.PendingRequest
@@ -232,6 +234,7 @@ fun SessionListScreen(
     var menuAt by remember { mutableStateOf<Offset?>(null) }
     var renameRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var linkPrRow by remember { mutableStateOf<SessionRowUi?>(null) }
+    var archiveRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var deleteRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var exportRow by remember { mutableStateOf<SessionRowUi?>(null) }
     /** The group whose actions menu is open (web `groupMenu`), where it was long-pressed, and its name as shown. */
@@ -313,6 +316,10 @@ fun SessionListScreen(
                 is SessionListNotice.SyncFailed -> HapiToastWords(
                     title = context.getString(R.string.chat_sync_failed),
                     body = notice.detail?.takeIf { it.isNotBlank() } ?: context.getString(R.string.dialog_error_default),
+                )
+                is SessionListNotice.BotArchiveFailed -> HapiToastWords(
+                    title = context.getString(R.string.sessions_bot_home_archive_failed),
+                    body = notice.botName,
                 )
             }
             toasts.show(words)
@@ -613,20 +620,25 @@ fun SessionListScreen(
                     }
                 }
             }
-            // Web's SessionActionMenu gating: a connected session offers Archive;
-            // a disconnected one offers Reopen + Delete (delete is 409 while active).
-            if (summary.active) {
-                // The web's Archive row is red in the list's menu.
+            // Like the web, a CLI-owned session can still be archived while its connection is down.
+            val lifecycle = summary.metadata?.lifecycleState
+            if (summary.active || lifecycle == "running" || lifecycle == "idle") {
                 HapiActionMenuItem(
                     text = stringResource(R.string.sessions_action_archive),
                     icon = HapiIcons.Archive,
                     destructive = true,
                     onClick = {
-                        viewModel.archiveSession(row.id)
+                        if (viewModel.botOwningSession(row.id) != null) {
+                            archiveRow = row
+                        } else {
+                            viewModel.archiveSession(row.id)
+                        }
                         close()
                     },
                 )
-            } else {
+                if (!summary.active) HapiActionMenuGap()
+            }
+            if (!summary.active) {
                 // Cursor rows: the chat-store gate may disable Reopen with a
                 // reason (store missing / still probing) or soften it with an
                 // unverified hint (probe failed → soft-allow, #1084).
@@ -730,6 +742,7 @@ fun SessionListScreen(
                 app.hapi.companion.ui.components.HapiDialogConfirmButton(
                     label = stringResource(R.string.sessions_action_archive),
                     variant = app.hapi.companion.ui.components.HapiButtonVariant.Destructive,
+                    enabled = archivableCount > 0,
                     onClick = {
                         viewModel.archiveDirectoryGroup(target.key)
                         archiveAllGroupTarget = null
@@ -778,10 +791,24 @@ fun SessionListScreen(
             onDismiss = { linkPrRow = null },
         )
     }
+    // Read ownership at the dialog, independently of whether the Bots block is visible under filters.
+    val bots = (botListState as? BotListState.Loaded)?.bots.orEmpty()
+    archiveRow?.let { row ->
+        val homeBot = botOwningSession(bots, row.id)
+        ArchiveSessionDialog(
+            sessionTitle = row.title,
+            active = state.rows.firstOrNull { it.id == row.id }?.summary?.active ?: row.summary.active,
+            botName = homeBot?.name,
+            onConfirm = { viewModel.archiveSessionConfirmed(row.id, homeBot) },
+            onDismiss = { archiveRow = null },
+        )
+    }
     deleteRow?.let { row ->
+        val homeBot = botOwningSession(bots, row.id)
         DeleteSessionDialog(
             sessionTitle = row.title,
-            onConfirm = { viewModel.deleteSession(row.id) },
+            botName = homeBot?.name,
+            onConfirm = { viewModel.deleteSession(row.id, homeBot) },
             onDismiss = { deleteRow = null },
         )
     }

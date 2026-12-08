@@ -1,6 +1,8 @@
 package app.hapi.companion.feature.sessions
 
 import app.hapi.data.sse.ConnectionState
+import app.hapi.data.store.BotArchiveAfterRemoval
+import app.hapi.data.store.BotHomeChatGuard
 import app.hapi.data.store.BotListState
 import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenState
@@ -103,6 +105,22 @@ data class SessionRowUi(
 /** Work that outlives the agent (tiann/hapi#1404); web `hasRunningAttachedJob`. */
 val SessionSummary.runningAttachedJob: AttachedJob?
     get() = attachedJob?.takeIf { it.isRunning }
+
+/**
+ * The lifecycle values that mean a CLI still owns the session (web
+ * `isLiveLifecycleState`): `running` while it is a live working session,
+ * `idle` once the hub has observed keepalives with no agent progress for
+ * the configured window. `archived` means the session is closed.
+ */
+fun isLiveLifecycleState(state: String?): Boolean = state == "running" || state == "idle"
+
+/**
+ * The archive affordance's gate (web `canArchive`): a session the hub still
+ * considers live — its transport connected, or an agent-lifecycle value that
+ * means a CLI still owns it.
+ */
+fun isSessionArchivable(summary: SessionSummary): Boolean =
+    summary.active || isLiveLifecycleState(summary.metadata?.lifecycleState)
 
 /**
  * The agent icon's presence badge (web `SessionRowSummary`): work running —
@@ -490,6 +508,19 @@ class SessionListViewModel(
     val botListState: StateFlow<BotListState> = botStore?.bots ?: MutableStateFlow(BotListState.Unsupported)
     val machinesList: StateFlow<List<Machine>> get() = machineStore.machines
 
+    /** Web `useBotHomeChatGuard`, the call layer archive and delete share. */
+    private val botHomeChat = BotHomeChatGuard(botStore)
+
+    /**
+     * The bot that lives in [sessionId] (web `useBotOwningSession`): its home
+     * chat, while the bot is neither failed nor archived. The archive/delete
+     * confirmations name it — removing that conversation takes it with it.
+     * Null while the hub's bot list has not answered (or is unsupported):
+     * nobody is linked until it has, and a failed bot no longer lives
+     * anywhere — what was its conversation is an ordinary session again.
+     */
+    fun botOwningSession(sessionId: String): BotSummary? = botHomeChat.owningBot(sessionId)
+
     /** Transient date-range lens; null = no date filtering (web: unpersisted `useState`). */
     private val dateRange = MutableStateFlow<SessionDateRange?>(null)
 
@@ -876,14 +907,16 @@ class SessionListViewModel(
         ) { lenses, (working, scratchOnly, scratchIds) ->
             lenses to Triple(working, scratchOnly, scratchIds)
         }.combine(clockTick) { pair, _ -> pair },
-        orderStore.order,
-    ) { (sessions, machines, lastSeen), selection, chrome, (lenses, extraFilters), order ->
+        // The persisted order and the bots list ride together as the fifth
+        // source: the group menu's archive-all counts exclude the home chats
+        // of bots that still live somewhere, and the bots list moves on its
+        // own (SSE invalidation refreshes it) — so it is OBSERVED here, not
+        // snapshotted, and a refresh alone re-derives the counts without
+        // waiting for a session to move.
+        combine(orderStore.order, botListState) { order, bots -> order to bots },
+    ) { (sessions, machines, lastSeen), selection, chrome, (lenses, extraFilters), (order, bots) ->
         val (workingOnlyFlag, scratchOnlyFlag, scratchIds) = extraFilters
-        val botOwnedIds = (botStore?.bots?.value as? app.hapi.data.store.BotListState.Loaded)
-            ?.bots
-            ?.mapNotNull { it.homeChatSessionId }
-            ?.toSet()
-            .orEmpty()
+        val botOwnedIds = liveBotHomeSessionIds(bots)
         val archivableCounts = buildArchivableGroupCounts(sessions, botOwnedIds)
         buildUiState(
             sessions = sessions,
@@ -1276,11 +1309,9 @@ class SessionListViewModel(
 
     /** `POST /sessions/:id/archive` for every live non-bot session in [groupKey] (web `ProjectGroupRow` Archive all). */
     fun archiveDirectoryGroup(groupKey: String) {
-        val botOwnedIds = (botStore?.bots?.value as? app.hapi.data.store.BotListState.Loaded)
-            ?.bots
-            ?.mapNotNull { it.homeChatSessionId }
-            ?.toSet()
-            .orEmpty()
+        // The same live-owner predicate the uiState combine observes — read at
+        // execution time, so what runs is what the menu counted a moment ago.
+        val botOwnedIds = liveBotHomeSessionIds(botListState.value)
         val targets = sessionStore.sessions.value.filter { summary ->
             SessionDirectoryGroups.keyOf(summary) == groupKey &&
                 isSessionArchivable(summary) &&
@@ -1315,8 +1346,22 @@ class SessionListViewModel(
         }
     }
 
-    private fun isSessionArchivable(summary: SessionSummary): Boolean =
-        summary.active || summary.metadata?.lifecycleState in setOf("running", "idle")
+    /**
+     * Home chats of the bots that still live somewhere (web `botOwningSession`
+     * over a bots list): a failed or archived bot no longer lives anywhere,
+     * so what was its conversation counts as an ordinary session again —
+     * the group's archive-all targets it like any other row (web
+     * `ProjectGroupRow` filters on `botOwningSession`). The one predicate
+     * both readers share: the uiState combine feeds it the bots list it
+     * observes, [archiveDirectoryGroup] the store's current value.
+     */
+    private fun liveBotHomeSessionIds(state: BotListState): Set<String> =
+        (state as? BotListState.Loaded)
+            ?.bots
+            ?.filter { it.state != "failed" && it.state != "archived" }
+            ?.mapNotNull { it.homeChatSessionId }
+            ?.toSet()
+            .orEmpty()
 
     private fun buildArchivableGroupCounts(
         sessions: List<SessionSummary>,
@@ -1451,7 +1496,18 @@ class SessionListViewModel(
         }
     }
 
-    /** `POST /sessions/:id/archive` with optimistic removal; failures surface on [errors] (web `formatArchiveError`). */
+    /**
+     * `POST /sessions/:id/archive` with optimistic removal — the one-click
+     * archive of a conversation NOBODY lives in (web `handleQuickArchive`
+     * under `archiveNeedsConfirmation === false`); failures surface on
+     * [errors] (web `formatArchiveError`). This path never takes a bot with
+     * it: the bot that lived in a conversation goes only through its own
+     * confirmation ([archiveSessionConfirmed]), so a bot whose list lands
+     * between the list's gate and this call is left for its own row — the
+     * hub then lists it failed, and its row offers the archive. No bot is
+     * re-looked-up here for the same reason: what the operator did not see
+     * named does not go.
+     */
     fun archiveSession(sessionId: String) {
         val title = sessionStore.sessions.value.firstOrNull { it.id == sessionId }?.let(::sessionTitle)
         scope.launch {
@@ -1462,7 +1518,77 @@ class SessionListViewModel(
                 throw cancellation
             } catch (error: Exception) {
                 _errors.tryEmit(SessionListError.ArchiveFailed(sessionId, formatArchiveError(error), hubNeverAnswered(error)))
+                // The row's optimistic restore may be stale: the hub may have
+                // archived the session even though its answer never came back
+                // (web `useSessionActions` invalidates the sessions query on
+                // error). Best-effort refetch — one that fails says nothing
+                // new; the failure dialog already spoke.
+                try {
+                    sessionStore.refresh()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                }
             }
+        }
+    }
+
+    /**
+     * `POST /sessions/:id/archive` for the confirmation a bot's home chat
+     * opens (web `ArchiveSessionDialog`): suspending through BOTH the
+     * conversation's archive and the bot's that lived in it, so the dialog
+     * holds its confirm until the whole thing is done — and runs on [scope]
+     * so it settles even when the dialog leaves composition mid-flight. A
+     * refusal of the conversation surfaces on [errors] (the failure dialog,
+     * as the one-click archive's does) and the call returns normally; the
+     * bot's surfaces on [notices] only. Nothing is said of the success: the
+     * dialog simply closes — no archived toast offering to reopen what a bot
+     * lived in (the web's dialog path has no toast either).
+     */
+    suspend fun archiveSessionConfirmed(sessionId: String) {
+        archiveSessionConfirmed(sessionId, botHomeChat.owningBot(sessionId))
+    }
+
+    /**
+     * As [archiveSessionConfirmed], with the bot the confirmation actually
+     * named — captured when it opened, as the web's hook closure holds it.
+     * Null means the confirmation said nobody lives in that conversation,
+     * and then nothing is cascaded, even if the bot list lands a linked bot
+     * in between: what the operator did not see named does not go.
+     */
+    suspend fun archiveSessionConfirmed(sessionId: String, linkedBot: BotSummary?) {
+        runOnScope(scope) {
+            try {
+                sessionStore.archiveSession(sessionId)
+                archiveBotAfterSessionRemoval(linkedBot)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                _errors.tryEmit(SessionListError.ArchiveFailed(sessionId, formatArchiveError(error), hubNeverAnswered(error)))
+                // The hub may have archived the session even though its answer
+                // never came back: reconcile the list with server truth
+                // (web `useSessionActions` invalidates on error), best-effort.
+                try {
+                    sessionStore.refresh()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Best-effort archive of the bot that lived in a removed conversation
+     * (web `archiveBotAfterRemoval`): a refusal is only said — as
+     * [SessionListNotice.BotArchiveFailed], a toast naming the bot — and
+     * never turns the removal that already succeeded into a failure. The
+     * hub then lists the bot as failed, and its row offers the archive.
+     */
+    private suspend fun archiveBotAfterSessionRemoval(bot: BotSummary?) {
+        when (val outcome = botHomeChat.archiveAfterRemoval(bot)) {
+            is BotArchiveAfterRemoval.Refused -> _notices.tryEmit(SessionListNotice.BotArchiveFailed(outcome.bot.name))
+            BotArchiveAfterRemoval.NotLinked, BotArchiveAfterRemoval.Archived -> Unit
         }
     }
 
@@ -1523,10 +1649,29 @@ class SessionListViewModel(
      * `DELETE /sessions/:id` with optimistic removal — suspending so the delete
      * dialog stays open until the hub answers and shows a refusal inline (web
      * `DeleteSessionDialog`). Runs on [scope] so the store settles even if the
-     * dialog leaves composition mid-flight.
+     * dialog leaves composition mid-flight. A bot that lives in that
+     * conversation is archived with it, best-effort, after the delete
+     * succeeded: a refusal of the bot's is said on [notices] and never fails
+     * the delete that already succeeded.
      */
     suspend fun deleteSession(sessionId: String) {
-        runOnScope(scope) { sessionStore.deleteSession(sessionId) }
+        deleteSession(sessionId, botHomeChat.owningBot(sessionId))
+    }
+
+    /**
+     * As [deleteSession], with the bot the confirmation actually named —
+     * captured when it opened, as the web's hook closure holds it. Null means
+     * the confirmation said nobody lives in that conversation, and then
+     * nothing is cascaded, even if the bot list lands a linked bot in between.
+     */
+    suspend fun deleteSession(sessionId: String, linkedBot: BotSummary?) {
+        runOnScope(scope) {
+            // The conversation first; only once it is gone does the bot that
+            // lived in it go with it. A delete refusal still propagates to the
+            // dialog, and then the bot is left alone (web).
+            sessionStore.deleteSession(sessionId)
+            archiveBotAfterSessionRemoval(linkedBot)
+        }
     }
 
     fun syncCodexSession(summary: SessionSummary) {
@@ -2154,6 +2299,15 @@ sealed interface SessionListNotice {
     data object SyncPiDiverged : SessionListNotice
     data object SyncPiActive : SessionListNotice
     data class SyncFailed(val detail: String?) : SessionListNotice
+
+    /**
+     * A bot whose conversation was archived or deleted could not be archived
+     * with it (web `bots.ledger.archiveFailed`): said as a toast naming it —
+     * [botName] — and never as a failure of the removal that already
+     * succeeded. The hub then lists the bot as failed, and its row offers
+     * the archive.
+     */
+    data class BotArchiveFailed(val botName: String) : SessionListNotice
 }
 
 sealed interface SessionListError {

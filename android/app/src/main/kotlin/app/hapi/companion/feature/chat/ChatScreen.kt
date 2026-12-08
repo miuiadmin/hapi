@@ -116,6 +116,7 @@ import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
+import app.hapi.companion.feature.sessions.ArchiveSessionDialog
 import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.DeleteSessionDialog
 import app.hapi.companion.feature.sessions.LinkPrDialog
@@ -287,9 +288,9 @@ internal fun ChatScreen(
     var configSheetOpen by remember { mutableStateOf(false) }
     var renameDialogOpen by remember { mutableStateOf(false) }
     var linkPrDialogOpen by remember { mutableStateOf(false) }
-    // The title the delete dialog was opened with: while its request is on its way the store
-    // has already let the session go, and the dialog must keep saying what it is deleting.
-    var deleteDialogTitle by remember { mutableStateOf<String?>(null) }
+    // The store may already update the row while these dialogs are waiting for their requests.
+    var archiveDialogTitle by remember(viewModel.sessionId) { mutableStateOf<String?>(null) }
+    var deleteDialogTitle by remember(viewModel.sessionId) { mutableStateOf<String?>(null) }
     var exportDialogOpen by remember { mutableStateOf(false) }
     var openTraceDialogOpen by remember { mutableStateOf(false) }
     var branchPoint by remember { mutableStateOf<Pair<String?, String?>?>(null) }
@@ -771,6 +772,9 @@ internal fun ChatScreen(
                         } else {
                             null
                         },
+                        onArchive = if (state.header.canArchive) {
+                            { archiveDialogTitle = state.header.title }
+                        } else null,
                         onDelete = { deleteDialogTitle = state.header.title },
                     )
                 }
@@ -1190,13 +1194,23 @@ internal fun ChatScreen(
             onDismiss = { branchPoint = null },
         )
     }
+    archiveDialogTitle?.let { title ->
+        ArchiveSessionDialog(
+            sessionTitle = title,
+            active = state.header.active,
+            botName = homeBot?.name,
+            onConfirm = { viewModel.archiveSession(homeBot) },
+            onDismiss = { archiveDialogTitle = null },
+        )
+    }
     deleteDialogTitle?.let { title ->
         DeleteSessionDialog(
             sessionTitle = title,
             // Web SessionHeader: entries present ⇒ "This will also delete N
             // scratchlist entries." appended to the base description.
             scratchlistCount = scratchlistCount,
-            onConfirm = { viewModel.deleteSession() },
+            botName = homeBot?.name,
+            onConfirm = { viewModel.deleteSession(homeBot) },
             onDismiss = { deleteDialogTitle = null },
         )
     }
@@ -1304,9 +1318,10 @@ internal fun ChatScreen(
  * Session-scoped actions only: the terminal entries (interactive terminal /
  * agent PTY toggle) and the outline when the session offers them — the web
  * has these as header buttons — the input-translation toggle when offered,
- * Export when supported, Reopen only for inactive sessions (kept usable, with
- * the probe's caveat under it, or disabled with the reason). The navigation
- * quick actions (Files / Scratchlist / Park) live in the composer action row.
+ * Export when supported, Archive when the CLI still owns the session, and
+ * Reopen / Delete only while disconnected. Reopen can carry a probe hint or
+ * be disabled with a reason. The navigation quick actions (Files / Scratchlist
+ * / Park) live in the composer action row.
  */
 @Composable
 private fun SessionOverflowMenu(
@@ -1316,6 +1331,8 @@ private fun SessionOverflowMenu(
     onRename: () -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
+    /** null ⇒ session is not archivable. */
+    onArchive: (() -> Unit)? = null,
     /** null ⇒ hidden (no export support / tests). */
     onExport: (() -> Unit)? = null,
     /** Cursor reopen gate reason (missing/checking) — disables the item. */
@@ -1503,6 +1520,18 @@ private fun SessionOverflowMenu(
             )
             HapiActionMenuGap()
         }
+        if (onArchive != null) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_archive),
+                icon = HapiIcons.Archive,
+                destructive = true,
+                onClick = {
+                    open = false
+                    onArchive()
+                },
+            )
+            if (!active) HapiActionMenuGap()
+        }
         if (!active) {
             HapiActionMenuItem(
                 text = stringResource(R.string.sessions_action_reopen),
@@ -1515,16 +1544,16 @@ private fun SessionOverflowMenu(
                 },
             )
             HapiActionMenuGap()
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_delete),
+                icon = HapiIcons.Trash,
+                destructive = true,
+                onClick = {
+                    open = false
+                    onDelete()
+                },
+            )
         }
-        HapiActionMenuItem(
-            text = stringResource(R.string.sessions_action_delete),
-            icon = HapiIcons.Trash,
-            destructive = true,
-            onClick = {
-                open = false
-                onDelete()
-            },
-        )
     }
 }
 
@@ -1976,8 +2005,8 @@ internal fun HapiToastHostState.showNotice(title: String) = show(HapiToastWords(
  * exception detail text is shown verbatim, as on the web — so hub-side
  * wording is never mistranslated.
  *
- * Null for the notice that is not a toast: a reopen the hub refused, which is
- * the app's failure dialog (`ChatHost`).
+ * An archive or reopen the hub refused is not a toast: it goes to the app's
+ * failure dialog (`ChatHost`).
  *
  * Every word is the web's; what the web says somewhere else (the permission
  * card, over the composer, the failure dialog) is said there.
@@ -1992,7 +2021,8 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         ChatNotice.QueuedEditKeptDraft -> says(R.string.chat_notice_edit_kept_draft)
         ChatNotice.QueuedAlreadyDelivered -> says(R.string.chat_notice_send_edit_already_invoked)
         // The app's failure dialog says it (web `reportSessionActionFailure`).
-        is ChatNotice.ReopenRefused -> null
+        is ChatNotice.ArchiveRefused, is ChatNotice.ReopenRefused -> null
+        is ChatNotice.BotArchiveFailed -> failed(R.string.sessions_bot_home_archive_failed, notice.botName)
         is ChatNotice.CancelQueuedFailed -> failed(R.string.chat_notice_cancel_failed, notice.detail)
         // Web `queuedMessages.steerFailed`, `deliverNowFailed`: the title, and the hub's reason under it.
         is ChatNotice.SteerFailed -> failed(R.string.chat_notice_steer_failed, notice.detail)

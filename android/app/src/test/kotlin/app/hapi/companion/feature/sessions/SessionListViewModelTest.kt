@@ -1,14 +1,30 @@
 package app.hapi.companion.feature.sessions
 
 import app.hapi.data.sse.ConnectionState
+import app.hapi.data.store.BotApi
+import app.hapi.data.store.BotListState
+import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.SessionListStore
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.BotDeletedResponse
+import app.hapi.protocol.wire.BotItemCommentRequest
+import app.hapi.protocol.wire.BotItemEventsResponse
+import app.hapi.protocol.wire.BotItemListResponse
+import app.hapi.protocol.wire.BotListResponse
+import app.hapi.protocol.wire.BotResponse
+import app.hapi.protocol.wire.BotSummary
+import app.hapi.protocol.wire.BotWorkersResponse
+import app.hapi.protocol.wire.CreateBotItemRequest
+import app.hapi.protocol.wire.CreateBotRequest
 import app.hapi.protocol.wire.Machine
 import app.hapi.protocol.wire.MachineHealth
+import app.hapi.protocol.wire.NeedsYouResponse
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
+import app.hapi.protocol.wire.UpdateBotItemRequest
+import app.hapi.protocol.wire.UpdateBotRequest
 import app.hapi.protocol.wire.MachineMetadata
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
@@ -130,6 +146,47 @@ private class FakeMachineStore : MachineListStore {
     override fun applyMachineEvent(event: SyncEvent.MachineUpdated) {}
 }
 
+/** Scripted `/api/bots` surface for the bot-home-chat linkage (`deleteBot` is the archive). */
+private class FakeBotListApi : BotApi {
+    var listed: List<BotSummary> = emptyList()
+    val archivedIds = MutableStateFlow<List<String>>(emptyList())
+    var archiveFailure: Exception? = null
+
+    override suspend fun listBots(): BotListResponse = BotListResponse(listed)
+    override suspend fun archiveBot(botId: String): BotDeletedResponse {
+        archiveFailure?.let { throw it }
+        archivedIds.value = archivedIds.value + botId
+        // A hub that answers the list as it stands: an archived bot is gone from it.
+        listed = listed.filterNot { it.id == botId }
+        return BotDeletedResponse(ok = true)
+    }
+    override suspend fun createBot(request: CreateBotRequest): BotResponse = error("not scripted")
+    override suspend fun getBot(botId: String): BotResponse = error("not scripted")
+    override suspend fun updateBot(botId: String, request: UpdateBotRequest): BotResponse = error("not scripted")
+    override suspend fun listBotItems(botId: String): BotItemListResponse = error("not scripted")
+    override suspend fun createBotItem(botId: String, request: CreateBotItemRequest) = error("not scripted")
+    override suspend fun updateBotItem(botId: String, itemId: String, request: UpdateBotItemRequest) = error("not scripted")
+    override suspend fun commentBotItem(botId: String, itemId: String, request: BotItemCommentRequest) = error("not scripted")
+    override suspend fun listBotItemEvents(botId: String, itemId: String): BotItemEventsResponse = error("not scripted")
+    override suspend fun getBotNeedsYou(botId: String): NeedsYouResponse = error("not scripted")
+    override suspend fun listBotWorkers(botId: String): BotWorkersResponse = error("not scripted")
+}
+
+private fun homeChatBot(
+    id: String = "b1",
+    name: String = "Release Manager",
+    homeChatSessionId: String? = "s1",
+    state: String = "active",
+): BotSummary = BotSummary(
+    id = id,
+    name = name,
+    machineId = "m1",
+    homeDir = "~/.hapi/bots/release-manager",
+    agent = "claude",
+    homeChatSessionId = homeChatSessionId,
+    state = state,
+)
+
 private fun summary(
     id: String,
     updatedAt: Long = 0,
@@ -215,6 +272,7 @@ private fun TestScope.buildViewModel(
     nowMs: () -> Long = System::currentTimeMillis,
     orderStore: SessionListOrderStore = InMemorySessionListOrderStore(),
     showActiveSessionsOnly: Flow<Boolean> = flowOf(false),
+    botApi: FakeBotListApi? = null,
 ): Triple<SessionListViewModel, FakeSessionStore, FakeMachineStore> {
     val viewModel = SessionListViewModel(
         sessionStore = sessions,
@@ -231,6 +289,7 @@ private fun TestScope.buildViewModel(
         nowMs = nowMs,
         orderStore = orderStore,
         showActiveSessionsOnly = showActiveSessionsOnly,
+        botStore = botApi?.let { BotStore(it, backgroundScope, coalesceDelayMs = 0L) },
     )
     return Triple(viewModel, sessions, machines)
 }
@@ -761,6 +820,285 @@ class SessionListViewModelTest {
         reopenCollector.join()
         val reopen = seenReopen
         assertTrue(reopen is SessionListError.ReopenFailed && reopen.message == null && reopen.neverAnswered)
+    }
+
+    // ------------------------------------- a bot lives in its home chat --
+
+    /** Loads the fake bots list into the view-model's store and waits for it. */
+    private suspend fun SessionListViewModel.botsLoaded() {
+        refreshBots()
+        botListState.first { it is BotListState.Loaded }
+    }
+
+    @Test
+    fun `the one-click archive takes no bot with it, even one the list already knows`() = runTest {
+        val botApi = FakeBotListApi().apply { listed = listOf(homeChatBot()) }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+        viewModel.botsLoaded()
+
+        var archived: ArchivedSession? = null
+        val collector = launch { archived = viewModel.archived.first() }
+        viewModel.archiveSession("s1")
+        sessions.calls.first { "archive:s1" in it }
+        collector.join()
+
+        // The conversation is archived, its toast is said (web `handleQuickArchive`)…
+        assertEquals(ArchivedSession("s1", "Release check"), archived)
+        // …and the bot that lived in it is left for its own confirmation: the
+        // one-click path never re-decides what the list already gated.
+        assertTrue(botApi.archivedIds.value.isEmpty())
+    }
+
+    @Test
+    fun `a bot that lands between the list's gate and the one-click archive still goes only through its own confirmation`() = runTest {
+        // The list's gate read nobody (the bots list had not answered)…
+        val botApi = FakeBotListApi().apply { listed = listOf(homeChatBot()) }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+        assertEquals(null, viewModel.botOwningSession("s1"))
+
+        // …and the bot list landed a linked bot on its own before the click ran.
+        viewModel.botsLoaded()
+        assertEquals("b1", viewModel.botOwningSession("s1")?.id)
+
+        var archived: ArchivedSession? = null
+        val collector = launch { archived = viewModel.archived.first() }
+        viewModel.archiveSession("s1")
+        sessions.calls.first { "archive:s1" in it }
+        collector.join()
+
+        assertEquals(ArchivedSession("s1", "Release check"), archived)
+        assertTrue(botApi.archivedIds.value.isEmpty(), "what the operator did not see named does not go")
+    }
+
+    @Test
+    fun `a bot the hub would not archive is said in a toast and the removal that succeeded is not a failure`() = runTest {
+        val botApi = FakeBotListApi().apply {
+            listed = listOf(homeChatBot())
+            archiveFailure = RuntimeException("bot is busy")
+        }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+        viewModel.botsLoaded()
+
+        val errors = mutableListOf<SessionListError>()
+        val errorCollector = launch { viewModel.errors.collect { errors += it } }
+        val archivedToasts = mutableListOf<ArchivedSession>()
+        val toastCollector = launch { viewModel.archived.collect { archivedToasts += it } }
+        var notice: SessionListNotice? = null
+        val noticeCollector = launch { notice = viewModel.notices.first() }
+
+        // The confirmation named the bot; its archive is refused after the
+        // conversation's own removal already succeeded.
+        viewModel.archiveSessionConfirmed("s1", viewModel.botOwningSession("s1"))
+        noticeCollector.join()
+
+        assertTrue("archive:s1" in sessions.calls.value)
+        val botFailed = notice
+        assertTrue(botFailed is SessionListNotice.BotArchiveFailed && botFailed.botName == "Release Manager")
+        toastCollector.cancel()
+        errorCollector.cancel()
+        assertTrue(archivedToasts.isEmpty(), "the confirmed path says nothing of its own success")
+        assertTrue(errors.isEmpty(), "a refused bot archive is never a failure of the session's")
+    }
+
+    @Test
+    fun `the confirmed archive goes through the bot's request too and says nothing on success`() = runTest {
+        val botApi = FakeBotListApi().apply { listed = listOf(homeChatBot()) }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+        viewModel.botsLoaded()
+
+        val archivedToasts = mutableListOf<ArchivedSession>()
+        val toastCollector = launch { viewModel.archived.collect { archivedToasts += it } }
+        val errors = mutableListOf<SessionListError>()
+        val errorCollector = launch { viewModel.errors.collect { errors += it } }
+        val notices = mutableListOf<SessionListNotice>()
+        val noticeCollector = launch { viewModel.notices.collect { notices += it } }
+
+        // The bot the confirmation named, captured when it opened (web's
+        // hook closure): the call holds until the bot is archived too.
+        viewModel.archiveSessionConfirmed("s1", viewModel.botOwningSession("s1"))
+
+        assertTrue("archive:s1" in sessions.calls.value)
+        assertEquals(listOf("b1"), botApi.archivedIds.value)
+        toastCollector.cancel()
+        errorCollector.cancel()
+        noticeCollector.cancel()
+        // The web's dialog path has no toast: nothing offering to reopen what a bot lived in.
+        assertTrue(archivedToasts.isEmpty())
+        assertTrue(errors.isEmpty())
+        assertTrue(notices.isEmpty())
+    }
+
+    @Test
+    fun `a confirmed archive the hub refused is the failure dialog's to say and the bot stays with its conversation`() = runTest {
+        val botApi = FakeBotListApi().apply { listed = listOf(homeChatBot()) }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+        viewModel.botsLoaded()
+        sessions.archiveFailure = app.hapi.data.api.ApiError(500, body = """{"error":"archive cleanup failed"}""")
+
+        var seen: SessionListError? = null
+        val collector = launch { seen = viewModel.errors.first() }
+        viewModel.archiveSessionConfirmed("s1", viewModel.botOwningSession("s1"))
+        collector.join()
+
+        val error = seen
+        assertTrue(error is SessionListError.ArchiveFailed)
+        assertEquals("s1", error.sessionId)
+        assertEquals("archive cleanup failed", error.message)
+        assertTrue(botApi.archivedIds.value.isEmpty(), "the conversation is still there; the bot stays in it")
+        // The list is refetched too: the hub may have archived the session even
+        // though its answer never came back (web invalidates on error).
+        assertTrue("refresh" in sessions.calls.value)
+    }
+
+    @Test
+    fun `deleting a bot's home chat archives the bot and still resolves when the hub refuses the bot`() = runTest {
+        val botApi = FakeBotListApi().apply {
+            listed = listOf(homeChatBot())
+            archiveFailure = RuntimeException("bot is busy")
+        }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+        viewModel.botsLoaded()
+
+        val errors = mutableListOf<SessionListError>()
+        val errorCollector = launch { viewModel.errors.collect { errors += it } }
+        var notice: SessionListNotice? = null
+        val noticeCollector = launch { notice = viewModel.notices.first() }
+
+        val resolved = runCatching { viewModel.deleteSession("s1") }
+        noticeCollector.join()
+
+        assertTrue(resolved.isSuccess, "the delete that succeeded never becomes a failure")
+        assertTrue("delete:s1" in sessions.calls.value)
+        val botFailed = notice
+        assertTrue(botFailed is SessionListNotice.BotArchiveFailed && botFailed.botName == "Release Manager")
+        errorCollector.cancel()
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test
+    fun `a delete the hub refused leaves the bot with its conversation`() = runTest {
+        val botApi = FakeBotListApi().apply { listed = listOf(homeChatBot()) }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+        viewModel.botsLoaded()
+        val refusal = app.hapi.data.api.ApiError(409, code = "session_active")
+        sessions.deleteFailure = refusal
+
+        val thrown = runCatching { viewModel.deleteSession("s1") }.exceptionOrNull()
+
+        assertEquals(refusal, thrown)
+        assertTrue(botApi.archivedIds.value.isEmpty())
+    }
+
+    @Test
+    fun `an ordinary session, a failed bot's, and an unanswered bot list link to nothing`() = runTest {
+        // The bot lives in another conversation; a failed one "lives" nowhere.
+        val botApi = FakeBotListApi().apply {
+            listed = listOf(homeChatBot(homeChatSessionId = "s9"), homeChatBot(id = "b2", homeChatSessionId = "s3", state = "failed"))
+        }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1"), summary("s3"))
+        viewModel.botsLoaded()
+
+        viewModel.archiveSession("s1")
+        sessions.calls.first { "archive:s1" in it }
+        viewModel.deleteSession("s3")
+        assertTrue(botApi.archivedIds.value.isEmpty())
+
+        // And while the hub's bot list has never answered, nobody is linked either.
+        val (fresh, freshSessions, _) = buildViewModel(botApi = FakeBotListApi().apply { listed = listOf(homeChatBot()) })
+        freshSessions.set(summary("s1"))
+        fresh.archiveSession("s1")
+        freshSessions.calls.first { "archive:s1" in it }
+        fresh.deleteSession("s1")
+        Unit
+    }
+
+    @Test
+    fun `a confirmation that named no bot cascades nothing even once the list lands`() = runTest {
+        val botApi = FakeBotListApi().apply { listed = listOf(homeChatBot()) }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", name = "Release check"))
+
+        // The confirmation opened before the bot list answered: it said nobody
+        // lives here, and that is what the operator confirmed.
+        viewModel.archiveSessionConfirmed("s1", null)
+        assertTrue("archive:s1" in sessions.calls.value)
+        assertTrue(botApi.archivedIds.value.isEmpty(), "what the operator did not see named does not go")
+    }
+
+    @Test
+    fun `archive-all counts and targets a failed bot's home chat like an ordinary session`() = runTest {
+        val botApi = FakeBotListApi().apply {
+            listed = listOf(
+                homeChatBot(id = "b1", homeChatSessionId = "s1"),
+                homeChatBot(id = "b2", name = "Broken", homeChatSessionId = "s3", state = "failed"),
+            )
+        }
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        viewModel.botsLoaded()
+        sessions.set(summary("s1", active = true), summary("s2", active = true), summary("s3", active = true))
+        val groupKey = SessionDirectoryGroups.keyOf(summary("s1", active = true))
+
+        viewModel.uiState.first { it.archivableGroupCounts.isNotEmpty() }
+        // s2 and the failed bot's s3: the live bot's s1 is the one conversation
+        // that does not go with the group's archive-all (web `ProjectGroupRow`).
+        assertEquals(2, viewModel.uiState.value.archivableGroupCounts[groupKey])
+
+        viewModel.archiveDirectoryGroup(groupKey)
+        // The group's archive runs as a fire-and-forget on the scope: wait for
+        // both rows' requests before reading what the store recorded.
+        sessions.calls.first { calls -> "archive:s2" in calls && "archive:s3" in calls }
+        val archived = sessions.calls.value.filter { it.startsWith("archive:") }.map { it.removePrefix("archive:") }
+        assertEquals(listOf("s2", "s3"), archived.sorted())
+        assertTrue("archive:s1" !in sessions.calls.value, "the live bot's conversation stays")
+        assertTrue(botApi.archivedIds.value.isEmpty(), "the group's archive-all never takes a bot with it")
+    }
+
+    @Test
+    fun `an archive the hub refused refetches the list to reconcile what may have landed`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1", name = "Release check"))
+        sessions.archiveFailure = app.hapi.data.api.ApiError(502, body = """{"error":"gateway ate the answer"}""")
+
+        var seen: SessionListError? = null
+        val collector = launch { seen = viewModel.errors.first() }
+        viewModel.archiveSession("s1")
+        // The row's optimistic restore may be stale — the refetch reconciles.
+        sessions.calls.first { calls -> "archive:s1" in calls && "refresh" in calls }
+        collector.join()
+
+        val error = seen
+        assertTrue(error is SessionListError.ArchiveFailed)
+        assertEquals("gateway ate the answer", error.message)
+    }
+
+    @Test
+    fun `a bots refresh alone re-derives the group's archive-all count`() = runTest {
+        val botApi = FakeBotListApi()
+        val (viewModel, sessions, _) = buildViewModel(botApi = botApi)
+        sessions.set(summary("s1", active = true), summary("s2", active = true))
+        val groupKey = SessionDirectoryGroups.keyOf(summary("s1", active = true))
+        viewModel.uiState.first { it.archivableGroupCounts.isNotEmpty() }
+        assertEquals(2, viewModel.uiState.value.archivableGroupCounts[groupKey])
+
+        // The hub's bot list lands on its own (an SSE invalidation refreshes
+        // it): no session moved, and the group's count still follows.
+        botApi.listed = listOf(homeChatBot(homeChatSessionId = "s1"))
+        viewModel.refreshBots()
+        viewModel.uiState.first { it.archivableGroupCounts[groupKey] == 1 }
+        assertEquals(1, viewModel.uiState.value.archivableGroupCounts[groupKey])
+
+        // And the bot failing hands its conversation back to the group.
+        botApi.listed = listOf(homeChatBot(homeChatSessionId = "s1", state = "failed"))
+        viewModel.refreshBots()
+        viewModel.uiState.first { it.archivableGroupCounts[groupKey] == 2 }
     }
 
     // --------------------------------------------- search / dedup / stubs --

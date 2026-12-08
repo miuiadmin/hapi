@@ -780,7 +780,17 @@
     <string name="sessions_pin_failed">ピン留めを更新できませんでした</string>
     <!-- web `session.archived.title` -->
     <string name="sessions_archived_title">セッションをアーカイブしました</string>
-    <!-- web `dialog.archive.error` -->
+    <!-- web `dialog.archive.*` and `session.botHomeChat.*Warning` -->
+    <string name="sessions_archive_title">セッションをアーカイブ</string>
+    <string name="sessions_archive_message">「%1$s」をアーカイブしてもよろしいですか？アクティブなセッションは切断されます。</string>
+    <string name="sessions_archive_pending">アーカイブ中…</string>
+    <string name="sessions_archive_pending_message">このセッションをアーカイブしています。このウィンドウは閉じても構いません。アーカイブはバックグラウンドで続行されます。</string>
+    <string name="sessions_archive_cleaning">クリーンアップを確認中…</string>
+    <string name="sessions_archive_cleaning_message">セッションを切断しました。アーカイブとバックグラウンドのクリーンアップを確認しています。このウィンドウは閉じても構いません。アーカイブは続行されます。</string>
+    <string name="sessions_bot_home_archive_warning">この会話はボット「%1$s」のメイン会話です。アーカイブすると、このボットも一緒にアーカイブされます。ボットは動かなくなり、ボット一覧から消えます。ほかの会話は残りますが、この操作は取り消せません。</string>
+    <string name="sessions_bot_home_delete_warning">この会話はボット「%1$s」のメイン会話です。削除すると、このボットも一緒にアーカイブされます。ボットは動かなくなり、ボット一覧から消えます。この操作は取り消せません。</string>
+    <!-- web `useBotHomeChatGuard` toast title (`bots.ledger.archiveFailed`) -->
+    <string name="sessions_bot_home_archive_failed">アーカイブできませんでした。</string>
     <string name="dialog_archive_error">アーカイブを確認できませんでした</string>
     <!-- web `dialog.reopen.errorTitle` -->
     <string name="dialog_reopen_error_title">セッションを再開できませんでした</string>
