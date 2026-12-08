@@ -484,7 +484,7 @@ describe('sessionLaunch', () => {
                         api: 'anthropic-messages',
                         baseURL: 'https://other.example.com',
                         apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
-                        models: [{ id: 'm1', name: 'Model 1', contextWindow: 1000000 }],
+                        models: [{ id: 'm1', name: 'Model 1', contextWindow: 1000000, maxTokens: 131072 }],
                     },
                 },
             },
@@ -505,7 +505,7 @@ describe('sessionLaunch', () => {
         expect(third).toEqual({ path: overlayPath, changed: true })
         const parsedThird = parseYaml(readFileSync(overlayPath, 'utf8')) as Array<{ id: string; config: { providers: Record<string, { models: Array<Record<string, unknown>> }> } }>
         // llm-pi-ai only accepts text/image under `input`; pdf is stripped so the block stays valid.
-        expect(parsedThird[0].config.providers['hapi-bbbbbbbb'].models[0]).toEqual({ id: 'm1', input: ['text', 'image'] })
+        expect(parsedThird[0].config.providers['hapi-bbbbbbbb'].models[0]).toEqual({ id: 'm1', input: ['text', 'image'], maxTokens: 131072 })
     })
 
     it('applies route keys to env and wires withCatalogDshOverlayEnv (machine overlay first, then the catalog one)', async () => {
@@ -572,7 +572,7 @@ describe('catalog DSH overlay: the machine\'s own route', () => {
             baseURL: 'https://home.example.com',
             maxTokens: 256000,
             apiKeyEnv: 'DEEPSEEK_API_KEY',
-            models: [{ id: 'old-only', name: 'Old', contextWindow: 1000000 }, { id: 'newly-ticked' }],
+            models: [{ id: 'old-only', name: 'Old', contextWindow: 1000000, maxTokens: 131072 }, { id: 'newly-ticked', maxTokens: 131072 }],
         })
         // The extra routes are unchanged by it.
         expect(Object.keys((entries[1]?.config.providers as Record<string, unknown>) ?? {})).toEqual(['hapi-bbbbbbbb'])
@@ -613,6 +613,52 @@ describe('catalog DSH overlay: the machine\'s own route', () => {
     })
 })
 
+describe('catalog DSH overlay: every model row carries an output cap', () => {
+    const TOKEN = 'sk-route-key-never-on-disk'
+
+    it('gives the machine\'s own bare rows the fallback cap, keeps a row\'s own, and never exceeds a smaller contextWindow', () => {
+        const own = {
+            config: { baseURL: 'https://home.example.com' },
+            models: [
+                { id: 'bare' },
+                { id: 'capped', maxTokens: 8192 },
+                { id: 'narrow', contextWindow: 60000 },
+                { id: 'explicit', maxTokens: 200000 },
+            ],
+        }
+        const entries = parseYaml(buildCatalogDshOverlayYaml([], own)) as Array<{ id: string; config: { models: Array<Record<string, unknown>> } }>
+        expect(entries[0]?.id).toBe('llm-deepseek')
+        expect(entries[0]?.config.models.map((row) => [row.id, row.maxTokens])).toEqual([
+            ['bare', 131072],
+            ['capped', 8192],
+            ['narrow', 60000],
+            ['explicit', 200000],
+        ])
+    })
+
+    it('caps a route\'s rows too, whether the route defined them or they were read from a gateway\'s list', () => {
+        const route = {
+            route: 'hapi-bbbbbbbb',
+            displayName: 'Company',
+            baseUrl: 'https://work.example.com',
+            apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+            apiKey: TOKEN,
+            models: [{ id: 'listed' }, { id: 'defined' }, { id: 'defined-capped' }],
+            rawModels: {
+                defined: { id: 'defined', name: 'Defined' },
+                'defined-capped': { id: 'defined-capped', maxTokens: 4096 },
+            },
+        }
+        const entries = parseYaml(buildCatalogDshOverlayYaml([route])) as Array<{ id: string; config: { providers: Record<string, { models: Array<Record<string, unknown>> }> } }>
+        const rows = entries[0]?.config.providers['hapi-bbbbbbbb']?.models
+        expect(rows?.map((row) => [row.id, row.maxTokens])).toEqual([
+            ['listed', 131072],
+            ['defined', 131072],
+            ['defined-capped', 4096],
+        ])
+    })
+})
+
 describe('catalog DSH overlay: the fixed route of a machine whose own routes another tool wrote', () => {
     const TOKEN = 'sess-token-0123456789abcdef'
     const PROXY = 'http://127.0.0.1:43123/fixed'
@@ -641,7 +687,7 @@ describe('catalog DSH overlay: the fixed route of a machine whose own routes ano
             thinking: 'enabled',
             baseURL: PROXY,
             apiKeyEnv: 'HAPI_DSH_KEY_FIXED',
-            models: [{ id: 'glm-5.4', name: 'GLM 5.4', contextWindow: 200000 }, { id: 'claude-x' }],
+            models: [{ id: 'glm-5.4', name: 'GLM 5.4', contextWindow: 200000, maxTokens: 131072 }, { id: 'claude-x', maxTokens: 131072 }],
         })
         // The token and the hub's address are in the proxy's memory only.
         expect(raw).not.toContain(TOKEN)

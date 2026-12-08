@@ -234,6 +234,22 @@ export async function cleanupCatalogDshOverlay(overlayPath: string | null | unde
 /** Modalities accepted by DSH's `llm-pi-ai` plugin (passing e.g. `pdf` invalidates the entire block). */
 const DSH_PI_AI_INPUT_MODALITIES: ReadonlySet<string> = new Set(['text', 'image'])
 
+/**
+ * dsh sends its adapter-wide default output limit when a model entry carries no
+ * `maxTokens`, and gateways reject that value as out of range (observed: 1210,
+ * limit [1,131072]). Every model row this file writes into a catalog overlay
+ * therefore carries an output cap: its own when it has one, else this fallback
+ * — never above a smaller `contextWindow` the same row declares.
+ */
+const DSH_FALLBACK_MAX_TOKENS = 131072
+
+/** A model row as it will be written: unchanged when it already caps its output, else with the fallback cap. */
+function withOutputCap(row: Record<string, unknown>): Record<string, unknown> {
+    if (typeof row.maxTokens === 'number' && row.maxTokens > 0) return row
+    const contextWindow = typeof row.contextWindow === 'number' && row.contextWindow > 0 ? row.contextWindow : undefined
+    return { ...row, maxTokens: Math.min(DSH_FALLBACK_MAX_TOKENS, contextWindow ?? DSH_FALLBACK_MAX_TOKENS) }
+}
+
 function dshOwnEntryOf(entry: DshModelEntry): Record<string, unknown> {
     const copy: Record<string, unknown> = { id: entry.id }
     if (entry.name !== undefined) copy.name = entry.name
@@ -247,7 +263,7 @@ function dshOwnEntryOf(entry: DshModelEntry): Record<string, unknown> {
     if (entry.inputModalities && entry.inputModalities.length > 0) {
         copy.inputModalities = entry.inputModalities
     }
-    return copy
+    return withOutputCap(copy)
 }
 
 function dshPiAiEntryOf(entry: DshModelEntry): Record<string, unknown> {
@@ -263,7 +279,7 @@ function dshPiAiEntryOf(entry: DshModelEntry): Record<string, unknown> {
             copy.input = sanitized
         }
     }
-    return copy
+    return withOutputCap(copy)
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -284,6 +300,8 @@ function refuseSecrets(where: 'provider' | 'models' | 'fixedRoute', value: unkno
  * machine whose route filed the gateway speaks to it, with what that route
  * said besides, and each model as that route defined it (the list's own
  * entry, with just the id, when the model was read from a gateway's list).
+ * A row that defines no output cap gets the fallback one, so the request is
+ * never sent with dsh's adapter-wide default.
  */
 function dshProviderOfRoute(route: CatalogDshRoute): Record<string, unknown> {
     refuseSecrets('provider', route.provider ?? {})
@@ -291,7 +309,7 @@ function dshProviderOfRoute(route: CatalogDshRoute): Record<string, unknown> {
         const defined = route.rawModels?.[entry.id]
         if (!isPlainRecord(defined) || defined.id !== entry.id) return dshPiAiEntryOf(entry)
         refuseSecrets('models', defined)
-        return defined
+        return withOutputCap(defined)
     })
     return {
         ...route.provider,
@@ -315,6 +333,9 @@ function dshProviderOfRoute(route: CatalogDshRoute): Record<string, unknown> {
  *     session's proxy — its address replaced, its key read from a variable that
  *     holds the proxy's token, and the models of the gateways reached through
  *     the hub under it. A patch replaces a row whole.
+ * Every model row the file writes carries an output cap: the row's own
+ * `maxTokens`, else the fallback (see `withOutputCap`), so a session never
+ * asks for dsh's adapter-wide default output limit.
  * Only environment variable names (`apiKeyEnv`) appear in the file: secret key
  * values are never written to disk, and a plan that carries one is refused
  * before anything is written.

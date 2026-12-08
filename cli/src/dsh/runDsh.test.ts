@@ -793,7 +793,7 @@ describe('runDsh', () => {
                 maxTokens: 128000,
                 baseURL: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/fixed$/),
                 apiKeyEnv: 'HAPI_DSH_KEY_FIXED',
-                models: [{ id: 'glm-5.4', name: 'GLM 5.4' }],
+                models: [{ id: 'glm-5.4', name: 'GLM 5.4', maxTokens: 131072 }],
             })
             expect(overlay).not.toContain('hub.example.com')
             expect(overlay).not.toContain(TOKEN)
