@@ -171,31 +171,56 @@ export async function runDshHistoricalFork(
         const patch = join(dir, 'patch.yml')
         await Promise.all([writeFile(runner, workerSource, { mode: 0o600 }), writeFile(patch, patchSource, { mode: 0o600 })])
         options.signal?.throwIfAborted()
-        child = spawn(node, [runner, bin, patch, request.nativeSessionId, cwd], {
-            cwd, stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe']
-        })
-        exited = new Promise<number | null>(resolve => {
-            child!.once('error', () => resolve(null))
-            child!.once('exit', resolve)
-        })
-        input = child.stdio[3] as Writable
-        output = child.stdio[4] as Readable
-        timer = setTimeout(interrupt, HELPER_TIMEOUT_MS)
         options.signal?.addEventListener('abort', interrupt, { once: true })
-        input.on('error', () => {})
-        child.stdin?.on('error', () => {})
-        const lines = readLines(output)
-        const snapshot = record((await lines.next()).value)
-        if (snapshot.type !== 'snapshot' || !Array.isArray(snapshot.events)) throw new Error('DSH snapshot unavailable')
+        let lines: AsyncGenerator<unknown, unknown, undefined> | undefined
+        let snapshot: Record<string, unknown> | undefined
+        // The stock connection plugin can briefly lose the credentials writer
+        // lock race to the primary DSH runtime refreshing the same file. The
+        // worker is side-effect free until it receives the fork command, so
+        // starting it again is safe; only the startup stage retries.
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (options.signal?.aborted || interrupted) return { type: 'error', code: 'unavailable' }
+            child = spawn(node, [runner, bin, patch, request.nativeSessionId, cwd], {
+                cwd, stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe']
+            })
+            exited = new Promise<number | null>(resolve => {
+                child!.once('error', () => resolve(null))
+                child!.once('exit', resolve)
+            })
+            input = child.stdio[3] as Writable
+            output = child.stdio[4] as Readable
+            timer = setTimeout(interrupt, HELPER_TIMEOUT_MS)
+            input.on('error', () => {})
+            child.stdin?.on('error', () => {})
+            lines = readLines(output)
+            try {
+                const first = record((await lines.next()).value)
+                if (first.type === 'snapshot' && Array.isArray(first.events)) {
+                    snapshot = first
+                    break
+                }
+                throw new Error('DSH snapshot unavailable')
+            } catch (error) {
+                if (attempt === 2 || stage !== 'startup') throw error
+                interrupt()
+                await exited
+                if (timer) clearTimeout(timer)
+                child = undefined; exited = undefined; input = undefined; output = undefined; timer = undefined
+                interrupted = false
+                await new Promise(resolve => setTimeout(resolve, 1_000))
+            }
+        }
+        if (!snapshot || !lines || !input || !Array.isArray(snapshot.events)) throw new Error('DSH snapshot unavailable')
+        const events: readonly unknown[] = snapshot.events
         stage = 'proof'
-        const endSeq = proveDshCompletedTurn(request.turns, projectDshNativeForkTurns(snapshot.events), request.keptTurnCount)
+        const endSeq = proveDshCompletedTurn(request.turns, projectDshNativeForkTurns(events), request.keptTurnCount)
         if (request.action === 'preview') {
             input.end('{"type":"stop"}\n')
             const code = await exited
             return code === 0 ? { type: 'preview', endSeq } : { type: 'error', code: 'unavailable' }
         }
         if (endSeq !== request.expectedEndSeq) return { type: 'error', code: 'boundary_moved' }
-        const binding = hash([request.nativeSessionId, cwd, endSeq, hash(snapshot.events.slice(0, endSeq + 1))])
+        const binding = hash([request.nativeSessionId, cwd, endSeq, hash(events.slice(0, endSeq + 1))])
         const journalDir = join(configuration.happyHomeDir, 'dsh-forks')
         await mkdir(journalDir, { recursive: true, mode: 0o700 })
         const path = join(journalDir, `${request.operationId}.json`)
