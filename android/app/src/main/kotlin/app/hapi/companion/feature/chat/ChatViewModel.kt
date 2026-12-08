@@ -151,6 +151,8 @@ import app.hapi.protocol.wire.SkillSummary
 import app.hapi.protocol.wire.SlashCommand
 import app.hapi.protocol.wire.ScratchlistAttachment
 import app.hapi.protocol.wire.ScratchlistEntry
+import app.hapi.protocol.wire.SessionContentMatch
+import app.hapi.protocol.wire.SessionContentMatchesResponse
 import app.hapi.protocol.wire.SummaryPatching
 import app.hapi.protocol.wire.arrayOrNull
 import app.hapi.protocol.wire.decodeTeamState
@@ -249,6 +251,90 @@ internal val LocateTarget?.messageAnchorId: String?
         is LocateTarget.Applied -> messageBlockId
         else -> null
     }
+
+/**
+ * The in-session search-match navigation state (web `HappyThread`'s
+ * `searchMatches` block): the matches for the word a search jump carried,
+ * which the transcript's match bar walks with its ↑/↓ arrows.
+ *
+ * One state per word — [query] is null while no search navigation is
+ * active (the bar is hidden, web `hasSearchTarget`). The jump that opened it
+ * stays the current row until an arrow moves it; [currentIndex] is its place
+ * in [matches], or -1 while it is not among them (still loading, or beyond
+ * the 500-match cap — the protocol has no search cursor).
+ */
+internal data class InSessionMatches(
+    /** The word the jump target carried; null while the navigation is off. */
+    val query: String? = null,
+    /** The hub's answer, newest first; capped at 500 rows (the single-session limit). */
+    val matches: List<SessionContentMatch> = emptyList(),
+    /** The hub's count of every match; can exceed [matches] when the answer was capped. */
+    val total: Int = 0,
+    /** Place in [matches] of the row the transcript is on; -1 while unknown. */
+    val currentIndex: Int = -1,
+    /** True while the hub's answer for the active word is still on its way. */
+    val loading: Boolean = false,
+    /** The message the navigation last settled on (the jump's id, then each arrow's pick). */
+    val currentMessageId: String? = null,
+) {
+    /** Web `hasSearchTarget`: a jump word is active and the bar is shown. */
+    val active: Boolean get() = query != null
+
+    /** Web `disabled={searchMatches.length === 0}`: zero matches disable both arrows. */
+    val canNavigate: Boolean get() = matches.isNotEmpty()
+
+    /**
+     * Web `${matches.length}+`: the answer was capped (500-limit semantics)
+     * and the count label says so instead of the real [total]. No paging.
+     */
+    val totalExceedsLoaded: Boolean get() = total > matches.size
+}
+
+/**
+ * Web `HappyThread`'s session-content-search `staleTime` (30 s): a word's
+ * matches younger than this are served from memory, never from disk.
+ */
+internal const val IN_SESSION_MATCH_TTL_MS: Long = 30_000
+
+/**
+ * Process-wide memory for in-session search matches (web React Query's
+ * `sessionContentSearch(sessionId, query)` cache with `staleTime` 30 s):
+ * one object shared by every holder of the same hub, so re-entering a
+ * conversation hits it the way the web's remount does. Keyed
+ * hub+session+word; entries expire after [IN_SESSION_MATCH_TTL_MS] and are
+ * never written to disk (§5: nothing here persists).
+ */
+interface InSessionMatchCache {
+    /** The hub's answer for the key while it is younger than the TTL, else null. */
+    fun load(hubKey: String, sessionId: String, query: String, now: Long): SessionContentMatchesResponse?
+
+    /** Remembers the hub's answer under the key from [now] on. */
+    fun store(hubKey: String, sessionId: String, query: String, answer: SessionContentMatchesResponse, now: Long)
+}
+
+/** Thread-safe in-memory [InSessionMatchCache]; shared by injection, private per holder by default. */
+class InSessionMatchMemoryCache : InSessionMatchCache {
+    private class Entry(val answer: SessionContentMatchesResponse, val storedAt: Long)
+
+    private val entries = HashMap<Triple<String, String, String>, Entry>()
+
+    override fun load(hubKey: String, sessionId: String, query: String, now: Long): SessionContentMatchesResponse? =
+        synchronized(entries) {
+            val key = Triple(hubKey, sessionId, query)
+            val entry = entries[key] ?: return null
+            if (now - entry.storedAt >= IN_SESSION_MATCH_TTL_MS) {
+                entries.remove(key)
+                return null
+            }
+            entry.answer
+        }
+
+    override fun store(hubKey: String, sessionId: String, query: String, answer: SessionContentMatchesResponse, now: Long) {
+        synchronized(entries) {
+            entries[Triple(hubKey, sessionId, query)] = Entry(answer, now)
+        }
+    }
+}
 
 /** Chat top-bar model: title cascade + status + meta line. */
 data class ChatHeaderUi(
@@ -1003,6 +1089,19 @@ class ChatViewModel(
     /** Hub bot store + REST api for BotLedgerBar + BotLedgerSheet on bot home chats. */
     private val botStore: BotStore? = null,
     private val botApi: BotApi? = null,
+    /**
+     * The hub this conversation lives on — with [sessionId] and the word it
+     * keys the shared match-answer cache. Empty by default (tests and
+     * pre-wiring holders); the holder passes the real hub when it injects a
+     * process-wide cache.
+     */
+    private val hubKey: String = "",
+    /**
+     * In-session match memory (30 s TTL, keyed hub+session+word): inject one
+     * per process for cross-holder reuse, as the web's query cache gives its
+     * remounts. Default = private to this holder.
+     */
+    private val inSessionMatchCache: InSessionMatchCache = InSessionMatchMemoryCache(),
     initialTarget: ChatOpenTarget? = null,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
@@ -1080,6 +1179,41 @@ class ChatViewModel(
         val blockId: String?,
     )
     private val locateProjection = MutableStateFlow<LocateProjection?>(null)
+
+    // ------------------------------------------------- in-session matches --
+
+    /** One navigation word the match bar is for: [query] with the generation that issued it. Null while no search navigation is active. */
+    private data class InSessionMatchRequest(val query: String, val generation: Long)
+
+    private val mutableInSessionMatches = MutableStateFlow(InSessionMatches())
+    /** Web `searchMatches` state — the match bar's model (§3.5). */
+    internal val inSessionMatches: StateFlow<InSessionMatches> = mutableInSessionMatches.asStateFlow()
+    private val inSessionMatchRequests = MutableStateFlow<InSessionMatchRequest?>(null)
+    private var inSessionMatchGeneration = 0L
+    private var inSessionMatchJob: Job? = null
+
+    /**
+     * One ordering for every in-session-match model write (the request
+     * identity included): activation resets the state and only then emits
+     * the request, and an answer, a failure, or a dismissal verifies the
+     * request identity and writes the model inside the same lock — the
+     * collector runs on a worker, so nothing can interleave a fast (cached)
+     * answer with the reset that asked for it, or land a stale one after a
+     * newer word. The hub call itself never runs under the lock.
+     */
+    private val inSessionMatchLock = Any()
+
+    init {
+        initialTarget?.normalized()?.let { activateInSessionMatches(it) }
+        // collectLatest: a replaced or cleared word cancels the request it
+        // had in flight; the request identity kept in the model keeps a late
+        // answer from landing in a navigation it was not asked for.
+        inSessionMatchJob = scope.launch {
+            inSessionMatchRequests.collectLatest { request ->
+                if (request != null) loadInSessionMatches(request)
+            }
+        }
+    }
 
     private var sseJob: Job? = null
     private var initJob: Job? = null
@@ -2386,7 +2520,165 @@ class ChatViewModel(
         val normalized = target.normalized() ?: return
         locateTarget.value?.let { markInitialTargetConsumed(it.version) }
         mutableLocateTarget.value = LocateTarget.Pending(normalized, ++locationVersion)
+        activateInSessionMatches(normalized)
         if (started && openingDetailJob != null) windowStore.value?.let(::resolvePendingLocation)
+    }
+
+    /**
+     * Takes the word a jump target carried into the match bar (web
+     * `hasSearchTarget`): a search word activates (or re-aims) the
+     * navigation, any other target — a pending question — replaces it.
+     * State first, request second, both under [inSessionMatchLock]: the
+     * collector's answer (a cache hit lands before this returns) can only
+     * ever land after the reset it belongs to.
+     */
+    private fun activateInSessionMatches(target: ChatOpenTarget) {
+        val query = target.messageQuery
+        if (query == null) {
+            clearInSessionMatches()
+            return
+        }
+        val messageId = target.messageId
+        synchronized(inSessionMatchLock) {
+            val current = inSessionMatchRequests.value
+            if (current?.query == query) {
+                // Same word (an arrow's pick, or another hit of the same search):
+                // the fetched matches stand, only the current row moves.
+                val state = mutableInSessionMatches.value
+                val index = state.matches.indexOfFirst { it.messageId == messageId }
+                mutableInSessionMatches.value = state.copy(
+                    currentMessageId = messageId ?: state.currentMessageId,
+                    currentIndex = if (index >= 0) index else -1,
+                )
+                return
+            }
+            mutableInSessionMatches.value = InSessionMatches(
+                query = query,
+                currentMessageId = messageId,
+                loading = true,
+            )
+            inSessionMatchRequests.value = InSessionMatchRequest(query, ++inSessionMatchGeneration)
+        }
+    }
+
+    /** Clears the word — and cancels whatever it had in flight — without touching the locate target. */
+    private fun clearInSessionMatches() {
+        synchronized(inSessionMatchLock) {
+            inSessionMatchRequests.value = null
+            mutableInSessionMatches.value = InSessionMatches()
+        }
+    }
+
+    /**
+     * The match bar's ✕ (web `dismissSearchTarget` → `onSearchTargetDismissed`):
+     * the word and its in-flight request go, and so does the highlight — the
+     * route target is cleared like [jumpToLatest] clears it. Like a target
+     * that finished without an anchor, the reader stays on retained history
+     * (which keeps its explicit latest-reset affordance); with nothing
+     * retained — the search was the only thing holding the reader off the
+     * tail — it goes back to the latest instead of stranding an empty thread.
+     */
+    @MainThread
+    internal fun dismissInSessionMatches() {
+        clearInSessionMatches()
+        val active = locateTarget.value
+        val locating = if (active is LocateTarget.Pending || active is LocateTarget.Resolving) locateJob else null
+        val hadAnchor = active?.messageAnchorId != null
+        if (active != null) {
+            markInitialTargetConsumed(active.version)
+            mutableLocateTarget.value = null
+        }
+        locating?.cancel()
+        if (hadAnchor) resetReaderToLatestIfNothingRetained(locating)
+    }
+
+    /**
+     * ↑/↓ on the match bar (web `navigateSearchMatch`): cycles
+     * `(i ± 1) mod n` over the loaded matches — zero matches do nothing — and
+     * re-opens the picked row as a locate target, so the existing
+     * scroll/center/highlight pipeline runs for it. A single match still
+     * re-centers: the re-opened target re-runs the location (web resets the
+     * completed jump for exactly that).
+     */
+    @MainThread
+    internal fun navigateInSessionMatch(direction: Int) {
+        val state = mutableInSessionMatches.value
+        val query = state.query ?: return
+        val matches = state.matches
+        if (matches.isEmpty()) return
+        val current = state.currentIndex.takeIf { it >= 0 } ?: 0
+        val next = (current + direction).mod(matches.size)
+        val match = matches[next]
+        mutableInSessionMatches.value = state.copy(currentIndex = next, currentMessageId = match.messageId)
+        openLocateTarget(ChatOpenTarget(messageId = match.messageId, messageQuery = query))
+    }
+
+    /**
+     * Serves the word from the shared 30 s TTL cache when it is warm,
+     * otherwise asks the hub on the worker (web `useQuery` with `staleTime`
+     * 30 s and `retry: false`). Runs inside [collectLatest]: a replaced or
+     * cleared word cancels this, and whatever still comes back has to pass
+     * the identity check in [landInSessionMatches] before it can land.
+     */
+    private suspend fun loadInSessionMatches(request: InSessionMatchRequest) {
+        val cached = inSessionMatchCache.load(hubKey, sessionId, request.query, now())
+        if (cached != null) {
+            landInSessionMatches(request, cached, remember = false)
+            return
+        }
+        val answer = try {
+            Result.success(
+                withContext(workerContext) {
+                    api.searchSessionContentMatches(sessionId, request.query, IN_SESSION_MATCH_LIMIT)
+                },
+            )
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            Result.failure(error)
+        }
+        answer.onSuccess { response ->
+            landInSessionMatches(request, response, remember = true)
+        }
+        // A failed word leaves the bar on its zero-match state (`retry:
+        // false`); nothing is said of it, as on the web.
+        answer.onFailure { failInSessionMatches(request) }
+    }
+
+    /**
+     * Atomically lands an answer for [request]: one lock re-verifies the
+     * request identity, optionally remembers the answer in the shared TTL
+     * cache, and takes it into the model — so a reset, a dismissal, or a
+     * newer word cannot interleave (an answer that comes back after the
+     * navigation moved on is dropped here).
+     */
+    private fun landInSessionMatches(
+        request: InSessionMatchRequest,
+        response: SessionContentMatchesResponse,
+        remember: Boolean,
+    ) {
+        synchronized(inSessionMatchLock) {
+            if (inSessionMatchRequests.value != request) return
+            if (remember) {
+                inSessionMatchCache.store(hubKey, sessionId, request.query, response, now())
+            }
+            val state = mutableInSessionMatches.value
+            val index = response.matches.indexOfFirst { it.messageId == state.currentMessageId }
+            mutableInSessionMatches.value = state.copy(
+                matches = response.matches,
+                total = response.total,
+                currentIndex = if (index >= 0) index else -1,
+                loading = false,
+            )
+        }
+    }
+
+    /** A failed ask, landed the same atomically-guarded way as an answer. */
+    private fun failInSessionMatches(request: InSessionMatchRequest) {
+        synchronized(inSessionMatchLock) {
+            if (inSessionMatchRequests.value != request) return
+            mutableInSessionMatches.value = mutableInSessionMatches.value.copy(loading = false)
+        }
     }
 
     @MainThread
@@ -2533,13 +2825,21 @@ class ChatViewModel(
                 mutableLocateTarget.value = LocateTarget.Applied(version, blockId)
                 markInitialTargetConsumed(version)
             }
-            is LocateTarget.Missing -> mutableLocateTarget.value = null
+            // The acknowledged-missing target ends the navigation with it.
+            is LocateTarget.Missing -> {
+                mutableLocateTarget.value = null
+                clearInSessionMatches()
+            }
             else -> Unit
         }
     }
 
-    private fun finishMissingLocation(version: Int, messageUnavailable: Boolean) =
+    private fun finishMissingLocation(version: Int, messageUnavailable: Boolean) {
+        // A target that proved missing ends the word's navigation too: the
+        // jumped-to message is gone, so the bar has nothing to walk from.
+        clearInSessionMatches()
         finishLocationWithoutAnchor(LocateTarget.Missing(version, messageUnavailable))
+    }
 
     private fun finishLocationWithoutAnchor(outcome: LocateTarget) {
         val current = locateTarget.value as? LocateTarget.Resolving ?: return
@@ -2547,11 +2847,18 @@ class ChatViewModel(
         mutableLocateTarget.value = outcome
         markInitialTargetConsumed(outcome.version)
         if (current.messageAnchorId == null) return
+        resetReaderToLatestIfNothingRetained()
+    }
+
+    /**
+     * Keep retained history available with its explicit latest-reset
+     * affordance; an empty window has no transcript to jump from, so the
+     * reader goes back to the latest instead of being stranded.
+     */
+    private fun resetReaderToLatestIfNothingRetained(waitForLocation: Job? = null) {
         val window = windowStore.value?.state?.value ?: return
-        // Keep retained history available with its explicit latest-reset affordance.
-        // An empty window has no transcript to jump from, so open the ordinary tail.
         if (!window.requiresLatestReset || window.messages.none { !it.isQueuedForInvocation }) {
-            resetReaderToLatest()
+            resetReaderToLatest(waitForLocation)
         }
     }
 
@@ -2802,6 +3109,14 @@ class ChatViewModel(
         openingTailJob = null
         locateJob?.cancel()
         locateJob = null
+        // Leaving the session cancels the match bar's request too (web: the
+        // page's query unmounts, aborting its fetch) — job and request both,
+        // so no answer can land on the way out.
+        synchronized(inSessionMatchLock) {
+            inSessionMatchJob?.cancel()
+            inSessionMatchJob = null
+            inSessionMatchRequests.value = null
+        }
         val location = locateTarget.value
         if (location is LocateTarget.Pending || location is LocateTarget.Resolving) {
             markInitialTargetConsumed(location.version)
@@ -3064,6 +3379,10 @@ class ChatViewModel(
 
     @MainThread
     fun jumpToLatest() {
+        // Going back to the tail ends the match navigation too: the bar must
+        // not stay lit over the tail with arrows that pull the reader back to
+        // old hits (web: navigating away replaces the search route).
+        clearInSessionMatches()
         val active = locateTarget.value
         val locating = if (active is LocateTarget.Pending || active is LocateTarget.Resolving) locateJob else null
         if (active != null) {
@@ -7042,6 +7361,12 @@ class ChatViewModel(
 
         /** Web `useCodexModels`'s `staleTime`: a listing younger than this is not asked for again. */
         const val CODEX_MODELS_STALE_MS: Long = 30_000
+
+        /**
+         * Web passes `limit=500` — the single-session answer cap. There is no
+         * search cursor: `total` past this only shows as "N+", never pages.
+         */
+        const val IN_SESSION_MATCH_LIMIT: Int = 500
 
         /**
          * How long a message typed behind another waits for the agent to take that other one before

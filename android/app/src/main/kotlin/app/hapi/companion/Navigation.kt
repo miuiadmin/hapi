@@ -55,6 +55,7 @@ import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.feature.chat.ChatHost
 import app.hapi.companion.feature.chat.ChatViewModel
+import app.hapi.companion.feature.chat.InSessionMatchMemoryCache
 import app.hapi.companion.feature.chat.attachments.AttachmentPreparer
 import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
 import app.hapi.companion.feature.chat.composer.DictationController
@@ -1477,6 +1478,9 @@ internal fun NavHostController.replaceConsumedChatTarget(entry: NavBackStackEntr
     navigateHubChat(hubUrl, sessionId) { launchSingleTop = true }
 }
 
+/** Process-wide 30 s in-session search cache (web's query cache). */
+private val chatInSessionMatchCache = InSessionMatchMemoryCache()
+
 /** Same shell for the per-session [ChatViewModel] (+ its dictation controller). */
 private class ChatViewModelHolder(
     hubGraph: HubGraph,
@@ -1513,6 +1517,8 @@ private class ChatViewModelHolder(
         refreshFeatures = hubGraph::refreshFeatures,
         botStore = hubGraph.botStore,
         botApi = hubGraph.session.api,
+        hubKey = hubGraph.hubUrl,
+        inSessionMatchCache = chatInSessionMatchCache,
         initialTarget = initialTarget?.takeUnless { targetState?.get<Boolean>(CHAT_TARGET_CONSUMED) == true },
     )
 

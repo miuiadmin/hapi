@@ -1502,6 +1502,13 @@
     <string name="chat_search_target_unavailable">Найденное сообщение больше не доступно.</string>
     <string name="chat_search_locating">Поиск сообщения…</string>
     <string name="chat_search_locate_failed">Не удалось загрузить сообщение. Нажмите, чтобы повторить.</string>
+    <string name="chat_search_match_navigation">Навигация по совпадениям поиска</string>
+    <string name="chat_search_previous_match">Предыдущее совпадение</string>
+    <string name="chat_search_next_match">Следующее совпадение</string>
+    <string name="chat_search_matches_loading">Загрузка совпадений…</string>
+    <string name="chat_search_matches">%1$d/%2$d</string>
+    <string name="chat_search_matches_more">%1$d+</string>
+    <string name="chat_search_matches_labels">%1$s/%2$s</string>
     <string name="chat_history_retry">Не удалось загрузить историю. Нажмите, чтобы повторить.</string>
     <string name="chat_history_continue">Продолжить загрузку истории</string>
     <string name="chat_history_load">Загрузить старые сообщения</string>

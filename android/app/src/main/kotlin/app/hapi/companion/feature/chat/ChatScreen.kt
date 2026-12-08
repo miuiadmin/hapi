@@ -8,6 +8,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
@@ -166,8 +168,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.draw.clip
@@ -991,6 +996,18 @@ internal fun ChatScreen(
                         )?.let { InactiveSessionBanner(it) }
                     }
                 }
+                // Reserve the strip above the transcript so it cannot cover the locating or retry pill.
+                if (agentTerminal == null || !agentTerminalVisible) {
+                    val matches by viewModel.inSessionMatches.collectAsState()
+                    ChatScreenMatchNavigation(
+                        matches = matches,
+                        onNavigate = viewModel::navigateInSessionMatch,
+                        onDismiss = viewModel::dismissInSessionMatches,
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
                 Box(modifier = Modifier.weight(1f)) {
                     when {
                         state.isInitialLoading -> InitialLoading()
@@ -1713,6 +1730,99 @@ internal fun headerSecondaryText(item: HeaderSecondary, showLabels: Boolean, now
         HeaderSecondary.Kind.UPDATED_AT -> item.at?.let { updated + formatHeaderTimestamp(it, locale) }.orEmpty()
         HeaderSecondary.Kind.WORKTREE -> worktree + item.value.orEmpty()
     }
+}
+
+@Composable
+internal fun ChatScreenMatchNavigation(
+    matches: InSessionMatches,
+    onNavigate: (Int) -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!matches.active) return
+
+    val label = stringResource(R.string.chat_search_match_navigation)
+    val tokens = MaterialTheme.hapiTokens
+    val canNavigate = !matches.loading && matches.canNavigate
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, tokens.border),
+        modifier = modifier.testTag("chat_search_match_navigation").semantics {
+            isTraversalGroup = true
+            contentDescription = label
+        },
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = { onNavigate(-1) }, enabled = canNavigate) {
+                Icon(
+                    HapiIcons.PreviewArrowUp,
+                    contentDescription = stringResource(R.string.chat_search_previous_match),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            IconButton(onClick = { onNavigate(1) }, enabled = canNavigate) {
+                Icon(
+                    HapiIcons.PreviewArrowDown,
+                    contentDescription = stringResource(R.string.chat_search_next_match),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Box(
+                modifier = Modifier.weight(1f, fill = false).widthIn(min = 40.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (matches.loading) {
+                    val loadingLabel = stringResource(R.string.chat_search_matches_loading)
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp).semantics {
+                            contentDescription = loadingLabel
+                            liveRegion = LiveRegionMode.Polite
+                        },
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Text(
+                        text = searchMatchPositionLabel(matches),
+                        color = tokens.hint,
+                        style = LocalHapiTypeStyles.current.caption.copy(fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    HapiIcons.Close,
+                    contentDescription = stringResource(R.string.sessions_search_close),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun searchMatchPositionLabel(matches: InSessionMatches): String {
+    val position = matches.currentIndex.takeIf { it in matches.matches.indices }?.plus(1)
+    if (position != null && !matches.totalExceedsLoaded) {
+        return stringResource(R.string.chat_search_matches, position, matches.total)
+    }
+
+    // The opening target may not be in the returned matches. Don't claim a position for it.
+    val locale = LocalConfiguration.current.locales[0]
+    val current = position?.let { String.format(locale, "%d", it) } ?: "—"
+    val total = if (matches.totalExceedsLoaded) {
+        stringResource(R.string.chat_search_matches_more, matches.matches.size)
+    } else {
+        String.format(locale, "%d", matches.total)
+    }
+    return stringResource(R.string.chat_search_matches_labels, current, total)
 }
 
 @Composable
