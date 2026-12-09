@@ -29,6 +29,32 @@ function errorMessage(value: unknown, fallback: string): Error {
     return value instanceof Error ? value : new Error(fallback)
 }
 
+/**
+ * Rejects as soon as `signal` aborts, even while `promise` is still pending.
+ * Used around the SDP answer application: an abort there must settle the
+ * startup immediately, because the data-channel wait that follows registers
+ * its abort listener on an already-aborted signal (which never fires) and
+ * would otherwise fall into the channel-open timeout.
+ */
+function raceAbortSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+    if (!signal) return promise
+    return new Promise<T>((resolve, reject) => {
+        if (signal.aborted) return reject(signal.reason)
+        const onAbort = () => reject(signal.reason)
+        signal.addEventListener('abort', onAbort, { once: true })
+        promise.then(
+            (value) => {
+                signal.removeEventListener('abort', onAbort)
+                resolve(value)
+            },
+            (error) => {
+                signal.removeEventListener('abort', onAbort)
+                reject(error)
+            }
+        )
+    })
+}
+
 export async function startOpenAIRealtimeTranscription(options: {
     getToken: TokenFactory
     signal?: AbortSignal
@@ -56,6 +82,13 @@ export async function startOpenAIRealtimeTranscription(options: {
     let finished = false
     let stopping = false
     let stopTimer: ReturnType<typeof setTimeout> | null = null
+    // Correlation state for the committed audio take: `commitPending` is set
+    // when our local `input_audio_buffer.commit` was sent; `committedItemId`
+    // records the item the server created for that commit (the first item
+    // created after it). Completions are only accepted while a local commit
+    // is outstanding and, when an id was observed, for that item.
+    let commitPending = false
+    let committedItemId: string | null = null
 
     const cleanup = () => {
         if (stopTimer) clearTimeout(stopTimer)
@@ -86,6 +119,8 @@ export async function startOpenAIRealtimeTranscription(options: {
                 type?: string
                 delta?: string
                 transcript?: string
+                item_id?: string
+                item?: { id?: string }
                 error?: { message?: string }
             }
             try {
@@ -96,8 +131,19 @@ export async function startOpenAIRealtimeTranscription(options: {
             if (data.type === 'conversation.item.input_audio_transcription.delta' && data.delta) {
                 partial += data.delta
                 options.callbacks.onPartial(partial)
+            } else if (data.type === 'conversation.item.created') {
+                const itemId = data.item?.id
+                if (commitPending && itemId && !committedItemId) committedItemId = itemId
             } else if (data.type === 'conversation.item.input_audio_transcription.completed') {
+                // Correlate by item id when the server reports one, or at
+                // minimum by the local commit: a completion unrelated to the
+                // take (before any commit, or for another item) must not end
+                // the recording.
+                if (!commitPending) return
+                if (committedItemId && data.item_id && data.item_id !== committedItemId) return
                 finish(data.transcript ?? partial)
+            } else if (data.type === 'conversation.item.input_audio_transcription.failed') {
+                fail(new Error(data.error?.message || 'OpenAI realtime transcription failed'))
             } else if (data.type === 'error') {
                 fail(new Error(data.error?.message || 'OpenAI realtime transcription failed'))
             }
@@ -123,9 +169,14 @@ export async function startOpenAIRealtimeTranscription(options: {
                 : AbortSignal.timeout(15_000)
         })
         if (!response.ok) throw new Error(`OpenAI realtime connection failed (HTTP ${response.status})`)
-        await peer.setRemoteDescription({ type: 'answer', sdp: await response.text() })
+        // An abort while the answer SDP is applied must settle here and now
+        // (cleanup + reject via the catch below); it must not leak into the
+        // data-channel wait, whose abort listener never fires on an
+        // already-aborted signal.
+        await raceAbortSignal(peer.setRemoteDescription({ type: 'answer', sdp: await response.text() }), options.signal)
         await new Promise<void>((resolve, reject) => {
             if (channel.readyState === 'open') return resolve()
+            if (options.signal?.aborted) return reject(options.signal?.reason)
             const timeout = setTimeout(() => reject(new Error('OpenAI realtime connection timed out')), 10_000)
             const onAbort = () => {
                 clearTimeout(timeout)
@@ -156,6 +207,7 @@ export async function startOpenAIRealtimeTranscription(options: {
             stream.getTracks().forEach((track) => track.stop())
             if (channel.readyState !== 'open') return finish(partial)
             channel.send(JSON.stringify({ type: 'input_audio_buffer.commit' }))
+            commitPending = true
             await new Promise<void>((resolve) => {
                 stopTimer = setTimeout(() => {
                     clearInterval(check)

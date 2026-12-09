@@ -481,6 +481,7 @@ class ChatQueueDeliveryTest {
         h.viewModel.setComposerText("hello")
         h.viewModel.sendMessage()
         runCurrent()
+        api.firstSendEntered.await()
         // The hub flips the session to thinking the moment this very message
         // is queued on it — its own grace, not a turn that was already running.
         h.sessionStore.updateDetailLocal(SESSION_ID) { it.copy(thinking = true) }

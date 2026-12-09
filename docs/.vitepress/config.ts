@@ -6,7 +6,8 @@ export default defineConfig({
   base: '/docs/',
   sitemap: { hostname: 'https://hapi.run/docs/' },
   // Developer notes for the native apps; linked from ios/ and android/ READMEs, not published.
-  srcExclude: ['native-chat-scrolling.md', 'native-chat-scroll-profile.md', 'performance/**'],
+  // `decisions/**` holds internal decision records, not user documentation.
+  srcExclude: ['native-chat-scrolling.md', 'native-chat-scroll-profile.md', 'performance/**', 'decisions/**'],
 
   head: [
     ['link', { rel: 'icon', href: '/docs/favicon.ico' }],
