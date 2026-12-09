@@ -937,11 +937,13 @@ export function dshPickerRows(
     // hub has it point at the session's proxy — the models of the gateways reached through the hub.
     if (machine?.status === 'routes') {
         for (const route of machine.ownRoutes ?? []) {
+            // The owner's name for this group: what the machine's route shows, else the gateway's name.
+            const groupName = route.displayName || catalog.sources.find((candidate) => candidate.id === route.sourceId)?.name || route.routeId
             const push = (modelId: string, name: string): void => {
                 rows.push({
                     modelId: dshModelValue(route.routeId, modelId),
                     name,
-                    sourceName: route.displayName,
+                    sourceName: groupName,
                     ...(route.sourceId ? { sourceId: route.sourceId } : {}),
                     available: true,
                     ...isCurrent(route.sourceId, modelId, route.routeId),
@@ -970,7 +972,7 @@ export function dshPickerRows(
                 // Named as the route lists it.
                 name: entry.model.name ?? entry.model.id,
                 sourceId: entry.sourceId,
-                sourceName: source?.name ?? entry.sourceId,
+                sourceName: source?.dsh?.routeName ?? source?.name ?? entry.sourceId,
                 ...withAccess(accessTo(catalog, machineId, entry.sourceId, 'dsh', online), row ?? undefined),
                 ...isCurrent(entry.sourceId, entry.model.id, DSH_OWN_ROUTE),
             })
@@ -986,7 +988,7 @@ export function dshPickerRows(
             modelId: dshModelValue(route, modelId),
             name,
             sourceId: source.id,
-            sourceName: source.name,
+            sourceName: source.dsh?.routeName ?? source.name,
             ...withAccess(access, catalogRow),
             ...isCurrent(source.id, modelId),
         })

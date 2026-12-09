@@ -398,6 +398,9 @@ function sameGateway(a: ModelCatalogSource, b: ModelCatalogSource): boolean {
     if (normalizeGatewayUrl(a.baseUrl) !== normalizeGatewayUrl(b.baseUrl)) return false
     // A gateway on a loopback address is one per machine: two machines, the same address, two gateways.
     if (isLoopbackGatewayUrl(a.baseUrl) && a.machineId !== b.machineId) return false
+    // A machine may reach one address through more than one of its own dsh routes, each with its own key — that is
+    // not one gateway spoken to twice, it is two the owner configured and picks between. Each route is filed as its own.
+    if (a.dshRoute !== undefined || b.dshRoute !== undefined) return a.dshRoute !== undefined && a.dshRoute === b.dshRoute
     return true
 }
 
@@ -410,11 +413,13 @@ export interface UpsertSourceOptions {
     /**
      * The gateway this machine's dsh gateway was filed under when the machine
      * was read before. It is kept as long as it still is this gateway (the
-     * same address, spoken to with the same protocol).
+     * same address, reached by the same route).
      */
     knownSourceId?: string
     /** dsh: the gateway is reached the way one of the machine's own routes says, not the way the fixed route does. */
     route?: {
+        /** The machine's own id for the route: one address may carry several, each its own gateway to the owner. */
+        key?: string
         /** The name the machine's route shows. */
         displayName?: string
         /** What the route said besides its address, key and models (for example `reasoning`), kept as it was. */
@@ -444,8 +449,12 @@ export function upsertSource(
     const protocol = options.protocol ?? DSH_DEFAULT_PROTOCOL
     // A gateway on a loopback address is told apart by machine as well as by address: two machines, the same address, two gateways.
     const ownMachine = isLoopbackGatewayUrl(normalized)
+    // One address may carry several of a machine's routes, each with its own key: each is the owner's own group.
+    const routeKey = options.route?.key
     const sameAddress = catalog.sources.filter((candidate) =>
-        normalizeGatewayUrl(candidate.baseUrl) === normalized && (!ownMachine || candidate.machineId === options.machineId))
+        normalizeGatewayUrl(candidate.baseUrl) === normalized
+        && (!ownMachine || candidate.machineId === options.machineId)
+        && candidate.dshRoute === routeKey)
     let source: ModelCatalogSource | undefined
     if (options.knownSourceId) {
         const known = catalog.sources.find((candidate) => candidate.id === options.knownSourceId)
@@ -464,6 +473,7 @@ export function upsertSource(
             // As the machine wrote it (a runner of an earlier build matches its key by this string); merged by the normalized form.
             baseUrl: addressAsWritten(baseUrl),
             ...(ownMachine && options.machineId ? { machineId: options.machineId } : {}),
+            ...(routeKey ? { dshRoute: routeKey } : {}),
             discoveredAt: null,
         }
         catalog.sources.push(source)
@@ -490,6 +500,8 @@ export function upsertSource(
         if (options.route) {
             if (options.route.extras && Object.keys(options.route.extras).length > 0) dsh.provider = options.route.extras
             else delete dsh.provider
+            const routeName = options.route.displayName?.trim()
+            if (routeName) dsh.routeName = routeName
         }
         source.dsh = dsh
     }
@@ -616,7 +628,7 @@ function mergeOwnRoutes(
                 machineId,
                 protocol: gateway.protocol,
                 ...(previousId ? { knownSourceId: previousId } : {}),
-                route: { displayName, extras: route.provider },
+                route: { key: route.routeId, displayName, extras: route.provider },
             })
             for (const [id, definition] of Object.entries(definitions)) {
                 upsertModel(catalog, source.id, id, 'dsh', { shownInPicker: true, origin: 'machine', dshModel: definition })
@@ -1190,34 +1202,6 @@ function canonicalize(catalog: ModelCatalog): ModelCatalog {
     }
     splitLoopback(next)
     mergeByAddress(next)
-    mergeRoutesOfOneGateway(next)
     return next
 }
 
-/**
- * A machine's own dsh routes are keyed by the machine (`gateway`,
- * `gateway-copy-3`), and one address is commonly reached from more than one
- * of them — an OpenAI-compatible and an Anthropic-compatible front on the
- * same `/v1` is the ordinary case. Two such routes are one gateway, and
- * listing both told the owner the same endpoint twice under two names
- * (whichever route was read first, and a name the machine never gave). The
- * routes stay as the machine wrote them — it is what dsh reads — but the
- * record lists one per gateway, in the order the machine has them.
- */
-function mergeRoutesOfOneGateway(catalog: ModelCatalog): void {
-    for (const machine of Object.values(catalog.machines)) {
-        const routes = machine.dsh?.ownRoutes
-        if (!routes || routes.length < 2) continue
-        const seen = new Set<string>()
-        const kept: CatalogOwnRoute[] = []
-        for (const route of routes) {
-            // A route with no gateway of its own yet (its key could not be read) is nobody else's.
-            const key = route.sourceId ?? `route:${route.routeId}`
-            if (seen.has(key)) continue
-            seen.add(key)
-            kept.push(route)
-        }
-        if (kept.length === routes.length) continue
-        machine.dsh = { ...machine.dsh!, ownRoutes: kept }
-    }
-}

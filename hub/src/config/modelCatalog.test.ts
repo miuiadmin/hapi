@@ -131,7 +131,7 @@ describe('model catalog store', () => {
         expect(keyHoldersOf(dshOnly, source.id, 'dsh')).toEqual(['m1'])
     })
 
-    it('matches gateways by address alone: one endpoint spoken to with two protocols is one gateway', () => {
+    it('matches gateways by address and by the route that reaches it: one address, one gateway per group', () => {
         const catalog = empty()
         // Trailing slashes and spaces are the same gateway.
         const claude = upsertSource(catalog, `${HOME}/ `, 'claude', { machineName: 'One' })
@@ -140,32 +140,36 @@ describe('model catalog store', () => {
         const dsh = upsertSource(catalog, HOME, 'dsh', { machineName: 'One' })
         expect(dsh.id).toBe(claude.id)
         expect(dsh.dsh).toEqual({})
-        // The same address with another protocol is still the same gateway: one endpoint offering two
-        // protocol fronts is the ordinary case, and filing it twice listed it twice under a name nobody chose.
-        const responses = upsertSource(catalog, `${HOME}/`, 'dsh', { machineName: 'One', protocol: 'openai-responses', route: { displayName: 'GPT' } })
-        expect(responses.id).toBe(claude.id)
-        expect(catalog.sources).toHaveLength(1)
-        // The protocol is the route's, so the gateway records the one it was last filed with.
-        expect(responses.dsh).toEqual({ protocol: 'openai-responses' })
+        // A dsh route on that address is a group of its own: the owner reaches one front with one key per route, and
+        // each route is a different upstream to them.
+        const responses = upsertSource(catalog, `${HOME}/`, 'dsh', { machineName: 'One', protocol: 'openai-responses', route: { key: 'gateway', displayName: 'GPT' } })
+        expect(responses.id).not.toBe(claude.id)
+        expect(catalog.sources).toHaveLength(2)
+        // The protocol is the route's, and the gateway keeps the name the machine's route shows.
+        expect(responses.dsh).toEqual({ protocol: 'openai-responses', routeName: 'GPT' })
         // And it is found again, by address, from another machine: by the gateway it was filed under, and without it.
-        const again = upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'openai-responses', knownSourceId: responses.id })
+        // Another machine reaching that address through the same route id is the same group.
+        const again = upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'openai-responses', route: { key: 'gateway', displayName: 'GPT' } })
         expect(again.id).toBe(responses.id)
-        expect(upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'openai-responses' }).id).toBe(responses.id)
-        expect(again.dsh).toEqual({ protocol: 'openai-responses' })
+        // A machine's fixed route (no route of its own) speaks to the address itself, not to one of its groups.
+        expect(upsertSource(catalog, HOME, 'dsh', { machineName: 'Three', protocol: 'openai-responses' }).id).toBe(claude.id)
+        expect(again.dsh).toEqual({ protocol: 'openai-responses', routeName: 'GPT' })
         // What a route said besides its address, key and models travels with the gateway; the default protocol is not written.
-        const withExtras = upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'openai-responses', route: { displayName: 'GPT', extras: { reasoning: 'high' } } })
+        const withExtras = upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'openai-responses', route: { key: 'gateway', displayName: 'GPT', extras: { reasoning: 'high' } } })
         expect(withExtras.id).toBe(responses.id)
         expect(withExtras.name).toBe(responses.name)
-        expect(withExtras.dsh).toEqual({ protocol: 'openai-responses', provider: { reasoning: 'high' } })
+        expect(withExtras.dsh).toEqual({ protocol: 'openai-responses', routeName: 'GPT', provider: { reasoning: 'high' } })
         // A later read of a route that lost that setting takes it off the gateway again.
-        expect(upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'openai-responses', route: { displayName: 'GPT' } }).dsh).toEqual({ protocol: 'openai-responses' })
+        expect(upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'openai-responses', route: { key: 'gateway', displayName: 'GPT' } }).dsh).toEqual({ protocol: 'openai-responses', routeName: 'GPT' })
         // Another address is another gateway, whatever protocol it speaks; a gateway it was filed under before is kept only while it still is this gateway.
         const elsewhere = upsertSource(catalog, WORK, 'dsh', { machineName: 'Two', protocol: 'openai-responses', knownSourceId: responses.id })
         expect(elsewhere.id).not.toBe(responses.id)
         expect(elsewhere.baseUrl).toBe(WORK)
-        const otherProtocol = upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'google-generative-ai', knownSourceId: responses.id })
-        expect(otherProtocol.id).toBe(responses.id)
-        expect(catalog.sources).toHaveLength(2)
+        // A route of its own is a group of its own, whatever protocol it speaks.
+        const otherProtocol = upsertSource(catalog, HOME, 'dsh', { machineName: 'Two', protocol: 'google-generative-ai', route: { key: 'gemini', displayName: 'Gemini' } })
+        expect(otherProtocol.id).not.toBe(responses.id)
+        // Claude Code's, the route that named the address, that route's other protocol, and the far address.
+        expect(catalog.sources).toHaveLength(4)
     })
 
     it('names a route the machine did not name by its gateway, not by the route id it was keyed with', () => {

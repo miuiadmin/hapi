@@ -202,8 +202,18 @@ export const ModelCatalogSourceSchema = z.object({
         /** Append `[1m]` to the model names Claude Code is started with (Claude Code turns it into the 1M-context request header). */
         context1m: z.boolean(),
     }).optional(),
+    /**
+     * The route of the machine that filed this gateway, when the machine
+     * reaches it through one of its own dsh routes. Several of a machine's
+     * routes may name one address with a different key each: they are
+     * different gateways to the owner (a different upstream behind the same
+     * front), so each route is its own source, keyed here.
+     */
+    dshRoute: optionalTrimmedString(64),
     /** Set once a machine was read that holds a dsh key for this gateway. */
     dsh: z.object({
+        /** The name the machine's route shows (the owner's name for the group). */
+        routeName: optionalTrimmedString(64),
         /** The protocol dsh talks to this gateway with; absent means `anthropic-messages`. */
         protocol: DshProtocolSchema.optional(),
         /** What the route that filed this gateway said besides its address, key and models (for example `reasoning`), kept as it was. */
