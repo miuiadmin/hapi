@@ -1190,5 +1190,34 @@ function canonicalize(catalog: ModelCatalog): ModelCatalog {
     }
     splitLoopback(next)
     mergeByAddress(next)
+    mergeRoutesOfOneGateway(next)
     return next
+}
+
+/**
+ * A machine's own dsh routes are keyed by the machine (`gateway`,
+ * `gateway-copy-3`), and one address is commonly reached from more than one
+ * of them — an OpenAI-compatible and an Anthropic-compatible front on the
+ * same `/v1` is the ordinary case. Two such routes are one gateway, and
+ * listing both told the owner the same endpoint twice under two names
+ * (whichever route was read first, and a name the machine never gave). The
+ * routes stay as the machine wrote them — it is what dsh reads — but the
+ * record lists one per gateway, in the order the machine has them.
+ */
+function mergeRoutesOfOneGateway(catalog: ModelCatalog): void {
+    for (const machine of Object.values(catalog.machines)) {
+        const routes = machine.dsh?.ownRoutes
+        if (!routes || routes.length < 2) continue
+        const seen = new Set<string>()
+        const kept: CatalogOwnRoute[] = []
+        for (const route of routes) {
+            // A route with no gateway of its own yet (its key could not be read) is nobody else's.
+            const key = route.sourceId ?? `route:${route.routeId}`
+            if (seen.has(key)) continue
+            seen.add(key)
+            kept.push(route)
+        }
+        if (kept.length === routes.length) continue
+        machine.dsh = { ...machine.dsh!, ownRoutes: kept }
+    }
 }
