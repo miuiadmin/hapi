@@ -23,7 +23,7 @@ import {
 } from '@hapi/protocol/modelCatalog'
 import type { ClaudeModelSummary, DshModelSummary } from '@hapi/protocol/apiTypes'
 import type { DshModelEntry } from '@hapi/protocol/agentModelConfig'
-import { canonicalGatewayId, keyHoldersOf, pickPlanModels } from '../config/modelCatalog'
+import { canonicalGatewayId, dshRouteAddress, dshRouteBaseUrl, keyHoldersOf, pickPlanModels } from '../config/modelCatalog'
 
 /**
  * Pure decisions about the model catalog: which gateways a machine can use,
@@ -473,6 +473,28 @@ function dshModelLabel(model: ModelCatalogModel): string {
  * the route that filed it said besides, and each model as that route defined
  * it. No key: `keyHere` says whether this machine holds one.
  */
+/**
+ * What a model the gateway lists but nobody defined takes as reasoning
+ * levels, where the route asks a level of every model on it (its provider
+ * sets one): what a model of the same family on that gateway — the id up to
+ * its last hyphen — was declared to take, when that includes the level. dsh's
+ * provider refuses a model asked for a level it was not declared to take
+ * ("does not support reasoning effort"), at the request. A model of no family
+ * there, or one whose family does not take the level, is left as it is.
+ */
+function reasoningOfFamily(catalog: ModelCatalog, source: ModelCatalogSource, modelId: string): Record<string, unknown> | undefined {
+    const level = source.dsh?.provider?.reasoning
+    if (typeof level !== 'string' || level === '') return undefined
+    const family = modelId.slice(0, modelId.lastIndexOf('-') + 1)
+    if (!family) return undefined
+    for (const row of modelsOf(catalog, source.id, 'dsh')) {
+        if (row.model === modelId || !row.model.startsWith(family)) continue
+        const efforts = isRecord(row.dshModel) ? row.dshModel.reasoningEfforts : undefined
+        if (isRecord(efforts) && Object.values(efforts).some((wire) => wire === level)) return efforts
+    }
+    return undefined
+}
+
 function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machineId: string, current?: string, routeName?: string): CatalogDshRoute {
     const dsh = source.dsh
     const rows = modelsOf(catalog, source.id, 'dsh')
@@ -480,14 +502,20 @@ function catalogRoute(catalog: ModelCatalog, source: ModelCatalogSource, machine
     const kept = new Set(withinPlanLimit(rows, (row) => row.model === current, (row) => row.shownInPicker, MODEL_LAUNCH_LIMITS.routeModels).map((row) => row.model))
     const rawModels: Record<string, unknown> = {}
     for (const row of rows) {
-        if (row.dshModel && kept.has(row.model)) rawModels[row.model] = row.dshModel
+        if (!kept.has(row.model)) continue
+        if (row.dshModel) rawModels[row.model] = row.dshModel
+        else {
+            // A model nobody defined, on a route that asks a reasoning level of every model: written as its family on this gateway is.
+            const efforts = reasoningOfFamily(catalog, source, row.model)
+            if (efforts) rawModels[row.model] = { id: row.model, ...(row.name ? { name: row.name } : {}), reasoningEfforts: efforts }
+        }
     }
     return {
         // Named after its gateway, or — a session that names the gateway by an id it had — after that name.
         route: routeName ?? catalogRouteName(source.id),
         displayName: source.name,
         sourceId: source.id,
-        baseUrl: source.baseUrl,
+        baseUrl: dshRouteBaseUrl(source),
         apiKeyEnv: catalogKeyEnvName(source.id),
         models: dshRouteEntries(catalog, source).filter((model) => kept.has(model.id)),
         ...(dsh?.protocol && dsh.protocol !== DSH_DEFAULT_PROTOCOL ? { api: dsh.protocol } : {}),
@@ -798,7 +826,10 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
             ? catalog.models.find((row) => row.sourceId === sourceId && row.model === modelId && row.agents.includes('dsh'))
             : undefined
         for (const route of machineOwnRoutes) {
-            const { models: defined, ...config } = route.config!
+            const { models: defined, ...written } = route.config!
+            // As the machine has it, with the address the route's protocol asks for (see `dshRouteAddress`).
+            const config = typeof written.baseURL === 'string' ? { ...written, baseURL: dshRouteAddress(written.baseURL, typeof written.api === 'string' ? written.api : undefined) } : written
+            const gateway = route.sourceId ? catalog.sources.find((candidate) => candidate.id === route.sourceId) : undefined
             const asDefined = new Map<string, Record<string, unknown>>()
             for (const model of Array.isArray(defined) ? defined : []) {
                 if (isRecord(model) && typeof model.id === 'string') asDefined.set(model.id, model)
@@ -824,11 +855,21 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
                     if (route.models.some((model) => model.id === row.model)) continue
                     if (!row.shownInPicker && !onThisRoute(route.routeId, row.model)) continue
                     const definition = isRecord(row.dshModel) ? row.dshModel : undefined
+                    const name = nameWithin(row.name)
+                    // One the route asks a reasoning level of and nobody defined: as its family on the gateway was declared to take it (see `reasoningOfFamily`).
+                    const efforts = definition || !gateway ? undefined : reasoningOfFamily(catalog, gateway, row.model)
+                    if (!definition && efforts) {
+                        listed.push({
+                            model: planModelEntry({ id: row.model, ...(name ? { name } : {}) }),
+                            raw: { id: row.model, ...(name ? { name } : {}), reasoningEfforts: efforts },
+                        })
+                        continue
+                    }
                     listed.push({
                         // Called what the owner calls it, else what its definition on the gateway does, else by its id.
                         model: planModelEntry({
                             id: row.model,
-                            name: nameWithin(row.name) ?? nameWithin(definition?.name),
+                            name: name ?? nameWithin(definition?.name),
                             contextWindow: boundWithin(definition?.contextWindow, MODEL_BOUNDS.contextWindow),
                             maxTokens: boundWithin(definition?.maxTokens, MODEL_BOUNDS.maxTokens),
                         }),

@@ -36,7 +36,7 @@ import {
     type ModelCallRefusedWithoutToken,
     type ModelCatalog,
 } from '@hapi/protocol/modelCatalog'
-import { dshProtocolOf, keyHoldersOf } from '../config/modelCatalog'
+import { dshRouteBaseUrl, dshProtocolOf, keyHoldersOf } from '../config/modelCatalog'
 import { parseAccessToken } from '../utils/accessToken'
 import { constantTimeEquals } from '../utils/crypto'
 import { getConfiguration } from '../configuration'
@@ -555,7 +555,9 @@ export class ModelRelayService {
             for (const agent of RELAY_AGENTS) {
                 if (!source[agent]) continue
                 const key = gatewayKey(source.id, agent)
-                this.gateways.set(key, { id: source.id, agent, protocol: agent === 'dsh' ? dshProtocolOf(source) : 'anthropic-messages', gatewayBase: source.baseUrl })
+                this.gateways.set(key, { id: source.id, agent, protocol: agent === 'dsh' ? dshProtocolOf(source) : 'anthropic-messages',
+                    // The address dsh's SDK asks for the protocol's path from (an Anthropic-compatible one written `…/v1` without that end).
+                    gatewayBase: agent === 'dsh' ? dshRouteBaseUrl(source) : source.baseUrl })
                 this.holders.set(key, keyHoldersOf(catalog as ModelCatalog, source.id, agent))
                 // … and the ids this gateway took over for this agent alone (the other agent's side of the gateway that had them is still its own).
                 const sideIds = (source as { claudeFormerIds?: unknown; dshFormerIds?: unknown })[agent === 'claude' ? 'claudeFormerIds' : 'dshFormerIds']

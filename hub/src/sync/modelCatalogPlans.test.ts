@@ -1099,4 +1099,54 @@ describe('model catalog plans', () => {
         expect(earlier.filter((row) => row.isCurrent).map((row) => row.modelId)).toEqual([byOldName])
         expect(dshPickerRows(c, 'm-company', allOnline).some((row) => row.sourceId === GPT)).toBe(false)
     })
+
+    it('writes a dsh route to a gateway reached with the Anthropic protocol at an address ending in `/v1` without that end, and a ticked model nobody defined on a route that asks a reasoning level of every model as its family there was declared', () => {
+        const c = catalog()
+        const AGY = 'src_41414141'
+        const AN = 'src_42424242'
+        // A gateway spoken with the Gemini protocol, whose route sets a reasoning level for every model on it; and one reached with the
+        // Anthropic protocol at an address a tool that configures every protocol alike wrote with the version segment on the end.
+        c.sources.push(source(AGY, 'Gemini gateway', 'https://agy.example.com/v1beta', { dsh: { protocol: 'google-generative-ai', provider: { reasoning: 'high' } } }))
+        c.sources.push(source(AN, 'Anthropic at v1', 'https://an.example.com/v1/', { dsh: {} }))
+        const hydrogen = { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', reasoningEfforts: { low: 'low', high: 'high' } }
+        c.models.push(
+            row('m_00000031', AGY, 'gemini-4-hydrogen', ['dsh'], false, { dshModel: hydrogen }),
+            // Ticked on the page, defined by no route: one of the hydrogen's family, one of another.
+            row('m_00000032', AGY, 'gemini-4-carbon', ['dsh'], true),
+            row('m_00000033', AGY, 'codex-auto-review', ['dsh'], true),
+            row('m_00000034', AN, 'glm-5.4', ['dsh'], true),
+        )
+        c.machines['m-agy'] = {
+            name: 'Gemini box', collectedAt: 12,
+            dsh: {
+                status: 'routes', defaultModelId: null,
+                ownRoutes: [
+                    { routeId: 'agy', displayName: 'Gemini gateway', sourceId: AGY, models: [{ id: 'gemini-4-hydrogen' }], config: { displayName: 'Gemini gateway', apiKeyEnv: 'AGY_KEY', api: 'google-generative-ai', baseURL: 'https://agy.example.com/v1beta', reasoning: 'high', models: [hydrogen] } },
+                    { routeId: 'an', displayName: 'Anthropic at v1', sourceId: AN, models: [{ id: 'glm-5.4' }], config: { displayName: 'Anthropic at v1', apiKeyEnv: 'AN_KEY', api: 'anthropic-messages', baseURL: 'https://an.example.com/v1/', models: [{ id: 'glm-5.4' }] } },
+                ],
+            },
+        }
+        const onAgy = buildModelLaunchPlan({ catalog: c, machineId: 'm-agy', agent: 'dsh', model: null, online: allOnline, purpose: 'spawn', canMountBeside: true })!
+        const written = onAgy.launch?.dsh?.ownRoutes ?? []
+        expect(written.map((route) => route.route)).toEqual(['agy', 'an'])
+        // Each as the machine has it — the Anthropic-compatible one with the address its SDK asks for (`/v1/messages` is its own to add).
+        expect(written[1]!.config).toEqual({ displayName: 'Anthropic at v1', apiKeyEnv: 'AN_KEY', api: 'anthropic-messages', baseURL: 'https://an.example.com' })
+        expect(written[0]!.config).toEqual({ displayName: 'Gemini gateway', apiKeyEnv: 'AGY_KEY', api: 'google-generative-ai', baseURL: 'https://agy.example.com/v1beta', reasoning: 'high' })
+        // The hydrogen was unticked, so the route lists it no longer; the carbon, which the route's level is asked of too, is written as its
+        // family takes levels (the hydrogen's declaration); the one of another family as the plan says and no more.
+        expect(written[0]!.models.map((entry) => [entry.model.id, entry.raw])).toEqual([
+            ['gemini-4-carbon', { id: 'gemini-4-carbon', reasoningEfforts: { low: 'low', high: 'high' } }],
+            ['codex-auto-review', undefined],
+        ])
+        expect(ModelLaunchPlanSchema.safeParse(onAgy.launch).success).toBe(true)
+        // From the machine the hub fills: a route of the catalog for each, the same way.
+        const fromHome = buildModelLaunchPlan({ catalog: c, machineId: 'm-home', agent: 'dsh', model: null, online: allOnline, purpose: 'spawn' })!.launch!.dsh!.routes.filter((route) => route.sourceId === AGY || route.sourceId === AN)
+        expect(fromHome.map((route) => [route.sourceId, route.baseUrl, route.api ?? 'anthropic-messages', route.provider])).toEqual([
+            [AGY, 'https://agy.example.com/v1beta', 'google-generative-ai', { reasoning: 'high' }],
+            [AN, 'https://an.example.com', 'anthropic-messages', undefined],
+        ])
+        expect(fromHome[0]!.rawModels).toEqual({ 'gemini-4-hydrogen': hydrogen, 'gemini-4-carbon': { id: 'gemini-4-carbon', reasoningEfforts: { low: 'low', high: 'high' } } })
+        // An address of another protocol keeps its end, and so does a gateway's own record (it is what gateways are told apart by).
+        expect(c.sources.find((candidate) => candidate.id === AN)?.baseUrl).toBe('https://an.example.com/v1/')
+    })
 })

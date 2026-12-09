@@ -371,6 +371,25 @@ export function dshProtocolOf(source: ModelCatalogSource): DshProtocol {
     return source.dsh?.protocol ?? DSH_DEFAULT_PROTOCOL
 }
 
+/**
+ * The address a dsh route to a gateway is written with, and the one the
+ * gateway's calls are sent to. The Anthropic SDK asks for `/v1/messages`
+ * itself: an address with that version segment on the end — as a tool that
+ * configures every protocol alike writes an Anthropic-compatible one
+ * (`…/v1`) — would be asked for `/v1/v1/messages`, which such a gateway
+ * answers "Invalid URL" to. It is taken off for that protocol; every other
+ * address is the one written.
+ */
+export function dshRouteAddress(baseUrl: string, protocol: string | undefined): string {
+    if ((protocol ?? DSH_DEFAULT_PROTOCOL) !== 'anthropic-messages') return baseUrl
+    return baseUrl.replace(/\/v1\/*$/i, '')
+}
+
+/** `dshRouteAddress` for a gateway of the catalog. */
+export function dshRouteBaseUrl(source: ModelCatalogSource): string {
+    return dshRouteAddress(source.baseUrl, dshProtocolOf(source))
+}
+
 /** A name for a gateway nobody has named yet: "<machine>'s gateway" while that is unambiguous, then its host name. */
 function nameForNewGateway(catalog: ModelCatalog, baseUrl: string, machineName: string): string {
     const hostname = (() => {

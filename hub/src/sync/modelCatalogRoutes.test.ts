@@ -13,7 +13,7 @@ import {
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
 import { __resetSettingsReadCacheForTests } from '../config/settings'
-import { keyHoldersOf, mergeCollectedSetup, readModelCatalog, type MachineReport, type OwnRouteReport } from '../config/modelCatalog'
+import { dshRouteAddress, keyHoldersOf, mergeCollectedSetup, readModelCatalog, type MachineReport, type OwnRouteReport } from '../config/modelCatalog'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { Store } from '../store'
 import { ModelRelayService } from '../relay/modelRelay'
@@ -829,8 +829,14 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         const homeId = catalog.machines['m-home']!.dsh!.ownSourceId!
         const dsId = catalog.machines['m-work']!.dsh!.ownSourceId!
         const gxId = catalog.machines['m-gx']!.dsh!.ownRoutes![0]!.sourceId!
-        // What each of the machine's routes says about itself, without its model list.
-        const definitionOf = (routeId: string): Record<string, unknown> => { const { models: _models, ...definition } = ROUTES[routeId]!; return definition }
+        // What each of the machine's routes says about itself, without its model list — its address as the route's protocol asks for it
+        // (an Anthropic-compatible one written `…/v1` without that end: the SDK asks for `/v1/messages` itself).
+        const definitionOf = (routeId: string): Record<string, unknown> => {
+            const { models: _models, baseURL, ...definition } = ROUTES[routeId]!
+            return { ...definition, baseURL: dshRouteAddress(baseURL as string, definition.api as string) }
+        }
+        // The one route of the fixture written that way.
+        expect(definitionOf('gwAAnthropic').baseURL).toBe(GW)
         // A new session: the machine's own routes repeated, each as the machine has it with the models it defines itself; a route of the catalog for the
         // other gateway spoken to with another protocol, reached through the machine that holds its key; the fixed route as for any session.
         const plan = (await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 's-new' }))!
