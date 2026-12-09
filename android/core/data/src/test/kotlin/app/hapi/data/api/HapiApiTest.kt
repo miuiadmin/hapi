@@ -189,6 +189,109 @@ class HapiApiTest {
     }
 
     @Test
+    fun `a 409 names the job that blocked the delete and whether its record may be cleared`() {
+        val stale = attachedJobDeleteConflict(
+            ApiError.from(
+                409,
+                """{"code":"attached_job_running","canClearStale":true,"job":{"key":"import","label":"Nightly import","status":"running","runId":"run-7","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
+            ),
+        )
+        assertEquals("import", stale?.job?.key)
+        assertEquals("Nightly import", stale?.job?.label)
+        assertEquals("run-7", stale?.job?.runId)
+        assertEquals(2000L, stale?.job?.heartbeatAt)
+        assertEquals(true, stale?.canClearStale)
+
+        // A job still reporting: named, but not clearable (the web shows `liveMeter`).
+        val live = attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","canClearStale":false,"job":{"key":"import","label":"Import","status":"running","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000}}"""))
+        assertEquals(false, live?.canClearStale)
+        val unsaid = attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","job":{"key":"import","label":"Import","status":"running","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000}}"""))
+        assertEquals(false, unsaid?.canClearStale, "only an explicit true clears")
+
+        // No job, a half-shaped job, the other 409, another status, or a request that never got there: nothing to act on.
+        assertNull(attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","error":"Cannot delete a session while an attached job is running."}""")))
+        assertNull(attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","job":{"key":"import","label":"Import"}}""")), "a job without its heartbeat is no job")
+        assertNull(attachedJobDeleteConflict(ApiError.from(409, """{"code":"session_active","error":"Cannot delete active session. Archive it first."}""")))
+        assertNull(attachedJobDeleteConflict(ApiError.from(500, """{"code":"attached_job_running","job":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}}""")))
+        assertNull(attachedJobDeleteConflict(java.io.IOException("reset")))
+    }
+
+    @Test
+    fun `the clear-stale 409 is known by its code`() {
+        assertTrue(isJobChanged(ApiError.from(409, """{"error":"Job changed; check its current status.","code":"job_changed"}""")))
+        assertFalse(isJobChanged(ApiError.from(409, """{"error":"Cannot delete a session while an attached job is running.","code":"attached_job_running"}""")))
+        assertFalse(isJobChanged(ApiError(409, body = "not json")))
+        assertFalse(isJobChanged(java.io.IOException("reset")))
+    }
+
+    @Test
+    fun `clear-stale posts the job's exact observation under the jobs route`() = runBlocking {
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.clearStaleSessionJob(
+            "s1",
+            app.hapi.protocol.wire.AttachedJob(key = "batch.001", label = "Batch", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000),
+        )
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/api/sessions/s1/jobs/batch.001/clear-stale", request.path)
+        assertEquals("""{"runId":"run-7","startedAt":1000,"heartbeatAt":2000}""", request.body.readUtf8())
+
+        // A job without a run generation sends none (hub: `runId` optional, the observation `.strict()`).
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.clearStaleSessionJob("s1", app.hapi.protocol.wire.AttachedJob(key = "batch.001", label = "Batch", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000))
+        assertEquals("""{"startedAt":1000,"heartbeatAt":2000}""", server.takeRequest().body.readUtf8())
+
+        server.enqueue(MockResponse().setResponseCode(409).setBody("""{"error":"Job changed; check its current status.","code":"job_changed"}"""))
+        val error = assertFailsWith<ApiError> {
+            session.api.clearStaleSessionJob("s1", app.hapi.protocol.wire.AttachedJob(key = "batch.001", label = "Batch", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000))
+        }
+        assertEquals(409, error.status)
+        assertEquals("job_changed", error.code)
+    }
+
+    @Test
+    fun `rename sends the padlock with the name, and an explicit null clears the name`() = runBlocking {
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.renameSession("s1", "New name")
+        val plain = server.takeRequest()
+        assertEquals("PATCH", plain.method)
+        assertEquals("/api/sessions/s1", plain.path)
+        assertEquals("""{"name":"New name"}""", plain.body.readUtf8(), "no padlock, no lock field")
+
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.renameSession("s1", "Pinned name", titleLocked = true)
+        assertEquals("""{"name":"Pinned name","titleLocked":true}""", server.takeRequest().body.readUtf8())
+
+        // Web `onRename(null, false)`: the `null` must reach the hub (the hub clears the name and unlocks).
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.renameSession("s1", null, titleLocked = false)
+        assertEquals("""{"name":null,"titleLocked":false}""", server.takeRequest().body.readUtf8())
+    }
+
+    @Test
+    fun `the padlock alone patches titleLocked only`() = runBlocking {
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.setSessionTitleLock("s1", true)
+        val request = server.takeRequest()
+        assertEquals("PATCH", request.method)
+        assertEquals("/api/sessions/s1", request.path)
+        assertEquals("""{"titleLocked":true}""", request.body.readUtf8())
+    }
+
+    @Test
+    fun `the summary save carries the padlock when the dialog sent it`() = runBlocking {
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.updateSessionSummary("s1", "Generated")
+        assertEquals("""{"text":"Generated"}""", server.takeRequest().body.readUtf8())
+
+        server.enqueue(ok("""{"ok":true}"""))
+        session.api.updateSessionSummary("s1", "Generated", titleLocked = true)
+        val request = server.takeRequest()
+        assertEquals("/api/sessions/s1/summary", request.path)
+        assertEquals("""{"text":"Generated","titleLocked":true}""", request.body.readUtf8())
+    }
+
+    @Test
     fun `list session jobs hits the jobs route and decodes the whole list with the primary`() = runBlocking {
         val import = """{"key":"import","label":"Import","status":"running","heartbeatAt":10,"startedAt":9,"updatedAt":11}"""
         val export = """{"key":"export","label":"Export","status":"succeeded","heartbeatAt":20,"startedAt":19,"updatedAt":21}"""

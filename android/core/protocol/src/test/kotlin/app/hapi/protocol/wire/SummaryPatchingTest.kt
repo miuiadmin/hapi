@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -186,6 +187,28 @@ class SummaryPatchingTest {
         assertEquals(2, summary.backgroundTaskCount)
         assertEquals(0, summary.futureScheduledMessageCount)
         assertNull(summary.nextScheduledAt)
+        assertNull(summary.metadata?.titleLocked, "no padlock on the metadata, none on the row")
+    }
+
+    @Test
+    fun `the title padlock rides the metadata onto list rows and follows the hub's patches`() {
+        // `toSessionSummaryMetadata`: the rename dialog reads `metadata.titleLocked` off the row.
+        val locked = makeSession(metadata = SessionMetadata(path = "/repo", host = "host", name = "Pinned", titleLocked = true))
+        assertEquals(true, SummaryPatching.toSessionSummary(locked).metadata?.titleLocked)
+
+        // Over SSE, the hub's answer to `PATCH {titleLocked:false}` lands as a metadata patch.
+        val row = SummaryPatching.toSessionSummary(locked)
+        val unlocked = SessionPatches.parse(kotlinx.serialization.json.Json.parseToJsonElement("""{"metadata":{"version":4,"value":{"path":"/repo","host":"host","name":"Pinned","titleLocked":false}}}"""))
+        assertNotNull(unlocked)
+        assertEquals(false, SummaryPatching.applySessionSummaryPatch(row, unlocked).metadata?.titleLocked)
+
+        // And to `PATCH {name:null}`: no name, no lock — the title cascade falls back to the auto title.
+        val cleared = SessionPatches.parse(kotlinx.serialization.json.Json.parseToJsonElement("""{"metadata":{"version":5,"value":{"path":"/repo","host":"host","summary":{"text":"Auto title","updatedAt":1}}}}"""))
+        assertNotNull(cleared)
+        val afterClear = SummaryPatching.applySessionSummaryPatch(row, cleared).metadata
+        assertNull(afterClear?.name)
+        assertNull(afterClear?.titleLocked)
+        assertEquals("Auto title", afterClear?.summary?.text)
     }
 
     @Test

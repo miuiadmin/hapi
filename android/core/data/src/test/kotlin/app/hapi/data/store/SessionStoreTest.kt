@@ -390,6 +390,101 @@ class SessionStoreTest {
     }
 
     @Test
+    fun `a rename with the padlock updates both caches and a cleared name opens the title cascade`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1", name = "Old").copy(metadata = app.hapi.protocol.wire.SessionSummaryMetadata(name = "Old", titleLocked = true, path = "/repo/s1"))))
+        store.refresh()
+        val detail = session("s1").copy(metadata = app.hapi.protocol.wire.SessionMetadata(path = "/repo/s1", host = "box", name = "Old", titleLocked = true))
+        server.enqueueJson("""{"session":${fullSessionJson(detail)}}""")
+        store.loadSessionDetail("s1")
+        server.takeRequest() // GET /sessions
+        server.takeRequest() // GET /sessions/s1
+
+        // A manual rename with the padlock on: `{"name":…,"titleLocked":true}`.
+        server.enqueueJson("""{"ok":true}""")
+        store.renameSession("s1", "Pinned", true)
+        assertEquals("Pinned", store.sessions.value.single().metadata?.name)
+        assertEquals(true, store.sessions.value.single().metadata?.titleLocked)
+        assertEquals(true, store.currentDetail("s1")?.metadata?.titleLocked)
+        val rename = server.takeRequest()
+        assertEquals("""{"name":"Pinned","titleLocked":true}""", rename.body.readUtf8())
+
+        // The padlock alone: `{"titleLocked":false}`, the name untouched on both caches.
+        server.enqueueJson("""{"ok":true}""")
+        store.setSessionTitleLock("s1", false)
+        assertEquals(false, store.sessions.value.single().metadata?.titleLocked)
+        assertEquals("Pinned", store.sessions.value.single().metadata?.name)
+        assertEquals(false, store.currentDetail("s1")?.metadata?.titleLocked)
+        val unlock = server.takeRequest()
+        assertEquals("PATCH /api/sessions/s1", "${unlock.method} ${unlock.path}")
+        assertEquals("""{"titleLocked":false}""", unlock.body.readUtf8())
+
+        // The dialog's cleared field: an explicit JSON `null` clears the name and unlocks on both
+        // caches at once, so the title cascade falls back to the summary / path before the hub answers.
+        server.enqueueJson("""{"ok":true}""")
+        store.renameSession("s1", null, false)
+        val row = store.sessions.value.single()
+        assertNull(row.metadata?.name)
+        assertEquals(false, row.metadata?.titleLocked)
+        assertNull(store.currentDetail("s1")?.metadata?.name, "the detail's name goes with it")
+        assertEquals(false, store.currentDetail("s1")?.metadata?.titleLocked)
+        val clear = server.takeRequest()
+        assertEquals("""{"name":null,"titleLocked":false}""", clear.body.readUtf8())
+    }
+
+    @Test
+    fun `the padlock alone rolls forward when the hub refuses it`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson("""{"error":"boom"}""", code = 500) // PATCH fails
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1").copy(metadata = app.hapi.protocol.wire.SessionSummaryMetadata(name = "Old", titleLocked = false, path = "/repo/s1"))))
+
+        assertFailsWith<Exception> { store.setSessionTitleLock("s1", true) }
+        assertEquals(true, store.sessions.value.single().metadata?.titleLocked, "optimistic first")
+        store.sessions.first { list -> list.single().metadata?.titleLocked == false } // then the refetch restores the truth
+        server.takeRequest() // GET /sessions
+        assertEquals("PATCH", server.takeRequest().method)
+        server.takeRequest() // GET /sessions (the refetch)
+    }
+
+    @Test
+    fun `the summary save carries the padlock the dialog sent`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson("""{"ok":true}""")
+        store.updateSessionSummary("s1", "Generated", true)
+        assertEquals("Generated", store.sessions.value.single().metadata?.summary?.text)
+        assertEquals(true, store.sessions.value.single().metadata?.titleLocked)
+        server.takeRequest() // GET /sessions
+        val patch = server.takeRequest()
+        assertEquals("PATCH /api/sessions/s1/summary", "${patch.method} ${patch.path}")
+        assertEquals("""{"text":"Generated","titleLocked":true}""", patch.body.readUtf8())
+    }
+
+    @Test
+    fun `clearing a stale job record posts the observation and leaves the row to the hub's patch`() = runStoreTest { store, server ->
+        val job = app.hapi.protocol.wire.AttachedJob(key = "import", label = "Nightly import", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000)
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1").copy(attachedJob = job)))
+        store.refresh()
+        server.enqueueJson("""{"ok":true}""")
+        server.enqueueJson(
+            """{"error":"Job changed; check its current status.","code":"job_changed"}""",
+            code = 409,
+        )
+
+        store.clearStaleSessionJob("s1", job)
+        server.takeRequest() // GET /sessions
+        val clear = server.takeRequest()
+        assertEquals("POST /api/sessions/s1/jobs/import/clear-stale", "${clear.method} ${clear.path}")
+        assertEquals("""{"runId":"run-7","startedAt":1000,"heartbeatAt":2000}""", clear.body.readUtf8())
+        // Nothing is cleared locally: the hub's SSE `attachedJob` patch does it.
+        assertEquals("Nightly import", store.sessions.value.single().attachedJob?.label)
+
+        val refused = assertFailsWith<app.hapi.data.api.ApiError> { store.clearStaleSessionJob("s1", job) }
+        assertEquals("job_changed", refused.code)
+        assertEquals("Nightly import", store.sessions.value.single().attachedJob?.label)
+    }
+
+    @Test
     fun `delete removes optimistically and restores on 409`() = runStoreTest { store, server ->
         server.enqueueJson(sessionsResponseJson(namedSummary("s1"), namedSummary("s2")))
         store.refresh()

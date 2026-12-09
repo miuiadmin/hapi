@@ -1776,22 +1776,47 @@ class SessionListViewModel(
      * `PATCH /sessions/:id` rename with optimistic `metadata.name` — suspending
      * so the rename dialog stays open until the hub answers and shows a refusal
      * inline (web `RenameSessionDialog`). Runs on [scope] so the store settles
-     * even if the dialog leaves composition mid-flight.
+     * even if the dialog leaves composition mid-flight. A blank name is no
+     * request (the dialog never hands one); `null` is the dialog's cleared
+     * field on a custom-named session: the name goes, the hub unlocks, and the
+     * conversation's own auto title shows again (web `onRename(null, false)`).
      */
-    suspend fun renameSession(sessionId: String, name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        runOnScope(scope) { sessionStore.renameSession(sessionId, trimmed) }
+    suspend fun renameSession(sessionId: String, name: String?, titleLocked: Boolean? = null) {
+        val trimmed = name?.trim()
+        // A blank name is no request (the dialog never hands one); `null` is the cleared field.
+        if (trimmed != null && trimmed.isEmpty()) return
+        runOnScope(scope) { sessionStore.renameSession(sessionId, trimmed, titleLocked) }
+    }
+
+    /**
+     * `PATCH /sessions/:id {titleLocked}` — the rename dialog's padlock while
+     * the name was left alone (web `onRename(undefined, titleLocked)`), with the
+     * optimistic `metadata.titleLocked` the list reads the padlock off.
+     */
+    suspend fun setSessionTitleLock(sessionId: String, titleLocked: Boolean) {
+        runOnScope(scope) { sessionStore.setSessionTitleLock(sessionId, titleLocked) }
     }
 
     /**
      * `PATCH /sessions/:id/summary` with optimistic `metadata.summary` —
-     * suspending for the rename dialog's generated-title save path.
+     * suspending for the rename dialog's generated-title save path, with the
+     * padlock's state when the dialog sent it.
      */
-    suspend fun updateSessionSummary(sessionId: String, text: String) {
+    suspend fun updateSessionSummary(sessionId: String, text: String, titleLocked: Boolean? = null) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed) }
+        runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed, titleLocked) }
+    }
+
+    /**
+     * `POST /sessions/:id/jobs/:jobKey/clear-stale` — suspending so the delete
+     * dialog's second confirmation stays open until the hub answers (web
+     * `DeleteSessionDialog`'s `clearStaleSessionJob`); its 409 `job_changed`
+     * and every other refusal are the dialog's to say. The row's meter goes
+     * with the hub's SSE `attachedJob` patch.
+     */
+    suspend fun clearStaleSessionJob(sessionId: String, job: AttachedJob) {
+        runOnScope(scope) { sessionStore.clearStaleSessionJob(sessionId, job) }
     }
 
     /**

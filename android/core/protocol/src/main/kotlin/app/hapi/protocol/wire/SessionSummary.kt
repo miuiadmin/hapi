@@ -61,6 +61,8 @@ data class SessionSummary(
 @Serializable
 data class SessionSummaryMetadata(
     val name: String? = null,
+    /** `metadata.titleLocked` — the rename dialog's padlock reads it off the list row (web `s.metadata?.titleLocked === true`). */
+    val titleLocked: Boolean? = null,
     val path: String,
     val machineId: String? = null,
     /** Summary text only — no `updatedAt` in the list projection. */

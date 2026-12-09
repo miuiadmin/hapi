@@ -54,7 +54,8 @@ class DialogErrorSpecimenTest {
                 }
                 RenameSessionDialog(
                     initialName = "",
-                    onConfirm = { throw ApiError(500, body = """{"error":"refused"}""") },
+                    onConfirm = { _, _ -> throw ApiError(500, body = """{"error":"refused"}""") },
+                    onLockChange = {},
                     onDismiss = {},
                     onSuggestTitle = { "A suggested title" },
                 )

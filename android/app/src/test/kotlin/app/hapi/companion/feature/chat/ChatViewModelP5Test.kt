@@ -534,4 +534,48 @@ class ChatViewModelP5Test {
         runCurrent()
         assertFalse(codex.viewModel.config.value.showMoreModels)
     }
+
+    // ---------------------------------------------------- branch models --
+
+    @Test
+    fun `the branch dialog's list is every model of the machine's list under its gateway, with the hub's code for the ones it cannot use`() = runTest {
+        val harness = Harness(this)
+        harness.api.claudeModels = ClaudeModelsResponse(
+            success = true,
+            catalogRevision = 7,
+            availableModels = listOf(
+                // The list's own default row is the dialog's own first row, in the page's language: left out.
+                ClaudeModelSummary(value = "default", displayName = "Sonnet", sourceId = "src_home", sourceName = "Home"),
+                ClaudeModelSummary(value = "src_home:opus", displayName = "Opus", sourceId = "src_home", sourceName = "Home"),
+                ClaudeModelSummary(value = "src_away:qwen", displayName = "Qwen", sourceId = "src_away", sourceName = "Company", available = false, unavailableReason = "machine-offline"),
+                ClaudeModelSummary(value = "src_away:glm", displayName = "GLM", sourceId = "src_away", sourceName = "Company"),
+            ),
+        )
+        harness.openWith(session("claude"))
+        harness.viewModel.uiState.first { it.header.machineId == "m1" }
+
+        val options = harness.viewModel.loadBranchModels("claude").getOrThrow()
+        assertEquals(
+            listOf(
+                BranchModelOption(id = "src_home:opus", label = "Opus", group = "Home"),
+                BranchModelOption(id = "src_away:qwen", label = "Qwen", disabled = true, group = "Company", disabledReason = "machine-offline"),
+                BranchModelOption(id = "src_away:glm", label = "GLM", group = "Company"),
+            ),
+            options,
+        )
+        // Asked of the session's machine, as the web's `useClaudeModels` asks it for the dialog.
+        assertEquals(listOf("claudeModels:m1"), harness.api.calls.value.filter { it.startsWith("claudeModels") })
+    }
+
+    @Test
+    fun `a list that could not be read is the branch dialog's failure, not an empty choice`() = runTest {
+        val harness = Harness(this)
+        harness.api.claudeModels = ClaudeModelsResponse(success = false, error = "Unsupported")
+        harness.openWith(session("claude"))
+        harness.viewModel.uiState.first { it.header.machineId == "m1" }
+
+        val result = harness.viewModel.loadBranchModels("claude")
+        assertTrue(result.isFailure)
+        assertEquals("Unsupported", result.exceptionOrNull()?.message)
+    }
 }

@@ -8,12 +8,15 @@ import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.patch.applySessionDetailPatch
 import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.HapiJson
+import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.MetadataSummary
 import app.hapi.protocol.wire.ReopenSessionResponse
 import app.hapi.protocol.wire.Session
+import app.hapi.protocol.wire.SessionMetadata
 import app.hapi.protocol.wire.SessionPatch
 import app.hapi.protocol.wire.SessionPatches
 import app.hapi.protocol.wire.SessionSummary
+import app.hapi.protocol.wire.SessionSummaryMetadata
 import app.hapi.protocol.wire.SummaryPatching
 import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.SyncEvent
@@ -67,8 +70,51 @@ interface SessionListStore {
     /** `PATCH /sessions/:id` rename, optimistic `metadata.name`; rolls forward on failure. */
     suspend fun renameSession(sessionId: String, name: String)
 
+    /**
+     * The rename dialog's save with the padlock (web
+     * `renameSession(name, titleLocked)`): a [name] sets the custom name with
+     * [titleLocked] as the padlock has it; `null` clears the custom name — the
+     * hub drops the name and its lock, and the conversation's own auto title
+     * shows again (the dialog hands `false` then). Optimistic `metadata.name`
+     * and `metadata.titleLocked`; rolls forward on failure. A store that models
+     * no lock knows only the plain rename: a clear is not something it can do.
+     */
+    suspend fun renameSession(sessionId: String, name: String?, titleLocked: Boolean?) {
+        val newName = name ?: throw UnsupportedOperationException("clearing a session name is not wired")
+        renameSession(sessionId, newName)
+    }
+
+    /**
+     * `PATCH /sessions/:id {titleLocked}` — the padlock alone, the name left as
+     * it is (web `onRename(undefined, titleLocked)`): optimistic
+     * `metadata.titleLocked`; rolls forward on failure.
+     */
+    suspend fun setSessionTitleLock(sessionId: String, titleLocked: Boolean) {
+        throw UnsupportedOperationException("title lock not wired")
+    }
+
     /** `PATCH /sessions/:id/summary` (1–255 chars), optimistic `metadata.summary`. */
     suspend fun updateSessionSummary(sessionId: String, text: String)
+
+    /**
+     * As [updateSessionSummary], with the padlock's state (web
+     * `updateSessionSummary(text, titleLocked)`); null leaves the lock alone.
+     */
+    suspend fun updateSessionSummary(sessionId: String, text: String, titleLocked: Boolean?) {
+        updateSessionSummary(sessionId, text)
+    }
+
+    /**
+     * `POST /sessions/:id/jobs/:jobKey/clear-stale` (web
+     * `clearStaleSessionJob`): removes the record of a stale running job the
+     * hub said may go, after the operator confirmed that alone. Throws the
+     * hub's 409 `job_changed` when the record moved under the confirmation;
+     * nothing is deleted locally — the hub's SSE `attachedJob` patch clears
+     * the row's meter.
+     */
+    suspend fun clearStaleSessionJob(sessionId: String, job: AttachedJob) {
+        throw UnsupportedOperationException("stale job clearing not wired")
+    }
 
     /** `POST /sessions/:id/title-suggestion` — the hub-generated title text. */
     suspend fun suggestSessionTitle(sessionId: String): String
@@ -347,60 +393,114 @@ class SessionStore(
         }
     }
 
-    override suspend fun renameSession(sessionId: String, name: String) {
-        // Optimistic `metadata.name` on both caches. A summary without
+    override suspend fun renameSession(sessionId: String, name: String) = renameSession(sessionId, name, null)
+
+    override suspend fun renameSession(sessionId: String, name: String?, titleLocked: Boolean?) {
+        // Optimistic `metadata.name` on both caches — a null clears it, so the
+        // title cascade falls through to the summary / the path as the hub's
+        // own answer will — and the padlock with it. A summary without
         // metadata is left alone (there is nothing renderable to update);
         // server truth arrives via the session-updated patch.
+        val newName = name
+        val lock = titleLocked
+        updateMetadata(
+            sessionId,
+            summary = { copy(name = newName, titleLocked = lock ?: this.titleLocked) },
+            detail = { copy(name = newName, titleLocked = lock ?: this.titleLocked) },
+        )
+        try {
+            api.renameSession(sessionId, newName, lock)
+        } catch (error: Exception) {
+            rollForward(sessionId)
+            throw error
+        }
+    }
+
+    override suspend fun setSessionTitleLock(sessionId: String, titleLocked: Boolean) {
+        val lock = titleLocked
+        updateMetadata(
+            sessionId,
+            summary = { copy(titleLocked = lock) },
+            detail = { copy(titleLocked = lock) },
+        )
+        try {
+            api.setSessionTitleLock(sessionId, lock)
+        } catch (error: Exception) {
+            rollForward(sessionId)
+            throw error
+        }
+    }
+
+    override suspend fun clearStaleSessionJob(sessionId: String, job: AttachedJob) {
+        api.clearStaleSessionJob(sessionId, job)
+    }
+
+    /**
+     * Optimistic `metadata` on both caches. A summary without metadata is
+     * left alone (there is nothing renderable to update); a detail without one
+     * is not given one.
+     */
+    private fun updateMetadata(
+        sessionId: String,
+        summary: SessionSummaryMetadata.() -> SessionSummaryMetadata,
+        detail: SessionMetadata.() -> SessionMetadata,
+    ) {
         updateSummaries { list ->
             val index = list.indexOfFirst { it.id == sessionId }
             if (index < 0) return@updateSummaries list
             val current = list[index]
             val metadata = current.metadata ?: return@updateSummaries list
-            list.toMutableList().also { it[index] = current.copy(metadata = metadata.copy(name = name)) }
+            list.toMutableList().also { it[index] = current.copy(metadata = metadata.summary()) }
         }
-        updateDetailLocal(sessionId) { detail ->
-            detail.metadata?.let { detail.copy(metadata = it.copy(name = name)) } ?: detail
+        updateDetailLocal(sessionId) { session ->
+            session.metadata?.let { session.copy(metadata = it.detail()) } ?: session
         }
-        try {
-            api.renameSession(sessionId, name)
-        } catch (error: Exception) {
-            // Roll forward to server truth (an SSE patch may have moved other
-            // fields since the optimistic write) — same policy as setPinMode.
-            scheduleRefresh()
-            if (_details.value.containsKey(sessionId)) {
-                scope.launch { runCatching { loadSessionDetail(sessionId) } }
-            }
-            throw error
+    }
+
+    /**
+     * Roll forward to server truth after a refused metadata write (an SSE
+     * patch may have moved other fields since the optimistic write) — same
+     * policy as setPinMode.
+     */
+    private suspend fun rollForward(sessionId: String) {
+        scheduleRefresh()
+        if (_details.value.containsKey(sessionId)) {
+            scope.launch { runCatching { loadSessionDetail(sessionId) } }
         }
     }
 
     /**
      * `PATCH /sessions/:id/summary` — optimistic `metadata.summary` on both
-     * caches (same shape as [renameSession]'s `metadata.name` write); rolls
-     * forward on failure.
+     * caches (same shape as [renameSession]'s `metadata.name` write), and the
+     * padlock's state when the dialog sent one; rolls forward on failure.
      */
-    override suspend fun updateSessionSummary(sessionId: String, text: String) {
+    override suspend fun updateSessionSummary(sessionId: String, text: String) = updateSessionSummary(sessionId, text, null)
+
+    override suspend fun updateSessionSummary(sessionId: String, text: String, titleLocked: Boolean?) {
+        val lock = titleLocked
         updateSummaries { list ->
             val index = list.indexOfFirst { it.id == sessionId }
             if (index < 0) return@updateSummaries list
             val current = list[index]
             val metadata = current.metadata ?: return@updateSummaries list
             list.toMutableList().also {
-                it[index] = current.copy(metadata = metadata.copy(summary = SummaryText(text)))
+                it[index] = current.copy(metadata = metadata.copy(summary = SummaryText(text), titleLocked = lock ?: metadata.titleLocked))
             }
         }
         updateDetailLocal(sessionId) { detail ->
             detail.metadata?.let {
-                detail.copy(metadata = it.copy(summary = MetadataSummary(text, System.currentTimeMillis())))
+                detail.copy(
+                    metadata = it.copy(
+                        summary = MetadataSummary(text, System.currentTimeMillis()),
+                        titleLocked = lock ?: it.titleLocked,
+                    ),
+                )
             } ?: detail
         }
         try {
-            api.updateSessionSummary(sessionId, text)
+            api.updateSessionSummary(sessionId, text, lock)
         } catch (error: Exception) {
-            scheduleRefresh()
-            if (_details.value.containsKey(sessionId)) {
-                scope.launch { runCatching { loadSessionDetail(sessionId) } }
-            }
+            rollForward(sessionId)
             throw error
         }
     }

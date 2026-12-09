@@ -95,15 +95,32 @@ private class FakeSessionStore : SessionListStore {
     }
 
     var renameFailure: Exception? = null
-    override suspend fun renameSession(sessionId: String, name: String) {
-        record("rename:$sessionId:$name")
+    override suspend fun renameSession(sessionId: String, name: String) = renameSession(sessionId, name, null)
+
+    /** (sessionId, name, titleLocked) per rename — null names the dialog's cleared field. */
+    override suspend fun renameSession(sessionId: String, name: String?, titleLocked: Boolean?) {
+        record("rename:$sessionId:$name:$titleLocked")
         renameFailure?.let { throw it }
     }
 
+    var lockFailure: Exception? = null
+    override suspend fun setSessionTitleLock(sessionId: String, titleLocked: Boolean) {
+        record("lock:$sessionId:$titleLocked")
+        lockFailure?.let { throw it }
+    }
+
     var summaryFailure: Exception? = null
-    override suspend fun updateSessionSummary(sessionId: String, text: String) {
-        record("summary:$sessionId:$text")
+    override suspend fun updateSessionSummary(sessionId: String, text: String) = updateSessionSummary(sessionId, text, null)
+
+    override suspend fun updateSessionSummary(sessionId: String, text: String, titleLocked: Boolean?) {
+        record("summary:$sessionId:$text:$titleLocked")
         summaryFailure?.let { throw it }
+    }
+
+    var clearStaleFailure: Exception? = null
+    override suspend fun clearStaleSessionJob(sessionId: String, job: AttachedJob) {
+        record("clear-stale:$sessionId:${job.key}")
+        clearStaleFailure?.let { throw it }
     }
 
     var suggestedTitle: String = "Suggested title"
@@ -680,7 +697,7 @@ class SessionListViewModelTest {
         sessions.set(summary("s1"))
 
         viewModel.renameSession("s1", "  Fresh title ")
-        assertTrue("rename:s1:Fresh title" in sessions.calls.value)
+        assertTrue("rename:s1:Fresh title:null" in sessions.calls.value, "a plain rename sends no lock")
 
         viewModel.renameSession("s1", "   ") // blank: never sent
         assertEquals(1, sessions.calls.value.count { it.startsWith("rename:") })
@@ -688,6 +705,65 @@ class SessionListViewModelTest {
         sessions.renameFailure = RuntimeException("boom")
         val thrown = runCatching { viewModel.renameSession("s1", "Another") }.exceptionOrNull()
         assertEquals("boom", thrown?.message)
+    }
+
+    @Test
+    fun `the rename dialog's padlock reaches the store with the name, and a cleared field as a clear`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1", name = "Custom name"))
+
+        // A manual rename while the padlock is on saves both values together (web `onRename(name, titleLocked)`).
+        viewModel.renameSession("s1", "Pinned title", titleLocked = true)
+        assertTrue("rename:s1:Pinned title:true" in sessions.calls.value)
+        viewModel.renameSession("s1", "Another", titleLocked = false)
+        assertTrue("rename:s1:Another:false" in sessions.calls.value)
+
+        // The cleared field on a custom-named session: `null` clears the name, the hub unlocks,
+        // and the row's title falls back to the conversation's own (web `onRename(null, false)`).
+        viewModel.renameSession("s1", null, titleLocked = false)
+        assertTrue("rename:s1:null:false" in sessions.calls.value)
+
+        sessions.renameFailure = app.hapi.data.api.ApiError(500, body = """{"error":"nope"}""")
+        val thrown = runCatching { viewModel.renameSession("s1", null, titleLocked = false) }.exceptionOrNull()
+        assertEquals(500, (thrown as app.hapi.data.api.ApiError).status)
+    }
+
+    @Test
+    fun `the padlock alone goes to the store as a lock-only save`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+
+        viewModel.setSessionTitleLock("s1", true)
+        assertTrue("lock:s1:true" in sessions.calls.value)
+        assertEquals(0, sessions.calls.value.count { it.startsWith("rename:") }, "no name is sent along")
+
+        sessions.lockFailure = RuntimeException("boom")
+        val thrown = runCatching { viewModel.setSessionTitleLock("s1", false) }.exceptionOrNull()
+        assertEquals("boom", thrown?.message)
+    }
+
+    @Test
+    fun `the generated-title save carries the padlock to the summary endpoint`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+
+        viewModel.updateSessionSummary("s1", " AI title ", titleLocked = true)
+        assertTrue("summary:s1:AI title:true" in sessions.calls.value)
+    }
+
+    @Test
+    fun `clearing a stale job record routes the job to the store and rethrows for the dialog`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+        val job = AttachedJob(key = "import", label = "Nightly import", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000)
+
+        viewModel.clearStaleSessionJob("s1", job)
+        assertTrue("clear-stale:s1:import" in sessions.calls.value)
+        assertTrue(sessions.deleteFlags.value.isEmpty(), "the clearing alone deletes nothing")
+
+        sessions.clearStaleFailure = app.hapi.data.api.ApiError(409, code = "job_changed")
+        val thrown = runCatching { viewModel.clearStaleSessionJob("s1", job) }.exceptionOrNull()
+        assertEquals("job_changed", (thrown as app.hapi.data.api.ApiError).code)
     }
 
     @Test
@@ -713,7 +789,7 @@ class SessionListViewModelTest {
 
         // The rename dialog's generated path: unedited suggestion → summary.
         viewModel.updateSessionSummary("s1", " AI title ")
-        assertTrue("summary:s1:AI title" in sessions.calls.value)
+        assertTrue("summary:s1:AI title:null" in sessions.calls.value)
 
         sessions.summaryFailure = RuntimeException("boom")
         val thrown = runCatching { viewModel.updateSessionSummary("s1", "Again") }.exceptionOrNull()

@@ -107,7 +107,8 @@ import app.hapi.protocol.wire.UpdateSessionTaskRequest
 import app.hapi.protocol.wire.toJson
 import app.hapi.protocol.wire.RegisterDeviceRequest
 import app.hapi.protocol.wire.RenameMachineRequest
-import app.hapi.protocol.wire.RenameSessionRequest
+import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.ClearStaleSessionJobRequest
 import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkConversationRequest
 import app.hapi.protocol.wire.ForkConversationResponse
@@ -902,9 +903,53 @@ class HapiApi internal constructor(
         request<Unit>("DELETE", url("api", "sessions", sessionId, "jobs", jobKey).build())
     }
 
-    /** `PATCH /api/sessions/:id` — rename (1–255 chars). */
-    suspend fun renameSession(sessionId: String, name: String) {
-        request<Unit>("PATCH", url("api", "sessions", sessionId).build(), RenameSessionRequest(name).toJsonBody())
+    /**
+     * `POST /api/sessions/:id/jobs/:jobKey/clear-stale` (web
+     * `clearStaleSessionJob`): removes the record of a job the hub said may go
+     * (`DELETE /sessions/:id` 409 `canClearStale`), echoing the generation and
+     * heartbeat of the exact job the operator confirmed — the hub answers 409
+     * `job_changed` when the record moved under the confirmation, and an older
+     * hub without the route never sees this as an unconditional clear. The
+     * process itself is not stopped; the row's meter goes via the SSE
+     * `attachedJob` patch the hub emits.
+     */
+    suspend fun clearStaleSessionJob(sessionId: String, job: AttachedJob) {
+        request<Unit>(
+            "POST",
+            url("api", "sessions", sessionId, "jobs", job.key, "clear-stale").build(),
+            ClearStaleSessionJobRequest(runId = job.runId, startedAt = job.startedAt, heartbeatAt = job.heartbeatAt).toJsonBody(),
+        )
+    }
+
+    /**
+     * `PATCH /api/sessions/:id` — the rename dialog's save (web
+     * `renameSession(name, titleLocked)`, `RenameSessionRequestSchema`): a
+     * string [name] sets the custom name (1–255 chars); `null` clears it back
+     * to the conversation's own title — sent as an explicit JSON `null`,
+     * which [HapiJson] would elide from a DTO, and the hub answers by dropping
+     * the name and its lock. [titleLocked] goes as given: the padlock's state
+     * with a name, `false` with a clear; `null` leaves the lock alone.
+     */
+    suspend fun renameSession(sessionId: String, name: String?, titleLocked: Boolean? = null) {
+        request<Unit>(
+            "PATCH",
+            url("api", "sessions", sessionId).build(),
+            jsonBody(
+                buildJsonObject {
+                    put("name", name?.let(::JsonPrimitive) ?: JsonNull)
+                    titleLocked?.let { put("titleLocked", it) }
+                },
+            ),
+        )
+    }
+
+    /** `PATCH /api/sessions/:id {titleLocked}` — the padlock alone, the name left as it is (web `onRename(undefined, titleLocked)`). */
+    suspend fun setSessionTitleLock(sessionId: String, titleLocked: Boolean) {
+        request<Unit>(
+            "PATCH",
+            url("api", "sessions", sessionId).build(),
+            buildJsonObject { put("titleLocked", titleLocked) }.let(::jsonBody),
+        )
     }
 
     /** `PATCH /api/sessions/:id {translateInput}` — hub-owned per-session input translation. */
@@ -931,12 +976,12 @@ class HapiApi internal constructor(
     override suspend fun getPublicHubSettings(): HubSettingsResponse =
         request("GET", url("api", "hub-settings").build())
 
-    /** `PATCH /api/sessions/:id/summary` (1–255 chars). */
-    suspend fun updateSessionSummary(sessionId: String, text: String) {
+    /** `PATCH /api/sessions/:id/summary` (1–255 chars), with the padlock's state when the dialog sent one. */
+    suspend fun updateSessionSummary(sessionId: String, text: String, titleLocked: Boolean? = null) {
         request<Unit>(
             "PATCH",
             url("api", "sessions", sessionId, "summary").build(),
-            UpdateSessionSummaryRequest(text).toJsonBody(),
+            UpdateSessionSummaryRequest(text, titleLocked).toJsonBody(),
         )
     }
 

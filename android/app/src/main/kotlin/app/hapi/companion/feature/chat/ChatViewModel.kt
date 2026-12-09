@@ -396,6 +396,8 @@ data class ChatHeaderUi(
     val flavor: String? = null,
     /** Raw custom `metadata.name` (rename-dialog prefill; the title cascade may show more). */
     val name: String? = null,
+    /** `metadata.titleLocked` — the rename dialog's padlock as the session has it (web `currentTitleLocked`). */
+    val titleLocked: Boolean = false,
     val active: Boolean,
     val thinking: Boolean,
     /**
@@ -5656,10 +5658,12 @@ class ChatViewModel(
     }
 
     /**
-     * The Stop button (web `handleAbort` → `stop.stop()`): the stop is its
-     * own to run ([StopFlow]) — the notice is up at once, and what follows
-     * the stop is not the button's to await. Does nothing while a stop is
-     * under way.
+     * The branch dialog's models (web `BranchConversationDialog`'s options): for Codex the machine's
+     * list; for Claude the machine's list as the new-session form and the conversation's picker read
+     * it — every row, each under its gateway, the ones this machine cannot use marked with the hub's
+     * code of why, which the dialog puts in words. The list's own `default` row is left out: the
+     * dialog has its own first row for the default, and the hub knows no model called `default` (a
+     * branch never asks for one).
      */
     suspend fun loadBranchModels(agent: String): Result<List<BranchModelOption>> {
         val machineId = uiState.value.header.machineId ?: return Result.success(emptyList())
@@ -5672,13 +5676,18 @@ class ChatViewModel(
                 } else {
                     val res = api.getMachineClaudeModels(machineId)
                     if (!res.success) error(res.error ?: "Failed to load models")
-                    res.availableModels.orEmpty().map {
-                        BranchModelOption(
-                            id = it.value,
-                            label = it.displayName?.takeIf { d -> d.isNotBlank() } ?: it.value,
-                            disabled = it.available == false,
-                        )
-                    }
+                    res.availableModels.orEmpty()
+                        .filter { app.hapi.protocol.wire.branchRequestModel(it.value) != null }
+                        .map { row ->
+                            val disabled = row.available == false
+                            BranchModelOption(
+                                id = row.value,
+                                label = row.displayName?.takeIf { d -> d.isNotBlank() } ?: row.value,
+                                disabled = disabled,
+                                group = row.sourceName,
+                                disabledReason = if (disabled) row.unavailableReason else null,
+                            )
+                        }
                 }
             }
         }
@@ -5692,6 +5701,12 @@ class ChatViewModel(
         _events.tryEmit(ChatEvent.SessionSuperseded(response.sessionId))
     }
 
+    /**
+     * The Stop button (web `handleAbort` → `stop.stop()`): the stop is its
+     * own to run ([StopFlow]) — the notice is up at once, and what follows
+     * the stop is not the button's to await. Does nothing while a stop is
+     * under way.
+     */
     fun abortSession() = stopFlow.stop()
 
     fun syncCodexFromDesktop() {
@@ -5787,12 +5802,25 @@ class ChatViewModel(
      * `PATCH /sessions/:id` rename — optimistic name in the store, rolled
      * forward on failure. Suspending: the rename dialog waits for the hub's
      * answer and says a refusal itself (web `RenameSessionDialog`). The
-     * request runs on the ViewModel's scope, so it outlives the dialog.
+     * request runs on the ViewModel's scope, so it outlives the dialog. A
+     * blank name is no request; `null` is the dialog's cleared field on a
+     * custom-named session: the name goes, the hub unlocks, and the
+     * conversation's own auto title shows again (web `onRename(null, false)`).
      */
-    suspend fun renameSession(name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        runOnScope(scope) { sessionStore.renameSession(sessionId, trimmed) }
+    suspend fun renameSession(name: String?, titleLocked: Boolean? = null) {
+        val trimmed = name?.trim()
+        // A blank name is no request (the dialog never hands one); `null` is the cleared field.
+        if (trimmed != null && trimmed.isEmpty()) return
+        runOnScope(scope) { sessionStore.renameSession(sessionId, trimmed, titleLocked) }
+    }
+
+    /**
+     * `PATCH /sessions/:id {titleLocked}` — the rename dialog's padlock while
+     * the name was left alone (web `onRename(undefined, titleLocked)`), with
+     * the optimistic `metadata.titleLocked` the header reads the padlock off.
+     */
+    suspend fun setSessionTitleLock(titleLocked: Boolean) {
+        runOnScope(scope) { sessionStore.setSessionTitleLock(sessionId, titleLocked) }
     }
 
     /** `POST /sessions/:id/title-suggestion` for the rename dialog's "Generate"; a failure is the dialog's to say. */
@@ -5800,12 +5828,24 @@ class ChatViewModel(
 
     /**
      * `PATCH /sessions/:id/summary` — the rename dialog's save of a title it
-     * generated (web `onUpdateSummary`). Suspending, like [renameSession].
+     * generated (web `onUpdateSummary`), with the padlock's state when the
+     * dialog sent it. Suspending, like [renameSession].
      */
-    suspend fun updateSessionSummary(text: String) {
+    suspend fun updateSessionSummary(text: String, titleLocked: Boolean? = null) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed) }
+        runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed, titleLocked) }
+    }
+
+    /**
+     * `POST /sessions/:id/jobs/:jobKey/clear-stale` — suspending so the delete
+     * dialog's second confirmation stays open until the hub answers (web
+     * `DeleteSessionDialog`'s `clearStaleSessionJob`); its 409 `job_changed`
+     * and every other refusal are the dialog's to say. The row's meter goes
+     * with the hub's SSE `attachedJob` patch.
+     */
+    suspend fun clearStaleSessionJob(job: AttachedJob) {
+        runOnScope(scope) { sessionStore.clearStaleSessionJob(sessionId, job) }
     }
 
     /** `POST /sessions/:id/external-refs/upsert` — links or updates the primary GitHub PR. */
@@ -9092,6 +9132,7 @@ class ChatViewModel(
             showLabels = prefs.showLabels,
             flavor = flavor,
             name = detail?.metadata?.name ?: summary?.metadata?.name,
+            titleLocked = (detail?.metadata?.titleLocked ?: summary?.metadata?.titleLocked) == true,
             active = detail?.active ?: summary?.active ?: false,
             thinking = detail?.thinking ?: summary?.thinking ?: false,
             pendingRequestsCount = agentState?.requests?.size ?: summary?.pendingRequestsCount ?: 0,

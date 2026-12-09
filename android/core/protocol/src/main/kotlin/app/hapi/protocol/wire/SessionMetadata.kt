@@ -19,6 +19,13 @@ data class SessionMetadata(
     val path: String,
     val host: String,
     val name: String? = null,
+    /**
+     * `metadata.titleLocked` (`MetadataSchema`): the operator locked the title
+     * so agent activity cannot rename the session. Written via
+     * `PATCH /api/sessions/:id {titleLocked}` (the rename dialog's padlock) and
+     * dropped by the hub together with a cleared `name`. Absent ⇒ unlocked.
+     */
+    val titleLocked: Boolean? = null,
     val os: String? = null,
     val summary: MetadataSummary? = null,
     val machineId: String? = null,

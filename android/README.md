@@ -38,7 +38,15 @@ differences, pairing and features currently available through the web.
   `standard`-capable provider. The microphone stays hidden until one is
   available. First use requests `RECORD_AUDIO`; `MediaRecorder` records
   m4a/AAC, multipart transcription inserts text into the draft without sending.
-  `DictationController` is tested with recorder/API fakes.
+  `DictationController` is tested with recorder/API fakes. The composer's
+  primary block is the web's `UnifiedButton` (`ComposerButtons.tsx`): the
+  microphone with an empty draft, Stop while a take records, a spinner while
+  it starts or transcribes (Send waits, web `transcribingRef`). While a take
+  records and no chip, schedule or scratchlist mode stands in the way
+  (`dictationDirectSendEligible`), a round Send sits beside it: that one ends
+  the take and sends draft + transcript as one message through
+  `sendVoiceMessage` (web `stopAndSend`, `DictationEvent.SendTranscript`); a
+  take that fails hands the draft back into a composer that stayed empty.
 - **Background actions:** FCM permission Allow/Deny and inline Reply enqueue
   WorkManager jobs. Workers resolve paired hubs using stored credentials,
   without requiring a foreground `HubGraph`. Firebase-free builds skip push.
@@ -522,7 +530,9 @@ first 8dp in from the card's edge and hung from the row's top — attach, the
 session's settings, the scratchlist-mode switch (amber while on, a count on its
 corner), schedule (blue once a time is picked), abort (always there, at half
 opacity while nothing runs) — and, at the row's end, dictation with the web's
-waveform glyph.
+waveform glyph. A Ready image chip in the tray taps into the shared
+`ZoomableImageViewerDialog` (web `AttachmentItem` → `ImagePreview`), showing
+the chip's own ≤512px preview; uploading chips and other files stay inert.
 
 The conversation header (`ChatHeader` in `ChatScreen.kt`) is the web's phone
 header: a 20dp back chevron in a 32dp button, the title block 52dp in with one

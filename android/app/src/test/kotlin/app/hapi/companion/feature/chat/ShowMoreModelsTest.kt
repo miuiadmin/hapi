@@ -11,6 +11,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.catalog.CatalogOption
 import kotlin.test.Test
@@ -122,5 +123,29 @@ class ShowMoreModelsTest {
         show(config(showMoreModels = false), onShowMoreModels = null)
         compose.onAllNodesWithText("Default")[0].assertIsEnabled()
         compose.onAllNodesWithText("Made-up")[0].assertIsEnabled()
+    }
+
+    @Test
+    fun `a long list gets its filter, and the way into the catalog stays its last row - through a filter too`() {
+        // Default and thirteen models over three gateways: the filter shows, and the catalog row does not move.
+        val options = listOf(CatalogOption(null, "Default"), claude) +
+            (1..12).map { CatalogOption("src-x:m$it", "Model $it", group = if (it <= 6) "gw-one" else "gw-two") }
+        val opened = mutableListOf<Unit>()
+        show(config(modelOptions = options, showMoreModels = true), onShowMoreModels = { opened += Unit })
+
+        compose.onNodeWithTag(MODEL_PICKER_FILTER_TAG).assertIsDisplayed()
+        val row = compose.onNodeWithTag("chat-config-show-more-models")
+        row.assertIsDisplayed()
+        val shown = compose.onAllNodesWithTag(MODEL_PICKER_ROW_TAG).fetchSemanticsNodes().map { it.positionInRoot.y }
+        val rowY = row.fetchSemanticsNode().positionInRoot.y
+        assertTrue(shown.isNotEmpty() && shown.all { it < rowY }, "the row sits under the model rows: $shown < $rowY")
+
+        // While the filter hides every row, the way onward is still there.
+        compose.onNodeWithTag(MODEL_PICKER_FILTER_TAG).performTextInput("nothing like this")
+        compose.waitForIdle()
+        compose.onNodeWithText("No model or gateway matches").assertIsDisplayed()
+        row.assertIsDisplayed()
+        row.performClick()
+        compose.runOnIdle { assertEquals(1, opened.size) }
     }
 }

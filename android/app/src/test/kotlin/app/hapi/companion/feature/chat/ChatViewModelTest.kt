@@ -169,7 +169,31 @@ internal class FakeSessionStore : SessionDetailStore {
         record("archive")
         archiveFailure?.let { throw it }
     }
-    override suspend fun renameSession(sessionId: String, name: String) = record("rename")
+    var renameFailure: Exception? = null
+    override suspend fun renameSession(sessionId: String, name: String) = renameSession(sessionId, name, null)
+
+    /** (name, titleLocked) per rename — a null name is the dialog's cleared field. */
+    val renames = mutableListOf<String>()
+    override suspend fun renameSession(sessionId: String, name: String?, titleLocked: Boolean?) {
+        record("rename")
+        renames += "$name:$titleLocked"
+        renameFailure?.let { throw it }
+    }
+
+    val locks = mutableListOf<Boolean>()
+    override suspend fun setSessionTitleLock(sessionId: String, titleLocked: Boolean) {
+        record("lock")
+        locks += titleLocked
+    }
+
+    var clearStaleFailure: Exception? = null
+    val clearedJobs = mutableListOf<app.hapi.protocol.wire.AttachedJob>()
+    override suspend fun clearStaleSessionJob(sessionId: String, job: app.hapi.protocol.wire.AttachedJob) {
+        record("clear-stale")
+        clearedJobs += job
+        clearStaleFailure?.let { throw it }
+    }
+
     var deleteFailure: Exception? = null
     /** (sessionId, clearAttachedJobs) per delete — what the call layer asked of the store. */
     val deleteFlags = MutableStateFlow<List<Pair<String, Boolean>>>(emptyList())
@@ -183,7 +207,14 @@ internal class FakeSessionStore : SessionDetailStore {
         return app.hapi.protocol.wire.ReopenSessionResponse(sessionId = sessionId, resumed = true)
     }
 
-    override suspend fun updateSessionSummary(sessionId: String, text: String) = record("summary")
+    override suspend fun updateSessionSummary(sessionId: String, text: String) = updateSessionSummary(sessionId, text, null)
+
+    /** (text, titleLocked) per summary save. */
+    val summarySaves = mutableListOf<String>()
+    override suspend fun updateSessionSummary(sessionId: String, text: String, titleLocked: Boolean?) {
+        record("summary")
+        summarySaves += "$text:$titleLocked"
+    }
     override suspend fun suggestSessionTitle(sessionId: String): String = "Suggested title"
     override suspend fun titleSuggestionAvailable(): Boolean = true
 }
@@ -1484,6 +1515,60 @@ class ChatViewModelTest {
             harness.sessionStore.deleteFlags.value,
             "no flag is the web's plain delete: the jobs are left for the 409 to say",
         )
+    }
+
+    @Test
+    fun `the rename dialog's padlock reaches the store with the name, and a cleared field as a clear`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.viewModel.renameSession("Pinned title", titleLocked = true)
+        harness.viewModel.renameSession("Another")
+        // Web `onRename(null, false)`: the cleared field on a custom-named session.
+        harness.viewModel.renameSession(null, titleLocked = false)
+        harness.viewModel.renameSession("   ") // blank: never sent
+
+        assertEquals(listOf("Pinned title:true", "Another:null", "null:false"), harness.sessionStore.renames)
+
+        harness.sessionStore.renameFailure = RuntimeException("boom")
+        val thrown = runCatching { harness.viewModel.renameSession(null, titleLocked = false) }.exceptionOrNull()
+        assertEquals("boom", thrown?.message)
+    }
+
+    @Test
+    fun `the padlock alone goes to the store as a lock-only save, and a generated title carries it to the summary`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.viewModel.setSessionTitleLock(true)
+        assertEquals(listOf(true), harness.sessionStore.locks)
+        assertTrue(harness.sessionStore.renames.isEmpty(), "no name is sent along")
+
+        harness.viewModel.updateSessionSummary(" AI title ", titleLocked = true)
+        assertEquals(listOf("AI title:true"), harness.sessionStore.summarySaves)
+    }
+
+    @Test
+    fun `the header carries the padlock for the rename dialog`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.sessionStore.detailToLoad = detailSession().copy(
+            metadata = SessionMetadata(path = "/repo/app", host = "box", name = "Pinned", titleLocked = true),
+        )
+        harness.viewModel.start()
+
+        val locked = harness.viewModel.uiState.first { it.header.titleLocked }
+        assertEquals("Pinned", locked.header.name)
+        assertTrue(locked.header.titleLocked)
+    }
+
+    @Test
+    fun `clearing a stale job record routes the job to the store and rethrows for the dialog`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        val job = app.hapi.protocol.wire.AttachedJob(key = "import", label = "Nightly import", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000)
+
+        harness.viewModel.clearStaleSessionJob(job)
+        assertEquals(listOf(job), harness.sessionStore.clearedJobs)
+        assertTrue(harness.sessionStore.deleteFlags.value.isEmpty(), "the clearing alone deletes nothing")
+
+        harness.sessionStore.clearStaleFailure = app.hapi.data.api.ApiError(409, code = "job_changed")
+        val thrown = runCatching { harness.viewModel.clearStaleSessionJob(job) }.exceptionOrNull()
+        assertEquals("job_changed", (thrown as app.hapi.data.api.ApiError).code)
     }
 
     @Test

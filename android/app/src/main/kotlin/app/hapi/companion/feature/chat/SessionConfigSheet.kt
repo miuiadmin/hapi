@@ -8,15 +8,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
-import androidx.compose.ui.graphics.graphicsLayer
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,7 +37,6 @@ import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.catalog.CatalogOption
 import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
-import app.hapi.protocol.catalog.PermissionModeTone
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.companion.ui.components.HapiBottomSheet
 
@@ -224,21 +220,17 @@ internal fun SessionConfigSheetContent(
                 val currentModel = normalizedCurrentModel(config)
                 // A list the hub's catalog answered marks the session's row itself; any other list is compared by value.
                 val listMarksCurrent = modelOptions.any { it.isCurrent }
-                modelOptions.forEachIndexed { index, option ->
-                    // Each gateway's rows sit under its name.
-                    val group = option.group
-                    if (group != null && group != modelOptions.getOrNull(index - 1)?.group) {
-                        GroupTitle(group)
-                    }
-                    OptionRow(
-                        label = option.label,
-                        selected = if (listMarksCurrent) option.isCurrent else option.value == currentModel,
-                        enabled = option.enabled && config.modelChangeEnabled,
-                        // Why a row the machine cannot use is greyed out, in the page's words.
-                        reason = if (option.enabled) null else modelUnavailableReason(context, option.unavailableReason),
-                        onClick = { onSetModel(option.value) },
-                    )
-                }
+                // Each gateway's rows under its name; a long list gets a filter and folds its gateways; a gateway
+                // that cannot be reached is folded to its name, saying why (web `HappyComposer`'s model menu).
+                ModelPickerRows(
+                    options = modelOptions,
+                    isSelected = { option -> if (listMarksCurrent) option.isCurrent else option.value == currentModel },
+                    pickEnabled = { option -> option.enabled && config.modelChangeEnabled },
+                    // Why a row the machine cannot use is greyed out, in the page's words.
+                    disabledReason = { option -> modelUnavailableReason(context, option.unavailableReason) },
+                    onPick = { option -> onSetModel(option.value) },
+                    gatewayReason = { code -> modelUnavailableReason(context, code) },
+                )
                 // Web: the list's last row, over a hairline, in the link colour —
                 // the hub owner's way into the model catalog.
                 if (config.showMoreModels && onShowMoreModels != null) {
@@ -343,66 +335,6 @@ internal fun ShowMoreModelsRow(onClick: () -> Unit, modifier: Modifier = Modifie
                 text = stringResource(R.string.chat_config_show_more_models),
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.link,
-            )
-        }
-    }
-}
-
-/** A gateway's name over its rows (web `px-3 pt-2 pb-0.5 text-xs font-medium text-[var(--app-hint)]`). */
-@Composable
-private fun GroupTitle(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.Medium,
-        color = MaterialTheme.hapi.hint,
-        maxLines = 1,
-        modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 2.dp),
-    )
-}
-
-/**
- * One choosing row. One that is not [enabled] — a model the hub's catalog
- * says this machine cannot use — cannot be picked, is drawn at half strength
- * (the web's `opacity-50`) and has [reason] beside its label.
- */
-@Composable
-private fun OptionRow(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    tone: PermissionModeTone? = null,
-    enabled: Boolean = true,
-    reason: String? = null,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            // Half strength while disabled: one layer that is always there and only changes its alpha.
-            .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
-            .selectable(selected = selected, enabled = enabled, onClick = onClick)
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = null)
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = when (tone) {
-                PermissionModeTone.Danger -> MaterialTheme.colorScheme.error
-                PermissionModeTone.Warning -> MaterialTheme.colorScheme.tertiary
-                else -> MaterialTheme.colorScheme.onSurface
-            },
-            modifier = Modifier
-                .padding(start = 8.dp)
-                .weight(1f, fill = false),
-        )
-        if (reason != null) {
-            Text(
-                text = reason,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.hapi.hint,
-                modifier = Modifier.padding(start = 12.dp),
             )
         }
     }

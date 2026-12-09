@@ -28,6 +28,9 @@ class AttachedJobTest {
         assertEquals("Import", decoded.attachedJob?.label)
         assertEquals(true, decoded.attachedJob?.isRunning)
         assertEquals(7L, decoded.attachedJobUpdatedAt)
+        // The run generation a delete's 409 names and `clear-stale` must echo; absent when the job has none.
+        assertEquals("r1", decoded.attachedJob?.runId)
+        assertNull(HapiJson.decodeFromString(AttachedJob.serializer(), """{"key":"import","label":"Import","heartbeatAt":1,"startedAt":1,"updatedAt":1}""").runId)
 
         val paused = HapiJson.decodeFromString(SessionSummary.serializer(), row.replace("\"running\"", "\"paused\""))
         assertEquals(false, paused.attachedJob?.isRunning, "A new status must not fail the list")

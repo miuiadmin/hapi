@@ -819,16 +819,20 @@ fun SessionListScreen(
         )
     }
     renameRow?.let { row ->
+        // Web SessionList: the padlock and the custom-name fact come off the row's metadata.
         RenameSessionDialog(
             initialName = row.summary.metadata?.name ?: row.title,
-            onConfirm = { name -> viewModel.renameSession(row.id, name) },
+            initialTitleLocked = row.summary.metadata?.titleLocked == true,
+            hasCustomName = !row.summary.metadata?.name.isNullOrEmpty(),
+            onConfirm = { name, titleLocked -> viewModel.renameSession(row.id, name, titleLocked) },
+            onLockChange = { locked -> viewModel.setSessionTitleLock(row.id, locked) },
             onDismiss = { renameRow = null },
             onSuggestTitle = if (state.titleSuggestionAvailable) {
                 { viewModel.suggestSessionTitle(row.id) }
             } else {
                 null
             },
-            onConfirmGenerated = { text -> viewModel.updateSessionSummary(row.id, text) },
+            onConfirmGenerated = { text, titleLocked -> viewModel.updateSessionSummary(row.id, text, titleLocked) },
         )
     }
     linkPrRow?.let { row ->
@@ -868,6 +872,7 @@ fun SessionListScreen(
             hasRunningAttachedJob = hasRunningAttachedJob,
             onConfirm = { viewModel.deleteSession(target.id, homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { deleteRow = null },
+            onClearStaleJob = { job -> viewModel.clearStaleSessionJob(target.id, job) },
         )
     }
     if (exportRow != null && sessionExport != null) {

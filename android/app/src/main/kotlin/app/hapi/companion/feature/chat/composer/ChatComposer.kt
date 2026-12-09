@@ -88,6 +88,9 @@ import app.hapi.companion.ui.components.HapiActionMenuGap
 import app.hapi.companion.ui.components.HapiActionMenuHeading
 import app.hapi.companion.ui.components.HapiActionMenuItem
 import app.hapi.companion.ui.components.HapiActionMenuRow
+import app.hapi.companion.ui.components.ZoomableImage
+import app.hapi.companion.ui.components.ZoomableImageContent
+import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.ui.components.softShadow
 import app.hapi.companion.feature.chat.LocalComposerSendError
 import app.hapi.companion.feature.chat.sendErrorRing
@@ -118,11 +121,19 @@ import androidx.compose.ui.platform.LocalView
 /**
  * The chat input card (B-M3a, extended in B-M3ce/B-M3f/B-M16b): attachments and the
  * multiline text field grow above a fixed bottom action row. The trailing
- * primary action is stateful: Stop while a turn runs with an empty draft,
- * otherwise Send (long-press offers "Send & steer" during a turn; Ctrl/⌘+Enter
- * sends from a hardware keyboard with the same gate). Slash / mention
- * suggestions stay outside so the popup cannot be clipped by the rounded
- * surface.
+ * primary action is the web's `UnifiedButton` (`ComposerButtons.tsx`), in its
+ * order: a spinner while a send leaves, while dictation starts or transcribes
+ * (Send waits — web `transcribingRef`); a Stop that ends a recording take
+ * into the composer while one runs; the amber park button in scratchlist
+ * mode; Send with a draft (long-press offers "Send & steer" during a turn;
+ * Ctrl/⌘+Enter sends from a hardware keyboard with the same gate); the
+ * microphone with an empty draft when dictation is wired; else a disabled
+ * Send. While a take records, and the tray / a schedule / scratchlist mode
+ * do not stand in the way, a round Send sits beside it (web
+ * `dictationCanDirectSend`): that one ends the take and sends the draft
+ * joined with the transcript as one message ([onDictationSend]). Slash /
+ * mention suggestions stay outside so the popup cannot be clipped by the
+ * rounded surface.
  *
  * The card is the web composer's (`HappyComposer.tsx` + `ComposerButtons.tsx`
  * on a phone): the line above it (`ComposerStatusBar`), the text, then a row
@@ -197,6 +208,13 @@ internal fun ChatComposer(
     onPermissionClick: (() -> Unit)? = null,
     onDictationToggle: () -> Unit = {},
     onDictationCancel: () -> Unit = {},
+    /**
+     * The round Send beside the primary while a take records (web
+     * `handleSend`'s `stopAndSend` branch): the screen reads the draft,
+     * clears the composer and ends the take with that text owed to the
+     * message. Rendered only while it can run — see [dictationDirectSendEligible].
+     */
+    onDictationSend: () -> Unit = {},
     /** null ⇒ Files quick action hidden (tests / previews). */
     onOpenFiles: (() -> Unit)? = null,
     /** null ⇒ Scratchlist quick action hidden (feature off / tests). */
@@ -238,13 +256,37 @@ internal fun ChatComposer(
     val bars = WindowInsetsCompat.toWindowInsetsCompat(view.rootWindowInsets).getInsets(WindowInsetsCompat.Type.systemBars())
     val panelMaxHeight = windowHeight - with(density) { (bars.top + bars.bottom).toDp() } - keyboardHeight - 206.dp
     val gate = composerSendGate(state, attachments)
+    val recording = dictation as? DictationState.Recording
+    val dictationBusy = dictation is DictationState.Starting || dictation is DictationState.Transcribing
+    // Web `dictationCanDirectSend` (`dictationDirectSendEligible`): the round
+    // Send shows only while tapping it runs the stop-and-send path.
+    val dictationCanDirectSend = dictation != null && dictationDirectSendEligible(
+        recording = recording != null,
+        hasAttachments = attachments.isNotEmpty(),
+        hasSchedule = pendingSchedule != null,
+        routesToScratchlist = state.routesToScratchlist,
+    )
+    /** Web `handleSend`'s stop-and-send: the draft as it stands is the message's first part. */
+    fun dictateSend() {
+        // Web `controlsDisabled` on the round Send: a send leaving or a share importing owns the composer.
+        if (state.isSending || state.isImportingShare) return
+        inputHandle.flushForSend()
+        onDictationSend()
+        inputHandle.adopt(currentInput?.invoke())
+    }
     fun submit(steer: Boolean = false) {
+        // Web `handleSend`: a take in flight owns Send. One transcribing swallows it
+        // (`stop`: `if (transcribingRef.current) return`); one recording ends into a
+        // send when the path is clear and the intent is default, else into the composer.
+        if (dictationBusy) return
+        if (recording != null) {
+            if (dictationCanDirectSend && !steer) dictateSend() else onDictationToggle()
+            return
+        }
         inputHandle.flushForSend()
         if (steer) onSendSteer() else onSend()
         inputHandle.adopt(currentInput?.invoke())
     }
-    val recording = dictation as? DictationState.Recording
-    val dictationBusy = dictation is DictationState.Starting || dictation is DictationState.Transcribing
     val composerSurface = MaterialTheme.hapi.composerSurface
 
     // Opaque strip, deliberately not a Surface: Surface clips its content, which
@@ -560,9 +602,35 @@ internal fun ChatComposer(
                                 }
                             }
                         }
+                        // Web `ComposerButtons.tsx`: `isDictation && isConnected &&
+                        // dictationCanDirectSend` draws a 32px round Send beside the
+                        // primary (`ml-1 self-center h-8 w-8 rounded-full bg-black` —
+                        // its 4px margin sits between the two here, where the primary
+                        // is the one at the row's end).
+                        if (dictationCanDirectSend) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .align(Alignment.CenterVertically),
+                            ) {
+                                ComposerToolButton(
+                                    iconRes = 0,
+                                    icon = HapiIcons.Send,
+                                    contentDescription = stringResource(R.string.chat_composer_send),
+                                    onClick = { dictateSend() },
+                                    enabled = !state.isSending && !state.isImportingShare,
+                                    iconSize = 16.dp,
+                                    container = MaterialTheme.hapiTokens.button,
+                                    tint = MaterialTheme.hapiTokens.buttonText,
+                                    tag = "composer-dictation-send",
+                                )
+                            }
+                        }
                         PrimaryActionButton(
                             state = state,
                             gate = gate,
+                            dictation = dictation,
+                            onDictationToggle = onDictationToggle,
                             onSend = { submit() },
                             onSendSteer = { submit(steer = true) },
                             onAbort = onAbort,
@@ -610,8 +678,10 @@ internal fun composerSendGate(state: ComposerUiState, attachments: List<Composer
 /**
  * One tray chip: 36 dp thumb (image preview / MIME glyph, spinner while
  * uploading), filename + status line, ✕ to remove. A failed chip tints error
- * and taps to retry. [dragging] lifts + dims the chip under a reorder drag
- * (web dims the dragged chip, SortableComposerAttachments.tsx).
+ * and taps to retry. A Ready image chip taps into the zoomable preview (web
+ * `AttachmentItem` → `ImagePreview`, `cursor-zoom-in`); uploading chips and
+ * other files stay as they were. [dragging] lifts + dims the chip under a
+ * reorder drag (web dims the dragged chip, SortableComposerAttachments.tsx).
  */
 @Composable
 private fun ComposerAttachmentChip(
@@ -621,6 +691,12 @@ private fun ComposerAttachmentChip(
     onRemove: () -> Unit,
 ) {
     val failed = attachment.status == ComposerAttachmentStatus.Failed
+    // The preview shows the chip's own pixels (the preparer's ≤512 px JPEG, what the
+    // sent bubble's thumbnail shows too); nothing else of a Ready chip is on this surface.
+    val previewable = attachment.status == ComposerAttachmentStatus.Ready &&
+        attachment.mimeType.startsWith("image/") && attachment.previewBytes != null
+    var previewOpen by remember(attachment.id) { mutableStateOf(false) }
+    val previewLabel = stringResource(R.string.chat_attachment_preview, attachment.filename)
     Surface(
         color = if (failed) {
             MaterialTheme.colorScheme.errorContainer
@@ -635,8 +711,16 @@ private fun ComposerAttachmentChip(
         shape = RoundedCornerShape(12.dp),
         border = if (failed) null else BorderStroke(0.5.dp, MaterialTheme.hapi.divider),
         shadowElevation = if (dragging) 6.dp else 0.dp,
-        onClick = { if (failed) onRetry() },
-        enabled = failed,
+        onClick = {
+            when {
+                failed -> onRetry()
+                previewable -> previewOpen = true
+            }
+        },
+        enabled = failed || previewable,
+        modifier = Modifier
+            .testTag("composer-attachment-${attachment.id}")
+            .then(if (previewable) Modifier.semantics { contentDescription = previewLabel } else Modifier),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -682,6 +766,16 @@ private fun ComposerAttachmentChip(
                 onClick = onRemove,
                 iconSize = 12.dp,
                 slotSize = 40.dp,
+            )
+        }
+    }
+    if (previewOpen) {
+        // Composed only while open: the decode is the chip's own thumbnail's.
+        val thumbnail = rememberChipThumbnail(attachment.previewBytes)
+        if (thumbnail != null) {
+            ZoomableImageViewerDialog(
+                images = listOf(ZoomableImage(ZoomableImageContent.Decoded(thumbnail), attachment.filename)),
+                onDismiss = { previewOpen = false },
             )
         }
     }
@@ -1223,6 +1317,22 @@ private fun MicButton(state: DictationState, onToggle: () -> Unit) {
 // ---------------------------------------------------------------- actions --
 
 /**
+ * Web `dictationDirectSendEligible` (`lib/dictationSend.ts`): whether a tap
+ * on the round Send can run the session-bound stop-and-send. Mirrors
+ * `handleSend`'s dictation branch so the button and the path never disagree:
+ * with chips in the tray, a pending schedule or scratchlist mode that
+ * branch falls back to a stop-into-the-composer, so a visible "Send" would
+ * mislead. (The session being live or resumable is the send's own business
+ * here: `sendVoiceMessage` goes through the same wire as any send.)
+ */
+internal fun dictationDirectSendEligible(
+    recording: Boolean,
+    hasAttachments: Boolean,
+    hasSchedule: Boolean,
+    routesToScratchlist: Boolean,
+): Boolean = recording && !hasAttachments && !hasSchedule && !routesToScratchlist
+
+/**
  * Send gate shared by the primary button and the Enter-to-send IME action:
  * text or a ready attachment tray is required, an in-flight upload blocks the
  * send (web: every chip must settle Ready), and a running send ignores Enter.
@@ -1236,33 +1346,85 @@ private fun composerCanSubmit(
     return (state.text.isNotBlank() || attachmentsReady) && !attachmentsBusy && !state.isSending
 }
 
+/** What the primary block shows, in the web `UnifiedButton`'s order (first match wins). */
+internal enum class ComposerPrimaryFace {
+    /** A send is leaving (`isSending` / share import): spinner, inert. */
+    Sending,
+    /** Dictation starting or transcribing (web `isConnecting`): spinner, inert — Send waits. */
+    DictationBusy,
+    /** A take records (web `isConnected`): Stop, which ends it into the composer. */
+    DictationRecording,
+    /** Scratchlist mode with a draft: the amber park button. */
+    ScratchlistSend,
+    /** A draft to send (text or a ready tray). */
+    Send,
+    /** An empty draft with dictation wired: the microphone starts a take. */
+    Microphone,
+    /** An empty draft without dictation: the dimmed, disabled Send. */
+    Disabled,
+}
+
+internal fun composerPrimaryFace(
+    state: ComposerUiState,
+    gate: ComposerSendGate,
+    dictation: DictationState?,
+): ComposerPrimaryFace = when {
+    gate.action == ComposerPrimaryAction.Sending -> ComposerPrimaryFace.Sending
+    dictation is DictationState.Starting || dictation is DictationState.Transcribing -> ComposerPrimaryFace.DictationBusy
+    dictation is DictationState.Recording -> ComposerPrimaryFace.DictationRecording
+    gate.action == ComposerPrimaryAction.Send && gate.canSubmit && state.routesToScratchlist -> ComposerPrimaryFace.ScratchlistSend
+    gate.action == ComposerPrimaryAction.Send && gate.canSubmit -> ComposerPrimaryFace.Send
+    dictation != null -> ComposerPrimaryFace.Microphone
+    else -> ComposerPrimaryFace.Disabled
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PrimaryActionButton(
     state: ComposerUiState,
     gate: ComposerSendGate,
+    dictation: DictationState?,
+    onDictationToggle: () -> Unit,
     onSend: () -> Unit,
     onSendSteer: () -> Unit,
     onAbort: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var steerMenuOpen by remember { mutableStateOf(false) }
-    val canSubmit = gate.canSubmit
-    val action = gate.action
-    val sendable = action == ComposerPrimaryAction.Send && canSubmit
+    val face = composerPrimaryFace(state, gate, dictation)
     val tokens = MaterialTheme.hapiTokens
     // web `unifiedButtonSizeClass(true)`: 64px wide and the card's full height,
     // flush with the card's right edge. Off (no text, sending, or a running
-    // session, whose stop is a toolbar button) it is #c0c0c0 at half opacity.
-    val fill = when {
-        !sendable -> Color(0xFFC0C0C0).copy(alpha = 0.5f)
-        state.routesToScratchlist -> ScratchlistAmber
-        else -> tokens.button
+    // session, whose stop is a toolbar button) it is #c0c0c0 at half opacity
+    // with a white glyph; every live face but the scratchlist park is the
+    // theme's `bg-black text-white` button pair.
+    val fill = when (face) {
+        ComposerPrimaryFace.Sending, ComposerPrimaryFace.Disabled -> Color(0xFFC0C0C0).copy(alpha = 0.5f)
+        ComposerPrimaryFace.ScratchlistSend -> ScratchlistAmber
+        ComposerPrimaryFace.DictationBusy, ComposerPrimaryFace.DictationRecording,
+        ComposerPrimaryFace.Send, ComposerPrimaryFace.Microphone -> tokens.button
     }
-    val onFill = if (sendable && !state.routesToScratchlist) tokens.buttonText else Color.White
+    val onFill = when (face) {
+        ComposerPrimaryFace.Sending, ComposerPrimaryFace.Disabled, ComposerPrimaryFace.ScratchlistSend -> Color.White
+        ComposerPrimaryFace.DictationBusy, ComposerPrimaryFace.DictationRecording,
+        ComposerPrimaryFace.Send, ComposerPrimaryFace.Microphone -> tokens.buttonText
+    }
     val sendLabel = stringResource(
         if (state.routesToScratchlist) R.string.chat_composer_send_to_scratchlist else R.string.chat_composer_send,
     )
+    val label = when (face) {
+        ComposerPrimaryFace.Sending, ComposerPrimaryFace.Send, ComposerPrimaryFace.ScratchlistSend, ComposerPrimaryFace.Disabled -> sendLabel
+        ComposerPrimaryFace.DictationBusy -> stringResource(R.string.chat_composer_voice_connecting)
+        ComposerPrimaryFace.DictationRecording -> stringResource(R.string.chat_composer_stop_recording)
+        ComposerPrimaryFace.Microphone -> stringResource(R.string.chat_composer_mic)
+    }
+    // The live faces' taps (web `handleClick`: voice active → stop, text → send, voice → start).
+    val onTap: (() -> Unit)? = when (face) {
+        ComposerPrimaryFace.Send, ComposerPrimaryFace.ScratchlistSend -> onSend
+        ComposerPrimaryFace.DictationBusy -> null
+        ComposerPrimaryFace.DictationRecording, ComposerPrimaryFace.Microphone -> onDictationToggle
+        ComposerPrimaryFace.Sending, ComposerPrimaryFace.Disabled -> null
+    }
 
     Box(modifier) {
         Box(
@@ -1271,31 +1433,38 @@ private fun PrimaryActionButton(
                 .fillMaxHeight()
                 .width(64.dp)
                 .background(fill)
+                .testTag("composer-primary")
                 .combinedClickable(
-                    enabled = sendable,
-                    onClick = onSend,
+                    enabled = onTap != null,
+                    onClick = { onTap?.invoke() },
                     // Steering cannot coexist with the park routing (the web
-                    // interceptor runs before any intent handling).
-                    onLongClick = if (state.canSteer && sendable && !state.routesToScratchlist) {
+                    // interceptor runs before any intent handling), nor with
+                    // a take in flight (web: the dictation branch reads `intent === 'default'`).
+                    onLongClick = if (face == ComposerPrimaryFace.Send && state.canSteer && !state.routesToScratchlist) {
                         { steerMenuOpen = true }
                     } else {
                         null
                     },
                 )
                 .semantics(mergeDescendants = true) {
-                    contentDescription = sendLabel
+                    contentDescription = label
                     role = Role.Button
-                    if (!sendable) disabled()
+                    if (onTap == null) disabled()
                 },
         ) {
-            if (action == ComposerPrimaryAction.Sending) {
-                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = onFill)
-            } else {
-                // web `SendIcon`: a 16px arrow, stroked at 2.5.
-                Icon(HapiIcons.Send, contentDescription = null, tint = onFill, modifier = Modifier.size(16.dp))
+            when (face) {
+                ComposerPrimaryFace.Sending -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = onFill)
+                ComposerPrimaryFace.DictationBusy -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = onFill)
+                // web `VoiceAssistantIcon`: the toolbar mic's own glyph, at its 18px.
+                ComposerPrimaryFace.Microphone -> Icon(HapiIcons.VoiceAssistant, contentDescription = null, tint = onFill, modifier = Modifier.size(18.dp))
+                // web `StopIcon`.
+                ComposerPrimaryFace.DictationRecording -> Icon(HapiIcons.Stop, contentDescription = null, tint = onFill, modifier = Modifier.size(16.dp))
+                ComposerPrimaryFace.ScratchlistSend, ComposerPrimaryFace.Send, ComposerPrimaryFace.Disabled ->
+                    // web `SendIcon`: a 16px arrow, stroked at 2.5.
+                    Icon(HapiIcons.Send, contentDescription = null, tint = onFill, modifier = Modifier.size(16.dp))
             }
         }
-        if (action == ComposerPrimaryAction.Send) {
+        if (face == ComposerPrimaryFace.Send) {
             HapiActionMenu(expanded = steerMenuOpen, onDismissRequest = { steerMenuOpen = false }) {
                 HapiActionMenuRow(
                     text = { Text(stringResource(R.string.chat_send_steer)) },
@@ -1428,11 +1597,31 @@ private fun AttachmentChipsComposerPreview() {
 private fun RecordingComposerPreview() {
     HapiTheme {
         Surface {
-            ChatComposer(
-                state = ComposerUiState(text = "", isSending = false, canSteer = false),
-                onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
-                dictation = DictationState.Recording(startedAtMs = System.currentTimeMillis() - 42_000),
-            )
+            Column {
+                // The primary as the web's `UnifiedButton` runs through a take:
+                // empty + idle (mic), recording (Stop, the round Send beside it),
+                // transcribing (spinner, Send waits), then a draft typed meanwhile.
+                ChatComposer(
+                    state = ComposerUiState(text = "", isSending = false, canSteer = false),
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
+                    dictation = DictationState.Idle,
+                )
+                ChatComposer(
+                    state = ComposerUiState(text = "", isSending = false, canSteer = false),
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
+                    dictation = DictationState.Recording(startedAtMs = System.currentTimeMillis() - 42_000, partial = "ship the"),
+                )
+                ChatComposer(
+                    state = ComposerUiState(text = "", isSending = false, canSteer = false),
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
+                    dictation = DictationState.Transcribing,
+                )
+                ChatComposer(
+                    state = ComposerUiState(text = "Draft while the take records", isSending = false, canSteer = false),
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
+                    dictation = DictationState.Recording(startedAtMs = System.currentTimeMillis() - 3_000),
+                )
+            }
         }
     }
 }

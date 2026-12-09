@@ -531,6 +531,7 @@ class ChatQueueDeliveryTest {
         h.viewModel.sendMessage()
         runCurrent() // the first request is out and gated
         api.firstSendEntered.await()
+        runCurrent()
 
         // Typed behind it while the session is still idle: its own request
         // has not left yet — the wire is busy with the first.

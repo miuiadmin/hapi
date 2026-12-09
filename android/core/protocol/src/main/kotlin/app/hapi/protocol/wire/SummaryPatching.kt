@@ -148,6 +148,7 @@ object SummaryPatching {
         if (metadata == null) return null
         return SessionSummaryMetadata(
             name = metadata.name,
+            titleLocked = metadata.titleLocked,
             path = metadata.path,
             machineId = metadata.machineId,
             summary = metadata.summary?.let { SummaryText(it.text) },

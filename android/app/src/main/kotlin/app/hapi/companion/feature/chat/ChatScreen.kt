@@ -119,6 +119,7 @@ import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.companion.feature.chat.composer.effortStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
+import app.hapi.companion.feature.chat.composer.restoreUnsentDictationText
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
 import app.hapi.companion.feature.sessions.ArchiveSessionDialog
@@ -472,20 +473,38 @@ internal fun ChatScreen(
         dictation?.events?.collect { event ->
             when (event) {
                 is DictationEvent.Transcribed -> viewModel.appendDictatedText(event.text)
+                // A stop-and-send's take landed: draft + transcript as one message, straight
+                // to the wire as the web's `sendMsg` does (the draft left the composer at the
+                // tap). A send the outbox refused before it had a row goes back into a composer
+                // that stayed empty (web `recoverFailedVoiceSend`); one whose row says "Not sent"
+                // keeps its retry on that row, like any send here.
+                is DictationEvent.SendTranscript -> {
+                    val accepted = viewModel.sendVoiceMessage(event.text)
+                    if (!accepted && composerState.outboxFull) {
+                        restoreUnsentDictationText(viewModel.currentComposerInput().text, event.text)
+                            ?.let(viewModel::setComposerText)
+                    }
+                }
                 DictationEvent.NoProvider -> toasts.showNotice(
                     context.getString(R.string.chat_notice_no_transcription),
                 )
-                is DictationEvent.Error -> toasts.showNotice(
-                    event.detail ?: context.getString(
-                        when (event.kind) {
-                            DictationErrorKind.StartFailed -> R.string.chat_dictation_start_failed
-                            DictationErrorKind.HubUnreachable -> R.string.chat_dictation_hub_unreachable
-                            DictationErrorKind.RecordingFailed -> R.string.chat_dictation_recording_failed
-                            DictationErrorKind.NoAudio -> R.string.chat_dictation_no_audio
-                            DictationErrorKind.TranscriptionFailed -> R.string.chat_dictation_failed
-                        },
-                    ),
-                )
+                is DictationEvent.Error -> {
+                    // A take a stop-and-send waited on hands its draft back (web
+                    // `recoverFailedVoiceSend`), into a composer that stayed empty.
+                    restoreUnsentDictationText(viewModel.currentComposerInput().text, event.unsentText)
+                        ?.let(viewModel::setComposerText)
+                    toasts.showNotice(
+                        event.detail ?: context.getString(
+                            when (event.kind) {
+                                DictationErrorKind.StartFailed -> R.string.chat_dictation_start_failed
+                                DictationErrorKind.HubUnreachable -> R.string.chat_dictation_hub_unreachable
+                                DictationErrorKind.RecordingFailed -> R.string.chat_dictation_recording_failed
+                                DictationErrorKind.NoAudio -> R.string.chat_dictation_no_audio
+                                DictationErrorKind.TranscriptionFailed -> R.string.chat_dictation_failed
+                            },
+                        ),
+                    )
+                }
             }
         }
     }
@@ -537,6 +556,17 @@ internal fun ChatScreen(
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
+    }
+    // Web `handleSend`'s `stopAndSend` branch (the composer's round Send while a take
+    // records): the draft as it stands is the message's first part — read it, clear the
+    // composer, and end the take with that text owed to the transcript's send.
+    val onDictationSend: () -> Unit = send@{
+        if (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null) return@send
+        val controller = dictation ?: return@send
+        if (dictationState !is DictationState.Recording) return@send
+        val initialText = viewModel.currentComposerInput().text
+        viewModel.setComposerText("")
+        controller.stopAndSend(initialText)
     }
     val slashSuggestions by viewModel.slashSuggestions.collectAsState()
     val skillSuggestions by viewModel.skillSuggestions.collectAsState()
@@ -1026,6 +1056,7 @@ internal fun ChatScreen(
                             },
                             onDictationToggle = onDictationToggle,
                             onDictationCancel = { dictation?.cancel() },
+                            onDictationSend = onDictationSend,
                             onOpenFiles = onOpenFiles,
                             onOpenScratchlist = if (viewModel.scratchlistEnabled) onOpenScratchlist else null,
                             onParkDraft = if (
@@ -1326,14 +1357,17 @@ internal fun ChatScreen(
         val titleSuggestionAvailable by viewModel.titleSuggestionAvailable.collectAsState()
         RenameSessionDialog(
             initialName = state.header.name ?: state.header.title,
-            onConfirm = { name -> viewModel.renameSession(name) },
+            initialTitleLocked = state.header.titleLocked,
+            hasCustomName = !state.header.name.isNullOrEmpty(),
+            onConfirm = { name, titleLocked -> viewModel.renameSession(name, titleLocked) },
+            onLockChange = { locked -> viewModel.setSessionTitleLock(locked) },
             onDismiss = { renameDialogOpen = false },
             onSuggestTitle = if (titleSuggestionAvailable) {
                 { viewModel.suggestSessionTitle() }
             } else {
                 null
             },
-            onConfirmGenerated = { text -> viewModel.updateSessionSummary(text) },
+            onConfirmGenerated = { text, titleLocked -> viewModel.updateSessionSummary(text, titleLocked) },
         )
     }
     if (linkPrDialogOpen) {
@@ -1385,6 +1419,7 @@ internal fun ChatScreen(
             hasRunningAttachedJob = hasRunningAttachedJob,
             onConfirm = { viewModel.deleteSession(homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { deleteDialogTitle = null },
+            onClearStaleJob = { job -> viewModel.clearStaleSessionJob(job) },
         )
     }
     if (exportDialogOpen && sessionExport != null) {

@@ -9,11 +9,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.filter
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -26,6 +33,7 @@ import app.hapi.companion.feature.chat.PendingHistoryAction
 import app.hapi.companion.feature.chat.RewindFallbackDialog
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.data.api.ApiError
+import app.hapi.protocol.wire.AttachedJob
 import java.io.IOException
 import kotlin.math.abs
 import kotlin.test.assertEquals
@@ -62,11 +70,12 @@ class SessionOpsDialogsTest {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
                 RenameSessionDialog(
                     initialName = "Old name",
-                    onConfirm = { name ->
-                        calls += name
+                    onConfirm = { name, titleLocked ->
+                        calls += "$name:$titleLocked"
                         gate.await()
                         if (failNext) throw ApiError(500, body = """{"error":"server busy"}""")
                     },
+                    onLockChange = {},
                     onDismiss = { dismissed++ },
                     onSuggestTitle = { "Suggested" },
                 )
@@ -108,7 +117,7 @@ class SessionOpsDialogsTest {
         gate = CompletableDeferred<Unit>().also { it.complete(Unit) }
         compose.onNodeWithText("Save").performClick()
         compose.waitForIdle()
-        assertEquals(listOf("New name", "New name"), calls)
+        assertEquals(listOf("New name:false", "New name:false"), calls)
         assertEquals(1, dismissed)
     }
 
@@ -119,7 +128,8 @@ class SessionOpsDialogsTest {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
                 RenameSessionDialog(
                     initialName = "Old name",
-                    onConfirm = {},
+                    onConfirm = { _, _ -> },
+                    onLockChange = {},
                     onDismiss = {},
                     onSuggestTitle = { throw IOException("no model") },
                 )
@@ -131,6 +141,224 @@ class SessionOpsDialogsTest {
         compose.waitForIdle()
         compose.onNodeWithTag("hapi-dialog-error").assertIsDisplayed()
         compose.onNodeWithText("Failed to generate a title. Please try again.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `rename dialog defaults unlocked and saves the padlock alone when the name is untouched`() {
+        val lockChanges = mutableListOf<Boolean>()
+        val renames = mutableListOf<String>()
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "Session",
+                    onConfirm = { name, titleLocked -> renames += "$name:$titleLocked" },
+                    onLockChange = { lockChanges += it },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        // Web: `aria-pressed` is false until the operator locks; nothing typed yet. The padlock is
+        // named for accessibility services by the web's `aria-label` whatever its state.
+        compose.onNodeWithTag("rename-session-lock").assertIsOff().assertHasClickAction()
+        compose.onNodeWithContentDescription("Lock title against agent updates").assertIsDisplayed()
+
+        compose.onNodeWithTag("rename-session-lock").performClick()
+        compose.onNodeWithTag("rename-session-lock").assertIsOn()
+        compose.onNodeWithContentDescription("Lock title against agent updates").assertIsDisplayed()
+
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        // Web `onRename(undefined, true)`: the lock alone, the name left as it is.
+        assertEquals(listOf(true), lockChanges)
+        assertTrue(renames.isEmpty())
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `rename dialog carries the padlock with a manual rename and saves both values together`() {
+        val saved = mutableListOf<String>()
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "Session",
+                    initialTitleLocked = true,
+                    onConfirm = { name, titleLocked -> saved += "$name:$titleLocked" },
+                    onLockChange = { saved += "lock:$it" },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        // The padlock reads the session's own state.
+        compose.onNodeWithTag("rename-session-lock").assertIsOn()
+
+        // A manual rename while locked keeps the lock (web `onRename('Another manual title', true)`).
+        compose.onNodeWithTag("rename-session-field-input").performTextReplacement("Another manual title")
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("Another manual title:true"), saved)
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `rename dialog unlocks without replacing the title`() {
+        val saved = mutableListOf<String>()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "Session",
+                    initialTitleLocked = true,
+                    onConfirm = { name, titleLocked -> saved += "$name:$titleLocked" },
+                    onLockChange = { saved += "lock:$it" },
+                    onDismiss = { saved += "dismissed" },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("rename-session-lock").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        // Web `onRename(undefined, false)`.
+        assertEquals(listOf("lock:false", "dismissed"), saved)
+    }
+
+    @Test
+    fun `rename dialog keeps a failed lock-only save open with the draft and the padlock as they were`() {
+        var fail = true
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "Session",
+                    onConfirm = { _, _ -> },
+                    onLockChange = { if (fail) throw IOException("offline") },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("rename-session-lock").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.onNodeWithText("Failed to rename. Please try again.").assertIsDisplayed()
+        assertEquals(0, dismissed)
+        compose.onNodeWithTag("rename-session-lock").assertIsOn()
+        compose.onNodeWithText("Session").assertIsDisplayed()
+        // Retrying succeeds once the hub answers.
+        fail = false
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `saving an empty field on a custom-named session clears the custom name and unlocks`() {
+        val saved = mutableListOf<String>()
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "\u6211\u7684\u7ed8\u753b",
+                    initialTitleLocked = true,
+                    hasCustomName = true,
+                    onConfirm = { name, titleLocked -> saved += "$name:$titleLocked" },
+                    onLockChange = { saved += "lock:$it" },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Save empty to drop the custom name and restore the auto-generated title").assertDoesNotExist()
+
+        compose.onNodeWithTag("rename-session-field-input").performTextReplacement("")
+        // Web: the hint says what Save will do, and Save stays enabled for it.
+        compose.onNodeWithText("Save empty to drop the custom name and restore the auto-generated title").assertIsDisplayed()
+        compose.onNodeWithText("Save").assertIsEnabled()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        // Web `onRename(null, false)`: the custom name goes and the hub unlocks.
+        assertEquals(listOf("null:false"), saved)
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `an empty field on a session without a custom name keeps Save disabled`() {
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "Auto summary title",
+                    hasCustomName = false,
+                    onConfirm = { _, _ -> error("nothing to clear") },
+                    onLockChange = {},
+                    onDismiss = {},
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Save").assertIsEnabled()
+        compose.onNodeWithTag("rename-session-field-input").performTextReplacement("")
+        compose.onNodeWithText("Save").assertIsNotEnabled()
+        compose.onNodeWithText("Save empty to drop the custom name and restore the auto-generated title").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a generated title on a custom-named session lifts the pin and writes the summary with its lock`() {
+        val saved = mutableListOf<String>()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "Custom name",
+                    hasCustomName = true,
+                    onConfirm = { name, titleLocked -> saved += "$name:$titleLocked" },
+                    onLockChange = { saved += "lock:$it" },
+                    onDismiss = { saved += "dismissed" },
+                    onSuggestTitle = { "  Generated  " },
+                    onConfirmGenerated = { text, titleLocked -> saved += "summary:$text:$titleLocked" },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Generate").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("rename-session-lock").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        // Web: `onRename(null, false)` lifts the pin, then `onUpdateSummary('Generated', true)`.
+        assertEquals(listOf("null:false", "summary:Generated:true", "dismissed"), saved)
+    }
+
+    @Test
+    fun `an edited suggestion saves as a rename carrying the padlock`() {
+        val saved = mutableListOf<String>()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                RenameSessionDialog(
+                    initialName = "Custom name",
+                    onConfirm = { name, titleLocked -> saved += "$name:$titleLocked" },
+                    onLockChange = {},
+                    onDismiss = {},
+                    onSuggestTitle = { "Generated" },
+                    onConfirmGenerated = { _, _ -> error("an edited suggestion is a rename") },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Generate").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("rename-session-field-input").performTextReplacement("Generated, edited")
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("Generated, edited:false"), saved)
     }
 
     @Test
@@ -209,6 +437,173 @@ class SessionOpsDialogsTest {
         compose.onNodeWithText("Delete").performClick()
         compose.waitForIdle()
         assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `a 409 that may clear its stale job asks a second time, clears it, and returns to the delete prompt`() {
+        val staleJob = AttachedJob(key = "import", label = "Nightly import", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000)
+        var deletes = 0
+        val cleared = mutableListOf<AttachedJob>()
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                DeleteSessionDialog(
+                    sessionTitle = "fx: event-compact-summary",
+                    onConfirm = {
+                        deletes += 1
+                        // The list this delete was confirmed against did not show the job; the hub names it.
+                        if (deletes == 1) {
+                            throw ApiError(
+                                status = 409,
+                                code = "attached_job_running",
+                                body = """{"code":"attached_job_running","canClearStale":true,"job":{"key":"import","label":"Nightly import","status":"running","runId":"run-7","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
+                            )
+                        }
+                    },
+                    onDismiss = { dismissed++ },
+                    onClearStaleJob = { cleared += it },
+                )
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitForIdle()
+        assertEquals(1, deletes)
+        assertTrue(cleared.isEmpty(), "nothing is cleared before the second confirmation")
+        assertEquals(0, dismissed)
+        // The second prompt (web `dialog.delete.clearMeter` / `clearMeterDetail`): the record alone.
+        compose.onAllNodesWithText("Remove stale job record").assertCountEquals(2)
+        compose.onNodeWithText(
+            "\u201cNightly import\u201d has not reported for over 15 minutes. Confirm the process has ended first. " +
+                "Removing its meter does not stop the process or delete the session.",
+        ).assertIsDisplayed()
+        compose.onNodeWithText("Delete").assertDoesNotExist()
+        compose.onNodeWithText("Are you sure you want to delete", substring = true).assertDoesNotExist()
+
+        // Confirming clears the record the hub named — exactly the one the 409 carried — and nothing else.
+        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(staleJob), cleared)
+        assertEquals(1, deletes, "the clearing alone deletes nothing")
+        assertEquals(0, dismissed)
+        // The delete prompt is back for the session itself.
+        compose.onNodeWithText("Delete Session").assertIsDisplayed()
+        compose.onNodeWithText("Delete").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("Remove stale job record").assertDoesNotExist()
+
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitForIdle()
+        assertEquals(2, deletes)
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `a clear-stale refusal keeps the second prompt open to try again and deletes nothing`() {
+        var attempts = 0
+        var deletes = 0
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                DeleteSessionDialog(
+                    sessionTitle = "fx: event-compact-summary",
+                    onConfirm = {
+                        deletes += 1
+                        if (deletes == 1) throw staleJobRefusal(canClearStale = true)
+                    },
+                    onDismiss = { dismissed++ },
+                    onClearStaleJob = {
+                        attempts += 1
+                        if (attempts == 1) throw IOException("network down")
+                        if (attempts == 2) throw ApiError(500, body = """{"error":"Disk full"}""")
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
+        compose.settled("Could not reach the server. Check the connection and try again.")
+        // Still the second prompt, with the record still to clear.
+        compose.onAllNodesWithText("Remove stale job record").assertCountEquals(2)
+        compose.onNodeWithText("Nightly import", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Delete").assertDoesNotExist()
+        assertEquals(1, deletes)
+        assertEquals(0, dismissed)
+
+        // The hub's own sentence for a 500, in the same red block.
+        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
+        compose.settled("Disk full")
+        compose.onAllNodesWithText("Remove stale job record").assertCountEquals(2)
+        assertEquals(1, deletes)
+    }
+
+    @Test
+    fun `a job that changed under the confirmation is kept and the delete prompt says so`() {
+        var deletes = 0
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                DeleteSessionDialog(
+                    sessionTitle = "fx: event-compact-summary",
+                    scratchlistCount = 2,
+                    onConfirm = {
+                        deletes += 1
+                        if (deletes == 1) throw staleJobRefusal(canClearStale = true)
+                    },
+                    onDismiss = { dismissed++ },
+                    onClearStaleJob = {
+                        throw ApiError(409, code = "job_changed", body = """{"error":"Job changed; check its current status.","code":"job_changed"}""")
+                    },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitForIdle()
+        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
+        compose.waitForIdle()
+        // Web `dialog.delete.jobChanged` stands in for the description (the warnings with it).
+        compose.onNodeWithText("The job changed and its record was kept. Try Delete again to check its current status.").assertIsDisplayed()
+        compose.onNodeWithText("scratchlist entries", substring = true).assertDoesNotExist()
+        compose.onNodeWithTag("hapi-dialog-error").assertDoesNotExist()
+        compose.onNodeWithText("Delete").assertIsEnabled()
+        assertEquals(1, deletes)
+        assertEquals(0, dismissed)
+
+        // Trying again starts from the plain description.
+        compose.onNodeWithText("Delete").performClick()
+        compose.waitForIdle()
+        assertEquals(2, deletes)
+        compose.onNodeWithText("The job changed and its record was kept. Try Delete again to check its current status.").assertDoesNotExist()
+        compose.onNodeWithText("scratchlist entries", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun `a stale job 409 without a way to clear it keeps the conflict sentence`() {
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
+                DeleteSessionDialog(
+                    sessionTitle = "fx: event-compact-summary",
+                    onConfirm = { throw staleJobRefusal(canClearStale = true) },
+                    onDismiss = { dismissed++ },
+                )
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Delete").performClick()
+        compose.settled(
+            "Not deleted: this session still has a running job. Once the session list refreshes, " +
+                "the delete prompt will mention the job — confirm again to clear it along with the session.",
+        )
+        compose.onNodeWithText("Remove stale job record").assertDoesNotExist()
+        assertEquals(0, dismissed)
     }
 
     @Test
@@ -320,6 +715,13 @@ class SessionOpsDialogsTest {
         assertEquals(listOf<String?>(null), saved)
         assertEquals(1, dismissed)
     }
+
+    /** The hub's 409 for a delete that found a running job (web `DeleteSessionDialog`'s `conflict`), stale or not. */
+    private fun staleJobRefusal(canClearStale: Boolean): ApiError = ApiError(
+        status = 409,
+        code = "attached_job_running",
+        body = """{"code":"attached_job_running","canClearStale":$canClearStale,"job":{"key":"import","label":"Nightly import","status":"running","runId":"run-7","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
+    )
 
     /** The dialog's window lays out again as the block's words change: looked at once the new words are on screen (and then they must be). */
     private fun androidx.compose.ui.test.junit4.ComposeContentTestRule.settled(text: String) {

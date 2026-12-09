@@ -29,6 +29,15 @@ fun appendTranscript(text: String, transcript: String): String {
     return "$text$separator$addition"
 }
 
+/**
+ * Web `recoverFailedVoiceSend`: a stop-and-send that failed puts its text
+ * back only into a composer that stayed empty — what the user typed since
+ * is theirs (web `if (!config.getCurrentText().trim()) onTextChange(failedText)`).
+ * Null when there is nothing to put back.
+ */
+fun restoreUnsentDictationText(currentText: String, unsentText: String?): String? =
+    unsentText?.takeIf { it.isNotBlank() && currentText.isBlank() }
+
 /** Transport seam over the hub's two dictation endpoints (fake in tests). */
 interface DictationApi {
     /** `GET /api/voice/transcription/providers`. */
@@ -104,14 +113,30 @@ sealed interface DictationEvent {
     /** Final transcript — append to the composer via [appendTranscript]. */
     data class Transcribed(val text: String) : DictationEvent
 
+    /**
+     * A [DictationController.stopAndSend] take finished: [text] is the
+     * composer text captured at the tap joined with the final transcript
+     * (web `appendTranscript(pendingSend.initialText, transcribedText)`),
+     * ready to go out as one message (`sendVoiceMessage`). Not blank.
+     */
+    data class SendTranscript(val text: String) : DictationEvent
+
     /** The hub has no transcription provider configured. */
     data object NoProvider : DictationEvent
 
     /**
      * Recording or transcription failed (snackbar). [kind] localizes at the
      * UI layer; [detail] is server/exception text shown verbatim when present.
+     * [unsentText] is the composer text a [DictationController.stopAndSend]
+     * took when the take failed (web `recoverFailedVoiceSend`'s
+     * `failedText`): the screen puts it back into a composer that stayed
+     * empty; null for an ordinary take, which appended nothing.
      */
-    data class Error(val kind: DictationErrorKind, val detail: String? = null) : DictationEvent
+    data class Error(
+        val kind: DictationErrorKind,
+        val detail: String? = null,
+        val unsentText: String? = null,
+    ) : DictationEvent
 }
 
 /** Semantic dictation failure kinds (B-M5a) — resolved to strings by the UI. */
@@ -161,6 +186,9 @@ fun resolveProviderChoice(
  * [DictationState.Recording.partial], the final transcript in
  * [DictationEvent.Transcribed]) or the recorder + `POST /api/voice/transcription`
  * otherwise. The second press stops the take; [cancel] abandons it.
+ * [stopAndSend] is the web's `stopAndSend` (`useDictation.ts`): the second
+ * press that also hands the take a message to send once the final
+ * transcript lands ([DictationEvent.SendTranscript]).
  *
  * Web reference: `useDictation.ts` / `useRealtimeDictation.ts`. Android
  * dispatches Deepgram and ElevenLabs realtime takes; the language preference
@@ -213,6 +241,41 @@ class DictationController(
     private var job: Job? = null
     private var refreshingAvailability = false
 
+    /**
+     * The composer text a [stopAndSend] took (web `sendOnFinishRef`'s
+     * `initialText`), or null while no send waits on the take. Read and
+     * cleared where the transcript lands, under [realtimeLock] (socket
+     * callbacks and the upload coroutine land on different threads).
+     */
+    private var pendingSendInitialText: String? = null
+
+    /** The pending stop-and-send, taken (web `sendOnFinishRef` read-and-clear). */
+    private fun takePendingSend(): String? = synchronized(realtimeLock) {
+        val pending = pendingSendInitialText
+        pendingSendInitialText = null
+        pending
+    }
+
+    /**
+     * The event a final transcript becomes: the message a pending
+     * stop-and-send waits for (web `appendTranscript(initialText, text)`, sent
+     * only when not blank), else the transcript for the composer; none when
+     * a pending send's message would be blank.
+     */
+    private fun transcriptEvent(pendingSend: String?, text: String): DictationEvent? {
+        if (pendingSend == null) return DictationEvent.Transcribed(text)
+        return appendTranscript(pendingSend, text).takeIf { it.isNotBlank() }?.let(DictationEvent::SendTranscript)
+    }
+
+    /** The upload path's final transcript (the realtime take settles inside its own lock). */
+    private fun finishTranscript(text: String) {
+        transcriptEvent(takePendingSend(), text)?.let(_events::tryEmit)
+    }
+
+    /** A failed take; one a stop-and-send waited on hands its text back with the error. */
+    private fun failTake(kind: DictationErrorKind, detail: String?): DictationEvent.Error =
+        DictationEvent.Error(kind, detail, unsentText = takePendingSend())
+
     /** A changed settings preference invalidates the cached provider choice. */
     private fun invalidateCacheOnPreferenceChange() {
         val preference = preferredProviderId() to preferredMode()
@@ -241,15 +304,23 @@ class DictationController(
             }
         }
 
-        override fun onFinal(text: String) = complete(DictationEvent.Transcribed(text))
+        override fun onFinal(text: String) = complete(transcript = text)
 
         override fun onError(error: Throwable) =
-            complete(DictationEvent.Error(DictationErrorKind.TranscriptionFailed, error.message))
+            complete(error = DictationErrorKind.TranscriptionFailed to error.message)
 
-        fun complete(event: DictationEvent? = null) {
+        /** Settles the take under [realtimeLock]: a final transcript, a failure, or a bare reset. */
+        fun complete(transcript: String? = null, error: Pair<DictationErrorKind, String?>? = null) {
             synchronized(realtimeLock) {
                 if (realtimeTake !== this) return
                 realtimeTake = null
+                val pending = pendingSendInitialText
+                pendingSendInitialText = null
+                val event = when {
+                    transcript != null -> transcriptEvent(pending, transcript)
+                    error != null -> DictationEvent.Error(error.first, error.second, unsentText = pending)
+                    else -> null
+                }
                 if (event != null) _events.tryEmit(event)
                 _state.value = DictationState.Idle
             }
@@ -280,12 +351,29 @@ class DictationController(
         }
     }
 
-    /** Discard a live take or in-flight realtime connection/commit. */
+    /**
+     * Web `stopAndSend` (`useDictation.ts`): end the take and, once its final
+     * transcript lands, hand back [initialText] joined with it as one message
+     * ([DictationEvent.SendTranscript]) instead of appending to the composer
+     * — the composer is the caller's to clear first, as `handleSend` does. A
+     * take that fails gives the text back with its error
+     * ([DictationEvent.Error.unsentText]).
+     *
+     * Only a [DictationState.Recording] take can end this way: nothing is in
+     * flight otherwise, and one already transcribing is left to finish its
+     * own send (web `stop`: `if (transcribingRef.current) return`).
+     */
+    fun stopAndSend(initialText: String) {
+        stopAndTranscribe(sendText = initialText)
+    }
+
+    /** Discard a live take or in-flight realtime connection/commit, and any send that waited on it. */
     fun cancel() {
         val take = synchronized(realtimeLock) {
             val current = realtimeTake
             if (_state.value !is DictationState.Recording && current == null) return
             realtimeTake = null
+            pendingSendInitialText = null
             _state.value = DictationState.Idle
             current
         }
@@ -352,7 +440,7 @@ class DictationController(
             runCatching { session?.cancel() }
             throw cancellation
         } catch (error: Exception) {
-            take.complete(DictationEvent.Error(DictationErrorKind.StartFailed, error.message))
+            take.complete(error = DictationErrorKind.StartFailed to error.message)
             runCatching { session?.cancel() }
         }
     }
@@ -381,9 +469,16 @@ class DictationController(
         return resolved?.let { (id, realtime) -> ProviderChoice(id, realtime) }
     }
 
-    private fun stopAndTranscribe() {
+    /**
+     * Second press: Recording → Transcribing. With [sendText] (a
+     * [stopAndSend]) the take owes a message once the transcript lands; the
+     * text is noted under the lock before the state moves, so whichever way
+     * the take settles sees it.
+     */
+    private fun stopAndTranscribe(sendText: String? = null) {
         val take = synchronized(realtimeLock) {
             if (_state.value !is DictationState.Recording) return
+            if (sendText != null) pendingSendInitialText = sendText
             _state.value = DictationState.Transcribing
             realtimeTake
         }
@@ -396,7 +491,7 @@ class DictationController(
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (error: Exception) {
-                    take.complete(DictationEvent.Error(DictationErrorKind.TranscriptionFailed, error.message))
+                    take.complete(error = DictationErrorKind.TranscriptionFailed to error.message)
                 } finally {
                     take.complete()
                 }
@@ -410,12 +505,12 @@ class DictationController(
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                _events.tryEmit(DictationEvent.Error(DictationErrorKind.RecordingFailed, error.message))
+                _events.tryEmit(failTake(DictationErrorKind.RecordingFailed, error.message))
                 _state.value = DictationState.Idle
                 return@launch
             }
             if (audio == null || audio.isEmpty()) {
-                _events.tryEmit(DictationEvent.Error(DictationErrorKind.NoAudio))
+                _events.tryEmit(failTake(DictationErrorKind.NoAudio, null))
                 _state.value = DictationState.Idle
                 return@launch
             }
@@ -427,11 +522,11 @@ class DictationController(
                     provider = provider,
                     language = languageCode(),
                 )
-                _events.tryEmit(DictationEvent.Transcribed(result.text))
+                finishTranscript(result.text)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
-                _events.tryEmit(DictationEvent.Error(DictationErrorKind.TranscriptionFailed, error.message))
+                _events.tryEmit(failTake(DictationErrorKind.TranscriptionFailed, error.message))
             } finally {
                 _state.value = DictationState.Idle
             }

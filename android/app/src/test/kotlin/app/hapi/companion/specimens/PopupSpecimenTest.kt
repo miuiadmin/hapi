@@ -260,7 +260,7 @@ class PopupSpecimenTest {
         var saved: String? = null
         show(SpecimenTheme.Light) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
-            RenameSessionDialog(initialName = "fx: event-compact-summary", onConfirm = { saved = it }, onDismiss = {})
+            RenameSessionDialog(initialName = "fx: event-compact-summary", onConfirm = { name, _ -> saved = name }, onLockChange = {}, onDismiss = {})
         }
         val dialog = tag("hapi-dialog")
         val field = tag("rename-session-field")

@@ -7,9 +7,9 @@ import kotlinx.serialization.Serializable
  * Session-attached long-running work (tiann/hapi#1404): the primary job on a
  * [SessionSummary], independent of agent `active` / `thinking` — work that
  * outlives the agent. Mirrors `AttachedJobSchema` (`shared/src/schemas.ts`);
- * supervisor-only fields (`runId`, wake options) are ignored on decode.
- * [status] stays a string so a status this client does not know cannot fail
- * the whole list; only [STATUS_RUNNING] is live work.
+ * wake options are ignored on decode. [status] stays a string so a status
+ * this client does not know cannot fail the whole list; only [STATUS_RUNNING]
+ * is live work.
  */
 @Serializable
 data class AttachedJob(
@@ -21,6 +21,14 @@ data class AttachedJob(
     val remaining: Double? = null,
     val unit: String? = null,
     val detail: String? = null,
+    /**
+     * The supervisor's run generation (`AttachedJobSchema.runId`): what a
+     * `DELETE /sessions/:id` 409 names, and what
+     * `POST /sessions/:id/jobs/:jobKey/clear-stale` must echo back with
+     * [startedAt] and [heartbeatAt] — the hub clears only the exact record
+     * the operator confirmed (409 `job_changed` otherwise).
+     */
+    val runId: String? = null,
     /** In list projections: the newest heartbeat across the session's running jobs. */
     val latestRunningHeartbeatAt: Long? = null,
     val heartbeatAt: Long,

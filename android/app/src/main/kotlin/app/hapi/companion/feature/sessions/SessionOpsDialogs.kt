@@ -3,23 +3,46 @@ package app.hapi.companion.feature.sessions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import app.hapi.companion.ui.components.Text
+import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonVariant
@@ -28,7 +51,12 @@ import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.components.HapiDialogError
 import app.hapi.companion.ui.components.HapiTextField
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.theme.hapi
+import app.hapi.data.api.ApiError
+import app.hapi.data.api.attachedJobDeleteConflict
 import app.hapi.data.api.isAttachedJobDeleteConflict
+import app.hapi.data.api.isJobChanged
+import app.hapi.protocol.wire.AttachedJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -50,15 +78,49 @@ private enum class RenameFailure(val words: Int) {
 }
 
 /**
- * Rename prompt (web `RenameSessionDialog`): the name in a field, and a
- * footer with Cancel at the start of the row and Save at its end — with
- * "Generate" (outlined) before Save when the hub suggests titles (capability
- * `titleSuggestion`).
+ * The rename dialog's padlock (web `RenameSessionDialog`'s inline svg): the
+ * body and a shackle that is closed while the title is locked and ajar while
+ * it is not — 24 to the view box, stroked 2 with round ends, drawn 20.
+ */
+private val TitleLockBody: String = "M6 11 h12 a2 2 0 0 1 2 2 v6 a2 2 0 0 1 -2 2 H6 a2 2 0 0 1 -2 -2 v-6 a2 2 0 0 1 2 -2 z"
+
+private fun titleLockGlyph(name: String, shackle: String): ImageVector = ImageVector.Builder(
+    name = name,
+    defaultWidth = 20.dp,
+    defaultHeight = 20.dp,
+    viewportWidth = 24f,
+    viewportHeight = 24f,
+).apply {
+    addPath(
+        pathData = addPathNodes("$TitleLockBody $shackle"),
+        fill = null,
+        stroke = SolidColor(Color.Black),
+        strokeLineWidth = 2f,
+        strokeLineCap = StrokeCap.Round,
+        strokeLineJoin = StrokeJoin.Round,
+    )
+}.build()
+
+/** The closed shackle: `M8 11V7a4 4 0 0 1 8 0v4`. */
+private val TitleLockedGlyph: ImageVector by lazy { titleLockGlyph("HapiTitleLocked", "M8 11 V7 a4 4 0 0 1 8 0 v4") }
+
+/** The ajar shackle: `M8 11V7a4 4 0 0 1 7.8-1`. */
+private val TitleUnlockedGlyph: ImageVector by lazy { titleLockGlyph("HapiTitleUnlocked", "M8 11 V7 a4 4 0 0 1 7.8 -1") }
+
+/**
+ * Rename prompt (web `RenameSessionDialog`): the name in a field with the
+ * title padlock at its end, and a footer with Cancel at the start of the row
+ * and Save at its end — with "Generate" (outlined) before Save when the hub
+ * suggests titles (capability `titleSuggestion`).
  *
  * It mirrors the web's save semantics: an **unedited** generated title saves
  * via [onConfirmGenerated] (the hub summary), while anything typed or edited
- * saves via [onConfirm] (a plain rename); an untouched name closes without a
- * request.
+ * saves via [onConfirm] (a plain rename); an untouched name with the padlock
+ * as it was closes without a request. The padlock alone ([onLockChange]) goes
+ * as `titleLocked` when the name was left alone; a manual rename carries the
+ * padlock's state with it; and a **cleared** name on a session with a custom
+ * name saves `null` — the custom name goes, the hub unlocks, and the
+ * conversation's own auto title shows again (the hint under the field says so).
  *
  * The dialog waits for the hub's answer (web `isPending`): while a save or a
  * generation is on its way Cancel is disabled, and Save reads "Saving…"
@@ -68,26 +130,41 @@ private enum class RenameFailure(val words: Int) {
  * (`dialog.rename.generateError`) — and the dialog stays, asking again. The
  * close button, back and a touch outside still close it, as on the web; of a
  * request that fails after that nothing is said, as on the web.
+ *
+ * @param initialTitleLocked `metadata.titleLocked` of the session (web `currentTitleLocked`).
+ * @param hasCustomName The session carries a pinned custom name (`metadata.name`): a cleared field then means "drop it".
+ * @param onConfirm Saves (web `onRename`): a string names the session with the padlock's state; `null` clears the custom name — the hub unlocks and the auto title returns. Throws when the hub refused.
+ * @param onLockChange Saves the padlock alone, the name left as it is (web `onRename(undefined, titleLocked)`).
+ * @param onConfirmGenerated Saves a generated title (web `onUpdateSummary`), with the padlock's state.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun RenameSessionDialog(
     initialName: String,
-    /** Saves; throws when the hub refused (web `onRename` / `onUpdateSummary`). */
-    onConfirm: suspend (String) -> Unit,
+    initialTitleLocked: Boolean = false,
+    hasCustomName: Boolean = false,
+    onConfirm: suspend (name: String?, titleLocked: Boolean) -> Unit,
+    onLockChange: suspend (locked: Boolean) -> Unit,
     onDismiss: () -> Unit,
     onSuggestTitle: (suspend () -> String)? = null,
-    onConfirmGenerated: (suspend (String) -> Unit)? = null,
+    onConfirmGenerated: (suspend (text: String, titleLocked: Boolean) -> Unit)? = null,
 ) {
     var name by remember { mutableStateOf(initialName) }
+    var titleLocked by remember { mutableStateOf(initialTitleLocked) }
     // Web's draftSource: 'manual' | 'generated'. Typing flips generated → manual,
     // so an edited suggestion saves as a rename, an untouched one as the summary.
     var generatedDraft by remember { mutableStateOf(false) }
+    // Web's draftEdited: anything typed into the field, including a clearing.
+    var draftEdited by remember { mutableStateOf(false) }
     var generating by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<RenameFailure?>(null) }
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val busy = generating || saving
+    // Cleared input on a custom-named session = drop the custom name and return the session
+    // to its agent-generated title; Save stays usable for it, as on the web.
+    val clearable = hasCustomName && draftEdited
 
     // The web's field is disabled from the moment the form is asked to work, so it loses the focus
     // (and the phone its keyboard): the ring and the caret go, and what failed is not behind the keys.
@@ -95,9 +172,12 @@ fun RenameSessionDialog(
 
     fun submit() {
         val trimmed = name.trim()
-        if (trimmed.isEmpty() || busy) return
-        // Unedited manual no-op: the web closes without a request.
-        if (!generatedDraft && trimmed == initialName.trim()) {
+        if (busy) return
+        val lockChanged = titleLocked != initialTitleLocked
+        val untouchedTitle = !draftEdited && !generatedDraft
+        val clearedCustom = clearable && trimmed.isEmpty()
+        // Nothing to ask: the web closes without a request.
+        if (untouchedTitle && !lockChanged || trimmed.isEmpty() && !clearedCustom) {
             onDismiss()
             return
         }
@@ -106,10 +186,18 @@ fun RenameSessionDialog(
             saving = true
             failure = null
             try {
-                if (generatedDraft && onConfirmGenerated != null) {
-                    onConfirmGenerated(trimmed)
-                } else {
-                    onConfirm(trimmed)
+                when {
+                    clearedCustom -> onConfirm(null, false)
+                    untouchedTitle && lockChanged -> onLockChange(titleLocked)
+                    generatedDraft && onConfirmGenerated != null -> {
+                        // The generated title flows through the summary fallback. On a
+                        // custom-named session the pinned metadata.name would keep winning
+                        // the title chain, so lift the pin first — the generated text
+                        // becomes the visible title again.
+                        if (hasCustomName) onConfirm(null, false)
+                        onConfirmGenerated(trimmed, titleLocked)
+                    }
+                    else -> onConfirm(trimmed, titleLocked)
                 }
                 // Saved: the dialog goes, once the caller's action has run to its answer.
                 onDismiss()
@@ -131,24 +219,66 @@ fun RenameSessionDialog(
             // The web's form is `mt-4` — 16px under the title (10px more than the slot's 6) —
             // and its parts 16px apart (`gap-4`): the field, what failed, then the footer.
             Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                // The web's form field: 16px of text in a 46px box, a ring in the button color while it has the focus.
-                HapiTextField(
-                    value = name,
-                    onValueChange = {
-                        name = it.take(255)
-                        generatedDraft = false
-                    },
-                    enabled = !busy,
-                    placeholder = stringResource(R.string.sessions_rename_placeholder),
-                    label = stringResource(R.string.sessions_rename_title),
-                    tag = "rename-session-field",
-                    onDone = { submit() },
-                    onEscape = onDismiss,
-                    modifier = Modifier.fillMaxWidth(),
-                    maxLength = 255,
-                    autoFocus = true,
-                )
+                Box(Modifier.fillMaxWidth()) {
+                    // The web's form field: 16px of text in a 46px box, a ring in the button color while it has the focus,
+                    // its last 48px kept free for the padlock.
+                    HapiTextField(
+                        value = name,
+                        onValueChange = {
+                            name = it.take(255)
+                            generatedDraft = false
+                            draftEdited = true
+                        },
+                        enabled = !busy,
+                        placeholder = stringResource(R.string.sessions_rename_placeholder),
+                        label = stringResource(R.string.sessions_rename_title),
+                        tag = "rename-session-field",
+                        onDone = { submit() },
+                        onEscape = onDismiss,
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLength = 255,
+                        autoFocus = true,
+                    )
+                    Box(Modifier.matchParentSize()) {
+                        // The web's padlock button: `absolute right-0 top-0 h-full w-11`, an `aria-pressed` toggle
+                        // the hint color paints, its `title` (lock or unlock) a long-press tooltip here.
+                        val lockLabel = stringResource(R.string.sessions_rename_title_lock)
+                        val lockHint = stringResource(if (titleLocked) R.string.sessions_rename_unlock_title else R.string.sessions_rename_lock_title)
+                        TooltipBox(
+                            positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                            tooltip = { PlainTooltip { Text(lockHint) } },
+                            state = rememberTooltipState(),
+                            modifier = Modifier.align(Alignment.CenterEnd),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .width(44.dp)
+                                    .clip(RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp))
+                                    .toggleable(value = titleLocked, enabled = !busy, role = Role.Button, onValueChange = { titleLocked = it })
+                                    .semantics { contentDescription = lockLabel }
+                                    .testTag("rename-session-lock"),
+                            ) {
+                                Icon(
+                                    imageVector = if (titleLocked) TitleLockedGlyph else TitleUnlockedGlyph,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.hapi.hint,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
+                }
                 failure?.let { HapiDialogError(stringResource(it.words)) }
+                // Web `dialog.rename.clearHint`: a cleared field on a custom-named session says what Save will do.
+                if (clearable && name.isBlank() && failure == null) {
+                    Text(
+                        text = stringResource(R.string.sessions_rename_clear_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                    )
+                }
             }
         },
         confirmButton = {},
@@ -188,10 +318,11 @@ fun RenameSessionDialog(
                     variant = HapiButtonVariant.Outline,
                 )
             }
+            // Web: `disabled={busy || (!name.trim() && !(hasCustomName && draftEdited))}`.
             HapiDialogConfirmButton(
                 stringResource(if (saving) R.string.sessions_rename_saving else R.string.sessions_action_rename_save),
                 onClick = { submit() },
-                enabled = name.isNotBlank() && !busy,
+                enabled = (name.isNotBlank() || clearable) && !busy,
             )
         },
     )
@@ -276,6 +407,18 @@ internal fun ArchiveSessionDialog(
  * disabled. An error appears below the description and leaves the dialog open
  * for another confirmation. The close button, back and a touch outside still
  * dismiss it, as on the web.
+ *
+ * A 409 `attached_job_running` whose `canClearStale` is `true` names a job
+ * that stopped reporting: the dialog then asks a **second** time, about that
+ * record alone (web `blockedJob` — "removing its meter does not stop the
+ * process or delete the session"), and [onClearStaleJob] runs `POST
+ * /sessions/:id/jobs/:key/clear-stale`. When it is gone the delete prompt is
+ * back for the operator to confirm the session itself; a `job_changed` 409
+ * keeps the record and the prompt says so; any other refusal stays in the red
+ * block, the second prompt still open to try again. Nothing of the session is
+ * deleted by the clearing.
+ *
+ * @param onClearStaleJob Removes the record of the stale job the hub named (web `api.clearStaleSessionJob`); throws when the hub refused. Null keeps the second prompt away.
  */
 @Composable
 fun DeleteSessionDialog(
@@ -286,10 +429,72 @@ fun DeleteSessionDialog(
     scratchlistCount: Int = 0,
     botName: String? = null,
     hasRunningAttachedJob: Boolean = false,
+    onClearStaleJob: (suspend (AttachedJob) -> Unit)? = null,
 ) {
     var pending by remember { mutableStateOf(false) }
     var refusal by remember { mutableStateOf<DialogRefusal?>(null) }
+    // The job a 409 named and the hub said may go: while set, the dialog is the second prompt about it.
+    var blockedJob by remember { mutableStateOf<AttachedJob?>(null) }
+    var clearing by remember { mutableStateOf(false) }
+    var clearRefusal by remember { mutableStateOf<DialogRefusal?>(null) }
+    // The clearing answered `job_changed`: the delete prompt says that instead of its description (web `jobChanged`).
+    var jobChanged by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    blockedJob?.let { job ->
+        HapiAlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(stringResource(R.string.sessions_delete_clear_stale)) },
+            text = {
+                // The web's description sits 8px under the title and reads from the left.
+                Box(Modifier.padding(top = 8.dp)) {
+                    Text(
+                        text = stringResource(R.string.sessions_delete_clear_stale_detail, job.label),
+                        style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start),
+                    )
+                }
+            },
+            // What the clearing's refusal said, 12px under its description (`mt-3`).
+            content = clearRefusal?.let { said -> { HapiDialogError(said.words()) } },
+            confirmButton = {
+                HapiDialogConfirmButton(
+                    // Web: the same label while it works (`confirmingLabel`).
+                    stringResource(R.string.sessions_delete_clear_stale),
+                    onClick = {
+                        if (clearing) return@HapiDialogConfirmButton
+                        clearing = true
+                        clearRefusal = null
+                        scope.launch {
+                            try {
+                                onClearStaleJob?.invoke(job)
+                                // Gone: the delete prompt is back, the record no longer in its way.
+                                blockedJob = null
+                            } catch (cancellation: CancellationException) {
+                                throw cancellation
+                            } catch (error: Exception) {
+                                if (isJobChanged(error)) {
+                                    // The record moved under the confirmation and was kept: the delete prompt says so.
+                                    jobChanged = true
+                                    blockedJob = null
+                                } else {
+                                    clearRefusal = dialogRefusal(error)
+                                }
+                            } finally {
+                                clearing = false
+                            }
+                        }
+                    },
+                    enabled = !clearing,
+                    variant = HapiButtonVariant.Destructive,
+                )
+            },
+            dismissButton = {
+                HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss, enabled = !clearing)
+            },
+        )
+        return
+    }
+
     val said = refusal
     HapiAlertDialog(
         onDismissRequest = onDismiss,
@@ -304,10 +509,16 @@ fun DeleteSessionDialog(
             }
             val jobWarning = if (hasRunningAttachedJob) stringResource(R.string.sessions_delete_attached_job) else null
             val botWarning = botName?.let { stringResource(R.string.sessions_bot_home_delete_warning, it) }
+            // Web: `jobChanged ? t('dialog.delete.jobChanged') : props.description` — the job's news stands alone.
+            val description = if (jobChanged) {
+                stringResource(R.string.sessions_delete_job_changed)
+            } else {
+                listOfNotNull(base, scratchlistWarning, jobWarning, botWarning).joinToString(" ")
+            }
             // The web's description sits 8px under the title and reads from the left.
             Box(Modifier.padding(top = 8.dp)) {
                 Text(
-                    text = listOfNotNull(base, scratchlistWarning, jobWarning, botWarning).joinToString(" "),
+                    text = description,
                     style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start),
                 )
             }
@@ -327,6 +538,7 @@ fun DeleteSessionDialog(
                     if (pending) return@HapiDialogConfirmButton
                     pending = true
                     refusal = null
+                    jobChanged = false
                     scope.launch {
                         try {
                             onConfirm()
@@ -335,12 +547,19 @@ fun DeleteSessionDialog(
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (error: Exception) {
-                            // Both Web entry points format the conflict before it reaches the
-                            // confirm dialog, even when the 409 includes the job's label.
-                            refusal = if (isAttachedJobDeleteConflict(error)) {
-                                DialogRefusal.AttachedJobConflict
+                            val conflict = attachedJobDeleteConflict(error)
+                            if (conflict != null && conflict.canClearStale && onClearStaleJob != null) {
+                                // The hub names a job that stopped reporting and says its record may go:
+                                // ask about that alone first; the delete is confirmed again after it.
+                                blockedJob = conflict.job
                             } else {
-                                deleteRefusal(error)
+                                // Both Web entry points format the conflict before it reaches the
+                                // confirm dialog, even when the 409 includes the job's label.
+                                refusal = if (isAttachedJobDeleteConflict(error)) {
+                                    DialogRefusal.AttachedJobConflict
+                                } else {
+                                    deleteRefusal(error)
+                                }
                             }
                         } finally {
                             pending = false
@@ -390,7 +609,7 @@ fun MarkAllReadDialog(
 @Composable
 private fun RenameSessionDialogPreview() {
     HapiTheme {
-        RenameSessionDialog(initialName = "Fixture sweep", onConfirm = {}, onDismiss = {})
+        RenameSessionDialog(initialName = "Fixture sweep", onConfirm = { _, _ -> }, onLockChange = {}, onDismiss = {})
     }
 }
 
@@ -400,7 +619,10 @@ private fun RenameSessionDialogRefusedPreview() {
     HapiTheme {
         RenameSessionDialog(
             initialName = "Fixture sweep",
-            onConfirm = { throw IllegalStateException("refused") },
+            initialTitleLocked = true,
+            hasCustomName = true,
+            onConfirm = { _, _ -> throw IllegalStateException("refused") },
+            onLockChange = {},
             onDismiss = {},
             onSuggestTitle = { "A swept fixture" },
         )
@@ -420,6 +642,28 @@ private fun DeleteSessionDialogPreview() {
 private fun DeleteSessionDialogWithScratchlistPreview() {
     HapiTheme {
         DeleteSessionDialog(sessionTitle = "Fixture sweep", scratchlistCount = 3, onConfirm = {}, onDismiss = {})
+    }
+}
+
+@Preview
+@Composable
+private fun DeleteSessionDialogStaleJobPreview() {
+    HapiTheme {
+        var blocked by remember { mutableStateOf(true) }
+        DeleteSessionDialog(
+            sessionTitle = "Fixture sweep",
+            onConfirm = {
+                if (blocked) {
+                    throw ApiError(
+                        409,
+                        code = "attached_job_running",
+                        body = """{"canClearStale":true,"job":{"key":"import","label":"Nightly import","heartbeatAt":1,"startedAt":1,"updatedAt":1}}""",
+                    )
+                }
+            },
+            onDismiss = {},
+            onClearStaleJob = { blocked = false },
+        )
     }
 }
 

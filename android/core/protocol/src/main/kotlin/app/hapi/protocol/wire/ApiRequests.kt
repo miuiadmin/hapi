@@ -122,11 +122,13 @@ data class RewindConversationRequest(
     val boundary: ForkBoundary? = null,
 )
 
-/** `PATCH /api/sessions/:id` (`RenameSessionRequestSchema`, 1–255 chars). */
-@Serializable
-data class RenameSessionRequest(
-    val name: String,
-)
+/**
+ * `PATCH /api/sessions/:id` (`RenameSessionRequestSchema`, 1–255 chars) is
+ * built as a raw object by `HapiApi.renameSession`: its `name` is three-valued
+ * on the wire (a string sets it, an explicit JSON `null` clears it back to the
+ * auto title, absent leaves it), and [HapiJson]'s `explicitNulls = false`
+ * would elide the `null` from a DTO.
+ */
 
 /** `PATCH /api/sessions/:id {translateInput}` — 400 when enabling on a hub without a provider. */
 @Serializable
@@ -134,10 +136,28 @@ data class SetSessionTranslateInputRequest(
     val translateInput: Boolean,
 )
 
-/** `PATCH /api/sessions/:id/summary` (`UpdateSessionSummaryRequestSchema`, 1–255 chars). */
+/**
+ * `PATCH /api/sessions/:id/summary` (`UpdateSessionSummaryRequestSchema`,
+ * 1–255 chars), with the title lock as the rename dialog's padlock has it
+ * (web `updateSessionSummary(text, titleLocked)`); absent leaves the lock alone.
+ */
 @Serializable
 data class UpdateSessionSummaryRequest(
     val text: String,
+    val titleLocked: Boolean? = null,
+)
+
+/**
+ * `POST /api/sessions/:id/jobs/:jobKey/clear-stale` (hub `jobObservation`,
+ * `.strict()`): the exact record the operator confirmed. An older hub without
+ * the route never sees it as an unconditional clear. No `runId` when the job
+ * was created without one — the hub compares what it has.
+ */
+@Serializable
+data class ClearStaleSessionJobRequest(
+    val runId: String? = null,
+    val startedAt: Long,
+    val heartbeatAt: Long,
 )
 
 /** `PUT /api/sessions/:id/pin` (`SetSessionPinnedRequestSchema`). */

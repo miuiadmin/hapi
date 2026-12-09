@@ -6,8 +6,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -19,11 +17,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.feature.sessions.modelUnavailableReason
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
@@ -31,15 +31,25 @@ import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.protocol.catalog.CatalogOption
 import app.hapi.protocol.wire.BranchConversationRequest
 import app.hapi.protocol.wire.branchRequestModel
 import java.util.UUID
 import kotlinx.coroutines.launch
 
+/**
+ * One model the branch can be created on. A row the machine cannot use is
+ * listed, [disabled], with the hub's code of why ([disabledReason]) for the
+ * dialog to put in words; [group] is the gateway the model lives on, when the
+ * hub's catalog named it — rows of one gateway sit under its name (web
+ * `ModelSelectorOption`'s `group`).
+ */
 data class BranchModelOption(
     val id: String,
     val label: String,
     val disabled: Boolean = false,
+    val group: String? = null,
+    val disabledReason: String? = null,
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -88,19 +98,22 @@ fun BranchConversationDialog(
         onDismissRequest = { if (!pending) onDismiss() },
         title = { Text(stringResource(R.string.branch_title)) },
         text = {
+            Text(
+                text = stringResource(R.string.branch_description),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+            )
+        },
+        // The form is the dialog's body (`content`): the component scrolls it inside three quarters of the window
+        // and keeps the buttons under it, where the `text` slot — unbounded — pushed them off the phone once the
+        // model list named every model instead of the first eight.
+        content = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
                     .testTag("branch-conversation-dialog"),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.branch_description),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.hapi.hint,
-                )
-
                 if (messageLocalId != null || messageId != null) {
                     SectionTitle(stringResource(R.string.branch_boundary))
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -148,21 +161,31 @@ fun BranchConversationDialog(
                 }
 
                 SectionTitle(stringResource(R.string.branch_model))
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = selectedModel.isEmpty(),
-                        onClick = { if (!pending) selectedModel = "" },
-                        label = { Text(stringResource(R.string.branch_default_model)) },
-                    )
-                    modelOptions.take(8).forEach { opt ->
-                        FilterChip(
-                            selected = selectedModel == opt.id,
-                            enabled = !pending && !opt.disabled && !modelsLoading,
-                            onClick = { selectedModel = opt.id },
-                            label = { Text(opt.label) },
+                // The dialog's own first row for the default, in the page's language (the hub knows no model called
+                // `auto`, so a branch never asks for one), then every model the list has — not the first few — each
+                // under its gateway, a row this machine cannot use greyed out with the reason beside it (web
+                // `BranchConversationDialog`: the same list the new-session form reads, by `<optgroup>`).
+                val defaultLabel = stringResource(R.string.branch_default_model)
+                val modelRows = remember(modelOptions, defaultLabel) {
+                    listOf(CatalogOption(value = null, label = defaultLabel)) + modelOptions.map { opt ->
+                        CatalogOption(
+                            value = opt.id,
+                            label = opt.label,
+                            group = opt.group,
+                            enabled = !opt.disabled,
+                            unavailableReason = opt.disabledReason,
                         )
                     }
                 }
+                val context = LocalContext.current
+                ModelPickerRows(
+                    options = modelRows,
+                    isSelected = { option -> if (option.value == null) selectedModel.isEmpty() else selectedModel == option.value },
+                    pickEnabled = { option -> !pending && !modelsLoading && option.enabled },
+                    disabledReason = { option -> modelUnavailableReason(context, option.unavailableReason) },
+                    onPick = { option -> if (!pending) selectedModel = option.value.orEmpty() },
+                    gatewayReason = { code -> modelUnavailableReason(context, code) },
+                )
                 modelsError?.let { msg ->
                     Text(
                         text = msg.ifBlank { stringResource(R.string.branch_models_error) },

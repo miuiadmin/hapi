@@ -1,8 +1,12 @@
 package app.hapi.data.api
 
+import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.HapiJson
+import app.hapi.protocol.wire.boolOrNull
 import app.hapi.protocol.wire.objOrNull
 import app.hapi.protocol.wire.stringOrNull
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 
 /**
  * Non-2xx hub response (`docs/api/client-contract/errors.md`), the native twin
@@ -92,3 +96,44 @@ fun isAttachedJobDeleteConflict(error: Throwable): Boolean {
     val said = hubErrorSentence(error.body) ?: code
     return said?.contains(ATTACHED_JOB_PHRASE, ignoreCase = true) == true
 }
+
+/**
+ * What a 409 `attached_job_running` says of the job that kept the session from
+ * being deleted (web `DeleteSessionDialog`'s `conflict`): the [job] itself, and
+ * whether the hub would let the operator remove its record — [canClearStale]
+ * is `true` only for a job that has not reported for the stale window
+ * (`canClearStale: isAttachedJobStale(job)`), and then the dialog asks a
+ * second time before `POST /sessions/:id/jobs/:key/clear-stale`.
+ */
+class AttachedJobDeleteConflict(val job: AttachedJob, val canClearStale: Boolean)
+
+/**
+ * The [AttachedJobDeleteConflict] a delete refusal names, or null when the
+ * refusal is not that conflict or names no job the client can read (the
+ * web's `parseAttachedJob` returning null falls through to the hub's own
+ * sentence). Total: a half-shaped `job` is no job.
+ */
+fun attachedJobDeleteConflict(error: Throwable): AttachedJobDeleteConflict? {
+    if (!isAttachedJobDeleteConflict(error) || error !is ApiError) return null
+    val parsed = error.body?.let { body ->
+        try {
+            Json.parseToJsonElement(body).objOrNull
+        } catch (_: Exception) {
+            null
+        }
+    } ?: return null
+    val jobElement = parsed["job"]?.takeUnless { it is JsonNull } ?: return null
+    val job = try {
+        HapiJson.decodeFromJsonElement(AttachedJob.serializer(), jobElement)
+    } catch (_: Exception) {
+        return null
+    }
+    return AttachedJobDeleteConflict(job, canClearStale = parsed["canClearStale"].boolOrNull == true)
+}
+
+/** The hub's stable code of a refused stale-job clearing: the record moved under the confirmation (`POST .../clear-stale` 409). */
+private const val JOB_CHANGED_CODE = "job_changed"
+
+/** The 409 `job_changed` of `clear-stale`: the job's generation or heartbeat no longer matches what the operator confirmed. */
+fun isJobChanged(error: Throwable): Boolean =
+    error is ApiError && error.status == 409 && error.code == JOB_CHANGED_CODE
