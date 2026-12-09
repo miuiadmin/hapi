@@ -1,6 +1,7 @@
 package app.hapi.companion.di
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
@@ -13,18 +14,14 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
-/**
- * [SessionGroupDisplayPrefs] over the group DataStore (the collapse overrides'
- * store, a different key per hub): one JSON blob per hub, `display:$hubKey`.
- * Unreadable prefs degrade to no settings (ThemePrefs precedent).
- */
+/** One JSON blob per hub in `hapi_prefs`; collapse overrides remain in their separate store. */
 internal class DataStoreSessionGroupDisplayPrefs(
     private val dataStore: DataStore<Preferences>,
 ) : SessionGroupDisplayPrefs {
 
     override fun settings(hubKey: String): Flow<GroupDisplaySettings> = dataStore.data
         .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
-        .map { prefs -> SessionGroupDisplayPrefs.decode(prefs[key(hubKey)]) }
+        .map { prefs -> read(prefs, hubKey) }
         .distinctUntilChanged()
 
     override suspend fun setName(hubKey: String, groupKey: String, name: String?) {
@@ -44,17 +41,23 @@ internal class DataStoreSessionGroupDisplayPrefs(
     }
 
     override suspend fun replace(hubKey: String, settings: GroupDisplaySettings) {
-        dataStore.edit { prefs ->
+        dataStore.edit { write(it, hubKey, settings) }
+    }
+
+    private suspend fun update(hubKey: String, edit: (GroupDisplaySettings) -> GroupDisplaySettings) {
+        dataStore.edit { write(it, hubKey, edit(read(it, hubKey))) }
+    }
+
+    companion object {
+        const val PREFIX = "display:"
+        fun key(hubKey: String): Preferences.Key<String> = stringPreferencesKey("$PREFIX$hubKey")
+
+        fun read(prefs: Preferences, hubKey: String): GroupDisplaySettings =
+            SessionGroupDisplayPrefs.decode(prefs.asMap()[key(hubKey)] as? String)
+
+        fun write(prefs: MutablePreferences, hubKey: String, settings: GroupDisplaySettings) {
             if (settings.names.isEmpty() && settings.pinned.isEmpty()) prefs.remove(key(hubKey))
             else prefs[key(hubKey)] = SessionGroupDisplayPrefs.encode(settings)
         }
     }
-
-    private suspend fun update(hubKey: String, edit: (GroupDisplaySettings) -> GroupDisplaySettings) {
-        dataStore.edit { prefs ->
-            prefs[key(hubKey)] = SessionGroupDisplayPrefs.encode(edit(SessionGroupDisplayPrefs.decode(prefs[key(hubKey)])))
-        }
-    }
-
-    private fun key(hubKey: String): Preferences.Key<String> = stringPreferencesKey("display:$hubKey")
 }

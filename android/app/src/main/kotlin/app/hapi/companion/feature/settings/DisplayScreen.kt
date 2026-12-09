@@ -1,12 +1,5 @@
 package app.hapi.companion.feature.settings
 
-import android.Manifest
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.os.Build
-import android.provider.Settings as AndroidSettings
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,10 +36,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import androidx.core.app.NotificationManagerCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.hapi.companion.R
 import app.hapi.companion.di.LocalAppGraph
+import app.hapi.companion.fcm.BadgeNotificationStatus
 import app.hapi.companion.feature.terminal.TerminalFontSizes
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
@@ -56,6 +49,7 @@ import app.hapi.companion.ui.theme.ThemeColor
 import app.hapi.companion.ui.theme.ThemeColorKey
 import app.hapi.companion.ui.theme.ThemeColors
 import app.hapi.companion.ui.theme.hapiTokens
+import java.io.IOException
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
@@ -76,13 +70,7 @@ fun SettingsDisplayScreen(
     val colors = LocalThemeColors.current
     val terminalSize by graph.terminalFontPrefs.sizeSp.collectAsState(initial = TerminalFontSizes.DEFAULT)
     val context = LocalContext.current
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
-    var permissionGeneration by remember { mutableStateOf(0) }
-    val notificationsEnabled = remember(context, lifecycle, permissionGeneration) { NotificationManagerCompat.from(context).areNotificationsEnabled() }
-    val requestPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-        permissionGeneration++
-        graph.refreshBadgeEnvironment()
-    }
+    val notificationAccess = LocalBadgeNotificationAccess.current
 
     SettingsDisplayContent(
         settings = settings,
@@ -97,14 +85,10 @@ fun SettingsDisplayScreen(
         onSetBaselineMode = viewModel::setBaselineMode,
         onSetAppBadgeEnabled = { enabled ->
             viewModel.setAppBadgeEnabled(enabled)
-            if (enabled && Build.VERSION.SDK_INT >= 33 &&
-                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) requestPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            if (enabled) notificationAccess.requestPermission()
         },
-        onOpenBadgeNotificationSettings = if (!notificationsEnabled) ({
-            val intent = Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
-            runCatching { context.startActivity(intent) }
-        }) else null,
+        badgeNotificationStatus = notificationAccess.status,
+        onOpenBadgeNotificationSettings = { openBadgeNotificationSettings(context) },
         terminalFontSize = terminalSize,
         onSetTerminalFontSize = graph.terminalFontPrefs::save,
         onSetSessionListStatusMode = viewModel::setSessionListStatusMode,
@@ -147,11 +131,14 @@ internal fun SettingsDisplayContent(
     onSetEagerLoading: (Boolean) -> Unit = {},
     onSetBaselineMode: (Boolean) -> Unit = {},
     onSetAppBadgeEnabled: (Boolean) -> Unit = {},
-    onOpenBadgeNotificationSettings: (() -> Unit)? = null,
+    badgeNotificationStatus: BadgeNotificationStatus = BadgeNotificationStatus.UNAVAILABLE,
+    onOpenBadgeNotificationSettings: () -> Boolean = { false },
     terminalFontSize: Int? = null,
-    onSetTerminalFontSize: (Int) -> Unit = {},
+    onSetTerminalFontSize: suspend (Int) -> Unit = {},
     appearanceColors: (@Composable () -> Unit)? = null,
 ) {
+    val scope = rememberCoroutineScope()
+    var showManualBadgePath by rememberSaveable { mutableStateOf(false) }
     SettingsPage(
         title = stringResource(R.string.settings_category_display),
         onBack = onBack,
@@ -179,14 +166,34 @@ internal fun SettingsDisplayContent(
                 description = stringResource(R.string.settings_display_app_badge_description),
                 modifier = Modifier.testTag("settings-app-badge"),
                 checked = settings.appBadgeEnabled,
-                onCheckedChange = onSetAppBadgeEnabled,
+                onCheckedChange = { enabled ->
+                    if (!enabled) showManualBadgePath = false
+                    onSetAppBadgeEnabled(enabled)
+                },
             )
-            if (settings.appBadgeEnabled && onOpenBadgeNotificationSettings != null) {
+            if (settings.appBadgeEnabled) {
                 SettingsDivider()
+                val reason = when (badgeNotificationStatus) {
+                    BadgeNotificationStatus.AVAILABLE, BadgeNotificationStatus.UNAVAILABLE -> null
+                    BadgeNotificationStatus.PERMISSION_REQUIRED -> R.string.settings_notification_entry_permission_required
+                    BadgeNotificationStatus.APP_BLOCKED -> R.string.settings_notification_entry_app_blocked
+                    BadgeNotificationStatus.CHANNEL_BLOCKED -> R.string.settings_notification_entry_channel_blocked
+                    BadgeNotificationStatus.CHANNEL_BADGES_DISABLED -> R.string.settings_notification_entry_channel_badges_disabled
+                }
                 SettingsLinkRow(
-                    label = stringResource(R.string.settings_display_app_badge_notifications),
-                    onClick = onOpenBadgeNotificationSettings,
+                    label = stringResource(R.string.settings_notification_entry_title),
+                    description = reason?.let { stringResource(it) },
+                    modifier = Modifier.testTag("settings-app-badge-notification-entry"),
+                    onClick = { showManualBadgePath = !onOpenBadgeNotificationSettings() },
                 )
+                if (showManualBadgePath) {
+                    Text(
+                        text = stringResource(R.string.settings_notification_entry_manual_path, stringResource(R.string.channel_app_badge)),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                            .testTag("settings-app-badge-notification-manual-path"),
+                    )
+                }
             }
             SettingsDivider()
             SettingsChoiceGroup(
@@ -334,7 +341,15 @@ internal fun SettingsDisplayContent(
                     label = stringResource(R.string.settings_display_terminal_font_size),
                     options = TerminalFontSizes.values.map { ChoiceOption(label = stringResource(R.string.settings_display_terminal_font_option, it), value = it) },
                     selected = terminalFontSize,
-                    onSelect = onSetTerminalFontSize,
+                    onSelect = { size ->
+                        scope.launch {
+                            try {
+                                onSetTerminalFontSize(size)
+                            } catch (_: IOException) {
+                                // The row still reflects the last persisted selection.
+                            }
+                        }
+                    },
                     columns = TerminalFontSizes.values.size,
                 )
             }

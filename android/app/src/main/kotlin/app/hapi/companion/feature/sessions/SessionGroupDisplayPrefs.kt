@@ -68,7 +68,7 @@ interface SessionGroupDisplayPrefs {
                 val entry = value as? JsonObject ?: return@forEach
                 (entry["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                     ?.trim()?.takeIf { it.isNotEmpty() }?.let { names[key] = it }
-                if ((entry["pinned"] as? JsonPrimitive)?.booleanOrNull == true) pinned += key
+                if ((entry["pinned"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true) pinned += key
             }
             return GroupDisplaySettings(names = names, pinned = pinned)
         }

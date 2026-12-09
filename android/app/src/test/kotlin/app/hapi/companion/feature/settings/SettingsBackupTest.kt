@@ -1,6 +1,15 @@
 package app.hapi.companion.feature.settings
 
+import android.app.Application
+import android.content.Context
+import androidx.datastore.core.DataMigration
+import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.test.core.app.ApplicationProvider
+import app.hapi.companion.di.BackupPrefsMigration
 import app.hapi.companion.di.DataStoreSessionGroupDisplayPrefs
 import app.hapi.companion.feature.chat.composer.DataStoreDictationPrefs
 import app.hapi.companion.feature.directorybrowser.DataStoreDirectoryBrowserPrefs
@@ -13,7 +22,7 @@ import app.hapi.companion.feature.sessions.DataStoreSessionExportFormatStore
 import app.hapi.companion.feature.sessions.GroupDisplaySettings
 import app.hapi.companion.feature.sessions.SessionListOrderPrefs
 import app.hapi.companion.feature.sessions.SessionListStatus
-import app.hapi.companion.feature.terminal.TerminalFontPrefs
+import app.hapi.companion.feature.terminal.DataStoreTerminalFontPrefs
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.companion.ui.theme.ThemeColorAppearance
 import app.hapi.companion.ui.theme.ThemeColorKey
@@ -21,16 +30,25 @@ import app.hapi.protocol.chat.SessionExportFormat
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -41,19 +59,16 @@ import kotlinx.serialization.json.put
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
 class SettingsBackupTest {
     @get:Rule val tmp = TemporaryFolder()
 
-    private class TerminalFont : TerminalFontPrefs {
-        private var current: Int? = null
-        override fun load() = current
-        override fun save(sizeSp: Int) { current = sizeSp }
-        override fun reset() { current = null }
-    }
-
-    private class Stores(scope: CoroutineScope, file: File) {
-        val data = PreferenceDataStoreFactory.create(scope = scope) { file }
+    private class Stores(val data: DataStore<Preferences>) {
         val theme = ThemePrefs(data)
         val language = LanguagePrefs(data)
         val display = DataStoreDisplayPrefs(data)
@@ -68,37 +83,42 @@ class SettingsBackupTest {
         val shortcuts = DataStoreChatShortcutsPrefs(data)
         val directorySort = DirectorySortPrefs(data)
         val browser = DataStoreDirectoryBrowserPrefs(data)
-        val terminal = TerminalFont()
+        val terminal = DataStoreTerminalFontPrefs(data)
 
-        fun gateway() = SettingsBackupGateway(
-            hubUrl = HUB,
-            themePrefs = theme,
-            languagePrefs = language,
-            displayPrefs = display,
-            chatPrefs = chat,
-            codeWrapPrefs = wrap,
-            markdownPreviewPrefs = markdown,
-            sessionListOrderPrefs = order,
-            sessionExportFormatStore = format,
-            dictationPrefs = dictation,
-            sessionGroupDisplayPrefs = groups,
-            voicePrefs = voice,
-            chatShortcutsPrefs = shortcuts,
-            directorySortPrefs = directorySort,
-            directoryBrowserPrefs = browser,
-            terminalFontPrefs = terminal,
-            passthrough = SettingsBackupPassthrough(data),
-            nowIso = { "2026-12-06T20:00:00Z" },
-        )
+        fun gateway(store: DataStore<Preferences> = data) = SettingsBackupGateway(HUB, store) { "2026-12-06T20:00:00Z" }
     }
 
-    private suspend fun withStores(block: suspend (Stores) -> Unit) {
+    private suspend fun withDataStore(
+        file: File,
+        migrations: List<DataMigration<Preferences>> = emptyList(),
+        block: suspend (DataStore<Preferences>) -> Unit,
+    ) {
         val job = SupervisorJob()
         val scope = CoroutineScope(Dispatchers.IO + job)
         try {
-            block(Stores(scope, File(tmp.root, "settings.preferences_pb")))
+            block(PreferenceDataStoreFactory.create(migrations = migrations, scope = scope) { file })
         } finally {
             job.cancelAndJoin()
+        }
+    }
+
+    private suspend fun withStores(
+        file: File = File(tmp.root, "settings.preferences_pb"),
+        migrations: List<DataMigration<Preferences>> = emptyList(),
+        block: suspend (Stores) -> Unit,
+    ) = withDataStore(file, migrations) { block(Stores(it)) }
+
+    /** Observe call counts without replacing the underlying DataStore's reads, edits or I/O. */
+    private class CountedStore(private val delegate: DataStore<Preferences>) : DataStore<Preferences> {
+        val reads = AtomicInteger()
+        val edits = AtomicInteger()
+        override val data = flow {
+            reads.incrementAndGet()
+            emitAll(delegate.data)
+        }
+        override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences {
+            edits.incrementAndGet()
+            return delegate.updateData(transform)
         }
     }
 
@@ -108,7 +128,7 @@ class SettingsBackupTest {
             val fixture = fixture()
             assertEquals(54, fixture.settings.size)
             assertEquals(fixture.settings.keys, WebSettingsKey.entries.map { it.storageKey }.toSet())
-            assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(fixture)))
+            assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(fixture)).language)
             assertEquals(ThemeMode.OLED, s.theme.settings.first().mode)
             assertEquals(ColorThemePreset.NORD, s.theme.settings.first().preset)
             assertEquals("#a0b1c2", s.theme.themeColors.first()[ThemeColorAppearance.LIGHT]?.get(ThemeColorKey.BACKGROUND)?.hex)
@@ -179,7 +199,7 @@ class SettingsBackupTest {
                 "hapi-voice-id" to "old-voice",
                 "hapi-voice-personality" to """{"customPrompt":" Legacy notes "}""",
             ))
-            assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(legacy)))
+            assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(legacy)).language)
             val out = decode(s.gateway().exportJson()).settings
             assertEquals("zh-CN", out["hapi-lang"])
             assertEquals("active", out["hapi-session-list-status"])
@@ -201,7 +221,7 @@ class SettingsBackupTest {
             s.groups.setName("https://other.test", "m2::/repo", "Do not touch")
 
             val cleared = s.gateway().importJson("""{"format":"hapi-web-settings","version":1,"settings":{}}""")
-            assertEquals(AppLanguage.SYSTEM, cleared)
+            assertEquals(AppLanguage.SYSTEM, cleared.language)
             assertEquals(ThemeSettings(dynamicColor = true), s.theme.settings.first())
             assertTrue(s.theme.themeColors.first().isEmpty())
             assertEquals(DisplaySettings(), s.display.settings.first())
@@ -272,9 +292,188 @@ class SettingsBackupTest {
         }
     }
 
+    @Test
+    fun `migration copies only valid font and display keys and an empty replacement survives restart`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val terminal = context.getSharedPreferences("terminal_prefs", Context.MODE_PRIVATE)
+        assertTrue(terminal.edit().putInt("font_size_sp", 15).commit())
+        val hubDisplay = stringPreferencesKey("display:$HUB")
+        val otherDisplay = stringPreferencesKey("display:$OTHER_HUB")
+        val badDisplay = stringPreferencesKey("display:https://invalid.test")
+        val collapse = stringPreferencesKey("collapsed:$HUB")
+        withDataStore(File(tmp.root, "legacy-groups.preferences_pb")) { legacy ->
+            legacy.edit {
+                it[hubDisplay] = """{"m1::/repo":{"name":" Legacy ","pinned":true}}"""
+                it[otherDisplay] = """{"m2::/repo":{"name":"Other"}}"""
+                it[badDisplay] = """{"bad":{"name":"  ","pinned":"true"}}"""
+                it[collapse] = """{"m1::/repo":true}"""
+            }
+            val oldSnapshot = legacy.data.first()
+            val migrations = listOf(BackupPrefsMigration(context, legacy))
+            withStores(migrations = migrations) { s ->
+                val migrated = s.data.data.first()
+                assertTrue(migrated[BackupPrefsMigration.MIGRATED] == true)
+                assertNull(migrated[collapse])
+                assertNull(migrated[badDisplay])
+                assertEquals(15, s.terminal.load())
+                assertEquals(GroupDisplaySettings(mapOf("m1::/repo" to "Legacy"), setOf("m1::/repo")), s.groups.settings(HUB).first())
+                assertEquals(mapOf("m2::/repo" to "Other"), s.groups.settings(OTHER_HUB).first().names)
+                assertEquals("15", decode(s.gateway().exportJson()).settings["hapi-terminal-font-size"])
+                s.terminal.save(17)
+                s.groups.setName(OTHER_HUB, "m2::/repo", "New name")
+                s.gateway().importJson(encode(SettingsBackupFile()))
+                assertEquals(oldSnapshot, legacy.data.first())
+                assertEquals(15, terminal.getInt("font_size_sp", 0))
+            }
+            withStores(migrations = migrations) { s ->
+                val afterRestart = s.data.data.first()
+                assertTrue(afterRestart[BackupPrefsMigration.MIGRATED] == true)
+                assertNull(afterRestart[collapse])
+                assertNull(s.terminal.load())
+                assertEquals(GroupDisplaySettings(), s.groups.settings(HUB).first())
+                assertEquals(mapOf("m2::/repo" to "New name"), s.groups.settings(OTHER_HUB).first().names)
+                assertNull(decode(s.gateway().exportJson()).settings["hapi-terminal-font-size"])
+            }
+        }
+    }
+
+    @Test
+    fun `migration ignores wrong type and out of range legacy terminal sizes`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val terminal = context.getSharedPreferences("terminal_prefs", Context.MODE_PRIVATE)
+        withDataStore(File(tmp.root, "legacy-groups.preferences_pb")) { legacy ->
+            val migrations = listOf(BackupPrefsMigration(context, legacy))
+            assertTrue(terminal.edit().putString("font_size_sp", "15").commit())
+            withStores(File(tmp.root, "wrong-type.preferences_pb"), migrations) { s ->
+                assertNull(s.terminal.load())
+                assertTrue(s.data.data.first()[BackupPrefsMigration.MIGRATED] == true)
+            }
+            assertTrue(terminal.edit().putInt("font_size_sp", 19).commit())
+            withStores(File(tmp.root, "wrong-size.preferences_pb"), migrations) { s ->
+                assertNull(s.terminal.load())
+                assertTrue(s.data.data.first()[BackupPrefsMigration.MIGRATED] == true)
+            }
+        }
+    }
+
+    @Test
+    fun `legacy read failure leaves migration pending until old storage can be read`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val legacyFile = tmp.newFolder("legacy-unreadable.preferences_pb")
+        val currentFile = File(tmp.root, "settings.preferences_pb")
+        withDataStore(legacyFile) { legacy ->
+            withStores(currentFile, listOf(BackupPrefsMigration(context, legacy))) { s ->
+                assertFailsWith<IOException> { s.gateway().exportJson() }
+                assertFalse(currentFile.exists())
+                assertTrue(legacyFile.delete())
+                legacy.edit { it[stringPreferencesKey("display:$HUB")] = """{"m::/repo":{"name":"Recovered"}}""" }
+                assertTrue(s.data.data.first()[BackupPrefsMigration.MIGRATED] == true)
+                assertEquals(mapOf("m::/repo" to "Recovered"), s.groups.settings(HUB).first().names)
+            }
+        }
+    }
+
+    @Test
+    fun `disk write failure leaves the whole old snapshot and read failure rejects export`() = runTest {
+        val file = File(tmp.root, "settings.preferences_pb")
+        lateinit var before: Preferences
+        withStores(file) { s ->
+            s.gateway().importJson(encode(fixture()))
+            before = s.data.data.first()
+            val diskBytes = file.readBytes()
+            val blockedTemp = File("${file.path}.tmp")
+            assertTrue(blockedTemp.mkdir())
+            assertFailsWith<IOException> { s.gateway().importJson(encode(SettingsBackupFile())) }
+            assertEquals(before, s.data.data.first())
+            assertContentEquals(diskBytes, file.readBytes())
+        }
+        withStores(file) { s -> assertEquals(before, s.data.data.first()) }
+
+        // A directory at the preference file path causes a read error, not an absent-file default.
+        val unreadable = tmp.newFolder("unreadable.preferences_pb")
+        withStores(unreadable) { s -> assertFailsWith<IOException> { s.gateway().exportJson() } }
+    }
+
+    @Test
+    fun `concurrent imports and exports each observe one complete revision`() = runTest {
+        withStores { s ->
+            val counted = CountedStore(s.data)
+            val gateway = s.gateway(counted)
+            val variants = listOf(
+                listOf("ru", "dark", "9", "A"),
+                listOf("ja", "light", "17", "B"),
+            )
+            val raw = variants.map { (lang, theme, font, group) ->
+                encode(SettingsBackupFile(settings = mapOf(
+                    "hapi-lang" to lang,
+                    "hapi-appearance" to theme,
+                    "hapi-terminal-font-size" to font,
+                    "hapi.groupSettings.v1" to """{"m::/repo":{"name":"$group"}}""",
+                )))
+            }
+            gateway.importJson(raw[0])
+            assertFailsWith<IllegalArgumentException> { gateway.importJson("{}") }
+            assertEquals(1, counted.edits.get())
+            coroutineScope {
+                val launch = CompletableDeferred<Unit>()
+                val imports = raw.map { json ->
+                    async(Dispatchers.IO) { launch.await(); repeat(12) { gateway.importJson(json) } }
+                }
+                val exports = async(Dispatchers.IO) {
+                    launch.await()
+                    repeat(48) {
+                        val out = decode(gateway.exportJson()).settings
+                        val group = out["hapi.groupSettings.v1"]?.asSettingsObject()?.get("m::/repo") as? JsonObject
+                        val revision = listOf(out["hapi-lang"], out["hapi-appearance"], out["hapi-terminal-font-size"], group?.string("name"))
+                        assertTrue(variants.any { it == revision }, "Mixed snapshot: $revision")
+                    }
+                }
+                val localWrite = async(Dispatchers.IO) {
+                    launch.await()
+                    s.theme.setDynamicColor(true)
+                    s.voice.update { it.copy(diagnosticLog = true) }
+                    s.groups.setPinned(OTHER_HUB, "m::/repo", true)
+                }
+                launch.complete(Unit)
+                imports.awaitAll()
+                exports.await()
+                localWrite.await()
+            }
+            assertEquals(25, counted.edits.get())
+            assertEquals(48, counted.reads.get())
+            assertTrue(s.theme.settings.first().dynamicColor)
+            assertTrue(s.voice.settings.first().diagnosticLog)
+            assertEquals(setOf("m::/repo"), s.groups.settings(OTHER_HUB).first().pinned)
+        }
+    }
+
+    @Test
+    fun `pending language survives restart and stale or repeated acknowledgments do not clear a newer commit`() = runTest {
+        lateinit var latest: PendingAppLanguage
+        withStores { s ->
+            val first = s.gateway().importJson(encode(SettingsBackupFile(settings = mapOf("hapi-lang" to "ru"))))
+            latest = s.gateway().importJson(encode(SettingsBackupFile(settings = mapOf("hapi-lang" to "ja"))))
+            assertTrue(latest.generation > first.generation)
+            s.language.acknowledgeApplication(first)
+            assertEquals(latest, s.language.pendingApplication.first())
+        }
+        withStores { s ->
+            assertEquals(latest, s.language.pendingApplication.first())
+            s.language.acknowledgeApplication(latest)
+            s.language.acknowledgeApplication(latest)
+            assertNull(s.language.pendingApplication.first())
+            assertEquals(AppLanguage.JAPANESE, s.language.language.first())
+        }
+        withStores { s -> assertNull(s.language.pendingApplication.first()) }
+    }
+
     private fun fixture(): SettingsBackupFile = decode(checkNotNull(javaClass.getResource("/settings/web-settings-v1.json")).readText())
     private fun decode(raw: String): SettingsBackupFile = Json.decodeFromString(SettingsBackupFile.serializer(), raw)
-    private fun encode(file: SettingsBackupFile): String = Json { encodeDefaults = true }.encodeToString(SettingsBackupFile.serializer(), file)
+    private fun encode(file: SettingsBackupFile): String = backupJson.encodeToString(SettingsBackupFile.serializer(), file)
 
-    private companion object { const val HUB = "https://hub.test" }
+    private companion object {
+        const val HUB = "https://hub.test"
+        const val OTHER_HUB = "https://other.test"
+        val backupJson = Json { encodeDefaults = true }
+    }
 }

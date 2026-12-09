@@ -2,7 +2,6 @@ package app.hapi.companion.feature.settings
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
@@ -20,7 +19,6 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.core.os.LocaleListCompat
 import app.hapi.companion.BuildConfig
 import app.hapi.companion.R
 import app.hapi.companion.di.localizedForAppLanguage
@@ -71,13 +69,14 @@ internal fun SettingsAboutScreen(gateway: SettingsBackupGateway, onBack: () -> U
         busy = true
         scope.launch {
             try {
-                val language = withContext(Dispatchers.IO) {
+                val committed = withContext(Dispatchers.IO) {
                     val raw = checkNotNull(context.contentResolver.openInputStream(uri)).use { it.readSettingsBackup() }
                     gateway.importJson(raw)
                 }
-                val localized = context.localizedForAppLanguage(language)
+                // The generation is already durable. The activity applies/acknowledges it even
+                // if the locale switch recreates this screen or the import coroutine is cancelled.
+                val localized = context.localizedForAppLanguage(committed.language)
                 toasts.show(HapiToastWords(title = localized.getString(R.string.settings_about_backup_imported)))
-                AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(language.localeTags))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

@@ -38,12 +38,11 @@ import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.LanguagePrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.companion.feature.settings.SettingsBackupGateway
-import app.hapi.companion.feature.settings.SettingsBackupPassthrough
 import app.hapi.companion.feature.settings.ThemePrefs
 import app.hapi.companion.feature.sessions.SessionListOrderPrefs
 import app.hapi.companion.feature.sessions.SessionBadgeCounter
 import app.hapi.companion.feature.sessions.SessionBadgeUpdate
-import app.hapi.companion.feature.terminal.SharedPrefsTerminalFontPrefs
+import app.hapi.companion.feature.terminal.DataStoreTerminalFontPrefs
 import app.hapi.companion.feature.share.ArmedShareSeed
 import app.hapi.companion.feature.share.ContentResolverShareReader
 import app.hapi.companion.feature.share.ShareHandoff
@@ -105,7 +104,10 @@ data class AuthTerminal(
 )
 
 /** Process-wide Preferences DataStore (hub roster + app settings + the files page's remembered tab and sort). */
-internal val Context.hapiDataStore by preferencesDataStore(name = "hapi_prefs")
+internal val Context.hapiDataStore by preferencesDataStore(
+    name = "hapi_prefs",
+    produceMigrations = { context -> listOf(BackupPrefsMigration(context, context.sessionGroupCollapseDataStore)) },
+)
 
 /**
  * Process-singleton graph, hand-rolled (no Hilt by design — see plan track B).
@@ -214,7 +216,7 @@ class AppGraph(context: Context) {
     val directorySortPrefs: DirectorySortPrefs = DirectorySortPrefs(appContext.hapiDataStore)
 
     /** One store for the terminal view, Display settings, and backups. */
-    val terminalFontPrefs = SharedPrefsTerminalFontPrefs(appContext)
+    val terminalFontPrefs = DataStoreTerminalFontPrefs(appContext.hapiDataStore)
 
     /**
      * Browse-tree expanded directories, per hub+session (web sessionStorage
@@ -246,9 +248,9 @@ class AppGraph(context: Context) {
     val sessionGroupCollapsePrefs: SessionGroupCollapsePrefs =
         DataStoreSessionGroupCollapsePrefs(appContext.sessionGroupCollapseDataStore)
 
-    /** Per-group pin and renamed display name (web `lib/groupSettings.ts`); the same store, another key. */
+    /** Per-group pin and renamed display name (web `lib/groupSettings.ts`), backed up per Hub. */
     val sessionGroupDisplayPrefs: SessionGroupDisplayPrefs =
-        DataStoreSessionGroupDisplayPrefs(appContext.sessionGroupCollapseDataStore)
+        DataStoreSessionGroupDisplayPrefs(appContext.hapiDataStore)
 
 
     /** Export-dialog format choice (web localStorage twin; sessions feature reads it). */
@@ -291,27 +293,7 @@ class AppGraph(context: Context) {
     val appLanguage: StateFlow<AppLanguage> = languagePrefs.language
         .stateIn(scope, SharingStarted.Eagerly, AppLanguage.SYSTEM)
 
-    private val backupPassthrough = SettingsBackupPassthrough(appContext.hapiDataStore)
-
-    internal fun settingsBackupGateway(hubUrl: String) = SettingsBackupGateway(
-        hubUrl = hubUrl,
-        themePrefs = themePrefs,
-        languagePrefs = languagePrefs,
-        displayPrefs = displayPrefs,
-        chatPrefs = chatPrefs,
-        codeWrapPrefs = codeWrapPrefs,
-        markdownPreviewPrefs = markdownPreviewPrefs,
-        sessionListOrderPrefs = sessionListOrderPrefs,
-        sessionExportFormatStore = sessionExportFormatStore,
-        dictationPrefs = dictationPrefs,
-        sessionGroupDisplayPrefs = sessionGroupDisplayPrefs,
-        voicePrefs = voicePrefs,
-        chatShortcutsPrefs = chatShortcutsPrefs,
-        directorySortPrefs = directorySortPrefs,
-        directoryBrowserPrefs = directoryBrowserPrefs,
-        terminalFontPrefs = terminalFontPrefs,
-        passthrough = backupPassthrough,
-    )
+    internal fun settingsBackupGateway(hubUrl: String) = SettingsBackupGateway(hubUrl, appContext.hapiDataStore)
 
     private val mutableAuthTerminals = MutableSharedFlow<AuthTerminal>(extraBufferCapacity = 16)
 
@@ -642,7 +624,8 @@ class AppGraph(context: Context) {
                     if (active.url != currentUrl || active.hub !== currentHub) return@collect
                     val changedHub = previous?.let { old -> old.url != active.url || (old.hub != null && old.hub !== active.hub) } == true
                     previous = active
-                    // Hold preserves the badge on a temporary list failure, not across identity changes.
+                    // A new hub cannot inherit the count; for the same hub, pass Hold through so
+                    // the notifier can still process OS blocks and retry after settings recover.
                     appBadgeNotifier.apply(if (changedHub && update == SessionBadgeUpdate.Hold) SessionBadgeUpdate.Clear else update, language)
                 }
         }

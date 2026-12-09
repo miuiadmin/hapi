@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -28,7 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.core.os.LocaleListCompat
 import app.hapi.companion.R
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.protocol.wire.TranscriptionProviderInfo
@@ -220,16 +218,7 @@ internal fun SettingsGeneralContent(
                     SettingsChoice(value = choice, label = languageLabel(choice))
                 },
                 selected = language,
-                onSelect = { choice ->
-                    onSetLanguage(choice)
-                    // Apply immediately (B-M5a): appcompat recreates the activity
-                    // with the new locale and, thanks to autoStoreLocales in the
-                    // manifest, re-applies it on every cold start. The DataStore
-                    // write above keeps the settings row in sync.
-                    AppCompatDelegate.setApplicationLocales(
-                        LocaleListCompat.forLanguageTags(choice.localeTags),
-                    )
-                },
+                onSelect = onSetLanguage,
             )
         }
 

@@ -1,16 +1,17 @@
 package app.hapi.companion
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -18,16 +19,24 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.core.os.LocaleListCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.di.AppGraph
 import app.hapi.companion.di.LocalAppGraph
+import app.hapi.companion.fcm.BadgeNotificationStatus
+import app.hapi.companion.fcm.NotificationChannels
 import app.hapi.companion.fcm.PushNotifications
 import app.hapi.companion.feature.chat.ChatSurfaces
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.LocalChatSurfaceColors
+import app.hapi.companion.feature.settings.AppLanguage
+import app.hapi.companion.feature.settings.BadgeNotificationAccess
 import app.hapi.companion.feature.settings.ChatSettings
 import app.hapi.companion.feature.settings.DisplaySettings
+import app.hapi.companion.feature.settings.LocalBadgeNotificationAccess
 import app.hapi.companion.feature.settings.ThemeMode
 import app.hapi.companion.feature.settings.ThemeSettings
 import app.hapi.companion.feature.share.parseSharedIntent
@@ -39,6 +48,8 @@ import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.HapiTypeScale
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.protocol.pairing.BindLink
+import java.io.IOException
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -67,14 +78,22 @@ class MainActivity : AppCompatActivity() {
 
     private val appGraph: AppGraph get() = (application as HapiApp).appGraph
 
+    private val badgeNotificationStatus = MutableStateFlow(BadgeNotificationStatus.UNAVAILABLE)
+    private var notificationPermissionInFlight = false
+    private var autoNotificationPermissionHandled = false
+    private var pre33LocaleChangedHere = false
+
     private val notificationPermissionRequest =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            // Denial is respected silently: pushes still arrive and update in-app
-            // state via SSE; only the OS notification surface stays quiet.
+            notificationPermissionInFlight = false
+            // An OS denial never changes the user's local app-badge preference.
+            refreshBadgeEnvironment()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        notificationPermissionInFlight = savedInstanceState?.getBoolean(NOTIFICATION_PERMISSION_IN_FLIGHT) == true
+        autoNotificationPermissionHandled = savedInstanceState?.getBoolean(NOTIFICATION_PERMISSION_AUTO_HANDLED) == true
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= 30) {
             // Compose's imePadding is the single keyboard-inset owner. With the
@@ -106,6 +125,7 @@ class MainActivity : AppCompatActivity() {
             // the persisted tier. The factor composes with the platform's sp
             // scaling inside the chat typography tiers.
             val display by appGraph.displayPrefs.settings.collectAsState(initial = DisplaySettings())
+            val badgeStatus by badgeNotificationStatus.collectAsState()
             val typeStyles = remember(display.fontScale) {
                 HapiTypeScale.stylesFor(display.fontScale.factor)
             }
@@ -142,6 +162,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 CompositionLocalProvider(
                     LocalAppGraph provides appGraph,
+                    LocalBadgeNotificationAccess provides BadgeNotificationAccess(badgeStatus, ::requestNotificationPermission),
                     // The DataStore flow re-emits after every write, so all
                     // code blocks recompose together (web same-tab broadcast).
                     LocalCodeWrap provides CodeWrapState(codeWrap) { enabled ->
@@ -158,7 +179,19 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        observeAppLanguage()
         maybeRequestNotificationPermission()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshBadgeEnvironment()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(NOTIFICATION_PERMISSION_IN_FLIGHT, notificationPermissionInFlight)
+        outState.putBoolean(NOTIFICATION_PERMISSION_AUTO_HANDLED, autoNotificationPermissionHandled)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -203,22 +236,68 @@ class MainActivity : AppCompatActivity() {
         appGraph.prefetchSessionTail(sessionId, hubUrl)
     }
 
-    /**
-     * POST_NOTIFICATIONS (API 33+) — asked only once a hub is actually
-     * paired (never on the pristine first open) and only when push can work
-     * at all ([PushBinding.isAvailable]). Waiting on the roster flow means a
-     * fresh pairing in this very session triggers the prompt right away.
-     */
-    private fun maybeRequestNotificationPermission() {
-        if (Build.VERSION.SDK_INT < 33) return
-        if (!PushBinding.isAvailable(this)) return
+    private fun refreshBadgeEnvironment(language: AppLanguage = appGraph.appLanguage.value) {
+        badgeNotificationStatus.value = NotificationChannels.appBadgeStatus(this, language)
+        appGraph.refreshBadgeEnvironment()
+    }
+
+    private fun observeAppLanguage() {
         lifecycleScope.launch {
-            appGraph.hubRegistry.state.first { it.hubs.isNotEmpty() }
-            val granted = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                launch { appGraph.appLanguage.collect(::refreshBadgeEnvironment) }
+                launch {
+                    appGraph.languagePrefs.pendingApplication.collect { pending ->
+                        if (pending == null) return@collect
+                        val target = LocaleListCompat.forLanguageTags(pending.language.localeTags)
+                        // A locale change can recreate this activity before acknowledgment. The
+                        // next activity sees the same generation, and skips applying it again.
+                        if (AppCompatDelegate.getApplicationLocales() != target) {
+                            if (Build.VERSION.SDK_INT < 33) pre33LocaleChangedHere = true
+                            AppCompatDelegate.setApplicationLocales(target)
+                        }
+                        // On pre-33 AppCompat persists requested locales on the next base-context attach.
+                        // Keep the marker if this was the activity which made that in-memory request.
+                        if (!pre33LocaleChangedHere && AppCompatDelegate.getApplicationLocales() == target) {
+                            try {
+                                appGraph.languagePrefs.acknowledgeApplication(pending)
+                            } catch (_: IOException) {
+                                // Keep the pending generation for another resume or restart.
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /** The same launcher serves opt-in to the local badge and the automatic push prompt. */
+    private fun requestNotificationPermission() {
+        if (notificationPermissionInFlight || !NotificationChannels.needsNotificationPermission(this)) return
+        notificationPermissionInFlight = true
+        autoNotificationPermissionHandled = true
+        try {
+            notificationPermissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (_: ActivityNotFoundException) {
+            notificationPermissionInFlight = false
+            refreshBadgeEnvironment()
+        }
+    }
+
+    /** Prompt automatically only when push can work and a Hub has actually been paired. */
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33 || autoNotificationPermissionHandled || !PushBinding.isAvailable(this)) return
+        lifecycleScope.launch {
+            appGraph.hubRegistry.state.first { it.hubs.isNotEmpty() }
+            lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+            if (!autoNotificationPermissionHandled) {
+                autoNotificationPermissionHandled = true
+                requestNotificationPermission()
+            }
+        }
+    }
+
+    private companion object {
+        const val NOTIFICATION_PERMISSION_IN_FLIGHT = "notificationPermissionInFlight"
+        const val NOTIFICATION_PERMISSION_AUTO_HANDLED = "notificationPermissionAutoHandled"
     }
 }

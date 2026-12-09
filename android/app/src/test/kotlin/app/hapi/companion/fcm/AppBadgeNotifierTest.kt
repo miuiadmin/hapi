@@ -6,6 +6,7 @@ import android.app.Notification
 import android.app.NotificationManager
 import androidx.test.core.app.ApplicationProvider
 import app.hapi.companion.R
+import app.hapi.companion.di.localizedForAppLanguage
 import app.hapi.companion.feature.sessions.SessionBadgeUpdate
 import app.hapi.companion.feature.settings.AppLanguage
 import app.hapi.data.push.PushPayload
@@ -58,6 +59,69 @@ class AppBadgeNotifierTest {
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         notifier.apply(SessionBadgeUpdate.Count(3), AppLanguage.ENGLISH)
         assertEquals(3, badge()?.number)
+    }
+
+    @Test
+    fun `zero unread still creates a localized channel without posting anything`() {
+        shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        notifier.apply(SessionBadgeUpdate.Clear, AppLanguage.JAPANESE)
+        val channel = checkNotNull(manager.getNotificationChannel(NotificationChannels.APP_BADGE_CHANNEL))
+        assertEquals(app.localizedForAppLanguage(AppLanguage.JAPANESE).getString(R.string.channel_app_badge), channel.name.toString())
+        assertEquals(BadgeNotificationStatus.PERMISSION_REQUIRED, NotificationChannels.appBadgeStatus(app, AppLanguage.JAPANESE))
+        assertNull(badge())
+    }
+
+    @Test
+    fun `Hold removes only the local badge when permission is revoked and retries on grant`() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        NotificationChannels.ensureCreated(app)
+        manager.notify("ready-session", 0x4150, Notification.Builder(app, PushPayload.CHANNEL_READY).setSmallIcon(R.drawable.ic_stat_hapi).build())
+        notifier.apply(SessionBadgeUpdate.Count(5), AppLanguage.ENGLISH)
+        assertEquals(5, badge()?.number)
+
+        shadowOf(app).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.ENGLISH)
+        assertNull(badge())
+        assertEquals("ready-session", manager.activeNotifications.single().tag)
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.ENGLISH)
+        assertEquals(5, badge()?.number)
+    }
+
+    @Test
+    fun `Hold observes app and channel blocks and channel label updates preserve user choices`() {
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        notifier.apply(SessionBadgeUpdate.Count(4), AppLanguage.ENGLISH)
+        val system = shadowOf(manager)
+        system.setNotificationsEnabled(false)
+        assertEquals(BadgeNotificationStatus.APP_BLOCKED, NotificationChannels.appBadgeStatus(app, AppLanguage.ENGLISH))
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.ENGLISH)
+        assertNull(badge())
+        system.setNotificationsEnabled(true)
+
+        // The shadow returns the live channel; modify it as Android's Settings UI would.
+        val channel = checkNotNull(manager.getNotificationChannel(NotificationChannels.APP_BADGE_CHANNEL))
+        channel.importance = NotificationManager.IMPORTANCE_NONE
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.JAPANESE)
+        assertEquals(BadgeNotificationStatus.CHANNEL_BLOCKED, NotificationChannels.appBadgeStatus(app, AppLanguage.JAPANESE))
+        assertEquals(NotificationManager.IMPORTANCE_NONE, channel.importance)
+        assertNull(badge())
+
+        channel.importance = NotificationManager.IMPORTANCE_MIN
+        channel.setShowBadge(false)
+        assertEquals(BadgeNotificationStatus.CHANNEL_BADGES_DISABLED, NotificationChannels.appBadgeStatus(app, AppLanguage.JAPANESE))
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.JAPANESE)
+        assertNull(badge())
+        channel.setShowBadge(true)
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.JAPANESE)
+        assertEquals(4, badge()?.number)
+
+        channel.setShowBadge(false)
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.JAPANESE)
+        notifier.apply(SessionBadgeUpdate.Clear, AppLanguage.JAPANESE)
+        channel.setShowBadge(true)
+        notifier.apply(SessionBadgeUpdate.Hold, AppLanguage.JAPANESE)
+        assertNull(badge())
     }
 
     private fun badge(): Notification? = manager.activeNotifications.firstOrNull {

@@ -279,7 +279,19 @@ class TerminalViewModelTest {
     fun storedFontSizeIsSanitizedToLadder() = runTest(dispatcher) {
         val store = FakeSessionStore().apply { setDetail(activeSession()) }
         val vm = newViewModel(store, RecordingFontPrefs(initial = 14))
+        advance()
         assertEquals(13, vm.uiState.value.fontSizeSp)
+    }
+
+    @Test
+    fun firstFontStepUsesThePersistedSize() = runTest(dispatcher) {
+        val store = FakeSessionStore().apply { setDetail(activeSession()) }
+        val prefs = RecordingFontPrefs(initial = 15)
+        val vm = newViewModel(store, prefs)
+        vm.stepFont(up = true)
+        advance()
+        assertEquals(17, vm.uiState.value.fontSizeSp)
+        assertEquals(17, prefs.saved)
     }
 
     // -------------------------------------------------------------- fixtures --
@@ -390,9 +402,9 @@ private class RecordingFontPrefs(var initial: Int? = null) : TerminalFontPrefs {
     var saved: Int? = null
         private set
 
-    override fun load(): Int? = initial
+    override suspend fun load(): Int? = initial
 
-    override fun save(sizeSp: Int) {
+    override suspend fun save(sizeSp: Int) {
         saved = sizeSp
         initial = sizeSp
     }

@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.settings
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -154,29 +155,29 @@ class DataStoreChatPrefs(private val dataStore: DataStore<Preferences>) : ChatPr
         }
     }
 
-    private fun read(prefs: Preferences): ChatSettings = ChatSettings(
-        enterBehavior = ComposerEnterBehavior.fromStorageKey(prefs[ENTER_BEHAVIOR_KEY]),
-        reasoningCollapsed = prefs[REASONING_COLLAPSED_KEY] ?: true,
-        toolCardsCollapsed = prefs[TOOL_CARDS_COLLAPSED_KEY] ?: false,
-        toolGroupBackground = ChatSurfaceColor.fromStorageKey(prefs[TOOL_GROUP_BACKGROUND_KEY]),
-        userMessageBackground = ChatSurfaceColor.fromStorageKey(prefs[USER_MESSAGE_BACKGROUND_KEY]),
-        conciseView = prefs[CONCISE_VIEW_KEY] ?: false,
-        toolCardDisplayMode = ToolCardDisplayMode.fromStorageKey(prefs[TOOL_CARD_DISPLAY_MODE_KEY]),
-        composerToolbarLayout = ComposerToolbarLayout.decodeJson(prefs[COMPOSER_TOOLBAR_LAYOUT_KEY]),
-    )
-
-    private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, next: ChatSettings) {
-        prefs[ENTER_BEHAVIOR_KEY] = next.enterBehavior.storageKey
-        prefs[REASONING_COLLAPSED_KEY] = next.reasoningCollapsed
-        prefs[TOOL_CARDS_COLLAPSED_KEY] = next.toolCardsCollapsed
-        prefs[TOOL_GROUP_BACKGROUND_KEY] = next.toolGroupBackground.storageKey
-        prefs[USER_MESSAGE_BACKGROUND_KEY] = next.userMessageBackground.storageKey
-        prefs[CONCISE_VIEW_KEY] = next.conciseView
-        prefs[TOOL_CARD_DISPLAY_MODE_KEY] = next.toolCardDisplayMode.storageKey
-        prefs[COMPOSER_TOOLBAR_LAYOUT_KEY] = next.composerToolbarLayout.encodeJson()
-    }
-
     companion object {
+        internal fun read(prefs: Preferences): ChatSettings = ChatSettings(
+            enterBehavior = ComposerEnterBehavior.fromStorageKey(prefs[ENTER_BEHAVIOR_KEY]),
+            reasoningCollapsed = prefs[REASONING_COLLAPSED_KEY] ?: true,
+            toolCardsCollapsed = prefs[TOOL_CARDS_COLLAPSED_KEY] ?: false,
+            toolGroupBackground = ChatSurfaceColor.fromStorageKey(prefs[TOOL_GROUP_BACKGROUND_KEY]),
+            userMessageBackground = ChatSurfaceColor.fromStorageKey(prefs[USER_MESSAGE_BACKGROUND_KEY]),
+            conciseView = prefs[CONCISE_VIEW_KEY] ?: false,
+            toolCardDisplayMode = ToolCardDisplayMode.fromStorageKey(prefs[TOOL_CARD_DISPLAY_MODE_KEY]),
+            composerToolbarLayout = ComposerToolbarLayout.decodeJson(prefs[COMPOSER_TOOLBAR_LAYOUT_KEY]),
+        )
+
+        internal fun write(prefs: MutablePreferences, next: ChatSettings) {
+            prefs[ENTER_BEHAVIOR_KEY] = next.enterBehavior.storageKey
+            prefs[REASONING_COLLAPSED_KEY] = next.reasoningCollapsed
+            prefs[TOOL_CARDS_COLLAPSED_KEY] = next.toolCardsCollapsed
+            prefs[TOOL_GROUP_BACKGROUND_KEY] = next.toolGroupBackground.storageKey
+            prefs[USER_MESSAGE_BACKGROUND_KEY] = next.userMessageBackground.storageKey
+            prefs[CONCISE_VIEW_KEY] = next.conciseView
+            prefs[TOOL_CARD_DISPLAY_MODE_KEY] = next.toolCardDisplayMode.storageKey
+            prefs[COMPOSER_TOOLBAR_LAYOUT_KEY] = next.composerToolbarLayout.encodeJson()
+        }
+
         val ENTER_BEHAVIOR_KEY: Preferences.Key<String> = stringPreferencesKey("chat_composer_enter_behavior")
         val REASONING_COLLAPSED_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("chat_reasoning_collapsed")
         val TOOL_CARDS_COLLAPSED_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("chat_tool_cards_collapsed")

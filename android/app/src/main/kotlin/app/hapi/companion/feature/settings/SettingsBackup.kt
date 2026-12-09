@@ -1,15 +1,20 @@
 package app.hapi.companion.feature.settings
 
-import app.hapi.companion.feature.chat.composer.DictationPrefs
-import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPrefs
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import app.hapi.companion.di.DataStoreSessionGroupDisplayPrefs
+import app.hapi.companion.feature.chat.composer.DataStoreDictationPrefs
+import app.hapi.companion.feature.directorybrowser.DataStoreDirectoryBrowserPrefs
 import app.hapi.companion.feature.files.DirectorySortPrefs
 import app.hapi.companion.feature.files.MarkdownPreviewPrefs
-import app.hapi.companion.feature.sessions.SessionExportFormatStore
+import app.hapi.companion.feature.sessions.DataStoreSessionExportFormatStore
 import app.hapi.companion.feature.sessions.SessionGroupDisplayPrefs
-import app.hapi.companion.feature.sessions.SessionListOrderStore
+import app.hapi.companion.feature.sessions.SessionListOrderPrefs
 import app.hapi.companion.feature.sessions.sessionListStatusFromSettings
 import app.hapi.companion.feature.settings.WebSettingsKey.*
-import app.hapi.companion.feature.terminal.TerminalFontPrefs
+import app.hapi.companion.feature.terminal.DataStoreTerminalFontPrefs
 import app.hapi.companion.feature.terminal.TerminalFontSizes
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.protocol.chat.SessionExportFormat
@@ -40,48 +45,34 @@ data class SettingsBackupFile(
     val settings: Map<String, String> = emptyMap(),
 )
 
-/** Gateway wrapping the local preference stores; this never writes Hub settings or credentials. */
+/** Transfers only the local v1 allowlist; neither Hub settings nor credentials are in scope. */
 internal class SettingsBackupGateway(
     private val hubUrl: String,
-    private val themePrefs: ThemePrefs,
-    private val languagePrefs: LanguagePrefs,
-    private val displayPrefs: DisplayPrefs,
-    private val chatPrefs: ChatPrefs,
-    private val codeWrapPrefs: CodeWrapPrefs,
-    private val markdownPreviewPrefs: MarkdownPreviewPrefs,
-    private val sessionListOrderPrefs: SessionListOrderStore,
-    private val sessionExportFormatStore: SessionExportFormatStore,
-    private val dictationPrefs: DictationPrefs,
-    private val sessionGroupDisplayPrefs: SessionGroupDisplayPrefs,
-    private val voicePrefs: VoicePrefs,
-    private val chatShortcutsPrefs: ChatShortcutsPrefs,
-    private val directorySortPrefs: DirectorySortPrefs,
-    private val directoryBrowserPrefs: DirectoryBrowserPrefs,
-    private val terminalFontPrefs: TerminalFontPrefs,
-    private val passthrough: SettingsBackupPassthrough,
+    private val dataStore: DataStore<Preferences>,
     private val nowIso: () -> String = { Instant.now().toString() },
 ) {
     suspend fun exportJson(): String {
-        val theme = themePrefs.settings.first()
-        val language = languagePrefs.language.first()
-        val display = displayPrefs.settings.first()
-        val chat = chatPrefs.settings.first()
-        val order = sessionListOrderPrefs.order.first()
-        val status = sessionListOrderPrefs.status.first() ?: sessionListStatusFromSettings(null, display.showActiveSessionsOnly)
-        val groupDisplay = sessionGroupDisplayPrefs.settings(hubUrl).first()
-        val voice = voicePrefs.settings.first()
-        val shortcuts = chatShortcutsPrefs.shortcuts.first()
-        val residual = passthrough.read()
+        // The whole export observes one revision and propagates I/O failures instead of inventing defaults.
+        val prefs = dataStore.data.first()
+        val theme = ThemePrefs.read(prefs)
+        val language = LanguagePrefs.read(prefs)
+        val display = DataStoreDisplayPrefs.read(prefs)
+        val chat = DataStoreChatPrefs.read(prefs)
+        val order = SessionListOrderPrefs.readOrder(prefs)
+        val groupDisplay = DataStoreSessionGroupDisplayPrefs.read(prefs, hubUrl)
+        val voice = DataStoreVoicePrefs.read(prefs)
+        val shortcuts = ChatShortcuts.decodeJson(prefs[DataStoreChatShortcutsPrefs.SHORTCUTS_KEY])
+        val residual = SettingsBackupPassthrough.read(prefs)
 
         val map = buildMap {
             for ((key, value) in residual) if (key.webOnly) put(key, value)
             put(APPEARANCE, theme.mode.storageKey)
             put(COLOR_THEME, theme.preset.storageKey)
-            val colors = themePrefs.themeColors.first()
+            val colors = ThemePrefs.readColors(prefs)
             if (colors.isNotEmpty()) put(THEME_COLORS, SettingsBackupValueCodecs.themeColors(colors))
             if (language != AppLanguage.SYSTEM) put(LANGUAGE, language.storageKey)
             put(FONT_SCALE, if (display.fontScale == AppFontScale.M) "1" else display.fontScale.factor.toString())
-            terminalFontPrefs.load()?.takeIf { it in TerminalFontSizes.values }?.let { put(TERMINAL_FONT_SIZE, it.toString()) }
+            DataStoreTerminalFontPrefs.read(prefs)?.let { put(TERMINAL_FONT_SIZE, it.toString()) }
             put(SESSION_PREVIEW_LIMIT, display.sessionPreviewLimit.toString())
             put(PIN_IN_PROGRESS, display.pinInProgressMode.storageKey)
             put(KEEP_UNREAD, display.keepUnreadSessionsVisible.toString())
@@ -92,8 +83,8 @@ internal class SettingsBackupGateway(
             put(SESSION_STATUS_MODE, display.sessionListStatusMode.storageKey)
             put(HEADER_METADATA, encodeHeaderMetadata(display.headerMetadata))
             put(APP_BADGE, display.appBadgeEnabled.toString())
-            put(CODE_WRAP, codeWrapPrefs.wrap.first().toString())
-            if (markdownPreviewPrefs.source.first()) put(MARKDOWN_MODE, "source")
+            put(CODE_WRAP, (prefs[CodeWrapPrefs.WRAP_KEY] ?: false).toString())
+            if (prefs[MarkdownPreviewPrefs.SOURCE_KEY] == true) put(MARKDOWN_MODE, "source")
             put(COMPOSER_ENTER, chat.enterBehavior.storageKey)
             put(REASONING_COLLAPSED, chat.reasoningCollapsed.toString())
             put(EXPLORATION_COLLAPSED, chat.toolCardsCollapsed.toString())
@@ -102,9 +93,9 @@ internal class SettingsBackupGateway(
             put(USER_MESSAGE_BACKGROUND, exportSurfaceColor(chat.userMessageBackground, residual[USER_MESSAGE_BACKGROUND]))
             put(CONCISE_CHAT, chat.conciseView.toString())
             SettingsBackupValueCodecs.encodeToolbar(chat.composerToolbarLayout, residual[COMPOSER_TOOLBAR])?.let { put(COMPOSER_TOOLBAR, it) }
-            put(SESSION_EXPORT_FORMAT, sessionExportFormatStore.read().storageValue)
-            dictationPrefs.providerId.first()?.let { put(TRANSCRIPTION_PROVIDER, it) }
-            dictationPrefs.language.first()?.let { put(VOICE_LANGUAGE, it) }
+            put(SESSION_EXPORT_FORMAT, SessionExportFormat.fromStorageValue(prefs[DataStoreSessionExportFormatStore.KEY]).storageValue)
+            prefs[DataStoreDictationPrefs.PROVIDER_KEY]?.let { put(TRANSCRIPTION_PROVIDER, it) }
+            prefs[DataStoreDictationPrefs.LANGUAGE_KEY]?.let { put(VOICE_LANGUAGE, it) }
             put(TRANSCRIPTION_MODE, normalizeVoiceTranscriptionMode(voice.transcriptionMode))
             put(VOICE_MODE, voice.voiceMode.storageKey)
             voice.backend?.let { put(VOICE_BACKEND, it) }
@@ -116,10 +107,10 @@ internal class SettingsBackupGateway(
             if (shortcuts != ChatShortcuts.DEFAULT) put(CHAT_SHORTCUTS, ChatShortcuts.encodeJson(shortcuts))
             put(SESSION_SORT, order.sort.storageKey)
             put(SESSION_ACTIVE_FIRST, order.activeFirst.toString())
-            put(SESSION_STATUS, status.storageKey)
-            put(SESSION_UNREAD_ONLY, (sessionListOrderPrefs.unreadOnly.first() ?: false).toString())
-            put(DIRECTORY_SORT, SettingsBackupValueCodecs.directorySort(directorySortPrefs.sort.first()))
-            put(SHOW_HIDDEN, if (directoryBrowserPrefs.readShowHidden()) "1" else "0")
+            put(SESSION_STATUS, SessionListOrderPrefs.readStatus(prefs).storageKey)
+            put(SESSION_UNREAD_ONLY, SessionListOrderPrefs.readUnreadOnly(prefs).toString())
+            put(DIRECTORY_SORT, SettingsBackupValueCodecs.directorySort(DirectorySortPrefs.read(prefs)))
+            put(SHOW_HIDDEN, if (prefs[DataStoreDirectoryBrowserPrefs.SHOW_HIDDEN_KEY] == true) "1" else "0")
             if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
                 put(GROUP_SETTINGS, SessionGroupDisplayPrefs.encode(groupDisplay))
             }
@@ -129,79 +120,103 @@ internal class SettingsBackupGateway(
         return prettyJson.encodeToString(SettingsBackupFile.serializer(), file)
     }
 
-    /** Validate the whole envelope before touching any store. Missing v1 keys act as removal, not merge. */
-    suspend fun importJson(rawJson: String): AppLanguage {
+    /** Parse without touching any store. A successful v1 import replaces, rather than merges. */
+    suspend fun importJson(rawJson: String): PendingAppLanguage {
+        val apply = prepareImport(rawJson)
+        val committed = dataStore.edit { apply(it) }
+        return checkNotNull(LanguagePrefs.pending(committed))
+    }
+
+    private fun prepareImport(rawJson: String): (MutablePreferences) -> Unit {
         val settings = readSettings(rawJson)
         fun bool(key: WebSettingsKey, default: Boolean = false) = settings[key]?.toBooleanStrictOrNull() ?: default
         fun nonBlank(key: WebSettingsKey) = settings[key]?.takeIf { it.isNotBlank() }
 
-        themePrefs.setMode(ThemeMode.fromStorageKey(settings[APPEARANCE]))
-        themePrefs.setPreset(ColorThemePreset.fromStorageKey(settings[COLOR_THEME]))
-        themePrefs.replaceColors(SettingsBackupValueCodecs.themeColors(settings[THEME_COLORS]))
-        val targetLang = AppLanguage.fromStorageKey(settings[LANGUAGE])
-        languagePrefs.setLanguage(targetLang)
-
+        val themeMode = ThemeMode.fromStorageKey(settings[APPEARANCE])
+        val themePreset = ColorThemePreset.fromStorageKey(settings[COLOR_THEME])
+        val colors = SettingsBackupValueCodecs.themeColors(settings[THEME_COLORS])
+        val language = AppLanguage.fromStorageKey(settings[LANGUAGE])
         val defaultDisplay = DisplaySettings()
-        displayPrefs.update {
-            DisplaySettings(
-                sessionPreviewLimit = settings[SESSION_PREVIEW_LIMIT]?.toIntOrNull()
-                    ?.let(SessionPreviewLimit::coerce) ?: defaultDisplay.sessionPreviewLimit,
-                pinInProgressMode = PinInProgressMode.fromStorageKey(settings[PIN_IN_PROGRESS]),
-                keepUnreadSessionsVisible = bool(KEEP_UNREAD, defaultDisplay.keepUnreadSessionsVisible),
-                compactRows = bool(COMPACT_ROWS),
-                showPresenceBadge = bool(SHOW_PRESENCE_BADGE, defaultDisplay.showPresenceBadge),
-                eagerLoading = bool(EAGER_LOADING),
-                baselineMode = bool(BASELINE_LOADING),
-                sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings[SESSION_STATUS_MODE]),
-                headerMetadata = decodeHeaderMetadata(settings[HEADER_METADATA]),
-                fontScale = AppFontScale.fromFactor(settings[FONT_SCALE]?.toFloatOrNull()),
-                appBadgeEnabled = bool(APP_BADGE),
-            )
-        }
-        sessionListOrderPrefs.replaceFilters(sessionListStatusFromSettings(settings[SESSION_STATUS], bool(LEGACY_ACTIVE_ONLY)), bool(SESSION_UNREAD_ONLY))
-        sessionListOrderPrefs.setSort(SessionListSort.fromStorageKey(settings[SESSION_SORT]))
-        sessionListOrderPrefs.setActiveFirst(bool(SESSION_ACTIVE_FIRST, SessionListOrder.Default.activeFirst))
-
+        val display = DisplaySettings(
+            sessionPreviewLimit = settings[SESSION_PREVIEW_LIMIT]?.toIntOrNull()
+                ?.let(SessionPreviewLimit::coerce) ?: defaultDisplay.sessionPreviewLimit,
+            pinInProgressMode = PinInProgressMode.fromStorageKey(settings[PIN_IN_PROGRESS]),
+            keepUnreadSessionsVisible = bool(KEEP_UNREAD, defaultDisplay.keepUnreadSessionsVisible),
+            compactRows = bool(COMPACT_ROWS),
+            showPresenceBadge = bool(SHOW_PRESENCE_BADGE, defaultDisplay.showPresenceBadge),
+            eagerLoading = bool(EAGER_LOADING),
+            baselineMode = bool(BASELINE_LOADING),
+            sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings[SESSION_STATUS_MODE]),
+            headerMetadata = decodeHeaderMetadata(settings[HEADER_METADATA]),
+            fontScale = AppFontScale.fromFactor(settings[FONT_SCALE]?.toFloatOrNull()),
+            appBadgeEnabled = bool(APP_BADGE),
+        )
+        val sessionStatus = sessionListStatusFromSettings(settings[SESSION_STATUS], bool(LEGACY_ACTIVE_ONLY))
+        val unreadOnly = bool(SESSION_UNREAD_ONLY)
+        val order = SessionListOrder(
+            sort = SessionListSort.fromStorageKey(settings[SESSION_SORT]),
+            activeFirst = bool(SESSION_ACTIVE_FIRST, SessionListOrder.Default.activeFirst),
+        )
         val defaultChat = ChatSettings()
-        chatPrefs.update {
-            ChatSettings(
-                enterBehavior = ComposerEnterBehavior.fromStorageKey(settings[COMPOSER_ENTER]),
-                reasoningCollapsed = bool(REASONING_COLLAPSED, defaultChat.reasoningCollapsed),
-                toolCardsCollapsed = bool(EXPLORATION_COLLAPSED, defaultChat.toolCardsCollapsed),
-                toolGroupBackground = parseSurfaceColor(settings[TOOL_GROUP_BACKGROUND]),
-                userMessageBackground = parseSurfaceColor(settings[USER_MESSAGE_BACKGROUND]),
-                conciseView = bool(CONCISE_CHAT),
-                toolCardDisplayMode = SettingsBackupValueCodecs.toolCardMode(settings[TOOL_CARD_MODE], settings[LEGACY_TOOL_GROUPING], settings[LEGACY_TERMINAL_TOOL_MODE]),
-                composerToolbarLayout = SettingsBackupValueCodecs.decodeToolbar(settings[COMPOSER_TOOLBAR]),
-            )
+        val chat = ChatSettings(
+            enterBehavior = ComposerEnterBehavior.fromStorageKey(settings[COMPOSER_ENTER]),
+            reasoningCollapsed = bool(REASONING_COLLAPSED, defaultChat.reasoningCollapsed),
+            toolCardsCollapsed = bool(EXPLORATION_COLLAPSED, defaultChat.toolCardsCollapsed),
+            toolGroupBackground = parseSurfaceColor(settings[TOOL_GROUP_BACKGROUND]),
+            userMessageBackground = parseSurfaceColor(settings[USER_MESSAGE_BACKGROUND]),
+            conciseView = bool(CONCISE_CHAT),
+            toolCardDisplayMode = SettingsBackupValueCodecs.toolCardMode(settings[TOOL_CARD_MODE], settings[LEGACY_TOOL_GROUPING], settings[LEGACY_TERMINAL_TOOL_MODE]),
+            composerToolbarLayout = SettingsBackupValueCodecs.decodeToolbar(settings[COMPOSER_TOOLBAR]),
+        )
+        val codeWrap = bool(CODE_WRAP)
+        val markdownSource = (settings[MARKDOWN_MODE] == "source").takeIf { it }
+        val directorySort = SettingsBackupValueCodecs.directorySort(settings[DIRECTORY_SORT])
+        val showHidden = settings[SHOW_HIDDEN] == "1"
+        val terminalSize = TerminalFontSizes.parse(settings[TERMINAL_FONT_SIZE])
+        val exportFormat = SessionExportFormat.fromStorageValue(settings[SESSION_EXPORT_FORMAT])
+        val dictationProvider = nonBlank(TRANSCRIPTION_PROVIDER)
+        val dictationLanguage = nonBlank(VOICE_LANGUAGE)
+        val voice = SettingsBackupValueCodecs.applyVoicePersonality(VoiceSettings(), settings[VOICE_PERSONALITY]).copy(
+            voiceMode = VoiceInputMode.fromStorageKey(settings[VOICE_MODE]),
+            backend = nonBlank(VOICE_BACKEND),
+            proactiveOpening = bool(VOICE_PROACTIVE),
+            transcriptionMode = normalizeVoiceTranscriptionMode(settings[TRANSCRIPTION_MODE]),
+            elevenLabsVoiceId = nonBlank(ELEVENLABS_VOICE) ?: nonBlank(LEGACY_ELEVENLABS_VOICE),
+            geminiVoiceId = nonBlank(GEMINI_VOICE),
+            qwenVoiceId = nonBlank(QWEN_VOICE),
+        )
+        val shortcuts = ChatShortcuts.decodeJson(settings[CHAT_SHORTCUTS])
+        val shortcutsJson = shortcuts.takeUnless { it == ChatShortcuts.DEFAULT }?.let { ChatShortcuts.encodeJson(it) }
+        val groups = SessionGroupDisplayPrefs.decode(settings[GROUP_SETTINGS])
+        val residual = SettingsBackupPassthrough.prepare(settings)
+
+        return { prefs ->
+            ThemePrefs.writeTransferable(prefs, themeMode, themePreset, colors)
+            LanguagePrefs.commit(prefs, language)
+            DataStoreDisplayPrefs.write(prefs, display)
+            SessionListOrderPrefs.writeFilters(prefs, sessionStatus, unreadOnly)
+            SessionListOrderPrefs.writeOrder(prefs, order)
+            DataStoreChatPrefs.write(prefs, chat)
+            prefs[CodeWrapPrefs.WRAP_KEY] = codeWrap
+            prefs.setOrRemove(MarkdownPreviewPrefs.SOURCE_KEY, markdownSource)
+            DirectorySortPrefs.write(prefs, directorySort)
+            prefs[DataStoreDirectoryBrowserPrefs.SHOW_HIDDEN_KEY] = showHidden
+            DataStoreTerminalFontPrefs.write(prefs, terminalSize)
+            prefs[DataStoreSessionExportFormatStore.KEY] = exportFormat.storageValue
+            prefs.setOrRemove(DataStoreDictationPrefs.PROVIDER_KEY, dictationProvider)
+            prefs.setOrRemove(DataStoreDictationPrefs.LANGUAGE_KEY, dictationLanguage)
+            DataStoreVoicePrefs.writeTransferable(prefs, voice)
+            prefs.setOrRemove(DataStoreChatShortcutsPrefs.SHORTCUTS_KEY, shortcutsJson)
+            DataStoreSessionGroupDisplayPrefs.write(prefs, hubUrl, groups)
+            SettingsBackupPassthrough.write(prefs, residual)
         }
-        codeWrapPrefs.setWrap(bool(CODE_WRAP))
-        markdownPreviewPrefs.setSource(settings[MARKDOWN_MODE] == "source")
-        directorySortPrefs.setSort(SettingsBackupValueCodecs.directorySort(settings[DIRECTORY_SORT]))
-        directoryBrowserPrefs.writeShowHidden(settings[SHOW_HIDDEN] == "1")
-        val font = TerminalFontSizes.parse(settings[TERMINAL_FONT_SIZE])
-        if (font == null) terminalFontPrefs.reset() else terminalFontPrefs.save(font)
-        sessionExportFormatStore.write(SessionExportFormat.fromStorageValue(settings[SESSION_EXPORT_FORMAT]))
-        dictationPrefs.setProviderId(nonBlank(TRANSCRIPTION_PROVIDER))
-        dictationPrefs.setLanguage(nonBlank(VOICE_LANGUAGE))
-        voicePrefs.update { current ->
-            SettingsBackupValueCodecs.applyVoicePersonality(current, settings[VOICE_PERSONALITY]).copy(
-                voiceMode = VoiceInputMode.fromStorageKey(settings[VOICE_MODE]),
-                backend = nonBlank(VOICE_BACKEND),
-                proactiveOpening = bool(VOICE_PROACTIVE),
-                transcriptionMode = normalizeVoiceTranscriptionMode(settings[TRANSCRIPTION_MODE]),
-                elevenLabsVoiceId = nonBlank(ELEVENLABS_VOICE) ?: nonBlank(LEGACY_ELEVENLABS_VOICE),
-                geminiVoiceId = nonBlank(GEMINI_VOICE),
-                qwenVoiceId = nonBlank(QWEN_VOICE),
-            )
-        }
-        chatShortcutsPrefs.setShortcuts(ChatShortcuts.decodeJson(settings[CHAT_SHORTCUTS]))
-        sessionGroupDisplayPrefs.replace(hubUrl, SessionGroupDisplayPrefs.decode(settings[GROUP_SETTINGS]))
-        passthrough.replace(settings)
-        return targetLang
     }
 
     private companion object {
+        fun <T : Any> MutablePreferences.setOrRemove(key: Preferences.Key<T>, value: T?) {
+            if (value == null) remove(key) else this[key] = value
+        }
+
         val prettyJson = Json {
             prettyPrint = true
             encodeDefaults = true

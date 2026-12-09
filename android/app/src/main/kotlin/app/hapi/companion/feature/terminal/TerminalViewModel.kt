@@ -54,17 +54,17 @@ internal object TerminalFontSizes {
     }
 }
 
-/** Font-size persistence (SharedPreferences in production; in-memory in tests). */
+/** Font-size persistence; the view model stays injectable and never blocks on disk. */
 interface TerminalFontPrefs {
-    fun load(): Int?
-    fun save(sizeSp: Int)
-    fun reset() = save(TerminalFontSizes.DEFAULT)
+    suspend fun load(): Int?
+    suspend fun save(sizeSp: Int)
+    suspend fun reset() = save(TerminalFontSizes.DEFAULT)
 
     companion object {
         /** No-op persistence: default font size, nothing written back. */
         val NOOP: TerminalFontPrefs = object : TerminalFontPrefs {
-            override fun load(): Int? = null
-            override fun save(sizeSp: Int) = Unit
+            override suspend fun load(): Int? = null
+            override suspend fun save(sizeSp: Int) = Unit
         }
     }
 }
@@ -119,7 +119,7 @@ class TerminalViewModel(
     private val state = MutableStateFlow(
         TerminalUiState(
             snapshot = emulator.snapshot(),
-            fontSizeSp = sanitizeFontSize(fontPrefs.load()),
+            fontSizeSp = TerminalFontSizes.DEFAULT,
         ),
     )
     val uiState: StateFlow<TerminalUiState> = state.asStateFlow()
@@ -138,8 +138,16 @@ class TerminalViewModel(
 
     init {
         scope.launch {
+            val savedFontSize = sanitizeFontSize(fontPrefs.load())
+            state.update { it.copy(fontSizeSp = savedFontSize) }
             for (event in events) {
-                runCatching { handle(event) }
+                try {
+                    handle(event)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // One failed terminal command or preference write must not stop the reader.
+                }
             }
         }
         scope.launch {
@@ -220,7 +228,7 @@ class TerminalViewModel(
 
     // ---------------------------------------------------------------- events --
 
-    private fun handle(event: VmEvent) {
+    private suspend fun handle(event: VmEvent) {
         when (event) {
             is VmEvent.FromGateway -> handleGateway(event.event)
             is VmEvent.GridMeasured -> handleGridMeasured(event.cols, event.rows)
@@ -326,7 +334,7 @@ class TerminalViewModel(
         }
     }
 
-    private fun handleFontStep(up: Boolean) {
+    private suspend fun handleFontStep(up: Boolean) {
         val ladder = TerminalFontSizes.values
         val index = ladder.indexOf(state.value.fontSizeSp)
         val next = (index + if (up) 1 else -1)

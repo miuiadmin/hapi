@@ -1,10 +1,25 @@
 package app.hapi.companion.fcm
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationManagerCompat
 import app.hapi.companion.R
+import app.hapi.companion.di.localizedForAppLanguage
+import app.hapi.companion.feature.settings.AppLanguage
 import app.hapi.data.push.PushPayload
+
+internal enum class BadgeNotificationStatus(val isBlocked: Boolean = false) {
+    AVAILABLE,
+    PERMISSION_REQUIRED(true),
+    APP_BLOCKED(true),
+    CHANNEL_BLOCKED(true),
+    CHANNEL_BADGES_DISABLED(true),
+    UNAVAILABLE,
+}
 
 /**
  * The app's notification channels, created idempotently on app start
@@ -29,16 +44,52 @@ object NotificationChannels {
 
     internal const val APP_BADGE_CHANNEL = "app_unread_badge"
 
-    /** The launcher marker is local, opt-in, and independent of every FCM channel. */
-    internal fun ensureAppBadgeCreated(context: Context, manager: NotificationManager) {
-        manager.createNotificationChannel(
-            NotificationChannel(APP_BADGE_CHANNEL, context.getString(R.string.channel_app_badge), NotificationManager.IMPORTANCE_MIN).apply {
-                description = context.getString(R.string.channel_app_badge_desc)
-                setShowBadge(true)
-                setSound(null, null)
-                enableVibration(false)
-            },
-        )
+    /** The silent launcher marker has a channel even at zero unread; never reset OS choices. */
+    internal fun ensureAppBadgeCreated(context: Context, manager: NotificationManager): NotificationChannel? {
+        val title = context.getString(R.string.channel_app_badge)
+        val description = context.getString(R.string.channel_app_badge_desc)
+        val existing = manager.getNotificationChannel(APP_BADGE_CHANNEL)
+        if (existing != null && existing.name.toString() == title && existing.description == description) return existing
+        val channel = existing ?: NotificationChannel(APP_BADGE_CHANNEL, title, NotificationManager.IMPORTANCE_MIN).apply {
+            setShowBadge(true)
+            setSound(null, null)
+            enableVibration(false)
+        }
+        channel.name = title
+        channel.description = description
+        manager.createNotificationChannel(channel)
+        return manager.getNotificationChannel(APP_BADGE_CHANNEL)
+    }
+
+    internal fun needsNotificationPermission(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+
+    internal fun appBadgeStatus(
+        context: Context,
+        language: AppLanguage,
+        manager: NotificationManager? = context.getSystemService(NotificationManager::class.java),
+    ): BadgeNotificationStatus {
+        // Creation is independent of permission and unread count. A channel lookup failure is
+        // not evidence of a block, but must not mask a confirmed runtime or package-level block.
+        val channel = try {
+            manager?.let { ensureAppBadgeCreated(context.localizedForAppLanguage(language), it) }
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (needsNotificationPermission(context)) return BadgeNotificationStatus.PERMISSION_REQUIRED
+        val appEnabled = try {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        } catch (_: RuntimeException) {
+            null
+        }
+        return when {
+            appEnabled == false -> BadgeNotificationStatus.APP_BLOCKED
+            channel?.importance == NotificationManager.IMPORTANCE_NONE -> BadgeNotificationStatus.CHANNEL_BLOCKED
+            channel != null && !channel.canShowBadge() -> BadgeNotificationStatus.CHANNEL_BADGES_DISABLED
+            appEnabled == true && channel != null -> BadgeNotificationStatus.AVAILABLE
+            else -> BadgeNotificationStatus.UNAVAILABLE
+        }
     }
 
     fun ensureCreated(context: Context) {

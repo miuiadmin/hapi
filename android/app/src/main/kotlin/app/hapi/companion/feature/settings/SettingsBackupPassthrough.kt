@@ -1,13 +1,8 @@
 package app.hapi.companion.feature.settings
 
-import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
-import java.io.IOException
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -82,24 +77,23 @@ internal fun String.asSettingsObject(): JsonObject? =
  * Backup-only residuals in one preference blob. Copy only classified v1 keys, or the individually
  * sanitized Web-only parts of a shared setting. Nothing here is applied to Android features.
  */
-internal class SettingsBackupPassthrough(private val dataStore: DataStore<Preferences>) {
-    suspend fun read(): Map<WebSettingsKey, String> {
-        val raw = dataStore.data.catch { if (it is IOException) emit(emptyPreferences()) else throw it }.first()[KEY]
-        val obj = raw?.asSettingsObject() ?: return emptyMap()
+internal object SettingsBackupPassthrough {
+    fun read(prefs: Preferences): Map<WebSettingsKey, String> {
+        val obj = prefs[KEY]?.asSettingsObject() ?: return emptyMap()
         return selectWebResiduals { obj.string(it.storageKey) }
     }
 
-    suspend fun replace(settings: Map<WebSettingsKey, String>) {
+    fun prepare(settings: Map<WebSettingsKey, String>): String? {
         val values = selectWebResiduals(settings::get)
-        dataStore.edit { prefs ->
-            if (values.isEmpty()) prefs.remove(KEY)
-            else prefs[KEY] = buildJsonObject { values.forEach { (key, value) -> put(key.storageKey, value) } }.toString()
-        }
+        if (values.isEmpty()) return null
+        return buildJsonObject { values.forEach { (key, value) -> put(key.storageKey, value) } }.toString()
     }
 
-    private companion object {
-        val KEY = stringPreferencesKey("web_settings_backup_residuals_v1")
+    fun write(prefs: MutablePreferences, raw: String?) {
+        if (raw == null) prefs.remove(KEY) else prefs[KEY] = raw
     }
+
+    private val KEY = stringPreferencesKey("web_settings_backup_residuals_v1")
 }
 
 /** Per-key bound for opaque Web-only settings; structured residuals have their own field limits. */

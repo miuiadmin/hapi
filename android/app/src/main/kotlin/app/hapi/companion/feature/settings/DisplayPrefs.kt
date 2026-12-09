@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.settings
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -191,72 +192,72 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         }
     }
 
-    private fun read(prefs: Preferences): DisplaySettings {
-        val rawMode = prefs[PIN_IN_PROGRESS_MODE_KEY]
-        val pinMode = if (rawMode != null) {
-            PinInProgressMode.fromStorageKey(rawMode)
-        } else if (prefs[PIN_IN_PROGRESS_KEY] == true) {
-            PinInProgressMode.ALL
-        } else {
-            PinInProgressMode.OFF
-        }
-        return DisplaySettings(
-            sessionPreviewLimit = SessionPreviewLimit.coerce(
-                prefs[SESSION_PREVIEW_LIMIT_KEY] ?: DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
-            ),
-            showActiveSessionsOnly = prefs[SHOW_ACTIVE_ONLY_KEY] ?: false,
-            pinInProgressMode = pinMode,
-            keepUnreadSessionsVisible = prefs[KEEP_UNREAD_KEY] ?: true,
-            compactRows = prefs[COMPACT_ROWS_KEY] ?: false,
-            showPresenceBadge = prefs[SHOW_PRESENCE_BADGE_KEY] ?: true,
-            eagerLoading = prefs[EAGER_LOADING_KEY] ?: false,
-            baselineMode = prefs[BASELINE_MODE_KEY] ?: false,
-            sessionListStatusMode = SessionListStatusMode.fromStorageKey(prefs[STATUS_MODE_KEY]),
-            headerMetadata = SessionHeaderMetadata(
-                showLabels = prefs[HEADER_SHOW_LABELS_KEY] ?: true,
-                agent = prefs[HEADER_AGENT_KEY] ?: true,
-                project = prefs[HEADER_PROJECT_KEY] ?: true,
-                machine = prefs[HEADER_MACHINE_KEY] ?: true,
-                lastActive = prefs[HEADER_LAST_ACTIVE_KEY] ?: true,
-                model = prefs[HEADER_MODEL_KEY] ?: true,
-                reasoning = prefs[HEADER_REASONING_KEY] ?: true,
-                fastMode = prefs[HEADER_FAST_MODE_KEY] ?: true,
-                createdAt = prefs[HEADER_CREATED_AT_KEY] ?: false,
-                updatedAt = prefs[HEADER_UPDATED_AT_KEY] ?: false,
-                worktree = prefs[HEADER_WORKTREE_KEY] ?: true,
-            ),
-            fontScale = AppFontScale.fromFactor(prefs[FONT_SCALE_KEY]),
-            appBadgeEnabled = prefs[APP_BADGE_KEY] ?: false,
-        )
-    }
-
-    private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, next: DisplaySettings) {
-        prefs[SESSION_PREVIEW_LIMIT_KEY] = SessionPreviewLimit.coerce(next.sessionPreviewLimit)
-        prefs[SHOW_ACTIVE_ONLY_KEY] = next.showActiveSessionsOnly
-        prefs[PIN_IN_PROGRESS_MODE_KEY] = next.pinInProgressMode.storageKey
-        prefs[PIN_IN_PROGRESS_KEY] = next.pinInProgressSessions
-        prefs[KEEP_UNREAD_KEY] = next.keepUnreadSessionsVisible
-        prefs[COMPACT_ROWS_KEY] = next.compactRows
-        prefs[SHOW_PRESENCE_BADGE_KEY] = next.showPresenceBadge
-        prefs[EAGER_LOADING_KEY] = next.eagerLoading
-        prefs[BASELINE_MODE_KEY] = next.baselineMode
-        prefs[STATUS_MODE_KEY] = next.sessionListStatusMode.storageKey
-        prefs[HEADER_SHOW_LABELS_KEY] = next.headerMetadata.showLabels
-        prefs[HEADER_AGENT_KEY] = next.headerMetadata.agent
-        prefs[HEADER_PROJECT_KEY] = next.headerMetadata.project
-        prefs[HEADER_MACHINE_KEY] = next.headerMetadata.machine
-        prefs[HEADER_LAST_ACTIVE_KEY] = next.headerMetadata.lastActive
-        prefs[HEADER_MODEL_KEY] = next.headerMetadata.model
-        prefs[HEADER_REASONING_KEY] = next.headerMetadata.reasoning
-        prefs[HEADER_FAST_MODE_KEY] = next.headerMetadata.fastMode
-        prefs[HEADER_CREATED_AT_KEY] = next.headerMetadata.createdAt
-        prefs[HEADER_UPDATED_AT_KEY] = next.headerMetadata.updatedAt
-        prefs[HEADER_WORKTREE_KEY] = next.headerMetadata.worktree
-        prefs[FONT_SCALE_KEY] = next.fontScale.factor
-        if (next.appBadgeEnabled) prefs[APP_BADGE_KEY] = true else prefs.remove(APP_BADGE_KEY)
-    }
-
     companion object {
+        internal fun read(prefs: Preferences): DisplaySettings {
+            val rawMode = prefs[PIN_IN_PROGRESS_MODE_KEY]
+            val pinMode = if (rawMode != null) {
+                PinInProgressMode.fromStorageKey(rawMode)
+            } else if (prefs[PIN_IN_PROGRESS_KEY] == true) {
+                PinInProgressMode.ALL
+            } else {
+                PinInProgressMode.OFF
+            }
+            return DisplaySettings(
+                sessionPreviewLimit = SessionPreviewLimit.coerce(
+                    prefs[SESSION_PREVIEW_LIMIT_KEY] ?: DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
+                ),
+                showActiveSessionsOnly = prefs[SHOW_ACTIVE_ONLY_KEY] ?: false,
+                pinInProgressMode = pinMode,
+                keepUnreadSessionsVisible = prefs[KEEP_UNREAD_KEY] ?: true,
+                compactRows = prefs[COMPACT_ROWS_KEY] ?: false,
+                showPresenceBadge = prefs[SHOW_PRESENCE_BADGE_KEY] ?: true,
+                eagerLoading = prefs[EAGER_LOADING_KEY] ?: false,
+                baselineMode = prefs[BASELINE_MODE_KEY] ?: false,
+                sessionListStatusMode = SessionListStatusMode.fromStorageKey(prefs[STATUS_MODE_KEY]),
+                headerMetadata = SessionHeaderMetadata(
+                    showLabels = prefs[HEADER_SHOW_LABELS_KEY] ?: true,
+                    agent = prefs[HEADER_AGENT_KEY] ?: true,
+                    project = prefs[HEADER_PROJECT_KEY] ?: true,
+                    machine = prefs[HEADER_MACHINE_KEY] ?: true,
+                    lastActive = prefs[HEADER_LAST_ACTIVE_KEY] ?: true,
+                    model = prefs[HEADER_MODEL_KEY] ?: true,
+                    reasoning = prefs[HEADER_REASONING_KEY] ?: true,
+                    fastMode = prefs[HEADER_FAST_MODE_KEY] ?: true,
+                    createdAt = prefs[HEADER_CREATED_AT_KEY] ?: false,
+                    updatedAt = prefs[HEADER_UPDATED_AT_KEY] ?: false,
+                    worktree = prefs[HEADER_WORKTREE_KEY] ?: true,
+                ),
+                fontScale = AppFontScale.fromFactor(prefs[FONT_SCALE_KEY]),
+                appBadgeEnabled = prefs[APP_BADGE_KEY] ?: false,
+            )
+        }
+
+        internal fun write(prefs: MutablePreferences, next: DisplaySettings) {
+            prefs[SESSION_PREVIEW_LIMIT_KEY] = SessionPreviewLimit.coerce(next.sessionPreviewLimit)
+            prefs[SHOW_ACTIVE_ONLY_KEY] = next.showActiveSessionsOnly
+            prefs[PIN_IN_PROGRESS_MODE_KEY] = next.pinInProgressMode.storageKey
+            prefs[PIN_IN_PROGRESS_KEY] = next.pinInProgressSessions
+            prefs[KEEP_UNREAD_KEY] = next.keepUnreadSessionsVisible
+            prefs[COMPACT_ROWS_KEY] = next.compactRows
+            prefs[SHOW_PRESENCE_BADGE_KEY] = next.showPresenceBadge
+            prefs[EAGER_LOADING_KEY] = next.eagerLoading
+            prefs[BASELINE_MODE_KEY] = next.baselineMode
+            prefs[STATUS_MODE_KEY] = next.sessionListStatusMode.storageKey
+            prefs[HEADER_SHOW_LABELS_KEY] = next.headerMetadata.showLabels
+            prefs[HEADER_AGENT_KEY] = next.headerMetadata.agent
+            prefs[HEADER_PROJECT_KEY] = next.headerMetadata.project
+            prefs[HEADER_MACHINE_KEY] = next.headerMetadata.machine
+            prefs[HEADER_LAST_ACTIVE_KEY] = next.headerMetadata.lastActive
+            prefs[HEADER_MODEL_KEY] = next.headerMetadata.model
+            prefs[HEADER_REASONING_KEY] = next.headerMetadata.reasoning
+            prefs[HEADER_FAST_MODE_KEY] = next.headerMetadata.fastMode
+            prefs[HEADER_CREATED_AT_KEY] = next.headerMetadata.createdAt
+            prefs[HEADER_UPDATED_AT_KEY] = next.headerMetadata.updatedAt
+            prefs[HEADER_WORKTREE_KEY] = next.headerMetadata.worktree
+            prefs[FONT_SCALE_KEY] = next.fontScale.factor
+            if (next.appBadgeEnabled) prefs[APP_BADGE_KEY] = true else prefs.remove(APP_BADGE_KEY)
+        }
+
         val SESSION_PREVIEW_LIMIT_KEY: Preferences.Key<Int> = intPreferencesKey("session_preview_limit")
         val SHOW_ACTIVE_ONLY_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("show_active_sessions_only")
         val PIN_IN_PROGRESS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("pin_in_progress_sessions")

@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.settings
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -101,42 +102,45 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         .distinctUntilChanged()
 
     override suspend fun update(transform: (VoiceSettings) -> VoiceSettings) {
-        dataStore.edit { prefs -> write(prefs, transform(read(prefs))) }
-    }
-
-    private fun read(prefs: Preferences): VoiceSettings = VoiceSettings(
-        voiceMode = VoiceInputMode.fromStorageKey(prefs[MODE_KEY]),
-        backend = prefs[BACKEND_KEY]?.takeIf { it.isNotBlank() },
-        elevenLabsVoiceId = prefs[ELEVENLABS_VOICE_KEY]?.takeIf { it.isNotBlank() },
-        geminiVoiceId = prefs[GEMINI_VOICE_KEY]?.takeIf { it.isNotBlank() },
-        qwenVoiceId = prefs[QWEN_VOICE_KEY]?.takeIf { it.isNotBlank() },
-        transcriptionMode = normalizeVoiceTranscriptionMode(prefs[TRANSCRIPTION_MODE_KEY]),
-        proactiveOpening = prefs[PROACTIVE_KEY] ?: false,
-        responseLength = VoiceResponseLength.fromStorageKey(prefs[RESPONSE_LENGTH_KEY]),
-        preset = VoicePersonalityPreset.fromStorageKey(prefs[PRESET_KEY]),
-        identity = prefs[IDENTITY_KEY].orEmpty(),
-        character = prefs[CHARACTER_KEY].orEmpty(),
-        soundChimes = prefs[CHIMES_KEY] ?: true,
-        diagnosticLog = prefs[DIAGNOSTIC_LOG_KEY] ?: false,
-    )
-
-    private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, next: VoiceSettings) {
-        prefs[MODE_KEY] = next.voiceMode.storageKey
-        if (next.backend.isNullOrBlank()) prefs.remove(BACKEND_KEY) else prefs[BACKEND_KEY] = next.backend
-        if (next.elevenLabsVoiceId.isNullOrBlank()) prefs.remove(ELEVENLABS_VOICE_KEY) else prefs[ELEVENLABS_VOICE_KEY] = next.elevenLabsVoiceId
-        if (next.geminiVoiceId.isNullOrBlank()) prefs.remove(GEMINI_VOICE_KEY) else prefs[GEMINI_VOICE_KEY] = next.geminiVoiceId
-        if (next.qwenVoiceId.isNullOrBlank()) prefs.remove(QWEN_VOICE_KEY) else prefs[QWEN_VOICE_KEY] = next.qwenVoiceId
-        prefs[TRANSCRIPTION_MODE_KEY] = normalizeVoiceTranscriptionMode(next.transcriptionMode)
-        prefs[PROACTIVE_KEY] = next.proactiveOpening
-        prefs[RESPONSE_LENGTH_KEY] = next.responseLength.storageKey
-        prefs[PRESET_KEY] = next.preset.storageKey
-        prefs[IDENTITY_KEY] = next.identity
-        prefs[CHARACTER_KEY] = next.character
-        prefs[CHIMES_KEY] = next.soundChimes
-        prefs[DIAGNOSTIC_LOG_KEY] = next.diagnosticLog
+        dataStore.edit { prefs ->
+            val next = transform(read(prefs))
+            writeTransferable(prefs, next)
+            prefs[CHIMES_KEY] = next.soundChimes
+            prefs[DIAGNOSTIC_LOG_KEY] = next.diagnosticLog
+        }
     }
 
     companion object {
+        internal fun read(prefs: Preferences): VoiceSettings = VoiceSettings(
+            voiceMode = VoiceInputMode.fromStorageKey(prefs[MODE_KEY]),
+            backend = prefs[BACKEND_KEY]?.takeIf { it.isNotBlank() },
+            elevenLabsVoiceId = prefs[ELEVENLABS_VOICE_KEY]?.takeIf { it.isNotBlank() },
+            geminiVoiceId = prefs[GEMINI_VOICE_KEY]?.takeIf { it.isNotBlank() },
+            qwenVoiceId = prefs[QWEN_VOICE_KEY]?.takeIf { it.isNotBlank() },
+            transcriptionMode = normalizeVoiceTranscriptionMode(prefs[TRANSCRIPTION_MODE_KEY]),
+            proactiveOpening = prefs[PROACTIVE_KEY] ?: false,
+            responseLength = VoiceResponseLength.fromStorageKey(prefs[RESPONSE_LENGTH_KEY]),
+            preset = VoicePersonalityPreset.fromStorageKey(prefs[PRESET_KEY]),
+            identity = prefs[IDENTITY_KEY].orEmpty(),
+            character = prefs[CHARACTER_KEY].orEmpty(),
+            soundChimes = prefs[CHIMES_KEY] ?: true,
+            diagnosticLog = prefs[DIAGNOSTIC_LOG_KEY] ?: false,
+        )
+
+        internal fun writeTransferable(prefs: MutablePreferences, next: VoiceSettings) {
+            prefs[MODE_KEY] = next.voiceMode.storageKey
+            if (next.backend.isNullOrBlank()) prefs.remove(BACKEND_KEY) else prefs[BACKEND_KEY] = next.backend
+            if (next.elevenLabsVoiceId.isNullOrBlank()) prefs.remove(ELEVENLABS_VOICE_KEY) else prefs[ELEVENLABS_VOICE_KEY] = next.elevenLabsVoiceId
+            if (next.geminiVoiceId.isNullOrBlank()) prefs.remove(GEMINI_VOICE_KEY) else prefs[GEMINI_VOICE_KEY] = next.geminiVoiceId
+            if (next.qwenVoiceId.isNullOrBlank()) prefs.remove(QWEN_VOICE_KEY) else prefs[QWEN_VOICE_KEY] = next.qwenVoiceId
+            prefs[TRANSCRIPTION_MODE_KEY] = normalizeVoiceTranscriptionMode(next.transcriptionMode)
+            prefs[PROACTIVE_KEY] = next.proactiveOpening
+            prefs[RESPONSE_LENGTH_KEY] = next.responseLength.storageKey
+            prefs[PRESET_KEY] = next.preset.storageKey
+            prefs[IDENTITY_KEY] = next.identity
+            prefs[CHARACTER_KEY] = next.character
+        }
+
         val MODE_KEY = stringPreferencesKey("voice_input_mode")
         val BACKEND_KEY = stringPreferencesKey("voice_backend")
         val ELEVENLABS_VOICE_KEY = stringPreferencesKey("voice_elevenlabs_id")
