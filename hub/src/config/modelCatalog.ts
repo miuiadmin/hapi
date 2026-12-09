@@ -334,6 +334,27 @@ function routeName(catalog: ModelCatalog, displayName: string): string {
     return uniqueName(catalog, displayName)
 }
 
+/**
+ * What a route the machine did not name is called.
+ *
+ * dsh's `llm-pi-ai` route configuration has no display name of its own, so a
+ * route is usually named by the id the machine's config gave it — `gateway`,
+ * `gateway-copy-3`, `route-2`. Those are the machine's internal keys, and
+ * showing one as the gateway's name tells the owner nothing (and, when two
+ * routes share one, made the same gateway appear twice under two names). A
+ * route with no readable name is named by its gateway instead: the host it
+ * reaches, which `nameForNewGateway` makes unique like any other name.
+ */
+function routeNameOrGateway(catalog: ModelCatalog, displayName: string | undefined, baseUrl: string, machineName: string): string {
+    const readable = displayName?.trim()
+    // A name the machine's config made up (its route id) is not a name: the address says more.
+    if (!readable || ROUTE_ID_SHAPED.test(readable)) return nameForNewGateway(catalog, baseUrl, machineName)
+    return routeName(catalog, readable)
+}
+
+/** A route id rather than a name the owner gave: `gateway`, `gateway-copy-3`, `route-2`, `llm-pi-ai`. */
+const ROUTE_ID_SHAPED = /^(?:[a-z][a-z0-9]*(?:[-_][a-z0-9]+){0,3})(?:\s*\(\d+\))?$/i
+
 /** Whether another gateway already has this name. */
 export function gatewayNameTaken(catalog: ModelCatalog, name: string, exceptSourceId: string): boolean {
     return catalog.sources.some((source) => source.id !== exceptSourceId && source.name === name)
@@ -361,13 +382,23 @@ function nameForNewGateway(catalog: ModelCatalog, baseUrl: string, machineName: 
     return uniqueName(catalog, hostname)
 }
 
-/** Whether two gateways are one: the same address, and for dsh spoken to with the same protocol. */
+/**
+ * Whether two gateways are one: the same address.
+ *
+ * The protocol is not part of a gateway's identity. One gateway (one
+ * vendor's endpoint) is commonly spoken to with more than one protocol — a
+ * gateway offering both an OpenAI-compatible and an Anthropic-compatible
+ * front on the same `/v1` is the ordinary case — and the machine's routes
+ * report each of them. Filing those as two gateways listed one endpoint
+ * twice, under a name nobody chose (`…-copy-3`), with its models split
+ * between the two. Which protocol a session uses is a property of the route
+ * it runs on (`dsh.protocol`), not of the gateway.
+ */
 function sameGateway(a: ModelCatalogSource, b: ModelCatalogSource): boolean {
     if (normalizeGatewayUrl(a.baseUrl) !== normalizeGatewayUrl(b.baseUrl)) return false
     // A gateway on a loopback address is one per machine: two machines, the same address, two gateways.
     if (isLoopbackGatewayUrl(a.baseUrl) && a.machineId !== b.machineId) return false
-    if (a.claude && b.claude) return true
-    return Boolean(a.dsh && b.dsh && dshProtocolOf(a) === dshProtocolOf(b))
+    return true
 }
 
 export interface UpsertSourceOptions {
@@ -397,10 +428,11 @@ export interface UpsertSourceOptions {
 
 /**
  * The catalog source for a gateway, created when this is the first machine
- * seen on it. For Claude Code a gateway is an address. For dsh it is an
- * address spoken to with one protocol: the same address with another protocol
- * is another gateway. Which machines hold a key for it is in their records.
- * Throws when the catalog is full and the gateway is not in it yet.
+ * seen on it. A gateway is an address: the same address spoken to with
+ * another protocol is still that gateway (see `sameGateway`), and the
+ * protocol is recorded on it for the route being filed. Which machines hold
+ * a key for it is in their records. Throws when the catalog is full and the
+ * gateway is not in it yet.
  */
 export function upsertSource(
     catalog: ModelCatalog,
@@ -417,18 +449,18 @@ export function upsertSource(
     let source: ModelCatalogSource | undefined
     if (options.knownSourceId) {
         const known = catalog.sources.find((candidate) => candidate.id === options.knownSourceId)
-        if (known && sameAddress.includes(known) && (agent !== 'dsh' || dshProtocolOf(known) === protocol)) source = known
+        if (known && sameAddress.includes(known)) source = known
     }
     if (!source) {
-        source = agent === 'dsh'
-            ? sameAddress.find((candidate) => candidate.dsh && dshProtocolOf(candidate) === protocol) ?? sameAddress.find((candidate) => !candidate.dsh)
-            : sameAddress[0]
+        // One gateway per address: a row of an earlier build that still carries the same address under
+        // another id (a gateway once filed per protocol) is this gateway too, not a second one.
+        source = sameAddress[0]
     }
     if (!source) {
         if (catalog.sources.length >= MAX_CATALOG_SOURCES) throw new Error('the catalog holds as many gateways as it can')
         source = {
             id: newSourceId(),
-            name: options.route?.displayName ? routeName(catalog, options.route.displayName) : nameForNewGateway(catalog, normalized, options.machineName),
+            name: routeNameOrGateway(catalog, options.route?.displayName, normalized, options.machineName),
             // As the machine wrote it (a runner of an earlier build matches its key by this string); merged by the normalized form.
             baseUrl: addressAsWritten(baseUrl),
             ...(ownMachine && options.machineId ? { machineId: options.machineId } : {}),
@@ -839,7 +871,9 @@ export function mergeCollectedSetup(
     machine.readWith = stamps.readWith ?? MODEL_CATALOG_READ_VERSION
     catalog.machines = { ...catalog.machines, [machineId]: machine as ModelCatalog['machines'][string] }
     unshowModelsNobodyUses(catalog)
-    return catalog
+    // A stored catalog from before gateways were filed by address alone may still list one endpoint twice (once per
+    // protocol, under an auto-made name). Writing this read back merges them, so the file stops drifting from what it says.
+    return canonicalize(catalog)
 }
 
 /** The models a launch plan may carry where the contract caps a list: the current one first, then the ticked ones, then the rest — each group in the order given, none twice, at most `limit`. */
