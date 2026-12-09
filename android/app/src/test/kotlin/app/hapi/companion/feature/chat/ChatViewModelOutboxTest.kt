@@ -305,6 +305,7 @@ class ChatViewModelOutboxTest {
         runCurrent()
         assertNotNull(outbox.list(SESSION_ID).single().attemptedAt)
         api.sendGate!!.complete(Unit)
+        runCurrent()
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
         val window = h.messageWindows.open(SESSION_ID)
         assertTrue(window.state.value.messages.any { it.localId == "local-a" && it.status == MessageStatus.Sent })
@@ -371,6 +372,7 @@ class ChatViewModelOutboxTest {
 
         // The hub is being asked, and its answer has not come.
         api.queuedStateAsks.first { it.isNotEmpty() }
+        runCurrent()
         // A message is typed meanwhile: its row goes up, but nothing is posted while the hub is
         // being asked — the wire is the recovery's (web `pipeline.recovery`).
         h.viewModel.setComposerText("typed meanwhile")
@@ -386,6 +388,7 @@ class ChatViewModelOutboxTest {
         // The hub has nothing of the recovered send: it goes out again — ahead of what was
         // typed meanwhile, not behind it.
         api.queuedStateGate!!.complete(Unit)
+        runCurrent()
         api.sendCalls.first { it.size == 2 }
         assertEquals(listOf("local-a", "local-1"), api.sentIds())
         h.viewModel.stop()
@@ -418,6 +421,7 @@ class ChatViewModelOutboxTest {
         assertNull(entry.failed)
 
         api.sendGate!!.complete(Unit)
+        runCurrent()
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
         h.viewModel.stop()
     }
