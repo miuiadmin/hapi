@@ -119,6 +119,48 @@ function translate(dict: Dict) {
 
 const locales: [string, Dict][] = [['en', en], ['zh-CN', zhCN], ['ja', ja], ['ru', ru]]
 
+const placeholderNames = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort()
+
+describe('Russian locale coverage', () => {
+    const english: Dict = en
+    const russian: Dict = ru
+    const keys = Object.keys(english)
+    // These old headings have no callers. Everything else, including dynamic keys, must avoid English fallback.
+    const unused = new Set(['sessions.view.density', 'sessions.view.eagerLoadingGroup'])
+
+    it('defines every English key except the unused view headings, without blank values', () => {
+        expect(keys.filter((key) => !unused.has(key) && !Object.hasOwn(russian, key)), 'missing Russian keys').toEqual([])
+        expect(Object.keys(russian).filter((key) => !russian[key].trim()), 'blank Russian values').toEqual([])
+    })
+
+    it('preserves interpolation arguments on every shared key', () => {
+        for (const key of keys.filter((key) => Object.hasOwn(russian, key))) {
+            expect(placeholderNames(russian[key]), key).toEqual(placeholderNames(english[key]))
+        }
+    })
+
+    it('defines the aborted-turn copy even without an English fallback', () => {
+        const key = 'chat.sendError.aborted'
+        expect(Object.hasOwn(russian, key), key).toBe(true)
+        expect(russian[key].trim(), key).toBeTruthy()
+        expect(placeholderNames(russian[key]), key).toEqual([])
+    })
+
+    it('ships the OpenCode import copy in Russian rather than English', () => {
+        const openCode = keys.filter((key) => key.startsWith('opencodeSync.'))
+        expect(openCode.length).toBeGreaterThanOrEqual(25)
+        for (const key of openCode) {
+            expect(russian[key], key).toMatch(/\p{Script=Cyrillic}/u)
+        }
+    })
+})
+
+it('takes only the new-message count in every locale, as passed by the scroll-to-bottom button', () => {
+    for (const [locale, dict] of locales) {
+        expect(placeholderNames(dict['misc.newMessage']), locale).toEqual(['n'])
+    }
+})
+
 describe('session task strings', () => {
     it('says in the Extended session-list hints setting that it adds the task indicator', () => {
         // Only Extended mode marks a session that has tasks, so the setting's description must name it.

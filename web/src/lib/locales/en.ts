@@ -2043,7 +2043,7 @@ export default {
   'misc.changeModel': 'Change model…',
   'misc.backToModelList': '← Models',
   'misc.loading': 'Loading…',
-  'misc.newMessage': '{n} new message{s}',
+  'misc.newMessage': 'New messages: {n}',
   'misc.scrollToBottom': 'Scroll to bottom',
   'misc.loadingMessages': 'Loading messages…',
   'misc.locatingMessage': 'Locating message…',

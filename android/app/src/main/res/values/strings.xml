@@ -2043,31 +2043,31 @@
     <string name="cursor_import_error_verify_timeout">Cursor ACP verify timed out before the chat could be imported.</string>
 
     <!-- opencode history import (batch 45; web opencodeSync.*). -->
-    <string name="opencode_import_inline_title" tools:ignore="MissingTranslation">Import OpenCode history</string>
-    <string name="opencode_import_inline_description" tools:ignore="MissingTranslation">Optional: choose an existing local OpenCode session to import and continue.</string>
-    <string name="opencode_import_inline_clear" tools:ignore="MissingTranslation">Clear</string>
-    <string name="opencode_import_inline_choose" tools:ignore="MissingTranslation">Choose history</string>
-    <string name="opencode_import_dialog_title" tools:ignore="MissingTranslation">Import OpenCode sessions</string>
-    <string name="opencode_import_dialog_description" tools:ignore="MissingTranslation">Select local OpenCode histories. One selection is continued now; multiple selections are imported in the background.</string>
-    <string name="opencode_import_dialog_concurrent_warning" tools:ignore="MissingTranslation">Multiple processes can open the same OpenCode session, but avoid writing from stale copies. Before continuing in HAPI, reload or close any other OpenCode process to avoid an unintended branch.</string>
-    <string name="opencode_import_loading" tools:ignore="MissingTranslation">Scanning OpenCode sessions…</string>
-    <string name="opencode_import_empty" tools:ignore="MissingTranslation">No importable OpenCode sessions found.</string>
-    <string name="opencode_import_selected_count" tools:ignore="PluralsCandidate,MissingTranslation">%1$d selected</string>
-    <string name="opencode_import_clear_all" tools:ignore="MissingTranslation">Clear all</string>
-    <string name="opencode_import_select_all" tools:ignore="MissingTranslation">Select all</string>
-    <string name="opencode_import_all_directories" tools:ignore="MissingTranslation">All directories</string>
-    <string name="opencode_import_search" tools:ignore="MissingTranslation">Search title, prompt, path, or ID</string>
-    <string name="opencode_import_imported" tools:ignore="MissingTranslation">Imported</string>
-    <string name="opencode_import_importing" tools:ignore="MissingTranslation">Importing…</string>
-    <string name="opencode_import_confirm" tools:ignore="MissingTranslation">Import</string>
-    <string name="opencode_import_success_title" tools:ignore="MissingTranslation">OpenCode sessions imported</string>
-    <string name="opencode_import_success_body" tools:ignore="PluralsCandidate,MissingTranslation">Imported %1$d OpenCode sessions.</string>
-    <string name="opencode_import_failed_title" tools:ignore="MissingTranslation">OpenCode import failed</string>
-    <string name="opencode_import_failed_body" tools:ignore="MissingTranslation">Failed to import OpenCode history.</string>
-    <string name="opencode_import_failed_partial" tools:ignore="PluralsCandidate,MissingTranslation">%1$d sessions failed: %2$s</string>
-    <string name="opencode_import_error_diverged" tools:ignore="MissingTranslation">The local OpenCode branch changed after the previous import. Review the session before continuing.</string>
-    <string name="opencode_import_error_already_imported" tools:ignore="MissingTranslation">This OpenCode session is already imported into HAPI and has no new messages to add.</string>
-    <string name="opencode_import_error_active" tools:ignore="MissingTranslation">Stop the active Hapi OpenCode session before importing newer native history.</string>
+    <string name="opencode_import_inline_title">Import OpenCode history</string>
+    <string name="opencode_import_inline_description">Optional: choose an existing local OpenCode session to import and continue.</string>
+    <string name="opencode_import_inline_clear">Clear</string>
+    <string name="opencode_import_inline_choose">Choose history</string>
+    <string name="opencode_import_dialog_title">Import OpenCode sessions</string>
+    <string name="opencode_import_dialog_description">Select local OpenCode histories. One selection is continued now; multiple selections are imported in the background.</string>
+    <string name="opencode_import_dialog_concurrent_warning">Multiple processes can open the same OpenCode session, but avoid writing from stale copies. Before continuing in HAPI, reload or close any other OpenCode process to avoid an unintended branch.</string>
+    <string name="opencode_import_loading">Scanning OpenCode sessions…</string>
+    <string name="opencode_import_empty">No importable OpenCode sessions found.</string>
+    <string name="opencode_import_selected_count" tools:ignore="PluralsCandidate">%1$d selected</string>
+    <string name="opencode_import_clear_all">Clear all</string>
+    <string name="opencode_import_select_all">Select all</string>
+    <string name="opencode_import_all_directories">All directories</string>
+    <string name="opencode_import_search">Search title, prompt, path, or ID</string>
+    <string name="opencode_import_imported">Imported</string>
+    <string name="opencode_import_importing">Importing…</string>
+    <string name="opencode_import_confirm">Import</string>
+    <string name="opencode_import_success_title">OpenCode sessions imported</string>
+    <string name="opencode_import_success_body" tools:ignore="PluralsCandidate">Imported %1$d OpenCode sessions.</string>
+    <string name="opencode_import_failed_title">OpenCode import failed</string>
+    <string name="opencode_import_failed_body">Failed to import OpenCode history.</string>
+    <string name="opencode_import_failed_partial" tools:ignore="PluralsCandidate">%1$d sessions failed: %2$s</string>
+    <string name="opencode_import_error_diverged">The local OpenCode branch changed after the previous import. Review the session before continuing.</string>
+    <string name="opencode_import_error_already_imported">This OpenCode session is already imported into HAPI and has no new messages to add.</string>
+    <string name="opencode_import_error_active">Stop the active Hapi OpenCode session before importing newer native history.</string>
 
     <!-- dsh history import (batch 45; web dshSync.*). -->
     <string name="dsh_import_inline_title">Import DSH history</string>
