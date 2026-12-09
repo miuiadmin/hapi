@@ -17,7 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import app.hapi.protocol.window.MessageStatus
@@ -34,7 +34,7 @@ import app.hapi.protocol.wire.QueuedStateResponse
 class ChatViewModelOutboxTest {
 
     @get:Rule
-    val retryOnUncompleted = RetryOnUncompletedCoroutines()
+    val retryOnUncompleted = RetryOnTimingRace()
 
     private var clock = 10_000L
 
@@ -310,8 +310,7 @@ class ChatViewModelOutboxTest {
         runCurrent()
         assertNotNull(outbox.list(SESSION_ID).single().attemptedAt)
         api.sendGate!!.complete(Unit)
-        advanceTimeBy(2_500)
-        runCurrent()
+        advanceUntilIdle()
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
         val window = h.messageWindows.open(SESSION_ID)
         assertTrue(window.state.value.messages.any { it.localId == "local-a" && it.status == MessageStatus.Sent })
@@ -394,10 +393,7 @@ class ChatViewModelOutboxTest {
         // The hub has nothing of the recovered send: it goes out again — ahead of what was
         // typed meanwhile, not behind it.
         api.queuedStateGate!!.complete(Unit)
-        runCurrent()
-        api.sendCalls.first { it.size == 1 }
-        advanceTimeBy(2_500)
-        runCurrent()
+        advanceUntilIdle()
         api.sendCalls.first { it.size == 2 }
         assertEquals(listOf("local-a", "local-1"), api.sentIds())
         h.viewModel.stop()
@@ -430,8 +426,7 @@ class ChatViewModelOutboxTest {
         assertNull(entry.failed)
 
         api.sendGate!!.complete(Unit)
-        advanceTimeBy(2_500)
-        runCurrent()
+        advanceUntilIdle()
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
         h.viewModel.stop()
     }

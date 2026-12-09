@@ -27,6 +27,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonArray
@@ -45,7 +46,7 @@ import kotlinx.serialization.json.put
 class ChatQueueDeliveryTest {
 
     @get:Rule
-    val retryOnUncompleted = RetryOnUncompletedCoroutines()
+    val retryOnUncompleted = RetryOnTimingRace()
 
     /** [FakeMessagesApi] with the steer/queued-state/features surfaces scripted. */
     private class QueueApi : FakeMessagesApi() {
@@ -491,6 +492,7 @@ class ChatQueueDeliveryTest {
         h.sessionStore.updateDetailLocal(SESSION_ID) { it.copy(thinking = true) }
         runCurrent()
         gate.complete(Unit)
+        advanceUntilIdle()
 
         // Wait for the verdict, not the row: an optimistic row exists as
         // Sending long before the answer stamps it sent or queued.
@@ -513,6 +515,7 @@ class ChatQueueDeliveryTest {
         h.viewModel.sendMessage()
         runCurrent()
         gate.complete(Unit)
+        advanceUntilIdle()
 
         // Wait for the verdict, not the row: an optimistic row exists as
         // Sending long before the answer stamps it sent or queued.
@@ -549,6 +552,7 @@ class ChatQueueDeliveryTest {
         h.sessionStore.updateDetailLocal(SESSION_ID) { it.copy(thinking = true) }
         runCurrent()
         gate.complete(Unit)
+        advanceUntilIdle()
 
         val rows = h.window().state
             .first { s -> s.messages.count { it.localId in listOf("local-1", "local-2") && it.status != MessageStatus.Sending } >= 2 }
@@ -579,6 +583,7 @@ class ChatQueueDeliveryTest {
         h.sessionStore.updateDetailLocal(SESSION_ID) { it.copy(thinking = true) }
         runCurrent()
         gate.complete(Unit)
+        advanceUntilIdle()
 
         // Wait for the verdict, not the row: an optimistic row exists as
         // Sending long before the answer stamps it sent or queued.

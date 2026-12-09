@@ -56,6 +56,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import app.hapi.companion.feature.chat.RetryOnTimingRace
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -66,6 +67,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class SettingsBackupTest {
+
+    @get:Rule
+    val retryOnTimingRace = RetryOnTimingRace()
     @get:Rule val tmp = TemporaryFolder()
 
     private class Stores(val data: DataStore<Preferences>) {

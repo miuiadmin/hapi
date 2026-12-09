@@ -440,7 +440,7 @@ private class DraftsHarness(
 class ChatViewModelAttachmentDraftsTest {
 
     @get:Rule
-    val retryOnUncompleted = RetryOnUncompletedCoroutines()
+    val retryOnUncompleted = RetryOnTimingRace()
 
     @Test
     fun `a Ready chip persists as a reference and survives an exit that keeps uploads`() = runTest {
