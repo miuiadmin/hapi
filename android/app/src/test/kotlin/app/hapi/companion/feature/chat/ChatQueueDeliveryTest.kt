@@ -558,6 +558,7 @@ class ChatQueueDeliveryTest {
         val api = QueueApi()
         val h = sendHarness(this, api, codexDetail(thinking = true))
         h.viewModel.start()
+        runCurrent()
         h.viewModel.uiState.first { it.header.thinking }
         runCurrent()
 
