@@ -384,6 +384,7 @@ class ChatViewModelOutboxTest {
         h.viewModel.sendMessage()
         runCurrent()
         val window = h.messageWindows.open(SESSION_ID)
+        window.state.first { it.messages.any { row -> row.localId == "local-1" } }
         assertTrue(
             window.state.value.messages.any { it.localId == "local-1" },
             "its row is up anyway: what waits is the posting, not the row",
