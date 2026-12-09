@@ -78,6 +78,13 @@ internal fun ChatHost(
     voiceAssistant: VoiceAssistantController? = null,
     voiceInputMode: VoiceInputMode = VoiceInputMode.DICTATION,
     chatShortcuts: ChatShortcuts = ChatShortcuts.DEFAULT,
+    /** Web `onShowMoreModels`: into the model catalog from the session's model rows; null ⇒ no row. */
+    onShowMoreModels: (() -> Unit)? = null,
+    /**
+     * The hub has no such session (web: the list, replacing the page). The
+     * chat's own back when null; the host pops to the list.
+     */
+    onSessionNotFound: (() -> Unit)? = null,
 ) {
     val navigation = rememberNavController()
     val entry by navigation.currentBackStackEntryAsState()
@@ -221,6 +228,8 @@ internal fun ChatHost(
                             onOpenTerminal = onOpenTerminal?.let { open -> { pauseReading(); open() } },
                             agentTerminal = agentTerminal,
                             transcriptList = transcriptList, readingState = reading,
+                            onSessionNotFound = onSessionNotFound ?: onBack,
+                            onShowMoreModels = onShowMoreModels?.let { open -> { pauseReading(); open() } },
                         )
                     }
                     for (kind in listOf("group", "tool", "process", "message")) {

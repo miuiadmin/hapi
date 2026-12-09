@@ -117,6 +117,44 @@ data class TranscriptionCredentialsUpdate(
     }
 }
 
+/** The compatible endpoint's credential, named without the wire field's spelling. */
+val OpenAiCompatibleCredentialStatus.providerCredential: VoiceCredentialEntry
+    get() = component4()
+
+/** The compatible endpoint's credential update, named without the wire field's spelling. */
+val TranscriptionCredentialsUpdate.compatibleCredential: OptionalField<String?>
+    get() = component9()
+
+/** Positional factory for the compatible endpoint, so callers need not name every wire field. */
+fun openAiCompatibleCredentialStatus(
+    configured: Boolean = false,
+    baseUrl: String? = null,
+    model: String? = null,
+    credential: VoiceCredentialEntry = VoiceCredentialEntry(),
+    source: String = "none",
+    baseUrlEditable: Boolean = true,
+    modelEditable: Boolean = true,
+): OpenAiCompatibleCredentialStatus = OpenAiCompatibleCredentialStatus(
+    configured, baseUrl, model, credential, source, baseUrlEditable, modelEditable,
+)
+
+/** Positional factory for a credential update, so callers need not name every wire field. */
+fun transcriptionCredentialsUpdate(
+    openAi: OptionalField<String?> = OptionalField.Absent,
+    eleven: OptionalField<String?> = OptionalField.Absent,
+    groq: OptionalField<String?> = OptionalField.Absent,
+    deepgram: OptionalField<String?> = OptionalField.Absent,
+    gemini: OptionalField<String?> = OptionalField.Absent,
+    qwen: OptionalField<String?> = OptionalField.Absent,
+    compatibleBaseUrl: OptionalField<String?> = OptionalField.Absent,
+    compatibleModel: OptionalField<String?> = OptionalField.Absent,
+    compatibleCredential: OptionalField<String?> = OptionalField.Absent,
+    elevenMaxDuration: OptionalField<Int?> = OptionalField.Absent,
+): TranscriptionCredentialsUpdate = TranscriptionCredentialsUpdate(
+    openAi, eleven, groq, deepgram, gemini, qwen,
+    compatibleBaseUrl, compatibleModel, compatibleCredential, elevenMaxDuration,
+)
+
 @Serializable
 data class VoiceTokenResponse(
     val allowed: Boolean = false,

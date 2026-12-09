@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
@@ -13,6 +14,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Surface
 import androidx.compose.ui.graphics.graphicsLayer
 import app.hapi.companion.ui.components.Text
@@ -23,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -33,6 +36,7 @@ import app.hapi.companion.ui.components.ChatActionButton
 import app.hapi.companion.ui.components.ChatActionProminence
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.catalog.CatalogOption
 import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
@@ -61,6 +65,13 @@ fun SessionConfigSheet(
     onSetServiceTier: (String) -> Unit = {},
     /** Terminal→remote hand-over (web `onSwitchToRemote`); null ⇒ no button (tests / previews). */
     onSwitchToRemote: (() -> Unit)? = null,
+    /**
+     * Web `onShowMoreModels`: the way from the model rows into the hub's
+     * model catalog ("Show more models…", the list's last row) for the hub
+     * owner; null ⇒ no row. The sheet gives way to it (web closes its
+     * settings on the tap), so the screen closes this sheet first.
+     */
+    onShowMoreModels: (() -> Unit)? = null,
 ) {
     // Re-run on flavor change: a reopened session of another flavor must fetch
     // its own catalogs ([ChatViewModel.loadModelOptions] dedupes per flavor).
@@ -75,6 +86,7 @@ fun SessionConfigSheet(
             onSetEffort = onSetEffort,
             onSetServiceTier = onSetServiceTier,
             onSwitchToRemote = onSwitchToRemote,
+            onShowMoreModels = onShowMoreModels,
         )
     }
 }
@@ -89,6 +101,8 @@ internal fun SessionConfigSheetContent(
     contextUsage: ContextUsageIndicator? = null,
     /** Terminal→remote hand-over (web `onSwitchToRemote`); null ⇒ no button (tests / previews). */
     onSwitchToRemote: (() -> Unit)? = null,
+    /** Web `onShowMoreModels`; null ⇒ no "Show more models…" row. */
+    onShowMoreModels: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     Column(
@@ -219,11 +233,16 @@ internal fun SessionConfigSheetContent(
                     OptionRow(
                         label = option.label,
                         selected = if (listMarksCurrent) option.isCurrent else option.value == currentModel,
-                        enabled = option.enabled,
+                        enabled = option.enabled && config.modelChangeEnabled,
                         // Why a row the machine cannot use is greyed out, in the page's words.
                         reason = if (option.enabled) null else modelUnavailableReason(context, option.unavailableReason),
                         onClick = { onSetModel(option.value) },
                     )
+                }
+                // Web: the list's last row, over a hairline, in the link colour —
+                // the hub owner's way into the model catalog.
+                if (config.showMoreModels && onShowMoreModels != null) {
+                    ShowMoreModelsRow(onClick = onShowMoreModels)
                 }
             }
         }
@@ -302,6 +321,31 @@ private fun SectionTitle(text: String) {
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(top = 10.dp, bottom = 2.dp),
     )
+}
+
+/**
+ * Web `isMoreRow`: `sticky bottom-0 border-t px-3 py-2 text-sm`, its label
+ * in the link colour, no radio — a way onward, not a pick.
+ */
+@Composable
+internal fun ShowMoreModelsRow(onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    Column(modifier.fillMaxWidth().testTag("chat-config-show-more-models")) {
+        HorizontalDivider(color = tokens.divider)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button, onClick = onClick)
+                .padding(vertical = 10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.chat_config_show_more_models),
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.link,
+            )
+        }
+    }
 }
 
 /** A gateway's name over its rows (web `px-3 pt-2 pb-0.5 text-xs font-medium text-[var(--app-hint)]`). */

@@ -28,15 +28,43 @@ class SettingsHubEntry(
     @StringRes val titleRes: Int,
     @StringRes val descriptionRes: Int? = null,
     val isVisible: (SettingsHubState) -> Boolean = { true },
+    /**
+     * The web phone index's live summary (`SettingsNav.tsx` `summaries`):
+     * what the category is set to right now, in place of [descriptionRes]
+     * where it has one. Reads only [SettingsHubSummaries]; null keeps the
+     * static description.
+     */
+    val summary: ((SettingsHubSummaries) -> String?)? = null,
 )
 
 /**
+ * What the dynamic hub summaries read: each the name of its setting as the
+ * page shows it, resolved by the screen (strings need composition). A null
+ * field means "not known here" — the row keeps its static description.
+ */
+data class SettingsHubSummaries(
+    /** General: the current app language, named in its own language. */
+    val language: String? = null,
+    /** Display: `Light · 100%` — the appearance and the font scale. */
+    val appearance: String? = null,
+    val fontScalePercent: Int? = null,
+    /** Chat: the Enter behavior's label. */
+    val enterBehavior: String? = null,
+    /** About: `v1.2.3`. */
+    val versionName: String? = null,
+) {
+    val display: String? get() = appearance?.let { ap -> fontScalePercent?.let { "$ap · $it%" } }
+    val about: String? get() = versionName?.let { "v$it" }
+}
+
+/**
  * Declarative category list behind the settings hub. Mirrors the web's
- * `web/src/routes/settings/categories.ts` where the branch has content:
- * general (appearance/language/Hub), passkeys, display (P2: session-list
- * prefs, header metadata, font scale), chat (P2: Enter behavior, collapse
- * defaults, surface colors), plus the owner-only usage and storage dashboards.
- * Voice/Machines join here in later slices. */
+ * `web/src/routes/settings/categories.ts` where the branch has content, in
+ * its order: general (appearance/language/notifications/Hub), passkeys (the
+ * web nests it under General; a page of its own here), display (session-list
+ * prefs, header metadata, font scale), chat (Enter behavior, collapse
+ * defaults, surface colors), shortcuts, voice, machines, the owner-only
+ * models, storage and usage dashboards, then about. */
 object SettingsHubCatalog {
 
     val entries: List<SettingsHubEntry> = listOf(
@@ -44,6 +72,7 @@ object SettingsHubCatalog {
             route = Routes.SETTINGS_GENERAL,
             titleRes = R.string.settings_category_general,
             descriptionRes = R.string.settings_category_general_summary,
+            summary = { it.language },
         ),
         // Namespace-scoped, not owner-only: every signed-in namespace manages
         // its own passkeys (web twin: Settings → Passkeys).
@@ -56,11 +85,13 @@ object SettingsHubCatalog {
             route = Routes.SETTINGS_DISPLAY,
             titleRes = R.string.settings_category_display,
             descriptionRes = R.string.settings_category_display_summary,
+            summary = { it.display },
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_CHAT,
             titleRes = R.string.settings_category_chat,
             descriptionRes = R.string.settings_category_chat_summary,
+            summary = { it.enterBehavior },
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_SHORTCUTS,
@@ -72,10 +103,23 @@ object SettingsHubCatalog {
             titleRes = R.string.settings_voice_title,
             descriptionRes = R.string.settings_voice_summary,
         ),
+        // Web order: machines follow voice; the page is a top-level category.
+        SettingsHubEntry(
+            route = Routes.SETTINGS_MACHINES,
+            titleRes = R.string.settings_machines,
+            descriptionRes = R.string.settings_machines_summary,
+        ),
         SettingsHubEntry(
             route = Routes.SETTINGS_MODELS,
             titleRes = R.string.settings_models_title,
             descriptionRes = R.string.settings_models_summary,
+            isVisible = { state -> state.isOwner },
+        ),
+        // Web order: storage before usage (`categories.ts`).
+        SettingsHubEntry(
+            route = Routes.SETTINGS_STORAGE,
+            titleRes = R.string.settings_storage,
+            descriptionRes = R.string.settings_storage_summary,
             isVisible = { state -> state.isOwner },
         ),
         SettingsHubEntry(
@@ -85,15 +129,10 @@ object SettingsHubCatalog {
             isVisible = { state -> state.isOwner },
         ),
         SettingsHubEntry(
-            route = Routes.SETTINGS_STORAGE,
-            titleRes = R.string.settings_storage,
-            descriptionRes = R.string.settings_storage_summary,
-            isVisible = { state -> state.isOwner },
-        ),
-        SettingsHubEntry(
             route = Routes.SETTINGS_ABOUT,
             titleRes = R.string.settings_section_about,
             descriptionRes = R.string.settings_category_about_summary,
+            summary = { it.about },
         ),
     )
 

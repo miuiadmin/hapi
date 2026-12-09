@@ -11,7 +11,8 @@ import java.io.ByteArrayOutputStream
  * Native mapping of the web decisions:
  * - IANA-safe schemes (`https` ...)         -> [HrefDecision.Allowed]: open directly.
  * - Custom schemes (`vscode:` ...)          -> [HrefDecision.ConfirmFirst]: confirm dialog,
- *   optionally "always allow" per scheme (persisted by the app, not here).
+ *   or none at all for a scheme the user chose to always allow — the set is
+ *   persisted by the app, its rules are here ([isAlwaysAllowed] and friends).
  * - Deny-listed schemes / scheme-less rest  -> [HrefDecision.Blocked]: inert text.
  *
  * Scheme-less targets differ from the web on purpose: the SPA-route branch
@@ -37,7 +38,7 @@ object HrefPolicy {
     val IANA_SAFE_SCHEMES: Set<String> = setOf("http", "https", "irc", "ircs", "mailto", "xmpp")
 
     /** Always blocked regardless of user preference. */
-    val DENY_SCHEMES: Set<String> = setOf("javascript", "data", "vbscript", "file")
+    val DENY_SCHEMES: Set<String> = setOf("javascript", "data", "vbscript", "file", "intent", "content")
 
     private val SCHEME_STRIP = Regex("""[\x00-\x1F\x7F\s]""")
 
@@ -99,6 +100,39 @@ object HrefPolicy {
             else -> HrefDecision.ConfirmFirst(scheme)
         }
     }
+
+    // ------------------------------------------------- "always allow" set --
+    // The web keeps the schemes the user chose to always allow in
+    // localStorage (`hapi-allowed-schemes`, `markdown-text.tsx`); the app
+    // keeps them in a DataStore. These three are its rules, so that a stored
+    // scheme can never widen what [classify] hands out.
+
+    /** A scheme name as RFC 3986 writes it: a letter, then letters, digits, `+`, `-` or `.`. */
+    private val SCHEME_NAME = Regex("[A-Za-z][A-Za-z0-9+.-]*")
+
+    /** Web `isDeniedScheme`: on the deny list, whatever its case. */
+    fun isDeniedScheme(scheme: String): Boolean = scheme.lowercase() in DENY_SCHEMES
+
+    /**
+     * A scheme the user may choose to always allow (web `allow()` refuses
+     * denied ones): a real scheme name that is not deny-listed.
+     */
+    fun isAlwaysAllowable(scheme: String): Boolean =
+        SCHEME_NAME.matches(scheme) && !isDeniedScheme(scheme)
+
+    /**
+     * Web `isAllowed`: a [ConfirmFirst][HrefDecision.ConfirmFirst] scheme the
+     * user chose before opens without the dialog — never one that is
+     * deny-listed, whatever the store holds (an older store, a hand-edited
+     * one). Only [HrefDecision.ConfirmFirst] is subject to this: the decision
+     * itself is [classify]'s, made before the set is read.
+     */
+    fun isAlwaysAllowed(scheme: String, allowed: Set<String>): Boolean =
+        isAlwaysAllowable(scheme) && allowed.any { it.equals(scheme, ignoreCase = true) }
+
+    /** What may be kept of a stored allow-set (web `readAllowedFromStorage` drops denied schemes as it reads). */
+    fun sanitiseAllowedSchemes(allowed: Set<String>): Set<String> =
+        allowed.mapNotNull { stored -> stored.takeIf(::isAlwaysAllowable)?.lowercase() }.toSet()
 
     /**
      * JS `decodeURIComponent` equivalent: strict `%HH` decoding (no `+` -> space),

@@ -260,6 +260,30 @@ internal object HapiPalette {
     /** The web's `emerald-600`: ToolCard.tsx: a tool that finished. */
     val emerald600 = Color(0xFF009966)
 
+    /** The web's `emerald-500`: ModelErrorBanner.tsx: a recovered model error (its border at 40%, its ground at a tenth); WorkflowView.tsx, PluginManagerView.tsx: a completed count (ground at a tenth); GoalView.tsx: a complete goal (ground at a tenth). */
+    val emerald500 = Color(0xFF00BC7D)
+
+    /** The web's `emerald-700`: ModelErrorBanner.tsx: the title of a recovered model error, in a light theme; WorkflowView.tsx, PluginManagerView.tsx: a completed count; GoalView.tsx: a complete goal. */
+    val emerald700 = Color(0xFF007A55)
+
+    /** The web's `emerald-400`: ModelErrorBanner.tsx: the title of a recovered model error, in a dark theme. */
+    val emerald400 = Color(0xFF00D492)
+
+    /** The web's `emerald-300`: WorkflowView.tsx, PluginManagerView.tsx: a completed count, in a dark theme; GoalView.tsx: a complete goal, in a dark theme. */
+    val emerald300 = Color(0xFF5EE9B5)
+
+    /** The web's `amber-400`: ModelErrorBanner.tsx: the title of an unrecovered model error, in a dark theme. */
+    val amber400 = Color(0xFFFFB900)
+
+    /** The web's `amber-300`: ModelErrorBanner.tsx: the bridge words, in a dark theme; PluginManagerView.tsx: a restart-required change; GoalView.tsx: a paused or limited goal, in a dark theme. */
+    val amber300 = Color(0xFFFFD230)
+
+    /** The web's `blue-700`: GoalView.tsx: an active goal. */
+    val blue700 = Color(0xFF1447E6)
+
+    /** The web's `blue-300`: GoalView.tsx: an active goal, in a dark theme. */
+    val blue300 = Color(0xFF8EC5FF)
+
     /** The web's `green-500`: MessageActions.tsx: the check after copying. */
     val green500 = Color(0xFF00C950)
 

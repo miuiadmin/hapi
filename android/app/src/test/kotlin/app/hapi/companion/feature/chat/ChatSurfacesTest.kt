@@ -90,6 +90,39 @@ class ChatSurfacesTest {
         }
     }
 
+    @Test
+    fun `a custom hex mixes at the web custom ratios`() {
+        // Web `resolveSurfaceColor`: a `custom:` preference mixes at 0.34 light / 0.22 dark
+        // (the presets use 0.3 / 0.2). Light base #f2f4f6 (242, 244, 246), custom #ff8800
+        // (255, 136, 0): round(242·0.66+255·0.34)=246, round(244·0.66+136·0.34)=207,
+        // round(246·0.66+0·0.34)=162 — the exact `mixHex` outputs.
+        val custom = ChatSurfaceColor.custom("#ff8800")!!
+        val light = assertNotNull(ChatSurfaces.resolve(custom, Color(0xFFF2F4F6), isDark = false))
+        assertColor(Triple(246 / 255f, 207 / 255f, 162 / 255f), light, "light custom")
+        // Dark base #2b2f34 (43, 47, 52) at 0.22: round(43·0.78+255·0.22)=90,
+        // round(47·0.78+136·0.22)=67, round(52·0.78+0·0.22)=41.
+        val dark = assertNotNull(ChatSurfaces.resolve(custom, Color(0xFF2B2F34), isDark = true))
+        assertColor(Triple(90 / 255f, 67 / 255f, 41 / 255f), dark, "dark custom")
+    }
+
+    @Test
+    fun `custom parsing is the web normalizeHexColor and resolveAll carries both surfaces`() {
+        assertColor(Triple(1f, 136 / 255f, 0f), assertNotNull(ChatSurfaces.parseHex("#FF8800")), "upper case hex")
+        assertNull(ChatSurfaces.parseHex("ff8800"))
+        assertNull(ChatSurfaces.parseHex("#ff880"))
+        assertNull(ChatSurfaces.parseHex("preset:soft-blue"))
+        val both = ChatSurfaces.resolveAll(
+            ChatSettings(
+                toolGroupBackground = ChatSurfaceColor.custom("#12abef")!!,
+                userMessageBackground = ChatSurfaceColor.DEFAULT,
+            ),
+            base = Color(0xFFF2F4F6),
+            isDark = false,
+        )
+        assertNotNull(both.toolGroup)
+        assertNull(both.userMessage)
+    }
+
     private fun assertBetween(base: Color, accent: Color, mixed: Color, what: String) {
         listOf(
             Triple(base.red, accent.red, mixed.red) to "red",

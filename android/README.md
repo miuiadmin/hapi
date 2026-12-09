@@ -93,6 +93,19 @@ When changing fixture inputs or generation, run `bun run gen:fixtures` at the
 repo root and include generated changes; never hand-edit fixtures. See the
 [fixture guidance](../shared/fixtures/README.md).
 
+### Voice personality golden
+
+`:core:protocol`'s `app.hapi.protocol.voice` package ports the web's voice
+prompt composition (`shared/src/voicePersonality.ts`, `voicePromptLayers.ts`,
+`voice.ts` and `web/src/lib/voicePersonalitySession.ts`). `VoicePersonalityGoldenTest`
+holds it to the web's own output, recorded in
+`core/protocol/src/test/resources/voice/personality-golden.json`: composed
+prompts for a fixed set of layers, languages and backends (truncation and the
+proxy encoding included), the language blocks, the preset table, and the
+preference parser. Regenerate after a change on the web side with
+`bun android/scripts/voice-personality-golden.ts` (`--check` only compares);
+never hand-edit the golden.
+
 ## Pairing
 
 HAPI is self-hosted: the app talks to a hub **you** run. Pairing = giving the

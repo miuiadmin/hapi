@@ -15,10 +15,13 @@ import kotlin.test.assertTrue
 class SettingsHubCatalogTest {
 
     @Test
-    fun `owners see general display chat models passkeys usage and storage in catalog order`() {
+    fun `owners see the categories in the web order with machines after voice and storage before usage`() {
         val routes = SettingsHubCatalog.visibleEntries(SettingsHubState(isOwner = true))
             .map { it.route }
 
+        // web/src/routes/settings/categories.ts: general, display, chat,
+        // shortcuts, voice, machines, models, storage, usage, about — with
+        // the app's own passkeys page after general.
         assertEquals(
             listOf(
                 Routes.SETTINGS_GENERAL,
@@ -27,9 +30,10 @@ class SettingsHubCatalogTest {
                 Routes.SETTINGS_CHAT,
                 Routes.SETTINGS_SHORTCUTS,
                 Routes.SETTINGS_VOICE,
+                Routes.SETTINGS_MACHINES,
                 Routes.SETTINGS_MODELS,
-                Routes.SETTINGS_USAGE,
                 Routes.SETTINGS_STORAGE,
+                Routes.SETTINGS_USAGE,
                 Routes.SETTINGS_ABOUT,
             ),
             routes,
@@ -37,7 +41,7 @@ class SettingsHubCatalogTest {
     }
 
     @Test
-    fun `non-owners see the ungated general display chat shortcuts voice and passkeys categories`() {
+    fun `non-owners see the ungated categories including machines`() {
         val routes = SettingsHubCatalog.visibleEntries(SettingsHubState(isOwner = false))
             .map { it.route }
 
@@ -49,10 +53,44 @@ class SettingsHubCatalogTest {
                 Routes.SETTINGS_CHAT,
                 Routes.SETTINGS_SHORTCUTS,
                 Routes.SETTINGS_VOICE,
+                Routes.SETTINGS_MACHINES,
                 Routes.SETTINGS_ABOUT,
             ),
             routes,
-        )    }
+        )
+    }
+
+    @Test
+    fun `machines is a category of its own, not a child of general`() {
+        val machines = SettingsHubCatalog.entries.first { it.route == Routes.SETTINGS_MACHINES }
+
+        assertTrue(machines.isVisible(SettingsHubState(isOwner = false)))
+        assertEquals(Routes.SETTINGS_MACHINES, settingsCategoryRoute(Routes.SETTINGS_MACHINES))
+    }
+
+    @Test
+    fun `the web summaries replace the static descriptions where a category has one`() {
+        val summaries = SettingsHubSummaries(
+            language = "简体中文",
+            appearance = "Dark",
+            fontScalePercent = 130,
+            enterBehavior = "Send message",
+            versionName = "1.2.3",
+        )
+        val summaryOf = { route: String ->
+            SettingsHubCatalog.entries.first { it.route == route }.summary?.invoke(summaries)
+        }
+
+        assertEquals("简体中文", summaryOf(Routes.SETTINGS_GENERAL))
+        assertEquals("Dark · 130%", summaryOf(Routes.SETTINGS_DISPLAY))
+        assertEquals("Send message", summaryOf(Routes.SETTINGS_CHAT))
+        assertEquals("v1.2.3", summaryOf(Routes.SETTINGS_ABOUT))
+        // Categories without a live value keep their static description.
+        assertEquals(null, summaryOf(Routes.SETTINGS_VOICE))
+        assertEquals(null, summaryOf(Routes.SETTINGS_MACHINES))
+        assertEquals(null, SettingsHubSummaries().display)
+        assertEquals(null, SettingsHubSummaries(appearance = "Light").display)
+    }
 
     @Test
     fun `general stays visible regardless of ownership`() {
@@ -76,7 +114,7 @@ class SettingsHubCatalogTest {
         assertEquals(Routes.SETTINGS_DISPLAY, settingsCategoryRoute(Routes.SETTINGS))
         assertEquals(Routes.SETTINGS_ABOUT, settingsCategoryRoute(Routes.SETTINGS_ABOUT))
         assertEquals(Routes.SETTINGS_VOICE, settingsCategoryRoute(Routes.SETTINGS_VOICE_ADVANCED))
-        assertEquals(Routes.SETTINGS_GENERAL, settingsCategoryRoute(Routes.SETTINGS_MACHINES))
+        assertEquals(Routes.SETTINGS_MACHINES, settingsCategoryRoute(Routes.SETTINGS_MACHINES))
         assertEquals(null, settingsCategoryRoute(Routes.HOME))
     }
 

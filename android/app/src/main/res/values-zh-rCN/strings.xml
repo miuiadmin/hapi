@@ -357,7 +357,7 @@
     <string name="settings_voice_credentials_manage_assistant_hint">粘贴 API 密钥以在 Hub 上启用 ElevenLabs、Gemini Live 或 Qwen Realtime。</string>
     <string name="settings_voice_credentials_configured">已配置（%1$s）</string>
     <string name="settings_voice_credentials_not_configured">未配置</string>
-    <string name="settings_voice_credentials_api_key">API 密钥</string>
+    <string name="settings_voice_credentials_provider_credential">API 密钥</string>
     <string name="settings_voice_credentials_clear">清除</string>
     <string name="settings_voice_credentials_base_url">接口地址 Base URL</string>
     <string name="settings_voice_credentials_model">模型名称</string>

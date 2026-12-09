@@ -36,22 +36,62 @@ enum class ComposerEnterBehavior(val storageKey: String) {
 }
 
 /**
- * Chat surface-color presets (web `hapi-tool-group-bg` /
- * `hapi-user-message-bg`: `'default' | 'preset:soft-blue' | 'preset:soft-green'
- * | 'preset:soft-yellow' | custom:#rrggbb`, default `'default'`). The free
- * custom-hex picker stays web-only: every Android choice is one of the shared
- * presets, mixed onto the themed surface by [app.hapi.companion.feature.chat.ChatSurfaces].
+ * Chat surface colors (web `hapi-tool-group-bg` / `hapi-user-message-bg`):
+ * the shared presets `'default' | 'soft-blue' | 'soft-green' | 'soft-yellow'`
+ * (stored bare, the web's `preset:` prefix dropped) or a free custom hex as
+ * `custom:#rrggbb` — normalized to lower case, as the web's
+ * `normalizeHexColor` writes it. A value class rather than an enum so a custom
+ * color is one preference value, round-tripping through DataStore and backup
+ * exactly like the presets; mixing onto the themed surface lives in
+ * [app.hapi.companion.feature.chat.ChatSurfaces].
  */
-enum class ChatSurfaceColor(val storageKey: String) {
-    DEFAULT("default"),
-    SOFT_BLUE("soft-blue"),
-    SOFT_GREEN("soft-green"),
-    SOFT_YELLOW("soft-yellow");
+@JvmInline
+value class ChatSurfaceColor(val storageKey: String) {
+
+    /** True for a `custom:#rrggbb` preference (the free-hex picker's choice). */
+    val isCustom: Boolean get() = storageKey.startsWith(CUSTOM_PREFIX)
+
+    /** The custom hex as `#rrggbb`, or null for a preset. */
+    val customHex: String? get() = if (isCustom) storageKey.removePrefix(CUSTOM_PREFIX) else null
+
+    override fun toString(): String = "ChatSurfaceColor($storageKey)"
 
     companion object {
+        const val CUSTOM_PREFIX = "custom:"
+
+        private val HEX = Regex("#[0-9a-f]{6}")
+
+        val DEFAULT = ChatSurfaceColor("default")
+        val SOFT_BLUE = ChatSurfaceColor("soft-blue")
+        val SOFT_GREEN = ChatSurfaceColor("soft-green")
+        val SOFT_YELLOW = ChatSurfaceColor("soft-yellow")
+
+        /** The web picker's four presets, in its order (`getChatSurfaceColorPresetOptions`). */
+        val presets: List<ChatSurfaceColor> = listOf(DEFAULT, SOFT_BLUE, SOFT_GREEN, SOFT_YELLOW)
+
+        /** The presets — kept for callers that read `entries` as the enum did. */
+        val entries: List<ChatSurfaceColor> get() = presets
+
+        /**
+         * The custom preference for [hex]; null where it is not `#rrggbb` (the
+         * web's `toCustomChatSurfaceColorPreference` falls back to its default
+         * picker color instead — callers that need that keep their own).
+         */
+        fun custom(hex: String): ChatSurfaceColor? =
+            normalizeHex(hex)?.let { ChatSurfaceColor(CUSTOM_PREFIX + it) }
+
         /** Unknown/corrupt stored values degrade to [DEFAULT]. */
-        fun fromStorageKey(raw: String?): ChatSurfaceColor =
-            entries.firstOrNull { it.storageKey == raw } ?: DEFAULT
+        fun fromStorageKey(raw: String?): ChatSurfaceColor {
+            raw ?: return DEFAULT
+            presets.firstOrNull { it.storageKey == raw }?.let { return it }
+            if (raw.startsWith(CUSTOM_PREFIX)) {
+                normalizeHex(raw.removePrefix(CUSTOM_PREFIX))?.let { return ChatSurfaceColor(CUSTOM_PREFIX + it) }
+            }
+            return DEFAULT
+        }
+
+        /** Web `normalizeHexColor`: trimmed, lower case, `#rrggbb` or null. */
+        fun normalizeHex(hex: String): String? = hex.trim().lowercase().takeIf { HEX.matches(it) }
     }
 }
 

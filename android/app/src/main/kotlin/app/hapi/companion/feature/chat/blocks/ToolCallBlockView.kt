@@ -114,7 +114,11 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
             // exploration-group fold. An expanded terminal preview uses the
             // inspection screen only when the reader asks for full details.
             val checklist = isChecklistTool(toolPresentationName(tool.name)) && hasChecklist(tool.input)
-            if (planProposal || checklist || inlineTerminal) {
+            // DSH's `workflow` / `run_code` / `plugin_manager` and the goal tools
+            // have a dedicated view whose body the card shows (web
+            // `getToolViewComponent`), when there is something for it to draw.
+            val toolView = remember(tool) { toolViewKind(tool)?.takeIf { hasToolViewContent(tool) } }
+            if (planProposal || checklist || inlineTerminal || toolView != null) {
                 // web: a `px-3 pb-3 pt-1` box around the body, 4px further
                 // down (`mt-1`) under a detail line.
                 ToolCallBody(
@@ -126,6 +130,7 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
                     ),
                     showSourceToggle = false,
                     checklistOnly = checklist,
+                    toolView = toolView,
                 )
             }
 

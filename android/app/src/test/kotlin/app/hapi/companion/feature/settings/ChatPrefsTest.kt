@@ -2,6 +2,8 @@ package app.hapi.companion.feature.settings
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.first
@@ -41,13 +43,38 @@ class ChatPrefsTest {
         ChatSurfaceColor.entries.forEach { color ->
             assertEquals(color, ChatSurfaceColor.fromStorageKey(color.storageKey))
         }
-        // The web also accepts `custom:#rrggbb`; Android is preset-only, so a
-        // stored custom value (e.g. migrated from web settings) degrades to
-        // DEFAULT rather than rendering an unknown tint.
         assertEquals(ChatSurfaceColor.DEFAULT, ChatSurfaceColor.fromStorageKey(null))
-        assertEquals(ChatSurfaceColor.DEFAULT, ChatSurfaceColor.fromStorageKey("custom:#ff0000"))
         assertEquals(ChatSurfaceColor.DEFAULT, ChatSurfaceColor.fromStorageKey("soft-red"))
         assertEquals(ChatSurfaceColor.DEFAULT, ChatSurfaceColor.fromStorageKey("Soft-Blue"))
+    }
+
+    @Test
+    fun `a custom hex is one preference value, normalized like the web writes it`() {
+        // web `toCustomChatSurfaceColorPreference` → `custom:#rrggbb`, lower case.
+        val custom = assertNotNull(ChatSurfaceColor.custom(" #FF8800 "))
+        assertEquals("custom:#ff8800", custom.storageKey)
+        assertTrue(custom.isCustom)
+        assertEquals("#ff8800", custom.customHex)
+        assertEquals(custom, ChatSurfaceColor.fromStorageKey("custom:#FF8800"))
+        assertEquals(custom, ChatSurfaceColor.fromStorageKey(custom.storageKey))
+
+        // Not `#rrggbb`: no custom preference (the web falls back to its default picker color).
+        assertNull(ChatSurfaceColor.custom("ff8800"))
+        assertNull(ChatSurfaceColor.custom("#ff880"))
+        assertNull(ChatSurfaceColor.custom("#gg0000"))
+        assertNull(ChatSurfaceColor.custom("preset:soft-blue"))
+
+        // Presets never read as custom, and a malformed custom degrades to the default.
+        assertFalse(ChatSurfaceColor.SOFT_BLUE.isCustom)
+        assertNull(ChatSurfaceColor.DEFAULT.customHex)
+        assertEquals(ChatSurfaceColor.DEFAULT, ChatSurfaceColor.fromStorageKey("custom:nothex"))
+        assertEquals(ChatSurfaceColor.DEFAULT, ChatSurfaceColor.fromStorageKey("custom:"))
+        assertEquals(ChatSurfaceColor.DEFAULT, ChatSurfaceColor.fromStorageKey("preset:custom:#ff8800"))
+        // The picker's four presets, in the web's order; no custom among them.
+        assertEquals(
+            listOf("default", "soft-blue", "soft-green", "soft-yellow"),
+            ChatSurfaceColor.presets.map { it.storageKey },
+        )
     }
 
     @Test

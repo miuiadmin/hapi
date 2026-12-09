@@ -1,15 +1,25 @@
 package app.hapi.companion.feature.chat.blocks
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.style.TextDecoration
 import app.hapi.companion.ui.theme.HapiPalette
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
@@ -23,9 +33,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.displayPath
@@ -34,10 +53,32 @@ import app.hapi.companion.ui.components.DiffView
 import app.hapi.companion.ui.components.HapiCircleDotGlyph
 import app.hapi.companion.ui.components.HapiSquareCheckGlyph
 import app.hapi.companion.ui.components.HapiSquareGlyph
+import app.hapi.companion.ui.markdown.CodeBlock
 import app.hapi.companion.ui.markdown.Markdown
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.ChatToolCall
+import app.hapi.protocol.chat.ChecklistStatus
+import app.hapi.protocol.chat.GoalResult
+import app.hapi.protocol.chat.GoalSnapshot
+import app.hapi.protocol.chat.GoalTokenBudget
+import app.hapi.protocol.chat.PendingGoalRequest
+import app.hapi.protocol.chat.PluginManagerOutcome
+import app.hapi.protocol.chat.RunCodeOutcome
+import app.hapi.protocol.chat.WorkflowOutcome
+import app.hapi.protocol.chat.WorkflowPlan
+import app.hapi.protocol.chat.canShowGoalPreview
+import app.hapi.protocol.chat.formatDuration
+import app.hapi.protocol.chat.getPendingGoalRequest
+import app.hapi.protocol.chat.isGoalToolName
+import app.hapi.protocol.chat.parseGoalToolResult
+import app.hapi.protocol.chat.parsePluginManagerResult
+import app.hapi.protocol.chat.parseRunCodeResult
+import app.hapi.protocol.chat.parseWorkflowInput
+import app.hapi.protocol.chat.parseWorkflowResult
+import app.hapi.protocol.chat.prettyPrintJson
+import app.hapi.protocol.chat.workflowPhaseStatus
 import app.hapi.protocol.chat.getInputString
 import app.hapi.protocol.chat.getInputStringAny
 import app.hapi.protocol.git.DiffFile
@@ -45,8 +86,13 @@ import app.hapi.protocol.git.UnifiedDiffParser
 import app.hapi.protocol.wire.HapiJson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.text.DateFormat
+import java.text.NumberFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -67,6 +113,11 @@ import kotlinx.serialization.json.JsonPrimitive
  *   branch falls back to the generic JSON view on foreign input shapes;
  * - `ExitPlanMode`/`exit_plan_mode` → complete Markdown proposal from input;
  * - Ask/RequestUserInput → questions + selected answers, read-only;
+ * - DSH `workflow` / `run_code` / `plugin_manager`, and the goal tools →
+ *   their dedicated views ([ToolViewKind]), as the web's `getToolViewComponent`
+ *   routes them: the inline card's body is that view and nothing else; the
+ *   inspector shows it under "Input", then the Result section (the outcome
+ *   view for a workflow, the goal view for a goal call, the generic one else);
  * - anything else → pretty-printed JSON input, then the generic result.
  */
 @Composable
@@ -82,6 +133,8 @@ internal fun ToolCallBody(
      * input and the result too.
      */
     checklistOnly: Boolean = false,
+    /** The tool's dedicated view (web `toolViewRegistry` / the goal preview); null, the default, is looked up. */
+    toolView: ToolViewKind? = toolViewKind(tool),
 ) {
     val questionTool = isQuestionDetailsTool(tool.name)
     val plan = planProposalMarkdown(tool)
@@ -96,12 +149,14 @@ internal fun ToolCallBody(
             // Plans are reading documents, never paged/truncated tool source.
             Markdown(text = plan)
             if (planProposalShowsResult(tool)) ToolResultSection(tool)
+        } else if (toolView != null) {
+            ToolViewBody(tool, toolView, dialog = showSourceToggle)
         } else {
             SectionLabel(stringResource(R.string.settings_usage_input))
             ToolInputSection(tool, basePath)
             ToolResultSection(tool)
         }
-        var sourceExpanded by rememberSaveable(tool.id) { mutableStateOf(false) }
+    var sourceExpanded by rememberSaveable(tool.id) { mutableStateOf(false) }
         if (showSourceToggle && (tool.input != null || tool.result != null || answers != null)) {
             TextButton(
                 onClick = { sourceExpanded = !sourceExpanded },
@@ -331,21 +386,34 @@ internal sealed interface ResultRendering {
     data class Prose(val text: String) : ResultRendering
 }
 
+/** The inspector's Result section: its label, then the generic rendering of the result. */
 @Composable
 private fun ToolResultSection(tool: ChatToolCall) {
+    ToolResultLabel(tool)
+    ToolResultBody(tool)
+}
+
+@Composable
+private fun ToolResultLabel(tool: ChatToolCall) {
+    SectionLabel(
+        stringResource(if (tool.state == "error") R.string.chat_result_error else R.string.chat_result),
+    )
+}
+
+/** What the generic result view draws under the label (web `GenericResultView`): nothing-yet words, metadata, the rendering. */
+@Composable
+private fun ToolResultBody(tool: ChatToolCall) {
     val result = tool.result?.takeUnless { it is JsonNull }
     if (result == null) {
-        // Say so instead of ending the page on the input (iOS parity).
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            SectionLabel(stringResource(R.string.chat_result))
-            Text(
-                stringResource(
-                    if (tool.state == "running" || tool.state == "pending") R.string.chat_result_waiting else R.string.chat_result_none,
-                ),
-                style = HapiTypography.rowSubtitle,
-                color = MaterialTheme.hapi.textSecondary,
-            )
-        }
+        // Say so instead of ending the page on the input (iOS parity); 4px under the label, as the rest is.
+        Text(
+            stringResource(
+                if (tool.state == "running" || tool.state == "pending") R.string.chat_result_waiting else R.string.chat_result_none,
+            ),
+            style = HapiTypography.rowSubtitle,
+            color = MaterialTheme.hapi.textSecondary,
+            modifier = Modifier.padding(top = 4.dp),
+        )
         return
     }
     val isError = tool.state == "error"
@@ -355,9 +423,6 @@ private fun ToolResultSection(tool: ChatToolCall) {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        SectionLabel(
-            stringResource(if (isError) R.string.chat_result_error else R.string.chat_result),
-        )
         val metadata = remember(result) { toolResultMetadata(result) }
         if (metadata.isNotEmpty()) SectionLabel(metadata.joinToString(" · "))
         when (val rendering = rendering) {
@@ -442,33 +507,8 @@ private fun JsonPrimitive.contentOrNullIfNotString(): String? = if (isString) co
  */
 @Composable
 internal fun ChecklistList(items: List<ChecklistItem>, modifier: Modifier = Modifier) {
-    val link = MaterialTheme.hapi.link
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        items.forEach { item ->
-            val tone = when (item.state) {
-                ChecklistState.DONE -> HapiPalette.emerald600
-                ChecklistState.IN_PROGRESS -> link
-                ChecklistState.PENDING -> MaterialTheme.hapi.hint
-            }
-            val style = MaterialTheme.typography.bodyMedium.copy(
-                color = tone,
-                textDecoration = if (item.state == ChecklistState.DONE) TextDecoration.LineThrough else null,
-            )
-            // web: the character, a space, the text — an em box and 4px.
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = when (item.state) {
-                        ChecklistState.DONE -> HapiSquareCheckGlyph
-                        ChecklistState.IN_PROGRESS -> HapiCircleDotGlyph
-                        ChecklistState.PENDING -> HapiSquareGlyph
-                    },
-                    contentDescription = null,
-                    modifier = Modifier.padding(end = 5.dp).size(13.dp),
-                    tint = tone,
-                )
-                Text(text = item.text.ifBlank { "(empty)" }, style = style)
-            }
-        }
+        items.forEach { item -> ChecklistLine(item.state, item.text.ifBlank { "(empty)" }, Modifier.fillMaxWidth()) }
     }
 }
 
@@ -508,4 +548,691 @@ private fun SectionLabel(text: String) {
         color = MaterialTheme.hapi.textSecondary,
         modifier = Modifier.padding(top = 4.dp),
     )
+}
+
+// ------------------------------------------------ dedicated views (DSH, goal) --
+// Ports of `web/src/components/ToolCard/views/{WorkflowView,RunCodeView,
+// PluginManagerView,GoalView}.tsx` over the parsers in
+// `app.hapi.protocol.chat` (`WorkflowParse.kt`, `ToolViewParsers.kt`).
+// The views' own words are the web's hardcoded English there ("Return value",
+// "Next step", "N agents"), as the checklist's are.
+
+/** The tools with a dedicated view, as the web's `toolViewRegistry` and goal routing name them. */
+internal enum class ToolViewKind { WORKFLOW, RUN_CODE, PLUGIN_MANAGER, GOAL }
+
+/**
+ * Web `getToolViewComponent(toolName, tool)`: which dedicated view a tool
+ * has. The goal tools have one only while there is a preview to show
+ * (`canShowGoalPreview`: never for a call in error, a result it can read
+ * once completed, else a request in the input).
+ */
+internal fun toolViewKind(tool: ChatToolCall): ToolViewKind? {
+    val name = toolPresentationName(tool.name)
+    return when {
+        name == "workflow" -> ToolViewKind.WORKFLOW
+        name == "run_code" -> ToolViewKind.RUN_CODE
+        name == "plugin_manager" -> ToolViewKind.PLUGIN_MANAGER
+        isGoalToolName(name) && canShowGoalPreview(tool.state, tool.input, tool.result) -> ToolViewKind.GOAL
+        else -> null
+    }
+}
+
+/**
+ * True when that view would draw something: the web views return null for an
+ * input and a result they cannot both read, and an inline card then has no
+ * body at all.
+ */
+internal fun hasToolViewContent(tool: ChatToolCall): Boolean = when (toolViewKind(tool)) {
+    ToolViewKind.WORKFLOW -> parseWorkflowInput(tool.input) != null || parseWorkflowResult(tool.result) != null
+    ToolViewKind.RUN_CODE ->
+        getInputString(tool.input, "code")?.trim()?.isNotEmpty() == true || parseRunCodeResult(tool.result) != null
+    ToolViewKind.PLUGIN_MANAGER ->
+        getInputStringAny(tool.input, listOf("action")) != null ||
+            getInputStringAny(tool.input, listOf("target")) != null ||
+            parsePluginManagerResult(tool.result) != null
+    ToolViewKind.GOAL -> true
+    null -> false
+}
+
+/**
+ * Where the dedicated view goes (web `ToolCard.tsx`): the inline card's body
+ * is the view alone, with the outcome folded in; the inspector ([dialog])
+ * shows it under "Input" — phase details, the script, the goal's raw result
+ * — and the outcome again under "Result".
+ */
+@Composable
+private fun ToolViewBody(tool: ChatToolCall, view: ToolViewKind, dialog: Boolean) {
+    // Compose test effects can resume on a worker. Keep the parsing off-main,
+    // but publish every resulting state change on Android's main thread.
+    val parsed by produceState<ToolViewModel?>(null, tool, view) {
+        val prepared = withContext(Dispatchers.Default) { parseToolViewModel(tool, view) }
+        withContext(Dispatchers.Main.immediate) { value = prepared }
+    }
+    when (val model = parsed) {
+        null -> Unit
+        is ToolViewModel.Workflow -> {
+            if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
+            WorkflowView(model, running = tool.state == "running" || tool.state == "pending", showDetail = dialog, showScript = dialog)
+            if (dialog) ToolViewResultSection(tool, view)
+        }
+        is ToolViewModel.RunCode -> {
+            if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
+            RunCodeView(model, dialog = dialog)
+            if (dialog) ToolViewResultSection(tool, view)
+        }
+        is ToolViewModel.PluginManager -> {
+            if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
+            PluginManagerView(model, dialog = dialog)
+            if (dialog) ToolViewResultSection(tool, view)
+        }
+        is ToolViewModel.Goal -> {
+            if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
+            // The dialog surface carries the metadata and the raw answer (web `renderMetadata`).
+            GoalView(model, dialog = dialog, rawResult = tool.result?.takeUnless { it is JsonNull })
+            if (dialog) ToolViewResultSection(tool, view)
+        }
+    }
+}
+
+/** The inspector's Result section for a view's tool (web `toolResultViewRegistry` / `GoalResultView`). */
+@Composable
+private fun ToolViewResultSection(tool: ChatToolCall, view: ToolViewKind) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        ToolResultLabel(tool)
+        when (view) {
+            // Web `WorkflowResultView`: the outcome summary, else the generic rendering.
+            ToolViewKind.WORKFLOW -> {
+                val outcome = tool.result?.takeUnless { it is JsonNull }?.let(::parseWorkflowResult)
+                if (outcome != null) WorkflowOutcomeView(outcome) else ToolResultBody(tool)
+            }
+            // Web `GoalResultView`: the goal view (dialog surface) of a completed call it can read, else the generic one.
+            ToolViewKind.GOAL -> {
+                val result = if (tool.state == "completed") parseGoalToolResult(tool.result) else null
+                if (result != null) GoalSummary(result, dialog = true, rawResult = tool.result) else ToolResultBody(tool)
+            }
+            // run_code and plugin_manager have no result view of their own there.
+            ToolViewKind.RUN_CODE, ToolViewKind.PLUGIN_MANAGER -> ToolResultBody(tool)
+        }
+    }
+}
+
+private sealed interface ToolViewModel {
+    data class Workflow(val plan: WorkflowPlan?, val outcome: WorkflowOutcome?, val script: String?) : ToolViewModel
+    data class RunCode(val code: String?, val outcome: RunCodeOutcome?) : ToolViewModel
+    data class PluginManager(
+        val action: String?,
+        val target: String?,
+        val registry: String?,
+        val enabled: Boolean?,
+        val outcome: PluginManagerOutcome?,
+    ) : ToolViewModel
+    data class Goal(val result: GoalResult?, val request: PendingGoalRequest?) : ToolViewModel
+}
+
+private fun parseToolViewModel(tool: ChatToolCall, view: ToolViewKind): ToolViewModel? {
+    val input = tool.input
+    val result = tool.result?.takeUnless { it is JsonNull }
+    return when (view) {
+        ToolViewKind.WORKFLOW -> {
+            val plan = parseWorkflowInput(input)
+            val outcome = if (result != null) parseWorkflowResult(result) else null
+            if (plan == null && outcome == null) {
+                null
+            } else {
+                ToolViewModel.Workflow(plan, outcome, script = getInputString(input, "script"))
+            }
+        }
+        ToolViewKind.RUN_CODE -> {
+            val code = getInputString(input, "code")?.trim()?.takeIf { it.isNotEmpty() }
+            val outcome = parseRunCodeResult(result)
+            if (code == null && outcome == null) null else ToolViewModel.RunCode(code, outcome)
+        }
+        ToolViewKind.PLUGIN_MANAGER -> {
+            val outcome = parsePluginManagerResult(result)
+            val action = getInputStringAny(input, listOf("action"))
+            val target = getInputStringAny(input, listOf("target"))
+            if (action == null && target == null && outcome == null) {
+                null
+            } else {
+                val enabledFlag = (input as? JsonObject)?.get("enabled")?.let { element ->
+                    (element as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
+                }
+                ToolViewModel.PluginManager(
+                    action = action,
+                    target = target,
+                    registry = getInputStringAny(input, listOf("registry")),
+                    enabled = enabledFlag,
+                    outcome = outcome,
+                )
+            }
+        }
+        ToolViewKind.GOAL -> ToolViewModel.Goal(
+            result = if (tool.state == "completed") parseGoalToolResult(result) else null,
+            request = getPendingGoalRequest(input),
+        )
+    }
+}
+
+/** Web `Chip`: a mono 11/20 pill on the subtle ground with a hairline, one line, truncated. */
+@Composable
+private fun ToolChip(text: String, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.copy(fontFamily = HapiTypography.monoFamily, lineHeight = 20.sp),
+        color = MaterialTheme.hapi.hint,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+            .heightIn(min = 20.dp)
+            .border(1.dp, tokens.border, CircleShape)
+            .background(tokens.subtleBg, CircleShape)
+            .padding(horizontal = 8.dp, vertical = 1.dp),
+    )
+}
+
+/** Web `rounded-full px-2 py-0.5 text-[11px] font-medium` over a tone's tenth, its word in the tone. */
+@Composable
+private fun ToneBadge(text: String, tone: Color, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium, lineHeight = 16.sp),
+        color = tone,
+        modifier = modifier
+            .background(tone.copy(alpha = 0.10f), CircleShape)
+            .padding(horizontal = 8.dp, vertical = 2.dp),
+    )
+}
+
+/** One checklist line (web `checklistTone` + `checklistIcon`): "☑ done" struck in green, "◉ in progress" in the link colour, "☐ left" in the hint colour. */
+@Composable
+private fun ChecklistLine(state: ChecklistState, text: String, modifier: Modifier = Modifier) {
+    val tone = when (state) {
+        ChecklistState.DONE -> HapiPalette.emerald600
+        ChecklistState.IN_PROGRESS -> MaterialTheme.hapi.link
+        ChecklistState.PENDING -> MaterialTheme.hapi.hint
+    }
+    val style = MaterialTheme.typography.bodyMedium.copy(
+        color = tone,
+        textDecoration = if (state == ChecklistState.DONE) TextDecoration.LineThrough else null,
+    )
+    // web: the character, a space, the text — an em box and 4px.
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+            imageVector = when (state) {
+                ChecklistState.DONE -> HapiSquareCheckGlyph
+                ChecklistState.IN_PROGRESS -> HapiCircleDotGlyph
+                ChecklistState.PENDING -> HapiSquareGlyph
+            },
+            contentDescription = null,
+            modifier = Modifier.padding(end = 5.dp).size(13.dp),
+            tint = tone,
+        )
+        Text(text = text, style = style)
+    }
+}
+
+/** Web `<details><summary>`: a summary line that unfolds what is under it; closed at first, as there, and remembered for the tool. */
+@Composable
+private fun DetailsBlock(key: Any, summary: String, tag: String, content: @Composable () -> Unit) {
+    var open by rememberSaveable(key, summary) { mutableStateOf(false) }
+    TextButton(
+        onClick = { open = !open },
+        contentPadding = PaddingValues(start = 0.dp, end = 12.dp),
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.hapi.textSecondary),
+        modifier = Modifier.testTag(tag),
+    ) {
+        Icon(
+            imageVector = if (open) HapiIcons.ChevronDown else HapiIcons.ToolDetails,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(summary, style = HapiTypography.caption, modifier = Modifier.padding(start = 4.dp))
+    }
+    if (open) content()
+}
+
+/** The dialog's `CodeBlock` is the comfortable, unpaged one; the inline card's is the compact one that folds long content. */
+@Composable
+private fun ViewCodeBlock(code: String, language: String?, title: String? = null, dialog: Boolean) {
+    if (dialog) {
+        CodeBlock(code = code, language = language, title = title, compact = false)
+    } else {
+        CodeBlock(code = code, language = language, title = title, compact = true, collapseLongContent = true)
+    }
+}
+
+private fun checklistState(status: ChecklistStatus): ChecklistState = when (status) {
+    ChecklistStatus.COMPLETED -> ChecklistState.DONE
+    ChecklistStatus.IN_PROGRESS -> ChecklistState.IN_PROGRESS
+    ChecklistStatus.PENDING -> ChecklistState.PENDING
+}
+
+// ---------------------------------------------------------------- workflow --
+
+@Composable
+private fun WorkflowView(model: ToolViewModel.Workflow, running: Boolean, showDetail: Boolean, showScript: Boolean) {
+    val plan = model.plan
+    val outcome = model.outcome
+    Column(
+        Modifier.testTag("tool-workflow-view"),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Web `WorkflowHeader`: the plan's name, else the outcome's; then the description.
+        val name = plan?.name ?: (outcome as? WorkflowOutcome.Background)?.name ?: (outcome as? WorkflowOutcome.Completed)?.name
+        val description = plan?.description
+        if (name != null || description != null) {
+            Column {
+                // `break-words font-mono text-[13px] font-medium text-[var(--app-fg)]`
+                name?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = HapiTypography.monoFamily, fontWeight = FontWeight.Medium, fontSize = 13.sp, lineHeight = 20.sp),
+                        modifier = Modifier.testTag("tool-workflow-name"),
+                    )
+                }
+                description?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.padding(top = 2.dp).testTag("tool-workflow-description"),
+                    )
+                }
+            }
+        }
+        if (plan != null && (plan.phases.isNotEmpty() || plan.strayAgents.isNotEmpty())) {
+            Column(Modifier.testTag("tool-workflow-phases"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                plan.phases.forEachIndexed { index, phase ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        ChecklistLine(
+                            state = checklistState(workflowPhaseStatus(index, running, outcome)),
+                            text = phase.title,
+                            modifier = Modifier.testTag("tool-workflow-phase"),
+                        )
+                        // `pl-5 break-words text-xs text-[var(--app-hint)]`, the inspector only.
+                        if (showDetail) phase.detail?.let { detail ->
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.hapi.hint,
+                                modifier = Modifier.padding(start = 20.dp),
+                            )
+                        }
+                        AgentChips(phase.agents)
+                    }
+                }
+                AgentChips(plan.strayAgents)
+            }
+        }
+        // Only the inline card folds the outcome in; the dialog's Result section has it.
+        if (outcome != null && !showDetail) WorkflowOutcomeView(outcome)
+        if (plan?.truncated == true) {
+            Text(text = "(script truncated)", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.hapi.hint)
+        }
+        // The inspector alone has the script, behind its fold (web `ScriptSection`).
+        if (showScript && model.script != null) {
+            DetailsBlock(key = "workflow-script:${model.script.hashCode()}", summary = "Script", tag = "tool-workflow-script") {
+                ViewCodeBlock(code = model.script, language = "javascript", dialog = true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentChips(labels: List<String>) {
+    if (labels.isEmpty()) return
+    // `flex flex-wrap gap-1 pl-4`
+    FlowRow(
+        modifier = Modifier.padding(start = 16.dp).testTag("tool-workflow-agents"),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        labels.forEach { label -> ToolChip(label) }
+    }
+}
+
+/** Result summary (web `WorkflowOutcomeView`): the agent count over the return value, the background job chip, or the failure. */
+@Composable
+private fun WorkflowOutcomeView(outcome: WorkflowOutcome) {
+    when (outcome) {
+        is WorkflowOutcome.Completed -> Column(
+            Modifier.testTag("tool-workflow-result-completed"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FlowRow {
+                ToneBadge("${outcome.agents} " + if (outcome.agents == 1) "agent" else "agents", tone = HapiPalette.emerald700)
+            }
+            // Web `ReturnValueSection`: behind a "Return value" fold.
+            outcome.returnValue?.let { value ->
+                DetailsBlock(key = "workflow-return:$value", summary = "Return value", tag = "tool-workflow-return-value") {
+                    ViewCodeBlock(code = value, language = "json", dialog = false)
+                }
+            }
+        }
+        is WorkflowOutcome.Background -> Column(Modifier.testTag("tool-workflow-result-background")) {
+            ToolChip(outcome.jobId)
+        }
+        is WorkflowOutcome.Error -> Text(
+            text = outcome.message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = HapiPalette.red600,
+            modifier = Modifier.testTag("tool-workflow-result-error"),
+        )
+    }
+}
+
+// ---------------------------------------------------------------- run_code --
+
+/** Web `RunCodeView`: the program behind a "Program" fold, and — inline only — logs and result. */
+@Composable
+private fun RunCodeView(model: ToolViewModel.RunCode, dialog: Boolean) {
+    Column(Modifier.testTag("tool-run-code-view"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Web: `<details data-run-code-program>`, closed at first.
+        model.code?.let { code ->
+            DetailsBlock(key = "run-code:$code", summary = "Program", tag = "tool-run-code-program") {
+                ViewCodeBlock(code = code, language = "typescript", dialog = dialog)
+            }
+        }
+        // Only the inline card folds the outcome in; the dialog's Result section has it.
+        if (model.outcome != null && !dialog) RunCodeOutcome(model.outcome, dialog = dialog)
+    }
+}
+
+@Composable
+private fun RunCodeOutcome(outcome: RunCodeOutcome, dialog: Boolean) {
+    Column(Modifier.testTag("tool-run-code-outcome"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (outcome.logs.isNotEmpty()) ViewCodeBlock(code = outcome.logs.joinToString("\n"), language = "text", title = "Logs", dialog = dialog)
+        outcome.resultText?.let { ViewCodeBlock(code = it, language = "json", title = "Result", dialog = dialog) }
+    }
+}
+
+// ---------------------------------------------------------- plugin_manager --
+
+/** Web `PluginManagerView`: the action's chips, and — inline only — what came of it. */
+@Composable
+private fun PluginManagerView(model: ToolViewModel.PluginManager, dialog: Boolean) {
+    Column(Modifier.testTag("tool-plugin-manager-view"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (model.action != null || model.target != null || model.registry != null || model.enabled != null) {
+            FlowRow(
+                modifier = Modifier.testTag("tool-plugin-manager-input"),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                model.action?.let { ToolChip(it, Modifier.testTag("tool-plugin-action")) }
+                model.target?.let { ToolChip(it) }
+                model.enabled?.let { ToolChip(if (it) "enabled" else "disabled") }
+                model.registry?.let { ToolChip(it) }
+            }
+        }
+        if (model.outcome != null && !dialog) PluginManagerOutcomeView(model.outcome)
+    }
+}
+
+@Composable
+private fun PluginManagerOutcomeView(outcome: PluginManagerOutcome) {
+    when (outcome) {
+        is PluginManagerOutcome.Listed -> FlowRow(
+            Modifier.testTag("tool-plugin-result-listed"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ToneBadge(if (outcome.total == 1) "1 entry" else "${outcome.total} entries", tone = HapiPalette.emerald700)
+            outcome.nextOffset?.let { ToolChip("next: $it") }
+        }
+        is PluginManagerOutcome.Exemptions -> FlowRow(
+            Modifier.testTag("tool-plugin-result-exemptions"),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            outcome.runtimeVersion?.let { ToolChip(it) }
+        }
+        is PluginManagerOutcome.Changed -> Column(
+            Modifier.testTag("tool-plugin-result-changed"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ApplicationBadge(outcome.application, outcome.detail)
+            outcome.nextStep?.let { NextStepLine(it) }
+        }
+        is PluginManagerOutcome.Text -> Text(
+            text = outcome.message,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.testTag("tool-plugin-result-text"),
+        )
+    }
+}
+
+/** Web `applicationTone`: applied green, restart-required amber, failed red, cancelled quiet, anything else plain. */
+@Composable
+private fun ApplicationBadge(application: String, detail: String?) {
+    val dark = MaterialTheme.hapiTokens.isDark
+    val tone: Color? = when (application) {
+        "applied" -> if (dark) HapiPalette.emerald300 else HapiPalette.emerald700
+        "restart-required" -> if (dark) HapiPalette.amber300 else HapiPalette.amber700
+        "failed" -> if (dark) HapiPalette.red300 else HapiPalette.red700
+        else -> null
+    }
+    val text = application + (detail?.let { " — $it" } ?: "")
+    if (tone != null) {
+        ToneBadge(text, tone, Modifier.testTag("tool-plugin-application"))
+    } else {
+        val quiet = if (application == "cancelled") MaterialTheme.hapi.hint else MaterialTheme.hapiTokens.fg
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium, lineHeight = 16.sp),
+            color = quiet,
+            modifier = Modifier
+                .background(MaterialTheme.hapiTokens.subtleBg, CircleShape)
+                .padding(horizontal = 8.dp, vertical = 2.dp)
+                .testTag("tool-plugin-application"),
+        )
+    }
+}
+
+/** Web `NextStepLine`: `rounded-xl bg-[var(--app-subtle-bg)] px-3 py-2 text-xs`, "Next step" over the hint. */
+@Composable
+private fun NextStepLine(nextStep: String) {
+    Column(
+        Modifier
+            .background(MaterialTheme.hapiTokens.subtleBg, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .testTag("tool-plugin-next-step"),
+    ) {
+        // `text-[11px] font-medium uppercase tracking-wide text-[var(--app-hint)]`
+        Text(
+            text = "Next step".uppercase(),
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium, letterSpacing = 0.5.sp),
+            color = MaterialTheme.hapi.hint,
+        )
+        Text(text = nextStep, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(top = 4.dp))
+    }
+}
+
+// -------------------------------------------------------------------- goal --
+
+/** The tones of `STATUS_TONES`, and the localized status word for a status that has one. */
+@Composable
+private fun goalStatusTone(status: String): Color? {
+    val dark = MaterialTheme.hapiTokens.isDark
+    return when (status) {
+        "active" -> if (dark) HapiPalette.blue300 else HapiPalette.blue700
+        "paused", "budgetLimited", "usageLimited" -> if (dark) HapiPalette.amber300 else HapiPalette.amber700
+        "blocked" -> if (dark) HapiPalette.red300 else HapiPalette.red700
+        "complete" -> if (dark) HapiPalette.emerald300 else HapiPalette.emerald700
+        else -> null
+    }
+}
+
+@Composable
+private fun goalStatusWord(status: String): String = when (status) {
+    "active" -> stringResource(R.string.session_status_goal_active)
+    "paused" -> stringResource(R.string.session_status_goal_paused)
+    "budgetLimited" -> stringResource(R.string.session_status_goal_budget_limited_camel)
+    "usageLimited" -> stringResource(R.string.session_status_goal_usage_limited_camel)
+    "blocked" -> stringResource(R.string.session_status_goal_blocked)
+    "complete" -> stringResource(R.string.session_status_goal_complete)
+    else -> status
+}
+
+/** Web `formatGoalDate`: the locale's date-and-time of a second timestamp; nothing for none. */
+@Composable
+private fun goalDate(seconds: Long?): String? {
+    val locale = LocalConfiguration.current.locales[0] ?: Locale.getDefault()
+    return remember(seconds, locale) {
+        seconds?.takeIf { it > 0 }?.let { DateFormat.getDateTimeInstance(DateFormat.DEFAULT, DateFormat.DEFAULT, locale).format(Date(it * 1000)) }
+    }
+}
+
+private fun goalNumber(value: Long, locale: Locale): String = NumberFormat.getIntegerInstance(locale).format(value)
+
+/** `t('tool.goal.tokens', { value })` with the web's value: "used / budget", or the used count alone. */
+@Composable
+private fun goalTokens(goal: GoalSnapshot): String? {
+    val locale = LocalConfiguration.current.locales[0] ?: Locale.getDefault()
+    val used = goal.tokensUsed
+    val budget = (goal.tokenBudget as? GoalTokenBudget.Limited)?.tokens
+    return when {
+        used != null -> stringResource(
+            R.string.tool_goal_tokens,
+            if (budget != null) "${goalNumber(used, locale)} / ${goalNumber(budget, locale)}" else goalNumber(used, locale),
+        )
+        budget != null -> stringResource(R.string.tool_goal_budget, goalNumber(budget, locale))
+        else -> null
+    }
+}
+
+/**
+ * Web `GoalSummary`: the status pill beside the objective, the numbers line
+ * (tokens, budget, duration), the budget bar, and — the inspector only —
+ * the thread and the dates.
+ */
+@Composable
+private fun GoalSummary(result: GoalResult, dialog: Boolean, rawResult: JsonElement? = null) {
+    if (result is GoalResult.Empty) {
+        Text(text = stringResource(R.string.tool_goal_empty), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
+        return
+    }
+    val goal = (result as GoalResult.Goal).goal
+    val tokens = goalTokens(goal)
+    val durationMs = goal.timeUsedSeconds?.let { it * 1000.0 }
+    val duration = durationMs?.let { formatDuration(it) }
+    val budget = (goal.tokenBudget as? GoalTokenBudget.Limited)?.tokens
+    val percentage = if (budget != null && budget > 0) {
+        goal.tokensUsed?.let { minOf(100.0, it.toDouble() / budget * 100) }
+    } else {
+        null
+    }
+    val tone = goalStatusTone(goal.status)
+    val created = goalDate(goal.createdAt)
+    val updated = goalDate(goal.updatedAt)
+    Column(
+        Modifier.testTag("tool-goal-view"),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // `max-w-[45%] shrink-0 break-words rounded-full px-2 py-0.5 text-[11px] font-medium`,
+            // the tone's word when the status has one, the status itself else.
+            Text(
+                text = if (tone != null) goalStatusWord(goal.status) else goal.status,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium, lineHeight = 16.sp),
+                color = tone ?: MaterialTheme.hapi.hint,
+                modifier = Modifier
+                    .widthIn(max = 130.dp)
+                    .let { base ->
+                        if (tone != null) base.background(tone.copy(alpha = 0.10f), CircleShape)
+                        else base.background(MaterialTheme.hapiTokens.subtleBg, CircleShape)
+                    }
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                    .testTag("tool-goal-status"),
+            )
+            Text(text = goal.objective, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).padding(top = 1.dp))
+        }
+        FlowRow(
+            Modifier.testTag("tool-goal-numbers"),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            tokens?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.hapi.hint) }
+            if (goal.tokenBudget is GoalTokenBudget.Unlimited) {
+                Text(stringResource(R.string.tool_goal_unlimited), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.hapi.hint)
+            }
+            duration?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.hapi.hint) }
+        }
+        if (percentage != null) {
+            // `h-1.5 overflow-hidden rounded-full bg-[var(--app-subtle-bg)]`, the link colour as far as used.
+            val label = stringResource(R.string.tool_goal_budget_used)
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .background(MaterialTheme.hapiTokens.subtleBg, CircleShape)
+                    .semantics {
+                        contentDescription = label
+                        progressBarRangeInfo = ProgressBarRangeInfo(percentage.toFloat().coerceIn(0f, 100f), 0f..100f)
+                    }
+                    .testTag("tool-goal-budget-bar"),
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth((percentage / 100).toFloat().coerceIn(0f, 1f))
+                        .height(6.dp)
+                        .background(MaterialTheme.hapi.link, CircleShape),
+                )
+            }
+        }
+        if (dialog && (goal.threadId != null || created != null || updated != null)) {
+            // `border-t border-[var(--app-border)] pt-2 text-xs`
+            Column(Modifier.padding(top = 2.dp)) {
+                HorizontalDivider(color = MaterialTheme.hapiTokens.border)
+                Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    GoalMetadataRow(stringResource(R.string.tool_goal_thread), goal.threadId)
+                    GoalMetadataRow(stringResource(R.string.tool_goal_created), created)
+                    GoalMetadataRow(stringResource(R.string.tool_goal_updated), updated)
+                }
+            }
+        }
+        if (dialog) {
+            // Web: `<details>` over the raw answer, a string as it is, anything else stringified.
+            rawResult?.let { raw ->
+                val code = (raw as? JsonPrimitive)?.takeIf { it.isString }?.content ?: prettyPrintJson(raw)
+                DetailsBlock(key = "goal-raw:$code", summary = stringResource(R.string.tool_goal_raw), tag = "tool-goal-raw") {
+                    ViewCodeBlock(code = code, language = "json", dialog = true)
+                }
+            }
+        }
+    }
+}
+
+/** One line of the goal's `<dl>`: the label in the hint colour, the value under it; nothing for a value there is not. */
+@Composable
+private fun GoalMetadataRow(label: String, value: String?) {
+    if (value == null) return
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.hapi.hint)
+        Text(value, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+/**
+ * Web `GoalView`: the request a pending call carries — the objective it
+ * asks for, or the status it asks about — or the summary of the goal a
+ * completed call answered with.
+ */
+@Composable
+private fun GoalView(model: ToolViewModel.Goal, dialog: Boolean, rawResult: JsonElement? = null) {
+    val result = model.result
+    if (result == null) {
+        val request = model.request ?: return
+        val isStatus = request.kind == PendingGoalRequest.Kind.STATUS
+        val text = if (isStatus && goalStatusTone(request.text) != null) goalStatusWord(request.text) else request.text
+        Column(Modifier.testTag("tool-goal-request")) {
+            Text(
+                text = stringResource(if (isStatus) R.string.tool_goal_requested_status else R.string.tool_goal_requested),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.hapi.hint,
+            )
+            Text(text = text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 4.dp))
+        }
+        return
+    }
+    GoalSummary(result, dialog = dialog, rawResult = rawResult)
 }

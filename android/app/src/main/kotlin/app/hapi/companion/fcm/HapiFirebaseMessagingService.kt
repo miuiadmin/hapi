@@ -7,6 +7,7 @@ import app.hapi.data.push.PushPayload
 import app.hapi.data.push.shouldSuppressPush
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import kotlinx.coroutines.runBlocking
 
 /**
  * FCM entry point (B-M4a). Messages are **data-only** by contract
@@ -33,6 +34,9 @@ class HapiFirebaseMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         val graph = appGraph
+        // The local switch is the source of truth, not the hub's registration:
+        // an unregister that failed offline must not keep rendering pushes.
+        if (!runBlocking { graph.pushNotificationPrefs.isEnabled() }) return
         val payload = graph.pushMessageDecoder.decode(message.data) ?: return
         if (shouldSuppressPush(graph.foreground, graph.openChatSessionId.value, payload.sessionId)) {
             return

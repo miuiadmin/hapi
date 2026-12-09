@@ -426,9 +426,9 @@ internal fun SettingsThemeColors(
     }
 }
 
-/** Visual RGB controls and precise hex entry for the same opaque color. */
+/** Visual RGB controls and precise hex entry for the same opaque color (the chat surface colors reuse it too). */
 @Composable
-private fun ThemeColorPicker(label: String, initial: ThemeColor, onDismiss: () -> Unit, onPick: (ThemeColor) -> Unit) {
+internal fun ThemeColorPicker(label: String, initial: ThemeColor, onDismiss: () -> Unit, onPick: (ThemeColor) -> Unit) {
     var draft by rememberSaveable { mutableStateOf(initial.hex) }
     var lastRgb by rememberSaveable { mutableStateOf(initial.rgb) }
     val parsed = ThemeColor.parse(draft)
@@ -488,7 +488,7 @@ private fun ThemeColorPicker(label: String, initial: ThemeColor, onDismiss: () -
 }
 
 @Composable
-private fun ThemeColorSwatch(value: ThemeColor, modifier: Modifier) {
+internal fun ThemeColorSwatch(value: ThemeColor, modifier: Modifier) {
     val shape = RoundedCornerShape(6.dp)
     Box(modifier.background(value.color, shape).border(1.dp, MaterialTheme.hapiTokens.border, shape))
 }

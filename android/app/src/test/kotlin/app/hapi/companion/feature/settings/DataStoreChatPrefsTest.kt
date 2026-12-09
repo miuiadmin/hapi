@@ -85,8 +85,8 @@ class DataStoreChatPrefsTest {
             dataStore.edit {
                 it[DataStoreChatPrefs.ENTER_BEHAVIOR_KEY] = "return"
                 it[DataStoreChatPrefs.REASONING_COLLAPSED_KEY] = false
-                it[DataStoreChatPrefs.TOOL_GROUP_BACKGROUND_KEY] = "custom:#ff8800"
-                it[DataStoreChatPrefs.USER_MESSAGE_BACKGROUND_KEY] = "soft-green"
+                it[DataStoreChatPrefs.TOOL_GROUP_BACKGROUND_KEY] = "soft-red"
+                it[DataStoreChatPrefs.USER_MESSAGE_BACKGROUND_KEY] = "custom:#FF8800"
             }
 
             val settings = DataStoreChatPrefs(dataStore).settings.first()
@@ -97,7 +97,9 @@ class DataStoreChatPrefsTest {
             assertFalse(settings.reasoningCollapsed)
             assertFalse(settings.toolCardsCollapsed)
             assertEquals(ChatSurfaceColor.DEFAULT, settings.toolGroupBackground)
-            assertEquals(ChatSurfaceColor.SOFT_GREEN, settings.userMessageBackground)
+            // A custom hex is a value of its own now, normalized as the web stores it.
+            assertEquals(ChatSurfaceColor.custom("#ff8800"), settings.userMessageBackground)
+            assertTrue(settings.userMessageBackground.isCustom)
         } finally {
             scope.coroutineContext[Job]?.cancelAndJoin()
         }
@@ -107,9 +109,8 @@ class DataStoreChatPrefsTest {
     fun `update composes over the persisted value`() = runTest {
         val scope = newScope()
         try {
-            val prefs = DataStoreChatPrefs(
-                PreferenceDataStoreFactory.create(scope = scope) { storeFile("compose") },
-            )
+            val dataStore = PreferenceDataStoreFactory.create(scope = scope) { storeFile("compose") }
+            val prefs = DataStoreChatPrefs(dataStore)
 
             prefs.update { it.copy(enterBehavior = ComposerEnterBehavior.SEND) }
             prefs.update { it.copy(reasoningCollapsed = false) }
@@ -119,6 +120,10 @@ class DataStoreChatPrefsTest {
             prefs.update { it.copy(toolGroupBackground = ChatSurfaceColor.SOFT_GREEN) }
             assertFalse(prefs.settings.first().reasoningCollapsed)
             assertEquals(ChatSurfaceColor.SOFT_GREEN, prefs.settings.first().toolGroupBackground)
+            // A custom hex round-trips through the store byte for byte.
+            prefs.update { it.copy(userMessageBackground = ChatSurfaceColor.custom("#12ABEF")!!) }
+            assertEquals("custom:#12abef", dataStore.data.first()[DataStoreChatPrefs.USER_MESSAGE_BACKGROUND_KEY])
+            assertEquals(ChatSurfaceColor.custom("#12abef"), prefs.settings.first().userMessageBackground)
         } finally {
             scope.coroutineContext[Job]?.cancelAndJoin()
         }

@@ -17,16 +17,38 @@ internal data class BadgeNotificationAccess(
 
 internal val LocalBadgeNotificationAccess = compositionLocalOf { BadgeNotificationAccess() }
 
-/** Some Settings implementations omit an activity or decline to start it. Try from narrow to broad. */
-internal fun openBadgeNotificationSettings(context: Context, launch: (Intent) -> Unit = context::startActivity): Boolean {
+/** The unread-badge channel's settings, then the app's notification page, then the app's own page. */
+internal fun openBadgeNotificationSettings(context: Context, launch: (Intent) -> Unit = context::startActivity): Boolean =
+    openNotificationSettings(context, launch, channelId = NotificationChannels.APP_BADGE_CHANNEL)
+
+/** One push channel's settings (General → Notifications → channels), through the same fallback chain. */
+internal fun openChannelNotificationSettings(
+    context: Context,
+    channelId: String,
+    launch: (Intent) -> Unit = context::startActivity,
+): Boolean = openNotificationSettings(context, launch, channelId = channelId)
+
+/** The app's notification page — every channel at once — then the app's own page (General → Notifications). */
+internal fun openAppNotificationSettings(context: Context, launch: (Intent) -> Unit = context::startActivity): Boolean =
+    openNotificationSettings(context, launch, channelId = null)
+
+/**
+ * Some Settings implementations omit an activity or decline to start it. Try from narrow to broad:
+ * the channel's page where there is one, the app's notification page, the app's details page.
+ */
+private fun openNotificationSettings(context: Context, launch: (Intent) -> Unit, channelId: String?): Boolean {
     val packageName = context.packageName
-    val candidates = listOf(
-        Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-            .putExtra(Settings.EXTRA_CHANNEL_ID, NotificationChannels.APP_BADGE_CHANNEL),
-        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
-        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
-    )
+    val candidates = buildList {
+        channelId?.let {
+            add(
+                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, it),
+            )
+        }
+        add(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+        add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+    }
     for (intent in candidates) {
         // Don't preflight with resolveActivity: package-visibility filtering can hide capable handlers.
         try {

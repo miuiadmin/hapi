@@ -3,12 +3,22 @@ package app.hapi.companion.feature.settings
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -16,15 +26,25 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.feature.chat.composer.PRODUCTION_REALTIME_PROVIDERS
 import app.hapi.companion.feature.chat.composer.availableDictationProviders
 import app.hapi.companion.ui.components.HapiAlertDialog
@@ -40,8 +60,12 @@ import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.TranscriptionCredentialStatus
 import app.hapi.protocol.wire.TranscriptionProviderInfo
 import app.hapi.protocol.wire.VoiceCatalogs
-import app.hapi.protocol.wire.VoiceCredentialEntry
 import app.hapi.protocol.wire.VoiceInfo
+import app.hapi.protocol.wire.providerCredential
+import app.hapi.protocol.voice.DEFAULT_VOICE_CHARACTER
+import app.hapi.protocol.voice.DEFAULT_VOICE_IDENTITY
+import app.hapi.protocol.voice.VOICE_CHARACTER_MAX_LENGTH
+import app.hapi.protocol.voice.VOICE_IDENTITY_MAX_LENGTH
 
 class AndroidVoicePreviewPlayer : VoicePreviewPlayer {
     private var player: MediaPlayer? = null
@@ -108,6 +132,7 @@ fun SettingsVoiceScreen(
         onClearCredential = viewModel::clearCredential,
         onSaveOpenAiCompatible = viewModel::saveOpenAiCompatible,
         onSaveMaxDuration = viewModel::saveElevenLabsMaxDuration,
+        onResetMaxDuration = viewModel::resetElevenLabsMaxDuration,
         onOpenVoices = onOpenVoices,
         onOpenAdvanced = onOpenAdvanced,
         onBack = onBack,
@@ -132,6 +157,7 @@ internal fun SettingsVoiceContent(
     onOpenAdvanced: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onResetMaxDuration: () -> Unit = {},
 ) {
     var showCredentials by remember { mutableStateOf(false) }
     var languagePickerOpen by remember { mutableStateOf(false) }
@@ -238,13 +264,12 @@ internal fun SettingsVoiceContent(
                 } else {
                     VoiceCredentialsPanel(
                         mode = s.voiceMode,
-                        credentials = state.credentials,
-                        busy = state.credentialsBusy,
-                        error = state.credentialsError,
+                        state = state,
                         onSaveKey = onSaveCredential,
                         onClearKey = onClearCredential,
                         onSaveOpenAiCompatible = onSaveOpenAiCompatible,
                         onSaveMaxDuration = onSaveMaxDuration,
+                        onResetMaxDuration = onResetMaxDuration,
                     )
                 }
                 SettingsDivider()
@@ -407,70 +432,89 @@ private fun LanguageOptionRow(
     }
 }
 
+/** Masks every typed character, the way a credential field should. */
+private val MaskedCredentialTransformation = VisualTransformation { text ->
+    TransformedText(AnnotatedString("•".repeat(text.text.length)), OffsetMapping.Identity)
+}
+
+/**
+ * Web `TranscriptionProviderOnboard` as the Voice page's panel: the hint for
+ * the mode, the provider picker (the curated presets, plus legacy providers
+ * only while the hub holds their keys), the standing of the chosen one
+ * ("Configured via environment: sk-…1234", and the environment lock where it
+ * applies), the masked field with its two placeholders, the OpenAI-compatible
+ * endpoint's fields, the ElevenLabs max-duration trio with its range check, and
+ * Save / Clear with the hub's answer underneath.
+ */
 @Composable
 private fun VoiceCredentialsPanel(
     mode: VoiceInputMode,
-    credentials: TranscriptionCredentialStatus?,
-    busy: Boolean,
-    error: String?,
+    state: VoiceSettingsUiState,
     onSaveKey: (String, String) -> Unit,
     onClearKey: (String) -> Unit,
     onSaveOpenAiCompatible: (String, String, String) -> Unit,
     onSaveMaxDuration: (Int) -> Unit,
+    onResetMaxDuration: () -> Unit,
 ) {
     val tokens = MaterialTheme.hapiTokens
-    val providers = if (mode == VoiceInputMode.ASSISTANT) {
-        listOf(
-            "elevenlabs" to "ElevenLabs",
-            "gemini-live" to "Gemini Live",
-            "qwen-realtime" to "Qwen Realtime",
-        )
-    } else {
-        listOf(
-            "openai" to "OpenAI",
-            "elevenlabs" to "ElevenLabs",
-            "groq" to "Groq",
-            "deepgram" to "Deepgram",
-            "openai-compatible" to "OpenAI Compatible",
-        )
-    }
-    var selectedProvider by remember(mode) { mutableStateOf(providers.first().first) }
-    var apiKeyDraft by remember(selectedProvider) { mutableStateOf("") }
+    val credentials = state.credentials
+    val busy = state.credentialsBusy
+    // Web: the list follows the hub's credentials; a provider whose key was
+    // cleared leaves it, and a selection that left falls back to the first.
+    val providers = remember(mode, credentials) { credentialProviders(mode, credentials) }
+    var pickedProvider by remember(mode) { mutableStateOf(providers.first()) }
+    val selectedProvider = providers.firstOrNull { it == pickedProvider } ?: providers.first()
+    var credentialDraft by remember(selectedProvider) { mutableStateOf("") }
+    // Seed the editable endpoint fields so Save does not treat blanks as Clear.
     var baseUrlDraft by remember(credentials) { mutableStateOf(credentials?.openaiCompatible?.baseUrl ?: "") }
     var modelDraft by remember(credentials) { mutableStateOf(credentials?.openaiCompatible?.model ?: "") }
     var durationDraft by remember(credentials) {
-        mutableStateOf((credentials?.elevenLabsMaxDurationSeconds?.value ?: 1800).toString())
+        mutableStateOf((credentials?.elevenLabsMaxDurationSeconds?.value ?: VOICE_MAX_DURATION_DEFAULT_SECONDS).toString())
     }
+    var durationInvalid by remember { mutableStateOf(false) }
 
-    val entry: VoiceCredentialEntry? = when (selectedProvider) {
-        "openai" -> credentials?.openai
-        "elevenlabs" -> credentials?.elevenlabs
-        "groq" -> credentials?.groq
-        "deepgram" -> credentials?.deepgram
-        "gemini-live" -> credentials?.voiceBackends?.geminiLive
-        "qwen-realtime" -> credentials?.voiceBackends?.qwenRealtime
-        "openai-compatible" -> credentials?.openaiCompatible?.apiKey
-        else -> null
-    }
+    val selected = credentialStanding(credentials, selectedProvider)
+    val compatible = credentials?.openaiCompatible
+    val baseUrlEditable = compatible?.baseUrlEditable != false
+    val modelEditable = compatible?.modelEditable != false
+    val credentialEditable = if (selectedProvider == "openai-compatible") compatible?.providerCredential?.editable != false else selected?.editable != false
+    val minSeconds = VOICE_MAX_DURATION_MIN_SECONDS.toString()
+    val maxSeconds = VOICE_MAX_DURATION_MAX_SECONDS.toString()
 
     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = stringResource(
+                if (mode == VoiceInputMode.ASSISTANT) R.string.settings_voice_credentials_assistant_hint
+                else R.string.settings_voice_credentials_hint,
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.testTag("voice-cred-hint"),
+        )
+        // web: a "Provider" label over its select; the grid of the page's own choice cells.
         SettingsChoiceGroup(
-            label = stringResource(R.string.settings_voice_credentials_manage),
-            showLabel = false,
-            options = providers.map { (id, label) -> SettingsChoice(value = id, label = label) },
+            label = stringResource(R.string.settings_voice_credentials_provider),
+            options = providers.map { id -> SettingsChoice(value = id, label = credentialProviderLabel(id)) },
             selected = selectedProvider,
-            onSelect = { selectedProvider = it },
+            onSelect = {
+                pickedProvider = it
+                credentialDraft = ""
+            },
         )
 
-        entry?.let { e ->
+        if (selected?.configured == true) {
             Text(
-                text = if (e.configured) {
-                    stringResource(R.string.settings_voice_credentials_configured, e.hint ?: e.source)
-                } else {
-                    stringResource(R.string.settings_voice_credentials_not_configured)
-                },
+                text = stringResource(
+                    R.string.settings_voice_credentials_configured_as,
+                    stringResource(
+                        if (selected.source == "env") R.string.settings_voice_credentials_source_env
+                        else R.string.settings_voice_credentials_source_settings,
+                    ),
+                    selected.hint ?: "••••",
+                ),
                 style = MaterialTheme.typography.bodySmall,
-                color = if (e.configured) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.testTag("voice-cred-standing"),
             )
         }
 
@@ -478,52 +522,167 @@ private fun VoiceCredentialsPanel(
             HapiTextField(
                 value = baseUrlDraft,
                 onValueChange = { baseUrlDraft = it },
-                placeholder = "https://…/v1",
+                placeholder = "https://gateway.invalid/v1",
                 label = stringResource(R.string.settings_voice_credentials_base_url),
                 onDone = {},
                 onEscape = {},
                 tag = "voice-cred-base-url",
-                enabled = !busy && (credentials?.openaiCompatible?.baseUrlEditable != false),
+                enabled = !busy && baseUrlEditable,
             )
             HapiTextField(
                 value = modelDraft,
                 onValueChange = { modelDraft = it },
-                placeholder = "whisper-1",
+                placeholder = "whisper-large-v3",
                 label = stringResource(R.string.settings_voice_credentials_model),
                 onDone = {},
                 onEscape = {},
                 tag = "voice-cred-model",
-                enabled = !busy && (credentials?.openaiCompatible?.modelEditable != false),
+                enabled = !busy && modelEditable,
             )
         }
 
-        HapiTextField(
-            value = apiKeyDraft,
-            onValueChange = { apiKeyDraft = it },
-            placeholder = "",
-            label = stringResource(R.string.settings_voice_credentials_api_key),
-            onDone = {},
-            onEscape = {},
-            tag = "voice-cred-api-key",
-            enabled = !busy && (entry?.editable != false),
+        // web: a masked input — the credential is never shown as typed.
+        OutlinedTextField(
+            value = credentialDraft,
+            onValueChange = { credentialDraft = it },
+            label = { Text(stringResource(R.string.settings_voice_credentials_provider_credential)) },
+            placeholder = {
+                Text(
+                    stringResource(
+                        if (selected?.configured == true) R.string.settings_voice_credentials_credential_replace
+                        else R.string.settings_voice_credentials_credential_placeholder,
+                    ),
+                )
+            },
+            singleLine = true,
+            enabled = !busy && credentialEditable,
+            visualTransformation = MaskedCredentialTransformation,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            modifier = Modifier.fillMaxWidth().testTag("voice-cred-credential"),
         )
+
+        if (selected?.editable == false) {
+            Text(
+                text = stringResource(R.string.settings_voice_credentials_env_locked),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.testTag("voice-cred-env-locked"),
+            )
+        }
+
+        if (selectedProvider == "elevenlabs") {
+            val duration = credentials?.elevenLabsMaxDurationSeconds
+            val durationEditable = duration?.editable != false
+            SettingsDivider()
+            HapiTextField(
+                value = durationDraft,
+                onValueChange = { durationDraft = it },
+                placeholder = VOICE_MAX_DURATION_DEFAULT_SECONDS.toString(),
+                label = stringResource(R.string.settings_voice_credentials_max_duration),
+                onDone = {},
+                onEscape = {},
+                tag = "voice-cred-max-duration",
+                enabled = !state.maxDurationBusy && durationEditable,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+            )
+            Text(
+                text = stringResource(R.string.settings_voice_credentials_max_duration_hint, minSeconds, maxSeconds),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+            )
+            if (!durationEditable) {
+                Text(stringResource(R.string.settings_voice_credentials_env_locked), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+            }
+            if (durationInvalid) {
+                Text(
+                    text = stringResource(R.string.settings_voice_credentials_max_duration_invalid, minSeconds, maxSeconds),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                    modifier = Modifier.testTag("voice-cred-max-duration-invalid"),
+                )
+            }
+            state.maxDurationError?.let { message ->
+                Text(
+                    text = message.ifBlank { stringResource(R.string.settings_voice_credentials_save_failed) },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                )
+            }
+            if (state.maxDurationNotice == CredentialNotice.MAX_DURATION_SAVED) {
+                Text(
+                    text = stringResource(R.string.settings_voice_credentials_max_duration_saved),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier.testTag("voice-cred-max-duration-saved"),
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                HapiButton(
+                    label = stringResource(R.string.settings_voice_credentials_max_duration_save),
+                    // web: the range check runs on click, and says so under the field.
+                    onClick = {
+                        val seconds = parseVoiceMaxDuration(durationDraft)
+                        durationInvalid = seconds == null
+                        seconds?.let(onSaveMaxDuration)
+                    },
+                    enabled = !state.maxDurationBusy && durationEditable,
+                    size = HapiButtonSize.Small,
+                    variant = HapiButtonVariant.Filled,
+                )
+                if (duration?.source == "settings") {
+                    HapiButton(
+                        label = stringResource(R.string.settings_voice_credentials_max_duration_reset),
+                        onClick = onResetMaxDuration,
+                        enabled = !state.maxDurationBusy && durationEditable,
+                        size = HapiButtonSize.Small,
+                        variant = HapiButtonVariant.Outline,
+                    )
+                }
+            }
+        }
+
+        state.credentialsError?.let { message ->
+            Text(
+                text = message.ifBlank { stringResource(R.string.settings_voice_credentials_save_failed) },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                modifier = Modifier.testTag("voice-cred-error"),
+            )
+        }
+        state.credentialsNotice?.let { notice ->
+            Text(
+                text = stringResource(
+                    if (notice == CredentialNotice.CLEARED) R.string.settings_voice_credentials_cleared
+                    else R.string.settings_voice_credentials_saved,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.testTag("voice-cred-notice"),
+            )
+        }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             HapiButton(
-                label = stringResource(R.string.settings_save),
+                label = stringResource(R.string.settings_voice_credentials_save),
                 onClick = {
                     if (selectedProvider == "openai-compatible") {
-                        onSaveOpenAiCompatible(baseUrlDraft, modelDraft, apiKeyDraft)
+                        onSaveOpenAiCompatible(baseUrlDraft, modelDraft, credentialDraft)
                     } else {
-                        onSaveKey(selectedProvider, apiKeyDraft)
+                        onSaveKey(selectedProvider, credentialDraft)
                     }
-                    apiKeyDraft = ""
+                    credentialDraft = ""
                 },
-                enabled = !busy && (selectedProvider == "openai-compatible" || apiKeyDraft.trim().isNotEmpty()),
+                enabled = !busy && selected?.editable != false &&
+                    (selectedProvider == "openai-compatible" || credentialDraft.isNotBlank()),
                 size = HapiButtonSize.Small,
                 variant = HapiButtonVariant.Filled,
             )
-            if (entry?.configured == true && entry.editable) {
+            // web: a compatible entry clears what it has; a key clears when one is stored and editable.
+            val canClearCompatible = selectedProvider == "openai-compatible" &&
+                ((baseUrlEditable && !compatible?.baseUrl.isNullOrBlank()) ||
+                    (modelEditable && !compatible?.model.isNullOrBlank()) ||
+                    (credentialEditable && compatible?.providerCredential?.configured == true))
+            if (canClearCompatible || (selectedProvider != "openai-compatible" && selected?.configured == true && selected.editable)) {
                 HapiButton(
                     label = stringResource(R.string.settings_voice_credentials_clear),
                     onClick = { onClearKey(selectedProvider) },
@@ -533,37 +692,20 @@ private fun VoiceCredentialsPanel(
                 )
             }
         }
-
-        if (selectedProvider == "elevenlabs" && mode == VoiceInputMode.ASSISTANT) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(modifier = Modifier.weight(1f)) {
-                    HapiTextField(
-                        value = durationDraft,
-                        onValueChange = { durationDraft = it },
-                        placeholder = "1800",
-                        label = stringResource(R.string.settings_voice_credentials_max_duration),
-                        onDone = {},
-                        onEscape = {},
-                        tag = "voice-cred-max-duration",
-                        enabled = !busy && (credentials?.elevenLabsMaxDurationSeconds?.editable != false),
-                    )
-                }
-                HapiButton(
-                    label = stringResource(R.string.settings_save),
-                    onClick = {
-                        durationDraft.trim().toIntOrNull()?.let(onSaveMaxDuration)
-                    },
-                    enabled = !busy && durationDraft.trim().toIntOrNull() != null,
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Outline,
-                )
-            }
-        }
-
-        error?.takeIf { it.isNotBlank() }?.let { msg ->
-            Text(msg, style = MaterialTheme.typography.bodySmall, color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600)
-        }
     }
+}
+
+/** Web `providerLabel`: the brands by name, the two backends and the endpoint in the user's words. */
+@Composable
+private fun credentialProviderLabel(provider: String): String = when (provider) {
+    "openai-compatible" -> stringResource(R.string.settings_voice_credentials_openai_compatible)
+    "gemini-live" -> stringResource(R.string.settings_voice_credentials_gemini_live)
+    "qwen-realtime" -> stringResource(R.string.settings_voice_credentials_qwen_realtime)
+    "elevenlabs" -> "ElevenLabs"
+    "openai" -> "OpenAI"
+    "groq" -> "Groq"
+    "deepgram" -> "Deepgram"
+    else -> provider
 }
 
 @Composable
@@ -686,15 +828,33 @@ fun SettingsVoiceAdvancedScreen(
 
     SettingsVoiceAdvancedContent(
         settings = state.settings,
+        effectiveBackend = state.effectiveBackend,
         onSetPreset = viewModel::setPreset,
         onSetIdentity = viewModel::setIdentity,
         onSetCharacter = viewModel::setCharacter,
+        onResetIdentity = viewModel::resetIdentity,
+        onResetCharacter = viewModel::resetCharacter,
+        onAppendPresetDelivery = viewModel::appendPresetDeliveryToCharacter,
+        onResetPersonalityLayers = viewModel::resetVoicePersonalityLayers,
+        onSetGeminiAffectiveDialog = viewModel::setGeminiAffectiveDialog,
         onSetSoundChimes = viewModel::setSoundChimes,
         onSetDiagnosticLog = viewModel::setDiagnosticLog,
         onBack = onBack,
     )
 }
 
+/**
+ * Web `VoicePersonaControls` + `VoiceSoundsControls` on the Advanced page. The
+ * persona is three collapsible parts, as on the web: the identity and the
+ * character layers (the web's `maxLength` of 8 000 and 16 000, each with its
+ * customized-or-default mark and reset, the character one also offering to
+ * append the preset's delivery text and to reset both layers), then the
+ * speaking style preset with the web's hint, the selected preset's
+ * description, and — once anything differs from the defaults — the composed
+ * note and the "customized" badge. The sounds are per backend: the Gemini Live
+ * affective-dialog switch, the Qwen note, and the select-a-backend note.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SettingsVoiceAdvancedContent(
     settings: VoiceSettings,
@@ -705,63 +865,166 @@ internal fun SettingsVoiceAdvancedContent(
     onSetDiagnosticLog: (Boolean) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    effectiveBackend: String? = null,
+    onResetIdentity: () -> Unit = {},
+    onResetCharacter: () -> Unit = {},
+    onAppendPresetDelivery: () -> Unit = {},
+    onResetPersonalityLayers: () -> Unit = {},
+    onSetGeminiAffectiveDialog: (Boolean) -> Unit = {},
 ) {
-    var identityDraft by remember(settings.identity) { mutableStateOf(settings.identity) }
-    var characterDraft by remember(settings.character) { mutableStateOf(settings.character) }
+    var identityOpen by rememberSaveable { mutableStateOf(false) }
+    var characterOpen by rememberSaveable { mutableStateOf(false) }
+    var presetOpen by rememberSaveable { mutableStateOf(false) }
+    val usingDefaults = settings.isDefaultPersonality
+    val presetSnippet = settings.presetDeliverySnippet
 
     SettingsPage(
         title = stringResource(R.string.settings_voice_advanced),
         onBack = onBack,
-        description = stringResource(R.string.settings_voice_advanced_summary),
+        description = stringResource(R.string.settings_voice_advanced_hint),
         modifier = modifier,
     ) {
-        SettingsSection(title = stringResource(R.string.settings_voice_preset)) {
-            SettingsChoiceGroup(
-                label = stringResource(R.string.settings_voice_preset),
-                showLabel = false,
-                options = VoicePersonalityPreset.entries.map { p ->
-                    SettingsChoice(value = p, label = stringResource(presetLabelRes(p)))
-                },
-                selected = settings.preset,
-                onSelect = onSetPreset,
+        SettingsSection(title = null) {
+            PersonaSectionHeader(
+                title = stringResource(R.string.settings_voice_identity_title),
+                expanded = identityOpen,
+                onToggle = { identityOpen = !identityOpen },
+                tag = "voice-identity-header",
             )
+            if (identityOpen) {
+                PersonaBody {
+                    Text(
+                        text = stringResource(R.string.settings_voice_identity_layer_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                    )
+                    PersonaEditor(
+                        value = settings.identity,
+                        onValueChange = onSetIdentity,
+                        maxLength = VOICE_IDENTITY_MAX_LENGTH,
+                        placeholder = DEFAULT_VOICE_IDENTITY,
+                        tag = "voice-identity-input",
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (settings.identity.isNotBlank()) R.string.settings_voice_identity_customized
+                                else R.string.settings_voice_identity_default,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.hapi.hint,
+                            modifier = Modifier.weight(1f).testTag("voice-identity-status"),
+                        )
+                        HapiButton(
+                            label = stringResource(R.string.settings_voice_identity_reset),
+                            onClick = onResetIdentity,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                            modifier = Modifier.testTag("voice-identity-reset"),
+                        )
+                    }
+                }
+            }
             SettingsDivider()
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                HapiTextField(
-                    value = identityDraft,
-                    onValueChange = { identityDraft = it; onSetIdentity(it) },
-                    placeholder = "",
-                    label = stringResource(R.string.settings_voice_identity_title),
-                    onDone = { onSetIdentity(identityDraft) },
-                    onEscape = {},
-                    tag = "voice-identity-input",
-                    enabled = true,
-                )
-                Text(stringResource(R.string.settings_voice_identity_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
-                HapiButton(
-                    label = stringResource(R.string.settings_voice_reset),
-                    onClick = { identityDraft = ""; onSetIdentity("") },
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Outline,
-                )
-                SettingsDivider()
-                HapiTextField(
-                    value = characterDraft,
-                    onValueChange = { characterDraft = it; onSetCharacter(it) },
-                    placeholder = "",
-                    label = stringResource(R.string.settings_voice_character_title),
-                    onDone = { onSetCharacter(characterDraft) },
-                    onEscape = {},
-                    tag = "voice-character-input",
-                    enabled = true,
-                )
-                Text(stringResource(R.string.settings_voice_character_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
-                HapiButton(
-                    label = stringResource(R.string.settings_voice_reset),
-                    onClick = { characterDraft = ""; onSetCharacter("") },
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Outline,
-                )
+
+            PersonaSectionHeader(
+                title = stringResource(R.string.settings_voice_character_title),
+                expanded = characterOpen,
+                onToggle = { characterOpen = !characterOpen },
+                tag = "voice-character-header",
+            )
+            if (characterOpen) {
+                PersonaBody {
+                    Text(
+                        text = stringResource(R.string.settings_voice_character_layer_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                    )
+                    PersonaEditor(
+                        value = settings.character,
+                        onValueChange = onSetCharacter,
+                        maxLength = VOICE_CHARACTER_MAX_LENGTH,
+                        placeholder = DEFAULT_VOICE_CHARACTER,
+                        tag = "voice-character-input",
+                    )
+                    // Three buttons wrap on a phone where the web's row has the width not to.
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        HapiButton(
+                            label = stringResource(R.string.settings_voice_character_reset),
+                            onClick = onResetCharacter,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                            modifier = Modifier.testTag("voice-character-reset"),
+                        )
+                        // web: the button shows only while the preset has delivery text to append.
+                        if (presetSnippet.isNotBlank()) {
+                            HapiButton(
+                                label = stringResource(R.string.settings_voice_character_append_preset),
+                                onClick = onAppendPresetDelivery,
+                                size = HapiButtonSize.Small,
+                                variant = HapiButtonVariant.Outline,
+                                modifier = Modifier.testTag("voice-character-append-preset"),
+                            )
+                        }
+                        HapiButton(
+                            label = stringResource(R.string.settings_voice_layers_reset_all),
+                            onClick = onResetPersonalityLayers,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                            modifier = Modifier.testTag("voice-layers-reset-all"),
+                        )
+                    }
+                }
+            }
+            SettingsDivider()
+
+            PersonaSectionHeader(
+                title = stringResource(R.string.settings_voice_preset),
+                expanded = presetOpen,
+                onToggle = { presetOpen = !presetOpen },
+                tag = "voice-preset-header",
+                badge = if (usingDefaults) null else ({ CustomizedBadge() }),
+            )
+            if (presetOpen) {
+                PersonaBody {
+                    Text(
+                        text = stringResource(R.string.settings_voice_preset_sliders_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                    )
+                    SettingsChoiceGroup(
+                        label = stringResource(R.string.settings_voice_preset),
+                        showLabel = false,
+                        options = VoicePersonalityPreset.entries.map { p ->
+                            SettingsChoice(value = p, label = stringResource(presetLabelRes(p)))
+                        },
+                        selected = settings.preset,
+                        onSelect = onSetPreset,
+                    )
+                    // web: the description under the select is the selected preset's.
+                    Text(
+                        text = stringResource(presetDescriptionRes(settings.preset)),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.testTag("voice-preset-description"),
+                    )
+                    if (!usingDefaults) {
+                        Text(
+                            text = stringResource(R.string.settings_voice_layers_composed_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.hapi.hint,
+                            modifier = Modifier.testTag("voice-layers-composed-note"),
+                        )
+                    }
+                }
             }
         }
 
@@ -777,8 +1040,137 @@ internal fun SettingsVoiceAdvancedContent(
                 checked = settings.diagnosticLog,
                 onCheckedChange = onSetDiagnosticLog,
             )
+            // web `VoiceSoundsControls`: what follows depends on the backend; ElevenLabs has only TTS sliders there.
+            when (effectiveBackend) {
+                null -> {
+                    SettingsDivider()
+                    SoundsNote(stringResource(R.string.settings_voice_tuning_select_backend), tag = "voice-sounds-select-backend")
+                }
+                "gemini-live" -> {
+                    SettingsDivider()
+                    Text(
+                        text = stringResource(R.string.settings_voice_tuning_gemini),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                    SettingsSwitchRow(
+                        label = stringResource(R.string.settings_voice_tuning_affective_dialog),
+                        checked = settings.geminiAffectiveDialog,
+                        onCheckedChange = onSetGeminiAffectiveDialog,
+                        modifier = Modifier.testTag("voice-affective-dialog"),
+                    )
+                    SoundsNote(stringResource(R.string.settings_voice_tuning_affective_dialog_hint))
+                }
+                "qwen-realtime" -> {
+                    SettingsDivider()
+                    SoundsNote(stringResource(R.string.settings_voice_tuning_qwen_hint), tag = "voice-sounds-qwen-hint")
+                }
+            }
         }
     }
+}
+
+/** One collapsible part of the persona: its title, an optional badge, and a chevron that turns as the web's does. */
+@Composable
+private fun PersonaSectionHeader(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    tag: String,
+    badge: (@Composable () -> Unit)? = null,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onToggle)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Medium,
+            color = tokens.fg,
+            modifier = Modifier.weight(1f),
+        )
+        badge?.invoke()
+        Icon(
+            imageVector = HapiIcons.Chevron,
+            contentDescription = null,
+            tint = MaterialTheme.hapi.hint,
+            modifier = Modifier.size(16.dp).rotate(if (expanded) 90f else 0f),
+        )
+    }
+}
+
+/** The open body of a persona part: the web's `bg-[var(--app-subtle-bg)]/40 px-3 py-2 space-y-2`. */
+@Composable
+private fun PersonaBody(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.hapiTokens.subtleBg.copy(alpha = 0.4f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        content = content,
+    )
+}
+
+/**
+ * The web's textarea for a prompt layer (`rows` 6 and 8, `maxLength`): the
+ * bundled default text as the placeholder, so an empty field reads as "the
+ * default", and typing past the web's cap is dropped as `maxLength` drops it.
+ */
+@Composable
+private fun PersonaEditor(
+    value: String,
+    onValueChange: (String) -> Unit,
+    maxLength: Int,
+    placeholder: String,
+    tag: String,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { onValueChange(it.take(maxLength)) },
+        placeholder = { Text(text = placeholder, style = MaterialTheme.typography.bodySmall) },
+        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp).testTag(tag),
+        minLines = 4,
+        maxLines = 12,
+        textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.hapiTokens.fg),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Default),
+    )
+}
+
+/** web `rounded-full bg-[var(--app-link)]/15 px-2 py-0.5 text-[10px] text-[var(--app-link)]` */
+@Composable
+private fun CustomizedBadge(modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    Text(
+        text = stringResource(R.string.settings_voice_customized_badge),
+        style = MaterialTheme.typography.labelSmall,
+        color = tokens.link,
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(tokens.link.copy(alpha = 0.15f))
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .testTag("voice-customized-badge"),
+    )
+}
+
+/** A line under a sounds control in the hint color (`px-3 py-3 text-xs`). */
+@Composable
+private fun SoundsNote(text: String, tag: String? = null) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.hapi.hint,
+        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp).let { if (tag != null) it.testTag(tag) else it },
+    )
 }
 
 private fun presetLabelRes(preset: VoicePersonalityPreset): Int = when (preset) {
@@ -787,4 +1179,13 @@ private fun presetLabelRes(preset: VoicePersonalityPreset): Int = when (preset) 
     VoicePersonalityPreset.CALM -> R.string.settings_voice_preset_calm
     VoicePersonalityPreset.DIRECT -> R.string.settings_voice_preset_direct
     VoicePersonalityPreset.CUSTOM -> R.string.settings_voice_preset_custom
+}
+
+/** Web `VoicePersonalityPresetDefinition.descriptionKey`, the hint under the preset select. */
+internal fun presetDescriptionRes(preset: VoicePersonalityPreset): Int = when (preset) {
+    VoicePersonalityPreset.BALANCED -> R.string.settings_voice_preset_balanced_hint
+    VoicePersonalityPreset.WARM -> R.string.settings_voice_preset_warm_hint
+    VoicePersonalityPreset.CALM -> R.string.settings_voice_preset_calm_hint
+    VoicePersonalityPreset.DIRECT -> R.string.settings_voice_preset_direct_hint
+    VoicePersonalityPreset.CUSTOM -> R.string.settings_voice_preset_custom_hint
 }

@@ -1,9 +1,8 @@
 package app.hapi.companion.feature.settings
 
 import android.os.Build
-import androidx.compose.foundation.clickable
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
@@ -14,35 +13,45 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import app.hapi.companion.ui.components.HapiIcons
-import androidx.compose.material3.RadioButton
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.os.LocaleListCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.hapi.companion.R
+import app.hapi.companion.di.LocalAppGraph
+import app.hapi.companion.push.PushBinding
 import app.hapi.companion.ui.theme.ColorThemePreset
-import app.hapi.protocol.wire.TranscriptionProviderInfo
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.theme.hapi
 
-
-/** General settings: appearance, language, and settings for the connected Hub. */
+/**
+ * General settings: appearance, language, notifications, and settings for
+ * the connected Hub. The dictation provider and language live on the Voice
+ * page alone (one editor for those prefs); this page links there.
+ */
 @Composable
 fun SettingsGeneralScreen(
     viewModel: SettingsViewModel,
-    dictation: DictationSettingsViewModel,
     onOpenMachines: () -> Unit,
+    onOpenVoice: () -> Unit,
     onBack: () -> Unit,
 ) {
     val theme by viewModel.themeSettings.collectAsState()
@@ -54,12 +63,32 @@ fun SettingsGeneralScreen(
     val hubFeatures by viewModel.hubFeatures.collectAsState()
     val githubPrAwarenessPending by viewModel.githubPrAwarenessPending.collectAsState()
     val githubPrAwarenessError by viewModel.githubPrAwarenessError.collectAsState()
-    val dictationState by dictation.state.collectAsState()
     val fallbackUrls by viewModel.fallbackUrls.collectAsState()
     val activeBaseUrl by viewModel.activeBaseUrl.collectAsState()
-
-    LaunchedEffect(dictation) { dictation.start() }
     val cursorRetry by viewModel.cursorRetry.collectAsState()
+
+    // Web `PushNotificationsControl`: the local switch over every paired
+    // hub's registration of this device, and what the OS lets it show.
+    val graph = LocalAppGraph.current
+    val context = LocalContext.current
+    val notificationAccess = LocalBadgeNotificationAccess.current
+    val pushEnabled by graph.pushNotificationPrefs.enabled.collectAsState(initial = true)
+    val pushToggle = remember(graph) {
+        PushNotificationsToggle(
+            scope = graph.scope,
+            prefs = graph.pushNotificationPrefs,
+            pairedHubs = { graph.hubRegistry.state.value.hubs },
+            registerHub = graph.deviceRegistrar::registerHubOnce,
+            unregisterHub = graph.deviceRegistrar::unregisterHubOrThrow,
+        )
+    }
+    val pushBusy by pushToggle.busy.collectAsState()
+    val pushFailed by pushToggle.failed.collectAsState()
+    val permission = rememberPushNotificationPermission()
+    val pushSupported = remember { PushBinding.isAvailable(context) }
+    // Re-read with the permission: the system Settings page is where channels change too.
+    val channels = remember(permission.value) { pushChannelStates(context) }
+    var permissionRequested by rememberSaveable { mutableStateOf(false) }
 
     SettingsGeneralContent(
         theme = theme,
@@ -78,10 +107,28 @@ fun SettingsGeneralScreen(
         githubPrAwarenessPending = githubPrAwarenessPending,
         githubPrAwarenessError = githubPrAwarenessError,
         onSetGithubPrAwareness = viewModel::setGithubPrAwareness,
-        dictationState = dictationState,
-        onSetDictationProvider = dictation::setProvider,
-        onSetDictationLanguage = dictation::setLanguage,
+        notifications = PushNotificationsUiState(
+            supported = pushSupported,
+            permission = permission.value,
+            registered = pushEnabled,
+            busy = pushBusy,
+            failed = pushFailed,
+            permissionRequested = permissionRequested,
+            channels = channels,
+        ),
+        onSetPushNotifications = { enabled ->
+            // The OS prompt goes out from the tap itself; a decline is read
+            // as denied once the screen resumes (the permission stays ungranted).
+            if (enabled && permission.value == PushNotificationPermission.NOT_GRANTED) {
+                permissionRequested = true
+                notificationAccess.requestPermission()
+            }
+            pushToggle.setEnabled(enabled)
+        },
+        onOpenNotificationSettings = { openAppNotificationSettings(context) },
+        onOpenChannelSettings = { channelId -> openChannelNotificationSettings(context, channelId) },
         onOpenMachines = onOpenMachines,
+        onOpenVoice = onOpenVoice,
         onSetThemeMode = viewModel::setThemeMode,
         onSetDynamicColor = viewModel::setDynamicColor,
         onSetPreset = viewModel::setPreset,
@@ -92,6 +139,25 @@ fun SettingsGeneralScreen(
         onRefreshCursorRetry = viewModel::refreshCursorRetry,
         onBack = onBack,
     )
+}
+
+/**
+ * The OS's notification standing for this app, re-read on every resume: the
+ * permission prompt and the system Settings page both answer off-screen.
+ */
+@Composable
+private fun rememberPushNotificationPermission(): State<PushNotificationPermission> {
+    val context = LocalContext.current.applicationContext
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val permission = remember { mutableStateOf(pushNotificationPermission(context)) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) permission.value = pushNotificationPermission(context)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    return permission
 }
 
 /** State-injected body of [SettingsGeneralScreen] — previewable without a VM. */
@@ -114,10 +180,13 @@ internal fun SettingsGeneralContent(
     githubPrAwarenessPending: Boolean = false,
     githubPrAwarenessError: String? = null,
     onSetGithubPrAwareness: (Boolean) -> Unit = {},
-    dictationState: DictationSettingsUiState,
-    onSetDictationProvider: (String) -> Unit,
-    onSetDictationLanguage: (String?) -> Unit,
-    onOpenMachines: () -> Unit,
+    notifications: PushNotificationsUiState = PushNotificationsUiState(),
+    onSetPushNotifications: (Boolean) -> Unit = {},
+    /** False where no Settings activity would open: the row then shows the manual path. */
+    onOpenNotificationSettings: () -> Boolean = { false },
+    onOpenChannelSettings: (String) -> Boolean = { false },
+    onOpenMachines: () -> Unit = {},
+    onOpenVoice: () -> Unit = {},
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetDynamicColor: (Boolean) -> Unit,
     onSetPreset: (ColorThemePreset) -> Unit,
@@ -128,9 +197,10 @@ internal fun SettingsGeneralContent(
     onRefreshCursorRetry: () -> Unit = {},
     onBack: () -> Unit,
 ) {
-    var showDictationProviderDialog by rememberSaveable { mutableStateOf(false) }
-    var showDictationLanguageDialog by rememberSaveable { mutableStateOf(false) }
     var showFallbackUrlsDialog by rememberSaveable { mutableStateOf(false) }
+    var showNotificationManualPath by rememberSaveable { mutableStateOf(false) }
+    var showChannelsDialog by rememberSaveable { mutableStateOf(false) }
+    var showChannelManualPath by rememberSaveable { mutableStateOf<String?>(null) }
 
     SettingsPage(
         title = stringResource(R.string.settings_category_general),
@@ -221,6 +291,18 @@ internal fun SettingsGeneralContent(
                 onSelect = onSetLanguage,
             )
         }
+
+        // Web: Language, then Notifications (`PushNotificationsControl`) —
+        // the push switch with its four-state line, the system settings
+        // where the OS has the last word, and the five push channels.
+        NotificationSettingsSection(
+            notifications = notifications,
+            onSetPushNotifications = onSetPushNotifications,
+            onOpenNotificationSettings = onOpenNotificationSettings,
+            showManualPath = showNotificationManualPath,
+            onShowManualPathChange = { showNotificationManualPath = it },
+            onOpenChannels = { showChannelsDialog = true },
+        )
 
         // Web: the owner's GitHub PR awareness, from the hub's features — where the hub's environment pins it, the
         // switch stays as it is and says so.
@@ -376,24 +458,15 @@ internal fun SettingsGeneralContent(
             }
         }
 
-        // Hidden until the hub confirms a standard-capable provider — the
-        // chat mic button follows the same availability rule.
-        if (dictationState.loaded && dictationState.providers.isNotEmpty()) {
-            SettingsSection(title = stringResource(R.string.settings_section_dictation)) {
-                SettingsLinkRow(
-                    label = stringResource(R.string.settings_dictation_provider),
-                    value = dictationState.providers
-                        .firstOrNull { it.id == dictationState.resolvedProviderId }
-                        ?.label,
-                    onClick = { showDictationProviderDialog = true },
-                )
-                SettingsDivider()
-                SettingsLinkRow(
-                    label = stringResource(R.string.settings_dictation_language),
-                    value = dictationLanguageValue(dictationState.language),
-                    onClick = { showDictationLanguageDialog = true },
-                )
-            }
+        // Voice input (assistant, dictation provider and language, keys) is
+        // edited on the Voice page only — the row leads there.
+        SettingsSection(title = null) {
+            SettingsLinkRow(
+                label = stringResource(R.string.settings_voice_title),
+                description = stringResource(R.string.settings_voice_summary),
+                onClick = onOpenVoice,
+                modifier = Modifier.testTag("settings-voice-link"),
+            )
         }
 
         SettingsSection(title = stringResource(R.string.settings_machines)) {
@@ -466,26 +539,35 @@ internal fun SettingsGeneralContent(
         )
     }
 
-    if (showDictationProviderDialog) {
-        DictationProviderDialog(
-            providers = dictationState.providers,
-            selectedId = dictationState.resolvedProviderId,
-            onSelect = { providerId ->
-                showDictationProviderDialog = false
-                onSetDictationProvider(providerId)
+    if (showChannelsDialog) {
+        NotificationChannelsDialog(
+            channels = notifications.channels,
+            onOpenChannel = { channel ->
+                showChannelsDialog = false
+                showChannelManualPath = channel.takeIf { !onOpenChannelSettings(it.id) }?.id
             },
-            onDismiss = { showDictationProviderDialog = false },
+            onOpenNotificationSettings = {
+                showChannelsDialog = false
+                showNotificationManualPath = !onOpenNotificationSettings()
+            },
+            onDismiss = { showChannelsDialog = false },
         )
     }
 
-    if (showDictationLanguageDialog) {
-        DictationLanguageDialog(
-            selectedCode = dictationState.language,
-            onSelect = { code ->
-                showDictationLanguageDialog = false
-                onSetDictationLanguage(code)
+    showChannelManualPath?.let { channelId ->
+        val name = PUSH_CHANNELS.firstOrNull { it.first == channelId }?.let { stringResource(it.second) } ?: channelId
+        HapiAlertDialog(
+            onDismissRequest = { showChannelManualPath = null },
+            title = { Text(stringResource(R.string.settings_notifications_open_settings)) },
+            text = {
+                Text(
+                    text = stringResource(R.string.settings_notification_entry_manual_path, name),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             },
-            onDismiss = { showDictationLanguageDialog = false },
+            confirmButton = {
+                HapiDialogConfirmButton(stringResource(R.string.settings_cancel), onClick = { showChannelManualPath = null })
+            },
         )
     }
 }
@@ -530,92 +612,105 @@ private fun FallbackUrlsDialog(
     )
 }
 
-/** Transcription provider picker — the hub's standard-capable entries only. */
+/**
+ * Web `PushNotificationsControl` as a section: the switch over this device's
+ * hub registration with the web's four-state line under it (unsupported,
+ * denied, the last failure, else what it does), then — where the OS has the
+ * last word — the system notification settings through the badge entry's
+ * fallback chain (the manual path where nothing would open), and the entry
+ * to the five push channels.
+ */
 @Composable
-private fun RadioRow(label: String, selected: Boolean, onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        RadioButton(selected = selected, onClick = onClick)
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.padding(start = 4.dp),
+private fun NotificationSettingsSection(
+    notifications: PushNotificationsUiState,
+    onSetPushNotifications: (Boolean) -> Unit,
+    onOpenNotificationSettings: () -> Boolean,
+    showManualPath: Boolean,
+    onShowManualPathChange: (Boolean) -> Unit,
+    onOpenChannels: () -> Unit,
+) {
+    val toggle = notifications.toggle
+    SettingsSection(title = stringResource(R.string.settings_section_notifications)) {
+        SettingsSwitchRow(
+            label = stringResource(R.string.settings_notifications_push),
+            description = stringResource(pushNotificationNoticeRes(notifications.notice)),
+            checked = toggle.checked,
+            enabled = toggle.enabled,
+            onCheckedChange = onSetPushNotifications,
+            modifier = Modifier.testTag("settings-push-notifications"),
         )
+        if (notifications.supported && notifications.permission != PushNotificationPermission.GRANTED) {
+            SettingsDivider()
+            SettingsLinkRow(
+                label = stringResource(R.string.settings_notifications_open_settings),
+                onClick = { onShowManualPathChange(!onOpenNotificationSettings()) },
+                modifier = Modifier.testTag("settings-notification-settings-entry"),
+            )
+            if (showManualPath) {
+                Text(
+                    text = stringResource(R.string.settings_notifications_manual_path),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
+                        .testTag("settings-notification-settings-manual-path"),
+                )
+            }
+        }
+        if (notifications.supported) {
+            SettingsDivider()
+            val blocked = notifications.channels.count { it.blocked }
+            SettingsLinkRow(
+                label = stringResource(R.string.settings_notifications_channels),
+                value = if (blocked > 0) stringResource(R.string.settings_notifications_channels_blocked, blocked) else null,
+                onClick = onOpenChannels,
+                modifier = Modifier.testTag("settings-notification-channels-entry"),
+            )
+        }
     }
 }
 
-/** Transcription provider picker — the hub's standard-capable entries only. */
+/** The five push channels with what each is for; a row opens that channel's system page. */
 @Composable
-private fun DictationProviderDialog(
-    providers: List<TranscriptionProviderInfo>,
-    selectedId: String?,
-    onSelect: (String) -> Unit,
+private fun NotificationChannelsDialog(
+    channels: List<PushChannelState>,
     onDismiss: () -> Unit,
+    onOpenChannel: (PushChannelState) -> Unit,
+    onOpenNotificationSettings: () -> Unit,
 ) {
     HapiAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.settings_dictation_provider)) },
+        title = { Text(stringResource(R.string.settings_notifications_channels)) },
         text = {
-            Column {
-                providers.forEach { provider ->
-                    RadioRow(
-                        label = provider.label,
-                        selected = provider.id == selectedId,
-                        onClick = { onSelect(provider.id) },
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                channels.forEachIndexed { index, channel ->
+                    if (index > 0) SettingsDivider()
+                    SettingsRow(
+                        label = stringResource(channel.nameRes),
+                        description = stringResource(channel.descriptionRes),
+                        value = if (channel.blocked) stringResource(R.string.settings_notifications_channel_blocked) else null,
+                        onClick = { onOpenChannel(channel) },
+                        modifier = Modifier.testTag("settings-notification-channel-${channel.id}"),
                     )
                 }
             }
         },
         confirmButton = {
-            HapiDialogConfirmButton(stringResource(R.string.settings_cancel), onClick = onDismiss)
+            HapiDialogConfirmButton(stringResource(R.string.settings_notifications_open_settings), onClick = onOpenNotificationSettings)
+        },
+        dismissButton = {
+            HapiDialogDismissButton(stringResource(R.string.settings_cancel), onClick = onDismiss)
         },
     )
 }
 
-/** Dictation language picker: localized Auto-detect row + native-name rows. */
-@Composable
-private fun DictationLanguageDialog(
-    selectedCode: String?,
-    onSelect: (String?) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    HapiAlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.settings_dictation_language)) },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                RadioRow(
-                    label = stringResource(R.string.settings_dictation_language_auto),
-                    selected = selectedCode == null,
-                    onClick = { onSelect(null) },
-                )
-                DICTATION_LANGUAGES.forEach { language ->
-                    RadioRow(
-                        label = language.label,
-                        selected = language.code == selectedCode,
-                        onClick = { onSelect(language.code) },
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            HapiDialogConfirmButton(stringResource(R.string.settings_cancel), onClick = onDismiss)
-        },
-    )
+/** The web's four lines, as resources. */
+internal fun pushNotificationNoticeRes(notice: PushNotificationNotice): Int = when (notice) {
+    PushNotificationNotice.UNSUPPORTED -> R.string.settings_notifications_unsupported
+    PushNotificationNotice.DENIED -> R.string.settings_notifications_denied
+    PushNotificationNotice.FAILED -> R.string.settings_notifications_failed
+    PushNotificationNotice.DESCRIPTION -> R.string.settings_notifications_description
 }
 
-/** Language row value: catalog label, or Auto-detect for null. */
-@Composable
-private fun dictationLanguageValue(code: String?): String =
-    findDictationLanguage(code)?.label ?: stringResource(R.string.settings_dictation_language_auto)
-
-
-private fun themeModeLabelRes(mode: ThemeMode): Int = when (mode) {
+internal fun themeModeLabelRes(mode: ThemeMode): Int = when (mode) {
     ThemeMode.SYSTEM -> R.string.settings_theme_system
     ThemeMode.LIGHT -> R.string.settings_theme_light
     ThemeMode.DARK -> R.string.settings_theme_dark
@@ -648,10 +743,29 @@ private fun colorThemePresetLabelRes(preset: ColorThemePreset): Int = when (pres
  * follow-system row translates with the app language.
  */
 @Composable
-private fun languageLabel(language: AppLanguage): String = when (language) {
+internal fun languageLabel(language: AppLanguage): String = when (language) {
     AppLanguage.SYSTEM -> stringResource(R.string.settings_language_system)
     AppLanguage.ENGLISH -> "English"
     AppLanguage.SIMPLIFIED_CHINESE -> "简体中文"
     AppLanguage.RUSSIAN -> "Русский"
     AppLanguage.JAPANESE -> "日本語"
+}
+
+/** One of the app's languages for a BCP-47 tag, by its primary subtag; English otherwise (the web's fallback). */
+internal fun appLanguageForLocaleTag(tag: String): AppLanguage = when (tag.trim().lowercase().substringBefore('-')) {
+    "zh" -> AppLanguage.SIMPLIFIED_CHINESE
+    "ru" -> AppLanguage.RUSSIAN
+    "ja" -> AppLanguage.JAPANESE
+    else -> AppLanguage.ENGLISH
+}
+
+/**
+ * The language the app is showing while it follows the device (web
+ * `locale`): the per-app locale list when one is applied, else the device's
+ * first locale, mapped onto the app's four languages.
+ */
+internal fun systemAppLanguage(): AppLanguage {
+    val applied = AppCompatDelegate.getApplicationLocales()
+    val locales = if (applied.isEmpty) LocaleListCompat.getAdjustedDefault() else applied
+    return appLanguageForLocaleTag(locales.toLanguageTags().substringBefore(','))
 }

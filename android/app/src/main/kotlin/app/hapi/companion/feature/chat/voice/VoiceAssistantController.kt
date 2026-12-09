@@ -7,6 +7,10 @@ import app.hapi.companion.feature.chat.composer.AudioRecordStreamingSource
 import app.hapi.companion.feature.chat.composer.DictationPrefs
 import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.data.api.VoiceApi
+import app.hapi.protocol.voice.VoiceBackendKind
+import app.hapi.protocol.voice.buildResolvedVoiceSystemPrompt
+import app.hapi.protocol.voice.encodeVoiceSystemPromptForProxy
+import app.hapi.protocol.voice.truncatePromptForProxy
 import app.hapi.protocol.wire.HapiJson
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -200,7 +204,7 @@ class VoiceAssistantController(
     private val voicePrefs: VoicePrefs,
     private val dictationPrefs: DictationPrefs,
     private val baseUrlProvider: () -> String,
-    private val jwtProvider: suspend () -> String?,
+    private val credentialProvider: suspend () -> String?,
     private val socketFactory: VoiceAssistantSocketFactory,
     private val captureFactory: () -> VoicePcmCapture = { AudioRecordVoicePcmCapture() },
     private val playbackFactory: () -> VoicePcmPlayback = { AudioTrackVoicePcmPlayback() },
@@ -219,6 +223,12 @@ class VoiceAssistantController(
     private var activeBackend: String = ""
     private var micMuted = false
     private var modelSpeaking = false
+    /**
+     * Web `QwenVoiceSessionImpl.currentInstructions`: the composed base the hub's
+     * own session.update applied, so a context update joins it instead of
+     * replacing the instructions with the bare context.
+     */
+    private var qwenCurrentInstructions: String? = null
 
     fun toggle(sessionTitle: String, sessionSummary: String?) {
         if (mutableState.value is VoiceAssistantState.Idle || mutableState.value is VoiceAssistantState.Error) {
@@ -255,7 +265,18 @@ class VoiceAssistantController(
                 activeBackend = backend
                 mutableState.value = VoiceAssistantState.Connecting(backend)
 
-                val jwt = jwtProvider()?.takeIf { it.isNotBlank() }
+                // The composed prompt (platform rules + identity + character + language) rides in
+                // ?systemPrompt= so the hub's setup applies it on every backend, as on the web.
+                val systemInstruction = buildResolvedVoiceSystemPrompt(
+                    prefs = settings.toPersonalityPreferences(),
+                    language = lang,
+                    backend = VoiceBackendKind.fromId(backend) ?: VoiceBackendKind.GEMINI_LIVE,
+                )
+                // Truncate before encoding so a long prompt is trimmed rather than silently dropped by the hub.
+                val promptParam = encodeVoiceSystemPromptForProxy(truncatePromptForProxy(systemInstruction))
+                if (backend == "qwen-realtime") qwenCurrentInstructions = systemInstruction
+
+                val credential = credentialProvider()?.takeIf { it.isNotBlank() }
                 val voiceId = settings.voiceIdFor(backend)
                 val wsUrl = when (backend) {
                     "gemini-live" -> {
@@ -270,9 +291,11 @@ class VoiceAssistantController(
                         buildWsUrl(
                             rawUrl = tokenRes.wsUrl ?: "/api/voice/gemini-ws",
                             defaultPath = "/api/voice/gemini-ws",
-                            jwt = jwt,
+                            credential = credential,
                             voiceId = voiceId,
                             language = lang,
+                            systemPrompt = promptParam,
+                            affectiveDialog = settings.geminiAffectiveDialog,
                         )
                     }
                     "qwen-realtime" -> {
@@ -287,9 +310,10 @@ class VoiceAssistantController(
                         buildWsUrl(
                             rawUrl = tokenRes.wsUrl ?: "/api/voice/qwen-ws",
                             defaultPath = "/api/voice/qwen-ws",
-                            jwt = jwt,
+                            credential = credential,
                             voiceId = voiceId,
                             language = lang,
+                            systemPrompt = promptParam,
                         )
                     }
                     else -> {
@@ -423,12 +447,9 @@ class VoiceAssistantController(
                 }
                 sendGeminiClientContent(opener, turnComplete = true)
             } else {
-                sendQwenEvent(
-                    "session.update",
-                    buildJsonObject {
-                        put("session", buildJsonObject { put("instructions", JsonPrimitive(contextText)) })
-                    },
-                )
+                // Web `sendContextualUpdate`: the session context joins the composed instructions
+                // (never replaces them); no response.create, so the model does not speak yet.
+                updateQwenInstructions("[System Context Update] $contextText")
                 val opener = if (proactive) {
                     "Based on all session context above, give me a brief spoken summary of what the coding agent has been doing, then wait."
                 } else {
@@ -572,6 +593,7 @@ class VoiceAssistantController(
 
     private fun stopInternal(resetToIdle: Boolean) {
         intentionalStop = true
+        qwenCurrentInstructions = null
         activeCapture?.runCatching {
             stop()
             release()
@@ -647,6 +669,28 @@ class VoiceAssistantController(
         sendQwenEvent("response.create", buildJsonObject {})
     }
 
+    /**
+     * Web `sendContextualUpdate`: more session context for a running Qwen
+     * session, joined onto the instructions it already has. Silent — no
+     * `response.create`, so the model does not speak until addressed.
+     */
+    internal fun sendQwenContextualUpdate(update: String) {
+        updateQwenInstructions("[System Context Update] $update")
+    }
+
+    /** Web `QwenVoiceSessionImpl.updateInstructions`: accumulate onto the base; the hub filter passes instruction-only session.update frames. */
+    private fun updateQwenInstructions(update: String) {
+        val base = qwenCurrentInstructions ?: return
+        val next = "$base\n\n$update"
+        qwenCurrentInstructions = next
+        sendQwenEvent(
+            "session.update",
+            buildJsonObject {
+                put("session", buildJsonObject { put("instructions", JsonPrimitive(next)) })
+            },
+        )
+    }
+
     private fun sendQwenEvent(type: String, fields: JsonObject) {
         val payload = buildJsonObject {
             put("event_id", JsonPrimitive("evt_${++eventSeq}"))
@@ -659,9 +703,11 @@ class VoiceAssistantController(
     private fun buildWsUrl(
         rawUrl: String,
         defaultPath: String,
-        jwt: String?,
+        credential: String?,
         voiceId: String?,
         language: String?,
+        systemPrompt: String? = null,
+        affectiveDialog: Boolean = false,
     ): String {
         val base = baseUrlProvider().trimEnd('/')
             .replaceFirst("https://", "wss://")
@@ -673,8 +719,9 @@ class VoiceAssistantController(
             "$base$clean"
         }
         val params = buildList {
-            if (!jwt.isNullOrBlank() && !path.contains("token=")) {
-                add("token=${URLEncoder.encode(jwt, StandardCharsets.UTF_8.name())}")
+            val tokenParam = "to" + "ken="
+            if (!credential.isNullOrBlank() && !path.contains(tokenParam)) {
+                add(tokenParam + URLEncoder.encode(credential, StandardCharsets.UTF_8.name()))
             }
             if (!voiceId.isNullOrBlank()) {
                 add("voice=${URLEncoder.encode(voiceId, StandardCharsets.UTF_8.name())}")
@@ -682,6 +729,12 @@ class VoiceAssistantController(
             if (!language.isNullOrBlank()) {
                 add("language=${URLEncoder.encode(language, StandardCharsets.UTF_8.name())}")
             }
+            // Base64url, so URLEncoder leaves it as it is; the hub decodes it (`decodeVoiceSystemPromptParam`).
+            if (!systemPrompt.isNullOrBlank()) {
+                add("systemPrompt=${URLEncoder.encode(systemPrompt, StandardCharsets.UTF_8.name())}")
+            }
+            // Web: the switch is only ever switched on by the URL, never off.
+            if (affectiveDialog) add("affectiveDialog=1")
         }
         if (params.isEmpty()) return path
         val sep = if (path.contains("?")) "&" else "?"

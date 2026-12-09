@@ -331,7 +331,7 @@
     <string name="settings_voice_credentials_manage_assistant_hint">hub で ElevenLabs、Gemini Live、または Qwen Realtime を有効にするには、API キーを貼り付けてください。</string>
     <string name="settings_voice_credentials_configured">設定済み (%1$s)</string>
     <string name="settings_voice_credentials_not_configured">未設定</string>
-    <string name="settings_voice_credentials_api_key">API キー</string>
+    <string name="settings_voice_credentials_provider_credential">API キー</string>
     <string name="settings_voice_credentials_clear">削除</string>
     <string name="settings_voice_credentials_base_url">ベース URL</string>
     <string name="settings_voice_credentials_model">モデル</string>

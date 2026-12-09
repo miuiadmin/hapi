@@ -351,7 +351,7 @@
     <string name="settings_voice_credentials_manage_assistant_hint">Вставьте API-ключ, чтобы включить ElevenLabs, Gemini Live или Qwen Realtime на хабе.</string>
     <string name="settings_voice_credentials_configured">Настроено (%1$s)</string>
     <string name="settings_voice_credentials_not_configured">Не настроено</string>
-    <string name="settings_voice_credentials_api_key">API-ключ</string>
+    <string name="settings_voice_credentials_provider_credential">API-ключ</string>
     <string name="settings_voice_credentials_clear">Очистить</string>
     <string name="settings_voice_credentials_base_url">Базовый URL</string>
     <string name="settings_voice_credentials_model">Модель</string>

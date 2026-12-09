@@ -16,7 +16,11 @@ import app.hapi.protocol.wire.ZcodeModelsResponse
 import app.hapi.protocol.wire.ForkBoundary
 import app.hapi.protocol.wire.ForkConversationResponse
 import app.hapi.protocol.wire.ForkPreviewResponse
+import app.hapi.protocol.wire.AgyModelsResponse
+import app.hapi.protocol.wire.CopilotModelsResponse
 import app.hapi.protocol.wire.GrokReasoningEffortResponse
+import app.hapi.protocol.wire.KimiModelsResponse
+import app.hapi.protocol.wire.ModelErrorBridgeResponse
 import app.hapi.protocol.wire.OpencodeReasoningEffortResponse
 import app.hapi.protocol.wire.BranchConversationRequest
 import app.hapi.protocol.wire.BranchConversationResponse
@@ -119,9 +123,12 @@ interface AttachmentUploadApi {
  * substitute a scripted fake and assert the exact request bodies.
  *
  * Extends [MessagesApi] so one fake covers the window store's transport too,
- * and [AttachmentUploadApi] for the composer attachment flow (B-M3f).
+ * and [AttachmentUploadApi] for the composer attachment flow (B-M3f); the
+ * model-error bridge, the running Copilot / Kimi session's catalogs and the
+ * agy pick-with-effort ride on it through [ModelErrorApi],
+ * [SessionModelCatalogsApi] and [ModelEffortSwitchApi].
  */
-interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
+interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi, ModelErrorApi, SessionModelCatalogsApi, ModelEffortSwitchApi {
     /** The page's own cancel; an implementation that cannot tell it from the user's sends the same request. */
     override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse =
         cancelMessage(sessionId, messageId)
@@ -354,4 +361,66 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi {
         query: String,
         limit: Int? = null,
     ): FileSearchResponse
+}
+
+/**
+ * The conversation's two ways out of a model error (web
+ * `components/ModelErrorBanner.tsx` → `acknowledgeModelError` /
+ * `bridgeModelError`), and the running Copilot / Kimi session's own model
+ * catalogs (web `useCopilotModels`, `useKimiModelsForSession` and their
+ * reasoning-effort twins). Each has a default so a stand-in that knows
+ * nothing of it compiles — and says so at the call, as [switchSession] does.
+ */
+interface ModelErrorApi {
+    /** `POST /api/sessions/:id/model-error/acknowledge` `{eventId}` — the banner's Dismiss, for the record. */
+    suspend fun acknowledgeModelError(sessionId: String, eventId: String) {
+        throw UnsupportedOperationException("acknowledgeModelError not wired")
+    }
+
+    /** `POST /api/sessions/:id/model-error/bridge` `{eventId}` — `{ok, reason?}`; a refusal the hub words in `reason` is the answer, not a throw. */
+    suspend fun bridgeModelError(sessionId: String, eventId: String): ModelErrorBridgeResponse {
+        throw UnsupportedOperationException("bridgeModelError not wired")
+    }
+}
+
+/**
+ * The running session's flavor catalogs its settings sheet asks for beyond
+ * the per-flavor ones above: Copilot's and Kimi's own model lists (web
+ * `useCopilotModels`, `useKimiModelsForSession`) and thought-level rows, and
+ * the machine's agy list where the web's `useAgyModels` reads a session's.
+ * Each has a default so a stand-in that knows nothing of it says so, as a
+ * `success: false` answer would.
+ */
+interface SessionModelCatalogsApi {
+    /** `GET /api/sessions/:id/copilot-models` (RPC-wrapped). */
+    suspend fun getSessionCopilotModels(sessionId: String): CopilotModelsResponse =
+        CopilotModelsResponse(success = false, error = "Unsupported")
+
+    /** `GET /api/sessions/:id/kimi-models` (RPC-wrapped). */
+    suspend fun getSessionKimiModels(sessionId: String): KimiModelsResponse =
+        KimiModelsResponse(success = false, error = "Unsupported")
+
+    /** `GET /api/sessions/:id/copilot-reasoning-effort-options` (RPC-wrapped). */
+    suspend fun getSessionCopilotReasoningEffortOptions(sessionId: String): GrokReasoningEffortResponse =
+        GrokReasoningEffortResponse(success = false, error = "Unsupported")
+
+    /** `GET /api/sessions/:id/kimi-reasoning-effort-options` (RPC-wrapped). */
+    suspend fun getSessionKimiReasoningEffortOptions(sessionId: String): GrokReasoningEffortResponse =
+        GrokReasoningEffortResponse(success = false, error = "Unsupported")
+
+    /** `GET /api/machines/:id/agy-models` (RPC-wrapped) — the same machine-level endpoint the create form reads. */
+    suspend fun getMachineAgyModels(machineId: String, refresh: Boolean = false): AgyModelsResponse =
+        AgyModelsResponse(success = false, error = "Unsupported")
+}
+
+/**
+ * `POST /model` with the effort sent along (web `setModel(model, { effort })`):
+ * agy's effort is part of its model pick. Its own name, since the pick and
+ * the `{provider, modelId}` twin above would read alike to the JVM.
+ */
+interface ModelEffortSwitchApi {
+    /** `POST /api/sessions/:id/model` `{model, effort}` — the hub takes `effort` for agy (and claude); [effort] null clears it. */
+    suspend fun setModelAndEffort(sessionId: String, model: String?, effort: String?) {
+        throw UnsupportedOperationException("setModelAndEffort not wired")
+    }
 }

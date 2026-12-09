@@ -24,6 +24,8 @@ class HrefPolicyTest {
         assertEquals(HrefDecision.Blocked, HrefPolicy.classify("data:text/html;base64,PGI+"))
         assertEquals(HrefDecision.Blocked, HrefPolicy.classify("vbscript:msgbox(1)"))
         assertEquals(HrefDecision.Blocked, HrefPolicy.classify("file:///etc/passwd"))
+        assertEquals(HrefDecision.Blocked, HrefPolicy.classify("intent://scan/#Intent;scheme=zxing;end"))
+        assertEquals(HrefDecision.Blocked, HrefPolicy.classify("content://contacts/people/1"))
     }
 
     @Test

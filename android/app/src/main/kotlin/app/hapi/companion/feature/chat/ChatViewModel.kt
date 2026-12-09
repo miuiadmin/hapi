@@ -162,7 +162,25 @@ import app.hapi.protocol.wire.OpencodeModelSummary
 import app.hapi.protocol.wire.OpencodeReasoningEffortOption
 import app.hapi.protocol.wire.PiModelSummary
 import app.hapi.protocol.wire.SendMessageRequest
+import app.hapi.protocol.catalog.AgyModelChoice
+import app.hapi.protocol.catalog.AgySessionSelection
+import app.hapi.protocol.catalog.agyEffortForModelChange
+import app.hapi.protocol.catalog.agyPresetCatalog
+import app.hapi.protocol.catalog.agySessionModelOptions
+import app.hapi.protocol.catalog.agySessionSelection
+import app.hapi.protocol.catalog.copilotSessionModelOptions
+import app.hapi.protocol.catalog.getAgyModelChoices
+import app.hapi.protocol.catalog.kimiSessionModelOptions
+import app.hapi.protocol.wire.AgyModelSummary
+import app.hapi.protocol.wire.CopilotModelSummary
+import app.hapi.protocol.wire.KimiModelSummary
+import app.hapi.protocol.wire.LastModelError
+import app.hapi.protocol.wire.ModelErrorBridgeFailure
 import app.hapi.protocol.wire.Session
+import app.hapi.protocol.wire.isModelErrorBridgeSettling
+import app.hapi.protocol.wire.modelErrorShown
+import app.hapi.protocol.wire.shouldKeepPendingBridge
+import app.hapi.protocol.wire.visibleBridgeFailureReason
 import app.hapi.protocol.wire.SessionReadState
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionTaskLimits
@@ -220,6 +238,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.onSubscription
 import kotlinx.coroutines.flow.stateIn
@@ -763,6 +782,19 @@ data class SessionConfigUi(
     val fastModeAvailable: Boolean = false,
     /** Cursor variant rows (exact wire ids); null → hide the section. */
     val variantOptions: List<CatalogOption>? = null,
+    /**
+     * False while the session's model rows wait (web withholds `onModelChange`
+     * for a Copilot session under local terminal control, whose CLI owns the
+     * pick; the rows stay, greyed).
+     */
+    val modelChangeEnabled: Boolean = true,
+    /**
+     * Web `onShowMoreModels`: the hub owner's way from a Claude or DSH
+     * session's model rows into the model catalog ("Show more models…" as
+     * the list's last row). False for anyone else — the rows are the list
+     * as it is — and until the hub's catalog answered that flavor's list.
+     */
+    val showMoreModels: Boolean = false,
 )
 
 /** One-shot side effects for the screen. */
@@ -1250,6 +1282,13 @@ class ChatViewModel(
      * remounts. Default = private to this holder.
      */
     private val inSessionMatchCache: InSessionMatchCache = InSessionMatchMemoryCache(),
+    /**
+     * Web `canEditCatalog`: whether the signed-in namespace is the hub's own
+     * — the one account that may tick the model catalog, and so the only
+     * one shown the "Show more models…" way into it from a session. The
+     * holder passes the token lookup; null never may (tests, previews).
+     */
+    private val catalogEditor: (suspend () -> Boolean)? = null,
     initialTarget: ChatOpenTarget? = null,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
@@ -1881,6 +1920,22 @@ class ChatViewModel(
         val cursorMachineSkus: List<OpencodeModelSummary>? = null,
         /** The machine's live cursor wire (`currentModelId` of the session catalog). */
         val cursorCurrentModelId: String? = null,
+        /** Copilot session catalog (`GET /api/sessions/:id/copilot-models`); null until it answered, and when it could not. */
+        val copilotModels: List<CopilotModelSummary>? = null,
+        /** Kimi session catalog (`GET /api/sessions/:id/kimi-models`); null until it answered, and when it could not. */
+        val kimiModels: List<KimiModelSummary>? = null,
+        /** The machine's agy catalog (`GET /api/machines/:id/agy-models`) — where the web's `useAgyModels` reads a session's; null until it answered non-empty. */
+        val agyModels: List<AgyModelSummary>? = null,
+        /**
+         * Copilot's `thought_level` rows, for [copilotEffortsModel] only (web
+         * keys that query by the model: a switch hides the previous model's
+         * levels until the new ones are in); null while unanswered.
+         */
+        val copilotEfforts: List<GrokReasoningEffortOption>? = null,
+        val copilotEffortsModel: String? = null,
+        /** Kimi's, the same contract. */
+        val kimiEfforts: List<GrokReasoningEffortOption>? = null,
+        val kimiEffortsModel: String? = null,
     )
 
     private val catalogs = MutableStateFlow(ConfigCatalogs())
@@ -2632,16 +2687,28 @@ class ChatViewModel(
         buildCodexPlanActions(detail, operations, sent != null || configuring)
     }.stateIn(scope, SharingStarted.Eagerly, CodexPlanActions())
 
+    /**
+     * Web `canEditCatalog`: ticking models is the hub owner's — the signed-in
+     * namespace is the hub's own (`default`) — and only that account gets the
+     * way from a session's model rows into the catalog. Asked of
+     * [catalogEditor] once the first Claude or DSH list is in hand; false
+     * without one (tests, previews), and until it answers.
+     */
+    private val mutableCanEditCatalog = MutableStateFlow(false)
+
     /** Session config sheet model. */
     val config: StateFlow<SessionConfigUi> = combine(
         sessionStore.sessionDetail(sessionId),
         summaryFlow(),
         catalogs,
-        configOpPending,
-        switchRemoteProgress,
-    ) { detail, summary, catalogs, _, progress ->
-        buildConfigUi(detail, summary, catalogs, switchRemote = progress)
+        combine(configOpPending, switchRemoteProgress, mutableCanEditCatalog) { pending, progress, canEdit ->
+            ConfigSideState(pending, progress, canEdit)
+        },
+    ) { detail, summary, catalogs, side ->
+        buildConfigUi(detail, summary, catalogs, switchRemote = side.progress, canEditCatalog = side.canEditCatalog)
     }.stateIn(scope, SharingStarted.Eagerly, buildConfigUi(null, null, ConfigCatalogs()))
+
+    private data class ConfigSideState(val pending: Boolean, val progress: SwitchRemoteProgress, val canEditCatalog: Boolean)
 
     // ------------------------------------------------- conversation history --
 
@@ -3302,6 +3369,17 @@ class ChatViewModel(
         }
     }
 
+    /**
+     * The hub answered 404 for this session's detail (web `isSessionNotFoundError`,
+     * `useSession.ts`): there is no such session to open. The screen says so and
+     * goes back to the list; nothing here retries on its own — a 404 is not a
+     * line that may come back. Cleared by a later detail read that answers.
+     */
+    private val mutableSessionNotFound = MutableStateFlow(false)
+
+    /** True while the hub says this session does not exist (web `notFound`). */
+    val sessionNotFound: StateFlow<Boolean> = mutableSessionNotFound.asStateFlow()
+
     /** Idempotent; the conversation host starts this, the holder calls [stop] on exit. */
     @OptIn(ExperimentalCoroutinesApi::class)
     @MainThread
@@ -3314,6 +3392,8 @@ class ChatViewModel(
         started = true
         everStarted = true
         frontReleased = false
+        // Asked for again below; a word left from an earlier open does not decide this one.
+        mutableSessionNotFound.value = false
         startAgentQuotas()
         startSupersessionObserver()
         startHistoryThinkingObserver()
@@ -3370,9 +3450,11 @@ class ChatViewModel(
             }
             coldRetryObserver?.cancel()
             coldRetryObserver = uiScope.launch {
-                combine(store.state, detailLoadFailed) { window, detailFailed -> window to detailFailed }
-                    .collect { (window, detailFailed) ->
-                        updateColdOpenAutoRetry(store, window, detailFailed)
+                combine(store.state, detailLoadFailed, mutableSessionNotFound) { window, detailFailed, notFound ->
+                    Triple(window, detailFailed, notFound)
+                }
+                    .collect { (window, detailFailed, notFound) ->
+                        updateColdOpenAutoRetry(store, window, detailFailed, notFound)
                     }
             }
 
@@ -3553,6 +3635,10 @@ class ChatViewModel(
         coldRetryJob?.cancel()
         coldRetryJob = null
         coldRetryAttempt = 0
+        // The Copilot / Kimi effort polls go with the chat's pipe (web unmounts its queries with the page).
+        reasoningOptionsJob?.cancel()
+        reasoningOptionsJob = null
+        reasoningOptionsFlavor = null
         sseJob?.cancel()
         sseJob = null
         initJob?.cancel()
@@ -3663,14 +3749,16 @@ class ChatViewModel(
     /**
      * Exponential backoff auto-retry (`2s / 4s / 8s / 16s / 30s`) while a cold
      * open sits in the empty-and-failed state, gated on page active + process
-     * foreground (OPT-27).
+     * foreground (OPT-27). A session the hub says is not there ([sessionNotFound])
+     * is never armed: its rows will not come, so the loop would only repeat.
      */
     private fun updateColdOpenAutoRetry(
         store: MessageWindowStore,
         window: MessageWindowState,
         detailFailed: Boolean,
+        sessionNotFound: Boolean = mutableSessionNotFound.value,
     ) {
-        if (!started || coldOpenRetryDelaysMs.isEmpty() || locateTarget.value.messageAnchorId != null) {
+        if (!started || coldOpenRetryDelaysMs.isEmpty() || locateTarget.value.messageAnchorId != null || sessionNotFound) {
             coldRetryJob?.cancel()
             coldRetryJob = null
             return
@@ -3874,14 +3962,27 @@ class ChatViewModel(
         }
     }
 
+    /**
+     * The session's detail, read once (web `useSession`'s query). Any failure
+     * but one is the load-failure state with its retry. A 404 is its own word
+     * (web `isSessionNotFoundError`: `retry: false`): the hub has no such
+     * session, so it is [sessionNotFound] — not "failed", which would ask the
+     * automatic retry to keep a session that will never come.
+     */
     private suspend fun loadDetail() {
         try {
             sessionStore.loadSessionDetail(sessionId)
             detailLoadFailed.value = false
+            mutableSessionNotFound.value = false
         } catch (cancellation: CancellationException) {
             throw cancellation
-        } catch (_: Exception) {
-            detailLoadFailed.value = true
+        } catch (error: Exception) {
+            if (error is ApiError && error.status == 404) {
+                detailLoadFailed.value = false
+                mutableSessionNotFound.value = true
+            } else {
+                detailLoadFailed.value = true
+            }
         }
     }
 
@@ -7303,6 +7404,120 @@ class ChatViewModel(
         composerFocusRequest.update { it + 1 }
     }
 
+    // ------------------------------------------------------------ model error --
+
+    /**
+     * What the banner shows of the hub's record of the last model error (web
+     * `components/ModelErrorBanner.tsx` over `metadata.lastModelError`):
+     * [error] once there is one to show at all — not acknowledged — with its
+     * state; whether the "Bridge & retry" word is offered (a Cursor session
+     * that is active, web `onBridge`); and how the last bridge stands.
+     */
+    data class ModelErrorBannerUi(
+        val error: LastModelError? = null,
+        /** Web `onBridge`: passed only for a Cursor session that is active — the hub bridges no other flavor. */
+        val canBridge: Boolean = false,
+        /** The request is out, or its outcome is not on record yet (web `isBridging`). */
+        val bridging: Boolean = false,
+        /** Web `bridgeErrorReason`: the last bridge failed for the error on record — said in the banner's fixed sentence. */
+        val bridgeFailed: Boolean = false,
+    )
+
+    /** Web `pendingBridgeEventId`: the CLI took the bridge for this error; dropped once it stops settling ([bridgeLatchWatch]). */
+    private val mutableBridgePendingEventId = MutableStateFlow<String?>(null)
+
+    /** Web `isBridgingModelError`: the bridge request is on its way. */
+    private val bridgeInFlight = MutableStateFlow(false)
+
+    /** Web `bridgeFailure`: what the hub or the line said of the bridge that did not go. */
+    private val mutableBridgeFailure = MutableStateFlow<ModelErrorBridgeFailure?>(null)
+
+    /**
+     * Web's effect over `shouldKeepPendingBridge`: the latch is let go the
+     * moment the bridge stops settling — recovered, failed, superseded,
+     * acknowledged, or another error on record — or the session stops.
+     */
+    private val bridgeLatchWatch: Job = scope.launch {
+        combine(sessionStore.sessionDetail(sessionId), mutableBridgePendingEventId) { detail, pending -> detail to pending }
+            .mapNotNull { (detail, pending) ->
+                pending?.takeIf { !shouldKeepPendingBridge(detail?.active == true, detail?.metadata.isModelErrorBridgeSettling(it)) }
+            }
+            .distinctUntilChanged()
+            .collect { stale -> mutableBridgePendingEventId.compareAndSet(stale, null) }
+    }
+
+    /** The banner's model, as the web builds it in `SessionChat.tsx`. */
+    val modelErrorBanner: StateFlow<ModelErrorBannerUi> = combine(
+        sessionStore.sessionDetail(sessionId),
+        mutableBridgePendingEventId,
+        bridgeInFlight,
+        mutableBridgeFailure,
+    ) { detail, pending, inFlight, failure ->
+        val metadata = detail?.metadata
+        ModelErrorBannerUi(
+            error = metadata.modelErrorShown(),
+            canBridge = metadata?.flavor == "cursor" && detail?.active == true,
+            bridging = inFlight || metadata.isModelErrorBridgeSettling(pending),
+            bridgeFailed = visibleBridgeFailureReason(failure, metadata?.lastModelError?.eventId) != null,
+        )
+    }.stateIn(scope, SharingStarted.Eagerly, ModelErrorBannerUi())
+
+    /**
+     * Web `handleAcknowledgeModelError`: the banner's Dismiss. The hub marks
+     * the record acknowledged; a record without an id is only asked for
+     * again. A refusal of the ask is not spoken (web: `.catch(() => {})`) —
+     * the record is then what the hub still says.
+     */
+    fun acknowledgeModelError() {
+        val eventId = currentDetail()?.metadata?.lastModelError?.eventId?.takeIf { it.isNotEmpty() }
+        scope.launch {
+            if (eventId != null) {
+                runCatching { api.acknowledgeModelError(sessionId, eventId) }
+                    .onFailure { if (it is CancellationException) throw it }
+            }
+            reloadDetailBestEffort()
+        }
+    }
+
+    /**
+     * Web `handleBridgeModelError`: ask the CLI to bridge over the transient
+     * error and re-send the last message. One at a time, and none while a
+     * bridge's outcome is still awaited. The hub's `ok` latches the event as
+     * pending (the metadata says how it went); its `reason` for not taking
+     * it, or the line's own failure, is kept for the error it was asked of.
+     * The session is asked for again either way, as on the web.
+     */
+    fun bridgeModelError() {
+        val detail = currentDetail() ?: return
+        val metadata = detail.metadata ?: return
+        if (metadata.flavor != "cursor" || !detail.active) return
+        if (bridgeInFlight.value || modelErrorBanner.value.bridging) return
+        val eventId = metadata.lastModelError?.eventId?.takeIf { it.isNotEmpty() }
+        scope.launch {
+            if (eventId == null) {
+                reloadDetailBestEffort()
+                return@launch
+            }
+            bridgeInFlight.value = true
+            mutableBridgeFailure.value = null
+            try {
+                val answer = api.bridgeModelError(sessionId, eventId)
+                if (answer.ok) {
+                    mutableBridgePendingEventId.value = eventId
+                } else {
+                    mutableBridgeFailure.value = ModelErrorBridgeFailure(eventId, answer.reason ?: "not_bridgeable")
+                }
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (error: Exception) {
+                mutableBridgeFailure.value = ModelErrorBridgeFailure(eventId, error.message ?: "bridge_failed")
+            } finally {
+                bridgeInFlight.value = false
+            }
+            reloadDetailBestEffort()
+        }
+    }
+
     // ---------------------------------------------------------------- config --
 
     /**
@@ -7327,26 +7542,58 @@ class ChatViewModel(
         )
     }
 
-    /** `POST /model` — null clears back to the agent default. */
+    /**
+     * `POST /model` — null clears back to the agent default.
+     *
+     * Agy sends its pick with the effort in force when the picked model
+     * offers it, else none (web `effortChange` of `applyModelChange`: the
+     * session never runs a model with an effort it does not offer). A
+     * Copilot session under local terminal control makes no request — its
+     * CLI owns the pick (web withholds `onModelChange`, the rows greyed).
+     */
     fun setModel(model: String?) {
+        val flavor = currentFlavor()
+        if (flavor == "copilot" && terminalControlled(currentDetail())) return
+        if (flavor == "agy") {
+            val detail = currentDetail()
+            val choices = agyChoices(catalogs.value)
+            val effort = agyEffortForModelChange(choices, model, agySelection(detail, choices).currentEffort)
+            runConfigChange(
+                optimistic = { it.copy(model = model, effort = effort) },
+                call = { api.setModelAndEffort(sessionId, model, effort) },
+            )
+            return
+        }
         runConfigChange(
             optimistic = { it.copy(model = model) },
             call = { api.setModel(sessionId, model) },
+            // Web invalidates the DSH list after a switch: its rows may have moved.
+            onConfirmed = if (flavor == "dsh") ({ catalogs.update { it.copy(loadedFlavor = null) } }) else null,
         )
     }
 
     /**
-     * Effort switch, flavor-routed: claude → `POST /effort`; codex/opencode/
-     * dsh/hermes → `POST /model-reasoning-effort` (the hub accepts dsh and
-     * hermes since the v29.x web rail). Null clears. Pi's rows toggle off by
-     * posting null when the clicked row is already selected (web parity).
-     * Changes apply on the next turn, like every flavor.
+     * Effort switch, flavor-routed: claude/grok/copilot/kimi → `POST /effort`;
+     * codex/opencode/dsh/hermes → `POST /model-reasoning-effort` (the hub
+     * accepts dsh and hermes since the v29.x web rail); agy has no effort
+     * endpoint — its level is part of the model pick, so the current model
+     * is sent again with the new effort (web `handleEffortChange`). Null
+     * clears. Pi's rows toggle off by posting null when the clicked row is
+     * already selected (web parity). Changes apply on the next turn, like
+     * every flavor.
      */
     fun setEffort(effort: String?) {
-        val usesReasoningEffort = currentFlavor() == "codex" ||
-            currentFlavor() == "opencode" ||
-            currentFlavor() == "dsh" ||
-            currentFlavor() == "hermes"
+        val flavor = currentFlavor()
+        if (flavor == "agy") {
+            val choices = agyChoices(catalogs.value)
+            val model = agySelection(currentDetail(), choices).currentModel
+            runConfigChange(
+                optimistic = { it.copy(effort = effort) },
+                call = { api.setModelAndEffort(sessionId, model, effort) },
+            )
+            return
+        }
+        val usesReasoningEffort = flavor == "codex" || flavor == "opencode" || flavor == "dsh" || flavor == "hermes"
         runConfigChange(
             optimistic = {
                 if (usesReasoningEffort) it.copy(modelReasoningEffort = effort) else it.copy(effort = effort)
@@ -7504,22 +7751,34 @@ class ChatViewModel(
         }
     }
 
-    /** Flavors whose config sheet asks for a dynamic catalog (claude's falling back to its built-in list). */
-    private val configCatalogFlavors = setOf("claude", "codex", "opencode", "grok", "pi", "cursor", "dsh", "hermes", "zcode")
+    /**
+     * Flavors whose config sheet asks for a dynamic catalog (claude's falling
+     * back to its built-in list; agy's to the machine's, else the presets).
+     */
+    private val configCatalogFlavors = setOf(
+        "claude", "codex", "opencode", "grok", "pi", "cursor", "dsh", "hermes", "zcode", "copilot", "kimi", "agy",
+    )
 
     /**
      * Fetch the session flavor's dynamic config catalogs (codex models +
      * efforts, opencode/grok reasoning-effort options, pi models, cursor
-     * session+machine catalogs, dsh/hermes models, claude models). One load
-     * per flavor: a failure leaves `loadedFlavor` null so the next sheet
-     * open retries. Other flavors are a no-op (static/no catalog). Claude is the one
-     * asked again on every open of the sheet — its list changes on the hub
-     * while the screen stays open — and what the sheet has stands meanwhile:
-     * the built-in list, or the last catalog's rows (never a spinner).
+     * session+machine catalogs, dsh/hermes models, claude models, the
+     * running Copilot / Kimi session's own lists, the machine's agy list).
+     * One load per flavor: a failure leaves `loadedFlavor` null so the next
+     * sheet open retries. Other flavors are a no-op (static/no catalog).
+     * Claude is the one asked again on every open of the sheet — its list
+     * changes on the hub while the screen stays open — and what the sheet
+     * has stands meanwhile: the built-in list, or the last catalog's rows
+     * (never a spinner).
+     *
+     * Copilot and Kimi effort levels are not a load of this sheet's: they
+     * are asked for by [startReasoningOptionsWatch] for as long as the chat
+     * is open (web keeps those queries mounted, keyed by the model).
      */
     fun loadModelOptions() {
         val flavor = currentFlavor() ?: return
         if (flavor !in configCatalogFlavors) return
+        if (flavor == "copilot" || flavor == "kimi") startReasoningOptionsWatch(flavor)
         val state = catalogs.value
         val everyOpen = flavor == "claude"
         if (state.loading || (!everyOpen && state.loadedFlavor == flavor)) return
@@ -7535,10 +7794,169 @@ class ChatViewModel(
                 "dsh" -> loadDshCatalogs()
                 "hermes" -> loadHermesCatalogs()
                 "zcode" -> loadZcodeCatalogs()
+                "copilot" -> loadCopilotCatalogs(currentDetail())
+                "kimi" -> loadKimiCatalogs(currentDetail())
+                "agy" -> loadAgyCatalogs(currentDetail())
                 else -> ConfigCatalogs()
+            }
+            // Whose account this is decides the way into the catalog: asked once a list that could have the way in is in hand.
+            if ((flavor == "claude" || flavor == "dsh") && !catalogEditorAsked) {
+                catalogEditorAsked = true
+                scope.launch { mutableCanEditCatalog.value = canEditModelCatalog() }
             }
         }
     }
+
+    private suspend fun canEditModelCatalog(): Boolean = try {
+        catalogEditor?.invoke() == true
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * Web `useCopilotReasoningEffortOptions` / `useKimiReasoningEffortOptions`:
+     * the levels of the session's model, keyed by it (a switch hides the
+     * previous model's until the new ones are in), asked again every 5 s
+     * while the CLI answers `success: false` — it does until a switch has
+     * been applied — and given up only when the chat stops. Not asked while
+     * the session is inactive or under local terminal control (the hooks'
+     * `enabled`); what was in hand then stays out of the sheet.
+     */
+    private var reasoningOptionsJob: Job? = null
+    private var reasoningOptionsFlavor: String? = null
+    private var catalogEditorAsked = false
+
+    private data class ReasoningOptionsKey(val enabled: Boolean, val model: String?)
+
+    private fun startReasoningOptionsWatch(flavor: String) {
+        if (reasoningOptionsJob?.isActive == true && reasoningOptionsFlavor == flavor) return
+        reasoningOptionsJob?.cancel()
+        reasoningOptionsFlavor = flavor
+        reasoningOptionsJob = scope.launch {
+            sessionStore.sessionDetail(sessionId)
+                .map { detail ->
+                    // The query's key (web: the model) and its gate, in one: a closed gate asks for nothing.
+                    val enabled = detail?.active == true && detail.agentState?.controlledByUser != true
+                    ReasoningOptionsKey(enabled, if (enabled) detail?.model else null)
+                }
+                .distinctUntilChanged()
+                .collectLatest { key ->
+                    // A closed gate is its own key: it cancels the poll that was running.
+                    if (!key.enabled) return@collectLatest
+                    val model = key.model
+                    val fetch = if (flavor == "copilot") {
+                        api::getSessionCopilotReasoningEffortOptions
+                    } else {
+                        api::getSessionKimiReasoningEffortOptions
+                    }
+                    while (isActive) {
+                        val answer = try {
+                            fetch(sessionId)
+                        } catch (cancellation: CancellationException) {
+                            throw cancellation
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (answer?.success == true) {
+                            val options = answer.options ?: emptyList()
+                            catalogs.update { state ->
+                                if (flavor == "copilot") {
+                                    state.copy(copilotEfforts = options, copilotEffortsModel = model)
+                                } else {
+                                    state.copy(kimiEfforts = options, kimiEffortsModel = model)
+                                }
+                            }
+                            break
+                        }
+                        // Web refetches after 5 s until the CLI is ready.
+                        delay(REASONING_OPTIONS_POLL_MS)
+                    }
+                }
+        }
+    }
+
+    /**
+     * Web `useCopilotModels` for a session: its models, or null when the
+     * hub did not answer (`success: false`, a refusal). Not asked while the
+     * session is inactive or under local terminal control; the sheet shows
+     * Auto alone then, as the web's picker does.
+     */
+    private suspend fun loadCopilotCatalogs(session: Session?): ConfigCatalogs {
+        val enabled = session?.active == true && session.agentState?.controlledByUser != true
+        val answer = if (enabled) {
+            try {
+                api.getSessionCopilotModels(sessionId)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        // A list that did not come is asked for again on the next open of the sheet.
+        return ConfigCatalogs(
+            loadedFlavor = if (answer?.success == true) "copilot" else null,
+            copilotModels = if (answer?.success == true) answer.availableModels ?: emptyList() else null,
+        )
+    }
+
+    /** Web `useKimiModelsForSession`: the running Kimi session's models (it discovers them over its own connection), or null when they did not come. */
+    private suspend fun loadKimiCatalogs(session: Session?): ConfigCatalogs {
+        val answer = if (session?.active == true) {
+            try {
+                api.getSessionKimiModels(sessionId)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        return ConfigCatalogs(
+            loadedFlavor = if (answer?.success == true) "kimi" else null,
+            kimiModels = if (answer?.success == true) answer.availableModels ?: emptyList() else null,
+        )
+    }
+
+    /**
+     * Web `useAgyModels` for the session's machine: its catalog while the
+     * session is active; null when it answered nothing — the presets stand
+     * in, as in the composer. The machine-level endpoint is the one the
+     * create form reads too; nothing here changes for that.
+     */
+    private suspend fun loadAgyCatalogs(session: Session?): ConfigCatalogs {
+        val machineId = session?.metadata?.machineId
+        val answer = if (session?.active == true && machineId != null) {
+            try {
+                api.getMachineAgyModels(machineId)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
+            }
+        } else {
+            null
+        }
+        val models = answer?.availableModels.orEmpty()
+        return ConfigCatalogs(
+            loadedFlavor = if (models.isNotEmpty()) "agy" else null,
+            agyModels = models.takeIf { it.isNotEmpty() },
+        )
+    }
+
+    private val agyPresetCatalog: List<AgyModelSummary> =
+        agyPresetCatalog(app.hapi.companion.feature.newsession.FlavorModelOptions.AGY_MODEL_LABELS)
+
+    /** Web `agyChoices`: the machine catalog's choices, else the presets' (a lapsed sign-in shows its last known list here too). */
+    private fun agyChoices(catalogs: ConfigCatalogs): List<AgyModelChoice> =
+        getAgyModelChoices(catalogs.agyModels?.takeIf { it.isNotEmpty() } ?: agyPresetCatalog)
+
+    private fun agySelection(detail: Session?, choices: List<AgyModelChoice>): AgySessionSelection =
+        agySessionSelection(choices, detail?.model, detail?.effort)
 
     /**
      * The models of a Codex session, asked for as the web's `useCodexModels`
@@ -7771,12 +8189,18 @@ class ChatViewModel(
         )
     }
 
-    private fun runConfigChange(optimistic: (Session) -> Session, call: suspend () -> Unit) {
+    private fun runConfigChange(
+        optimistic: (Session) -> Session,
+        call: suspend () -> Unit,
+        /** Runs once the hub took the change (web's query invalidations after a confirmed change). */
+        onConfirmed: (() -> Unit)? = null,
+    ) {
         if (!configOpPending.compareAndSet(expect = false, update = true)) return
         sessionStore.updateDetailLocal(sessionId, optimistic)
         scope.launch {
             try {
                 call()
+                onConfirmed?.invoke()
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: Exception) {
@@ -7797,6 +8221,7 @@ class ChatViewModel(
         summary: SessionSummary?,
         catalogs: ConfigCatalogs,
         switchRemote: SwitchRemoteProgress = SwitchRemoteProgress(),
+        canEditCatalog: Boolean = false,
     ): SessionConfigUi {
         val flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor
         var model = detail?.model
@@ -7806,6 +8231,14 @@ class ChatViewModel(
         var effortOptions: List<CatalogOption>? = null
         var fastModeAvailable = false
         var variantOptions: List<CatalogOption>? = null
+        var modelChangeEnabled = true
+        // Web `onShowMoreModels`: the owner's way into the catalog, off a list the hub's catalog answered.
+        var showMoreModels = false
+        val active = detail?.active ?: summary?.active ?: false
+        // Web `controlledByUser` as its copilot/kimi hooks and effort rows read it: the raw flag.
+        val controlledByUser = detail?.agentState?.controlledByUser == true
+        // Those effort rows have a callback only while the session is active and not under local terminal control.
+        val effortRowsLive = active && !controlledByUser
 
         when (flavor) {
             "claude" -> {
@@ -7938,12 +8371,51 @@ class ChatViewModel(
                     null
                 }
             }
+            // The running session's own pickers (web `copilotModelOptions`,
+            // `kimiModelOptions`, `agyModelOptions` + `getAgyModelOptions`).
+            "copilot" -> {
+                // Auto and whatever the session listed so far — a list from the first moment, so never a spinner.
+                modelOptions = copilotSessionModelOptions(catalogs.copilotModels ?: emptyList())
+                // The pick is the CLI's while it drives the session from a local terminal (web withholds `onModelChange`).
+                modelChangeEnabled = effortRowsLive
+                effort = detail?.effort
+                effortOptions = catalogedEffortOptions(catalogs.copilotEfforts, catalogs.copilotEffortsModel, model, effortRowsLive)
+            }
+            "kimi" -> {
+                // Hidden until the session's list is in (web builds none for an empty one; no spinner either).
+                modelOptions = catalogs.kimiModels?.takeIf { it.isNotEmpty() }?.let(::kimiSessionModelOptions)
+                effort = detail?.effort
+                effortOptions = catalogedEffortOptions(catalogs.kimiEfforts, catalogs.kimiEffortsModel, model, effortRowsLive)
+            }
+            "agy" -> {
+                val choices = agyChoices(catalogs)
+                modelOptions = agySessionModelOptions(catalogs.agyModels, agyPresetCatalog, model)
+                val selection = agySessionSelection(choices, model, detail?.effort)
+                effort = selection.currentEffort
+                // Web `agyEffortOptions`: the model's own levels under a Default row —
+                // none for a model without adjustable effort, and the section hides then
+                // as it does while the session is inactive or under local terminal control.
+                effortOptions = if (effortRowsLive && selection.effortOptions.isNotEmpty()) {
+                    listOf(CatalogOption(value = null, label = "Default")) + selection.effortOptions
+                } else {
+                    null
+                }
+            }
             else -> modelOptions = null // Generic fallback: hide the picker.
+        }
+
+        // Web `onShowMoreModels`: `canEditCatalog && ((claude && catalogRevision) || (dsh && catalogRevision))`.
+        if (canEditCatalog && modelOptions != null) {
+            showMoreModels = when (flavor) {
+                "claude" -> catalogs.claudeCatalogRevision != null && !catalogs.claudeModels.isNullOrEmpty()
+                "dsh" -> catalogs.dshCatalogRevision != null && !catalogs.dshModels.isNullOrEmpty()
+                else -> false
+            }
         }
 
         return SessionConfigUi(
             flavor = flavor,
-            active = detail?.active ?: summary?.active ?: false,
+            active = active,
             controlledByUser = terminalControlled(detail),
             switchRemotePending = switchRemote.pending,
             switchRemoteUnconfirmed = switchRemote.unconfirmed,
@@ -7958,7 +8430,27 @@ class ChatViewModel(
             serviceTier = detail?.serviceTier,
             fastModeAvailable = fastModeAvailable,
             variantOptions = variantOptions,
+            modelChangeEnabled = modelChangeEnabled,
+            showMoreModels = showMoreModels,
         )
+    }
+
+    /**
+     * Web's effort rows for copilot and kimi (`claudeEffortOptions` of
+     * `HappyComposer` over the hook's answer): Default first, then the
+     * levels the CLI listed for [model] — and none while they are another
+     * model's (the query is keyed by it), have not come, or [live] is false
+     * (the session inactive or under local terminal control: those hooks
+     * stay disabled); the section hides.
+     */
+    private fun catalogedEffortOptions(
+        options: List<GrokReasoningEffortOption>?,
+        optionsModel: String?,
+        model: String?,
+        live: Boolean,
+    ): List<CatalogOption>? {
+        if (!live || options.isNullOrEmpty() || optionsModel != model) return null
+        return SessionConfigSections.grokReasoningEffortOptions(options)
     }
 
     /** Session-sheet cursor picker: session + machine catalogs + merged CLI skus. */
@@ -8672,6 +9164,8 @@ class ChatViewModel(
     private fun positiveTimestamp(value: Long?): Long? = value?.takeIf { it > 0 }
 
     private companion object {
+        /** Web `refetchInterval` of the Copilot / Kimi reasoning-effort queries: every 5 s until the CLI answers `success`. */
+        const val REASONING_OPTIONS_POLL_MS = 5_000L
         /** Web-equivalent render batching for the pipeline (the "sample(100ms)"). */
         const val PIPELINE_INTERVAL_MS: Long = 100
 

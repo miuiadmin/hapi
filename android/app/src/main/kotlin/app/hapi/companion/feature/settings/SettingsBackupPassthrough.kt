@@ -105,7 +105,9 @@ private fun selectWebResiduals(valueOf: (WebSettingsKey) -> String?): Map<WebSet
         val residual = when {
             key.webOnly -> value.takeIf { it.length <= MAX_WEB_ONLY_VALUE_BYTES && it.toByteArray().size <= MAX_WEB_ONLY_VALUE_BYTES }
             key == WebSettingsKey.TOOL_GROUP_BACKGROUND || key == WebSettingsKey.USER_MESSAGE_BACKGROUND ->
-                SettingsBackupValueCodecs.customSurfaceColor(value)
+                // A valid custom color is applied natively now; only a malformed
+                // custom value stays here so the next export can still round-trip it.
+                value.takeIf { it.startsWith("custom:") && !ChatSurfaceColor.fromStorageKey(it).isCustom }
             key == WebSettingsKey.COMPOSER_TOOLBAR -> SettingsBackupValueCodecs.toolbarResidual(value)
             key == WebSettingsKey.VOICE_PERSONALITY -> SettingsBackupValueCodecs.voicePersonalityResidual(value)
             else -> null

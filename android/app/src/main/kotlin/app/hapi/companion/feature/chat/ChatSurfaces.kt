@@ -32,7 +32,9 @@ data class ChatSurfaceColors(
  * (`#f2f4f6` light / `#2b2f34` dark / oled `#0e0e10`·`#141414`) at ratio 0.3
  * light / 0.2 dark; Android mixes the same accents and ratios into the live
  * themed neutral (`surfaceContainerLow`) so dynamic-color schemes keep
- * working. Free custom hexes are web-only (fixed preset enum on Android).
+ * working. A `custom:#rrggbb` preference mixes its own hex at the web's
+ * custom ratios (0.34 light / 0.22 dark); its hex is parsed here, at the one
+ * place that paints it, so the preference itself stays a plain string.
  */
 object ChatSurfaces {
 
@@ -51,6 +53,12 @@ object ChatSurfaces {
     /** Web preset mix ratio for dark bases. */
     const val DARK_RATIO: Float = 0.2f
 
+    /** Web custom-hex mix ratio for light bases (`resolveSurfaceColor`). */
+    const val CUSTOM_LIGHT_RATIO: Float = 0.34f
+
+    /** Web custom-hex mix ratio for dark bases. */
+    const val CUSTOM_DARK_RATIO: Float = 0.22f
+
     /**
      * Mixes [preference] onto [base]; null for the default preference (caller
      * keeps its theme color), otherwise the web `mixHex` twin: per-channel sRGB
@@ -59,18 +67,32 @@ object ChatSurfaces {
      * in OkLab and lands on visibly different colors than the web.)
      */
     fun resolve(preference: ChatSurfaceColor, base: Color, isDark: Boolean): Color? {
-        val accent = when (preference) {
-            ChatSurfaceColor.DEFAULT -> return null
-            ChatSurfaceColor.SOFT_BLUE -> SOFT_BLUE_ACCENT
-            ChatSurfaceColor.SOFT_GREEN -> SOFT_GREEN_ACCENT
-            ChatSurfaceColor.SOFT_YELLOW -> SOFT_YELLOW_ACCENT
+        val customHex = preference.customHex
+        val accent = when {
+            customHex != null -> parseHex(customHex) ?: return null
+            preference == ChatSurfaceColor.DEFAULT -> return null
+            preference == ChatSurfaceColor.SOFT_BLUE -> SOFT_BLUE_ACCENT
+            preference == ChatSurfaceColor.SOFT_GREEN -> SOFT_GREEN_ACCENT
+            preference == ChatSurfaceColor.SOFT_YELLOW -> SOFT_YELLOW_ACCENT
+            else -> return null
         }
-        val ratio = if (isDark) DARK_RATIO else LIGHT_RATIO
+        val ratio = when {
+            customHex != null -> if (isDark) CUSTOM_DARK_RATIO else CUSTOM_LIGHT_RATIO
+            isDark -> DARK_RATIO
+            else -> LIGHT_RATIO
+        }
         return Color(
             red = mixChannel(base.red, accent.red, ratio),
             green = mixChannel(base.green, accent.green, ratio),
             blue = mixChannel(base.blue, accent.blue, ratio),
         )
+    }
+
+    /** `#rrggbb` (any case) as an opaque [Color]; null for anything else. */
+    fun parseHex(hex: String): Color? {
+        val normalized = ChatSurfaceColor.normalizeHex(hex) ?: return null
+        val rgb = normalized.substring(1).toInt(16)
+        return Color(rgb or 0xFF000000.toInt())
     }
 
     /** Web `mixHex` per channel: `round(base + (accent - base) * ratio)` in 0..255. */

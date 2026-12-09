@@ -4297,6 +4297,30 @@
         "emerald-600": {
             "$value": "#009966"
         },
+        "emerald-500": {
+            "$value": "#00bc7d"
+        },
+        "emerald-700": {
+            "$value": "#007a55"
+        },
+        "emerald-400": {
+            "$value": "#00d492"
+        },
+        "emerald-300": {
+            "$value": "#5ee9b5"
+        },
+        "amber-400": {
+            "$value": "#ffb900"
+        },
+        "amber-300": {
+            "$value": "#ffd230"
+        },
+        "blue-700": {
+            "$value": "#1447e6"
+        },
+        "blue-300": {
+            "$value": "#8ec5ff"
+        },
         "green-500": {
             "$value": "#00c950"
         },

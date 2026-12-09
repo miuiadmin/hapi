@@ -37,6 +37,7 @@ import app.hapi.protocol.wire.AuthResponse
 import app.hapi.protocol.wire.AgyModelsResponse
 import app.hapi.protocol.wire.CancelMessageResponse
 import app.hapi.protocol.wire.MessageContextResponse
+import app.hapi.protocol.wire.ModelErrorBridgeResponse
 import app.hapi.protocol.wire.RetryIndeterminateMessageResponse
 import app.hapi.protocol.wire.DeliverQueuedMessageNowResponse
 import app.hapi.protocol.wire.ForceStopRequest
@@ -362,12 +363,28 @@ class HapiApi internal constructor(
         baseClient: OkHttpClient,
         tier: CallTimeoutTier,
         cancellableBodyRead: Boolean = false,
-    ): String {
+    ): String = executeRawWith(method, url, body, baseClient, tier, cancellableBodyRead, ::readResponseText)
+
+    /** [executeRaw] with the response read whole by [read] — status included, for an endpoint that reads the hub's refusal as its answer. */
+    private suspend fun <T> executeRawWith(
+        method: String,
+        url: HttpUrl,
+        body: RequestBody?,
+        baseClient: OkHttpClient,
+        tier: CallTimeoutTier,
+        cancellableBodyRead: Boolean,
+        read: (Response) -> T,
+    ): T {
         val (callClient, timeoutMs) = resolveClientAndTimeout(method, baseClient, tier)
         val request = Request.Builder().url(url).method(method, body).build()
         val call = callClient.newCall(request)
         try {
-            return if (cancellableBodyRead) call.awaitResponseText() else call.await().use(::readResponseText)
+            if (cancellableBodyRead) {
+                // That path reads the body itself and only ever yields its text.
+                @Suppress("UNCHECKED_CAST")
+                return call.awaitResponseText() as T
+            }
+            return call.await().use(read)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (error: IOException) {
@@ -398,7 +415,7 @@ class HapiApi internal constructor(
         tier: CallTimeoutTier = CallTimeoutTier.DEFAULT,
         cancellableBodyRead: Boolean = false,
     ): T {
-        val text = executeRaw(method, url, body, client, tier, cancellableBodyRead)
+        val text: String = executeRaw(method, url, body, client, tier, cancellableBodyRead)
         return if (T::class == Unit::class) Unit as T else HapiJson.decodeFromString(text)
     }
 
@@ -1008,6 +1025,26 @@ class HapiApi internal constructor(
         setModelElement(sessionId, model?.let(::JsonPrimitive) ?: JsonNull)
     }
 
+    /**
+     * `POST /api/sessions/:id/model` — the pick with the effort sent in the
+     * same request (web `setModel(model, { effort })`): agy's level is part
+     * of its model pick, so the session never runs the new model with an
+     * effort it does not offer. [effort] null clears it. Same budget.
+     */
+    override suspend fun setModelAndEffort(sessionId: String, model: String?, effort: String?) {
+        request<Unit>(
+            "POST",
+            url("api", "sessions", sessionId, "model").build(),
+            jsonBody(
+                buildJsonObject {
+                    put("model", model?.let(::JsonPrimitive) ?: JsonNull)
+                    put("effort", effort?.let(::JsonPrimitive) ?: JsonNull)
+                }
+            ),
+            tier = CallTimeoutTier.MODEL_SWITCH,
+        )
+    }
+
     /** `POST /api/sessions/:id/model` — `{provider, modelId}` variant (pi), on the same budget. */
     suspend fun setModel(sessionId: String, provider: String, modelId: String) {
         setModelElement(
@@ -1139,6 +1176,83 @@ class HapiApi internal constructor(
     /** `GET /api/sessions/:id/cursor-models` — ACP wires + CLI skus of the active cursor session. */
     override suspend fun getSessionCursorModels(sessionId: String): CursorModelsResponse =
         request("GET", url("api", "sessions", sessionId, "cursor-models").build())
+
+    // -------------------------------------------------- copilot & kimi (session) --
+    // The running session's own catalogs (web `useCopilotModels`,
+    // `useKimiModelsForSession`, `useCopilotReasoningEffortOptions`,
+    // `useKimiReasoningEffortOptions`), as the conversation's settings sheet
+    // asks for them. Not the create form's machine-level, cwd-scoped probes
+    // ([getMachineCopilotModels], [getMachineKimiModels]), which stay their own.
+
+    /**
+     * `GET /api/sessions/:id/copilot-models` — RPC-wrapped: check `success`.
+     * 400 on another flavor; 409 `session_inactive` once the session stops.
+     */
+    override suspend fun getSessionCopilotModels(sessionId: String): CopilotModelsResponse =
+        request("GET", url("api", "sessions", sessionId, "copilot-models").build())
+
+    /**
+     * `GET /api/sessions/:id/kimi-models` — the session discovers its models
+     * over its own connection (web: `kimi provider list --json`), so this
+     * works without a background runner. RPC-wrapped.
+     */
+    override suspend fun getSessionKimiModels(sessionId: String): KimiModelsResponse =
+        request("GET", url("api", "sessions", sessionId, "kimi-models").build())
+
+    /**
+     * `GET /api/sessions/:id/copilot-reasoning-effort-options` — the effort
+     * levels Copilot's ACP `thought_level` option offers for the active
+     * model (the `GrokReasoningEffortResponse` shape). The CLI answers
+     * `success: false` until a switch has been applied, so a false is "none
+     * yet", not a failure to report.
+     */
+    override suspend fun getSessionCopilotReasoningEffortOptions(sessionId: String): GrokReasoningEffortResponse =
+        request("GET", url("api", "sessions", sessionId, "copilot-reasoning-effort-options").build())
+
+    /** `GET /api/sessions/:id/kimi-reasoning-effort-options` — Kimi's `thought_level` for the active model, same shape and contract. */
+    override suspend fun getSessionKimiReasoningEffortOptions(sessionId: String): GrokReasoningEffortResponse =
+        request("GET", url("api", "sessions", sessionId, "kimi-reasoning-effort-options").build())
+
+    // --------------------------------------------------------- model error --
+    // Web `acknowledgeModelError` / `bridgeModelError` (`api/client.ts`); the
+    // banner's two ways out (`components/ModelErrorBanner.tsx`).
+
+    /** `POST /api/sessions/:id/model-error/acknowledge` `{eventId}` — `{ok: true}`; 409/500 `{error}` when the record moved under it. */
+    override suspend fun acknowledgeModelError(sessionId: String, eventId: String) {
+        request<Unit>(
+            "POST",
+            url("api", "sessions", sessionId, "model-error", "acknowledge").build(),
+            jsonBody(buildJsonObject { put("eventId", eventId) }),
+        )
+    }
+
+    /**
+     * `POST /api/sessions/:id/model-error/bridge` `{eventId}` — `{ok, reason?}`:
+     * the CLI took the bridge, or (409) says in `reason` why it would not —
+     * that one is the hub's answer, not a failure (web returns it as such).
+     * Any other refusal is an [ApiError]: 409 `{error}` (not a Cursor
+     * session, not active, not transient…), 400, 500. So is a 2xx that is
+     * not the `{ok}` envelope: an auth gateway's page at 200 never reached
+     * the hub, and reporting `ok` of it would leave "Bridging…" latched for
+     * ever (web throws the same way).
+     */
+    override suspend fun bridgeModelError(sessionId: String, eventId: String): ModelErrorBridgeResponse {
+        val answer: StatusText = executeRawWith(
+            "POST",
+            url("api", "sessions", sessionId, "model-error", "bridge").build(),
+            jsonBody(buildJsonObject { put("eventId", eventId) }),
+            client,
+            CallTimeoutTier.DEFAULT,
+            cancellableBodyRead = false,
+        ) { response -> StatusText(response.code, response.body?.string().orEmpty()) }
+        val envelope = ModelErrorBridgeResponse.parse(answer.text)
+        return when {
+            answer.code == 409 && envelope != null -> envelope
+            answer.code !in 200..299 -> throw ApiError.from(answer.code, answer.text)
+            envelope != null -> envelope
+            else -> throw ApiError(answer.code, answer.text, message = "HTTP ${answer.code}: unexpected bridge response")
+        }
+    }
 
     // ------------------------------------------------- commands & skills --
 
@@ -1368,7 +1482,7 @@ class HapiApi internal constructor(
     // → [ApiError] and callers hide/fall back the picker.
 
     /** `GET /api/machines/:id/agy-models?refresh=true` — refresh skips the machine's catalog cache (Retry only). */
-    suspend fun getMachineAgyModels(machineId: String, refresh: Boolean = false): AgyModelsResponse {
+    override suspend fun getMachineAgyModels(machineId: String, refresh: Boolean): AgyModelsResponse {
         val target = url("api", "machines", machineId, "agy-models")
         if (refresh) target.addQueryParameter("refresh", "true")
         return request("GET", target.build())
@@ -2201,6 +2315,9 @@ private fun readResponseText(response: Response): String {
     if (!response.isSuccessful) throw ApiError.from(response.code, text)
     return text
 }
+
+/** A response read whole, its status kept: for an endpoint that reads a refusal status as its answer. */
+private class StatusText(val code: Int, val text: String)
 
 /** Keep the cancellation hook active during the blocking body read, not just until headers arrive. */
 private suspend fun Call.awaitResponseText(): String = suspendCancellableCoroutine { continuation ->

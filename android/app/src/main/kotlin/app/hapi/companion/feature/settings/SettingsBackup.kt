@@ -254,11 +254,14 @@ internal class SettingsBackupGateway(
             }
         }
 
-        fun exportSurfaceColor(color: ChatSurfaceColor, residual: String?): String = when (color) {
-            ChatSurfaceColor.DEFAULT -> residual ?: "default"
+        /** Web's stored value: the bare default, `preset:<id>`, or `custom:#rrggbb`. */
+        fun exportSurfaceColor(color: ChatSurfaceColor, residual: String?): String = when {
+            color.isCustom -> color.storageKey
+            color == ChatSurfaceColor.DEFAULT -> residual ?: "default"
             else -> "preset:${color.storageKey}"
         }
 
+        /** A custom hex now round-trips natively; a malformed one still lands in the residual. */
         fun parseSurfaceColor(raw: String?): ChatSurfaceColor = ChatSurfaceColor.fromStorageKey(raw?.removePrefix("preset:"))
 
         fun encodeHeaderMetadata(meta: SessionHeaderMetadata): String = buildJsonObject {

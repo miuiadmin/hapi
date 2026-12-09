@@ -7,6 +7,13 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
+import app.hapi.protocol.voice.VOICE_CHARACTER_MAX_LENGTH
+import app.hapi.protocol.voice.VoicePersonalityPresetId
+import app.hapi.protocol.voice.VoicePersonalityPreferences
+import app.hapi.protocol.voice.VoiceResponseLengthOption
+import app.hapi.protocol.voice.getPresetDeliverySnippet
+import app.hapi.protocol.voice.isDefaultVoicePersonality
+import app.hapi.protocol.voice.jsTrim
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +58,10 @@ enum class VoicePersonalityPreset(val storageKey: String) {
     }
 }
 
+/** The protocol module's ids, which share the web's storage keys. */
+fun VoicePersonalityPreset.toPresetId(): VoicePersonalityPresetId = VoicePersonalityPresetId.fromId(storageKey)
+fun VoiceResponseLength.toResponseLengthOption(): VoiceResponseLengthOption = VoiceResponseLengthOption.fromId(storageKey)
+
 internal fun normalizeVoiceTranscriptionMode(raw: String?): String = if (raw == "realtime") "realtime" else "standard"
 
 data class VoiceSettings(
@@ -65,6 +76,8 @@ data class VoiceSettings(
     val preset: VoicePersonalityPreset = VoicePersonalityPreset.BALANCED,
     val identity: String = "",
     val character: String = "",
+    /** Web `prefs.gemini.affective_dialog`: `enableAffectiveDialog` on the Gemini Live setup. */
+    val geminiAffectiveDialog: Boolean = true,
     val soundChimes: Boolean = true,
     val diagnosticLog: Boolean = false,
 ) {
@@ -79,6 +92,40 @@ data class VoiceSettings(
         "qwen-realtime" -> copy(qwenVoiceId = voiceId)
         else -> copy(elevenLabsVoiceId = voiceId)
     }
+
+    /** The layers a session composes (`resolveComposedVoiceSystemPrompt`); the native editor never sets a legacy monolith. */
+    fun toPersonalityPreferences(): VoicePersonalityPreferences = VoicePersonalityPreferences(
+        preset = preset.toPresetId(),
+        identity = identity,
+        character = character,
+        responseLength = responseLength.toResponseLengthOption(),
+        geminiAffectiveDialog = geminiAffectiveDialog,
+    )
+
+    /** Web `isDefaultVoicePersonality`: the balanced preset with nothing typed, at the balanced response length. */
+    val isDefaultPersonality: Boolean
+        get() = isDefaultVoicePersonality(toPersonalityPreferences())
+
+    /** Web `getPresetDeliverySnippet`: the selected preset's delivery text, empty for balanced and custom. */
+    val presetDeliverySnippet: String
+        get() = getPresetDeliverySnippet(preset.toPresetId())
+}
+
+/**
+ * Web `appendPresetDeliveryToCharacter`: the selected preset's delivery text
+ * joins the character layer once (so the character keeps it when the preset
+ * changes), within the web's length cap; balanced and custom have nothing to add.
+ */
+fun VoiceSettings.appendingPresetDelivery(): VoiceSettings {
+    val snippet = jsTrim(presetDeliverySnippet)
+    if (snippet.isEmpty()) return this
+    val base = jsTrim(character)
+    val merged = when {
+        base.contains(snippet) -> base
+        base.isNotEmpty() -> "$base\n\n$snippet"
+        else -> snippet
+    }
+    return copy(character = merged.take(VOICE_CHARACTER_MAX_LENGTH))
 }
 
 interface VoicePrefs {
@@ -107,6 +154,8 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
             writeTransferable(prefs, next)
             prefs[CHIMES_KEY] = next.soundChimes
             prefs[DIAGNOSTIC_LOG_KEY] = next.diagnosticLog
+            // Device-side like the chimes: the backup carries the web's `gemini.affective_dialog` in its residual.
+            prefs[GEMINI_AFFECTIVE_DIALOG_KEY] = next.geminiAffectiveDialog
         }
     }
 
@@ -123,6 +172,8 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
             preset = VoicePersonalityPreset.fromStorageKey(prefs[PRESET_KEY]),
             identity = prefs[IDENTITY_KEY].orEmpty(),
             character = prefs[CHARACTER_KEY].orEmpty(),
+            // The web's default: on unless switched off.
+            geminiAffectiveDialog = prefs[GEMINI_AFFECTIVE_DIALOG_KEY] ?: true,
             soundChimes = prefs[CHIMES_KEY] ?: true,
             diagnosticLog = prefs[DIAGNOSTIC_LOG_KEY] ?: false,
         )
@@ -152,6 +203,7 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         val PRESET_KEY = stringPreferencesKey("voice_personality_preset")
         val IDENTITY_KEY = stringPreferencesKey("voice_personality_identity")
         val CHARACTER_KEY = stringPreferencesKey("voice_personality_character")
+        val GEMINI_AFFECTIVE_DIALOG_KEY = booleanPreferencesKey("voice_gemini_affective_dialog")
         val CHIMES_KEY = booleanPreferencesKey("voice_sound_chimes")
         val DIAGNOSTIC_LOG_KEY = booleanPreferencesKey("voice_diagnostic_log")
     }

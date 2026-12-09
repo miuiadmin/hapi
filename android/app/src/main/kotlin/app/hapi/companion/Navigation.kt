@@ -70,7 +70,6 @@ import app.hapi.companion.feature.chat.composer.HapiDictationApi
 import app.hapi.companion.feature.chat.composer.OkHttpProviderSocketFactory
 import app.hapi.companion.feature.chat.voice.OkHttpVoiceAssistantSocketFactory
 import app.hapi.companion.feature.chat.voice.VoiceAssistantController
-import app.hapi.companion.feature.settings.DictationSettingsViewModel
 import app.hapi.companion.feature.settings.VoiceInputMode
 import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.DisplayPrefs
@@ -649,8 +648,8 @@ fun HapiNavigation() {
             )
             SettingsGeneralScreen(
                 viewModel = holder.viewModel,
-                dictation = holder.dictation,
                 onOpenMachines = { navController.navigate(Routes.SETTINGS_MACHINES) },
+                onOpenVoice = { navController.navigate(Routes.SETTINGS_VOICE) },
                 onBack = { navController.popBackStack() },
             )
         }
@@ -943,6 +942,18 @@ fun HapiNavigation() {
                     onOpenSession = { targetId, target -> openChatFromHub(hubGraph, targetId, target) },
                     onOpenTerminal = { navController.navigate(Routes.terminal(sessionId)) },
                     sessionExport = hubGraph.sessionExportSupport,
+                    // Web `onShowMoreModels`: the catalog dialog there is the
+                    // Settings models page here, which keeps the chat under it.
+                    onShowMoreModels = { navController.navigate(Routes.SETTINGS_MODELS) { launchSingleTop = true } },
+                    // A session the hub has no record of leaves for the list
+                    // (web: `/sessions`, replacing) — the list is HOME here,
+                    // whatever was opened on the way to the chat.
+                    onSessionNotFound = {
+                        navigationScope.launch { graph.runShareAction {
+                            assignedShare?.let { graph.shareInbox.discard(it.id) }
+                            if (!navController.popBackStack(Routes.HOME, inclusive = false)) navController.popBackStack()
+                        } }
+                    },
                 )
             }
         }
@@ -1831,6 +1842,12 @@ private class ChatViewModelHolder(
     appContext: Context,
     initialTarget: ChatOpenTarget? = null,
     targetState: SavedStateHandle? = null,
+    /**
+     * Web `canEditCatalog`: the signed-in token's namespace is the hub's own
+     * — read where the settings pages read it (off the UI thread, a fresh
+     * token first), null-when-failing as there.
+     */
+    catalogEditor: (suspend () -> Boolean)? = { settingsAuthValue(hubGraph)?.let(::isOwnerNamespace) == true },
 ) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1868,6 +1885,7 @@ private class ChatViewModelHolder(
         botApi = hubGraph.session.api,
         hubKey = hubGraph.hubUrl,
         inSessionMatchCache = chatInSessionMatchCache,
+        catalogEditor = catalogEditor,
         initialTarget = initialTarget?.takeUnless { targetState?.get<Boolean>(CHAT_TARGET_CONSUMED) == true },
     )
 
@@ -1922,7 +1940,7 @@ private class ChatViewModelHolder(
         voicePrefs = voicePrefs,
         dictationPrefs = dictationPrefs,
         baseUrlProvider = { hubGraph.endpointRouter.activeBaseUrl.value },
-        jwtProvider = {
+        credentialProvider = {
             withContext(Dispatchers.IO) {
                 hubGraph.session.authenticator.currentJwt() ?: hubGraph.session.ensureFreshToken()
             }
@@ -2202,12 +2220,6 @@ private class SettingsViewModelHolder(
         fallbackUrlsFlow = graph.hubRegistry.state.map { it.fallbackUrlsFor(hubGraph.hubUrl) }.distinctUntilChanged(),
         activeBaseUrlFlow = hubGraph.endpointRouter.activeBaseUrl,
         saveFallbackUrls = { urls -> graph.hubRegistry.setFallbackUrls(hubGraph.hubUrl, urls) },
-    )
-    /** Dictation provider/language rows: app-wide prefs + this hub's providers. */
-    val dictation = DictationSettingsViewModel(
-        prefs = graph.dictationPrefs,
-        api = HapiDictationApi(hubGraph.session.api),
-        scope = scope,
     )
 
     override fun onCleared() {

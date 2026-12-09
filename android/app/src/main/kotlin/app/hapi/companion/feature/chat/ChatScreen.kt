@@ -270,10 +270,22 @@ internal fun ChatScreen(
     agentTerminal: AgentTerminalViewModel? = null,
     transcriptList: androidx.compose.foundation.lazy.LazyListState = androidx.compose.foundation.lazy.rememberLazyListState(),
     readingState: TranscriptReadingState = rememberTranscriptReadingState(viewModel.sessionId),
+    /**
+     * The hub has no such session (web `sessionNotFound` → `navigate` to
+     * `/sessions`, replacing): said over the conversation for a moment, then
+     * this leaves it. The app's own back by default; the host pops to the list.
+     */
+    onSessionNotFound: () -> Unit = onBack,
+    /**
+     * Web `onShowMoreModels`: the hub owner's way from the session's model
+     * rows into the model catalog. Null ⇒ no "Show more models…" row.
+     */
+    onShowMoreModels: (() -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val foreground = lifecycleState.isAtLeast(Lifecycle.State.RESUMED)
+    val sessionNotFound by viewModel.sessionNotFound.collectAsState()
     val reconnecting by viewModel.reconnecting.collectAsState()
     val sessionOutage by viewModel.sessionOutageNotice.collectAsState()
     val globalConnectionNotice by viewModel.globalConnectionNotice.collectAsState()
@@ -318,6 +330,7 @@ internal fun ChatScreen(
     val cursorReopenGate by viewModel.cursorReopenGate.collectAsState()
     val cursorMigrationBanner by viewModel.cursorMigrationBanner.collectAsState()
     val modelNotes by viewModel.modelNotes.notes.collectAsState()
+    val modelError by viewModel.modelErrorBanner.collectAsState()
     val goalBanner by viewModel.goalBanner.collectAsState()
     // Web `resolveCursorReopenGate` text mapping: the definitive-missing and
     // checking reasons disable the affordances; a probe error keeps them
@@ -398,6 +411,17 @@ internal fun ChatScreen(
     DisposableEffect(viewModel) {
         viewModel.setTranscriptVisible(true)
         onDispose { viewModel.setTranscriptVisible(false) }
+    }
+
+    // Web `router.tsx`: a session the hub says is not there says so where the
+    // conversation would be, and the page goes back to the list — at once there;
+    // here after a moment, so the sentence is read before the screen leaves
+    // (web's is a frame). Nothing retries meanwhile.
+    LaunchedEffect(sessionNotFound) {
+        if (sessionNotFound) {
+            delay(SESSION_NOT_FOUND_RETURN_DELAY_MS)
+            onSessionNotFound()
+        }
     }
 
     LaunchedEffect(foreground, state.readThroughRevision, state.isSyncingTail, state.warning) {
@@ -864,7 +888,9 @@ internal fun ChatScreen(
         bottomBar = {
             // A panel open over the conversation takes the composer's place on a
             // phone (web: `max-sm:hidden`): the sheet then reaches the bottom.
-            if (!pendingOpen) {
+            // Nor is there a composer for a session that is not there (web: the
+            // page is the one sentence).
+            if (!pendingOpen && !sessionNotFound) {
                 // web: the composer strip is `px-3`.
                 app.hapi.companion.ui.theme.ReadingColumn(horizontal = 12.dp) {
                     // Edge-to-edge (enforced by targetSdk 35+): the bar owns its own
@@ -1038,7 +1064,9 @@ internal fun ChatScreen(
             ) {
                 // The header's notices, between the header and the thread as on
                 // the web (`SessionChat.tsx`), where its pending panel starts too.
-                Column(Modifier.onSizeChanged { noticesHeight = it.height }) {
+                // A session that is not there has none of them: its one sentence
+                // stands in place of the conversation.
+                if (!sessionNotFound) Column(Modifier.onSizeChanged { noticesHeight = it.height }) {
                     when (val notice = globalConnectionNotice) {
                         GlobalConnectionNotice.Offline -> OfflineBanner()
                         is GlobalConnectionNotice.Reconnecting -> if (!reconnecting) ReconnectingBanner(notice)
@@ -1082,6 +1110,16 @@ internal fun ChatScreen(
                     state.sessionStatus?.let { status ->
                         SessionStatusPanel(status = status)
                     }
+                    // The hub's record of the last model error the agent hit (web
+                    // `ModelErrorBanner`, where the web puts it: under the status
+                    // panel). Null while there is none to show.
+                    modelError.let { banner ->
+                        ModelErrorBanner(
+                            banner = banner,
+                            onDismiss = viewModel::acknowledgeModelError,
+                            onBridge = if (banner.canBridge) viewModel::bridgeModelError else null,
+                        )
+                    }
                     // Roster of the session's subagent team; null while the
                     // session carries no team state.
                     state.teamRoster?.let { roster ->
@@ -1122,6 +1160,9 @@ internal fun ChatScreen(
                 }
                 Box(modifier = Modifier.weight(1f)) {
                     when {
+                        // Web's `sessionNotFound` look: the one sentence, a spinner
+                        // turning while it is read; never the failure state's Retry.
+                        sessionNotFound -> SessionNotFound()
                         state.isInitialLoading && !showWaitingWithHistoryNotice -> InitialLoading()
                         state.loadFailed && !showWaitingWithHistoryNotice -> LoadFailed(onRetry = viewModel::retry)
                         // Web parity: the visible agent terminal REPLACES the
@@ -1160,7 +1201,7 @@ internal fun ChatScreen(
                             } else null,
                         )
                     }
-                    val windowWarning = state.warning?.takeUnless { state.loadFailed || it == CONTEXT_TARGET_UNAVAILABLE_WARNING }
+                    val windowWarning = state.warning?.takeUnless { state.loadFailed || sessionNotFound || it == CONTEXT_TARGET_UNAVAILABLE_WARNING }
                     when {
                         locateFailure != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
                             DegradedBanner(
@@ -1267,6 +1308,8 @@ internal fun ChatScreen(
             // Terminal-controlled sessions only (web passes it unconditionally;
             // the sheet hides the button where the flag is off).
             onSwitchToRemote = viewModel::switchToRemoteMode,
+            // The sheet gives way to the catalog page (web closes its settings on the tap).
+            onShowMoreModels = onShowMoreModels?.let { open -> { configSheetOpen = false; open() } },
         )
     }
     if (outlineSheetOpen) {
@@ -2182,6 +2225,27 @@ private fun EmptyChat() {
         Spacer(modifier = Modifier.size(8.dp))
         Text(
             text = stringResource(R.string.chat_empty_hint),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** How long the not-found sentence is read before the screen returns to the list. */
+internal const val SESSION_NOT_FOUND_RETURN_DELAY_MS = 1_500L
+
+/** Web `LoadingState` for a session that is not there: a spinner and its one sentence, `text-sm`. */
+@Composable
+private fun SessionNotFound() {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(32.dp).testTag("chat-session-not-found"),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CircularProgressIndicator()
+        Spacer(modifier = Modifier.size(12.dp))
+        Text(
+            text = stringResource(R.string.chat_session_not_found_returning),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

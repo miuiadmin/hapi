@@ -32,10 +32,12 @@ import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.DataStoreDisplayPrefs
 import app.hapi.companion.feature.settings.ChatShortcutsPrefs
 import app.hapi.companion.feature.settings.DataStoreChatShortcutsPrefs
+import app.hapi.companion.feature.settings.DataStorePushNotificationPrefs
 import app.hapi.companion.feature.settings.DataStoreVoicePrefs
 import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.LanguagePrefs
+import app.hapi.companion.feature.settings.PushNotificationPrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.companion.feature.settings.SettingsBackupGateway
 import app.hapi.companion.feature.settings.ThemePrefs
@@ -180,6 +182,14 @@ class AppGraph(context: Context) {
     val dictationPrefs: DictationPrefs = DataStoreDictationPrefs(appContext.hapiDataStore)
 
     val voicePrefs: VoicePrefs = DataStoreVoicePrefs(appContext.hapiDataStore)
+
+    /**
+     * The General page's push switch (web `hapi.push.disabled`, inverted).
+     * Off closes [deviceRegistrar]'s token source below: every automatic
+     * registration path then reads "push unavailable" and no-ops, exactly as
+     * a build without Firebase would.
+     */
+    val pushNotificationPrefs: PushNotificationPrefs = DataStorePushNotificationPrefs(appContext.hapiDataStore)
 
     val chatShortcutsPrefs: ChatShortcutsPrefs = DataStoreChatShortcutsPrefs(appContext.hapiDataStore)
 
@@ -465,7 +475,8 @@ class AppGraph(context: Context) {
      * FCM device registration fan-out: every paired hub gets this install's
      * token and persisted encryption identity (`POST /api/devices/register`).
      * All entry points no-op when Firebase isn't configured
-     * ([PushBinding.currentToken] returns null).
+     * ([PushBinding.currentToken] returns null) — and while the user has
+     * push turned off in Settings, where the token source stays closed.
      */
     val pushIdentityManager = PushIdentityManager(EncryptedPrefsPushIdentityStore(appContext))
     val pushMessageDecoder = PushMessageDecoder(pushIdentityManager::existingKey)
@@ -473,16 +484,19 @@ class AppGraph(context: Context) {
     val deviceRegistrar: DeviceRegistrar = DeviceRegistrar(
         registry = hubRegistry,
         gateway = ApiPushDeviceGateway(pushHubAccess),
-        tokenSource = { PushBinding.currentToken(appContext) },
+        tokenSource = {
+            if (pushNotificationPrefs.isEnabled()) PushBinding.currentToken(appContext) else null
+        },
         identities = { withContext(Dispatchers.IO) { pushIdentityManager.getOrCreate() } },
         retryScheduler = { hubUrl -> RegisterDeviceWorker.enqueueRetry(appContext, hubUrl) },
         scope = scope,
     )
 
-    /** `onNewToken` hook: waits for the roster load, then re-registers everywhere. */
+    /** `onNewToken` hook: waits for the roster load, then re-registers everywhere (unless push is off in Settings). */
     fun onPushTokenRotated(token: String) {
         scope.launch {
             awaitReady()
+            if (!pushNotificationPrefs.isEnabled()) return@launch
             deviceRegistrar.onNewToken(token)
         }
     }

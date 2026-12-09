@@ -240,6 +240,8 @@ private fun SettingsGeneralOwnerPreview() {
                     HubHealthResponse(status = "ok", protocolVersion = 1),
                 ),
                 isOwner = true,
+                // Web `PushNotificationsControl` as a paired, granted install shows it.
+                notifications = PushNotificationsUiState(supported = true),
                 hubSettings = HubSettingsState.Loaded(
                     HubSettings(
                         sessionSummaryContract = true,
@@ -250,9 +252,6 @@ private fun SettingsGeneralOwnerPreview() {
                 ),
                 hubSettingsSaveError = null,
                 onUpdateHubSettings = {},
-                dictationState = DictationSettingsUiState(),
-                onSetDictationProvider = {},
-                onSetDictationLanguage = {},
                 onOpenMachines = {},
                 onSetThemeMode = {},
                 onSetDynamicColor = {},
@@ -279,9 +278,6 @@ private fun SettingsGeneralNonOwnerPreview() {
                 hubSettings = null,
                 hubSettingsSaveError = null,
                 onUpdateHubSettings = {},
-                dictationState = DictationSettingsUiState(),
-                onSetDictationProvider = {},
-                onSetDictationLanguage = {},
                 onOpenMachines = {},
                 onSetThemeMode = {},
                 onSetDynamicColor = {},
@@ -314,9 +310,6 @@ private fun SettingsGeneralPresetPreview() {
                 hubSettings = null,
                 hubSettingsSaveError = null,
                 onUpdateHubSettings = {},
-                dictationState = DictationSettingsUiState(),
-                onSetDictationProvider = {},
-                onSetDictationLanguage = {},
                 onOpenMachines = {},
                 onSetThemeMode = {},
                 onSetDynamicColor = {},

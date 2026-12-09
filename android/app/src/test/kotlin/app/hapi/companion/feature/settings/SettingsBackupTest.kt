@@ -148,6 +148,8 @@ class SettingsBackupTest {
             assertEquals(SessionListOrder(SessionListSort.Created, activeFirst = false), s.order.order.first())
             assertEquals(ToolCardDisplayMode.COMPACT, s.chat.settings.first().toolCardDisplayMode)
             assertEquals(ChatSurfaceColor.SOFT_BLUE, s.chat.settings.first().toolGroupBackground)
+            // The fixture's custom hex is a preference value of its own now, not only a residual.
+            assertEquals(ChatSurfaceColor.custom("#abcdef"), s.chat.settings.first().userMessageBackground)
             assertEquals(ComposerEnterBehavior.SEND, s.chat.settings.first().enterBehavior)
             assertEquals("alt+k", s.shortcuts.shortcuts.first()[ChatShortcutAction.SEND])
             assertTrue(s.wrap.wrap.first())
@@ -185,6 +187,19 @@ class SettingsBackupTest {
             assertEquals(JsonPrimitive(false), (personality["gemini"] as JsonObject)["affective_dialog"])
             val toolbar = androidExport.settings.getValue("hapi-composer-toolbar-layout").asSettingsObject()!!
             assertEquals(listOf("terminal", "voiceMic", "switch", "abort").map(::JsonPrimitive), (toolbar["hidden"] as JsonArray).toList())
+        }
+    }
+
+    @Test
+    fun `an imported custom surface color is not kept as residual and does not revive after reset`() = runTest {
+        withStores { s ->
+            s.gateway().importJson(encode(fixture()))
+            assertEquals(ChatSurfaceColor.custom("#abcdef"), s.chat.settings.first().userMessageBackground)
+
+            s.chat.update { it.copy(userMessageBackground = ChatSurfaceColor.DEFAULT) }
+            val out = decode(s.gateway().exportJson()).settings
+
+            assertEquals("default", out["hapi-user-message-bg"])
         }
     }
 

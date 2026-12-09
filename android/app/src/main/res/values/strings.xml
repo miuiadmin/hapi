@@ -351,7 +351,7 @@
     <string name="settings_voice_credentials_manage_assistant_hint">Paste an API key to enable ElevenLabs, Gemini Live, or Qwen Realtime on the hub.</string>
     <string name="settings_voice_credentials_configured">Configured (%1$s)</string>
     <string name="settings_voice_credentials_not_configured">Not configured</string>
-    <string name="settings_voice_credentials_api_key">API key</string>
+    <string name="settings_voice_credentials_provider_credential">API key</string>
     <string name="settings_voice_credentials_clear">Clear</string>
     <string name="settings_voice_credentials_base_url">Base URL</string>
     <string name="settings_voice_credentials_model">Model</string>

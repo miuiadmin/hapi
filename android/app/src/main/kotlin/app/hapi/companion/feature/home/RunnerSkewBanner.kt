@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.home
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,6 +43,27 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
+ * Why a skewed machine's Restart button waits (web `restartTitle`): the
+ * first that applies of the web's two, never both — a host without a newer
+ * CLI on disk is told that first, whatever its supervision.
+ */
+enum class RunnerSkewRestartBlock(@StringRes val reasonRes: Int) {
+    /** Web `restartNeedsNewerBinary`: restart only helps after a newer CLI is installed; it downloads nothing. */
+    NEWER_BINARY(R.string.runner_skew_restart_needs_newer_binary),
+
+    /** Web `restartNeedsSupervisor`: only a supervised runner comes back from a stop. */
+    SUPERVISOR(R.string.runner_skew_restart_needs_supervisor);
+
+    companion object {
+        fun of(newerBinaryOnDisk: Boolean, supervised: Boolean): RunnerSkewRestartBlock? = when {
+            !newerBinaryOnDisk -> NEWER_BINARY
+            !supervised -> SUPERVISOR
+            else -> null
+        }
+    }
+}
+
+/**
  * Folded view of one skewed machine for [RunnerSkewBanner] — the row shape of
  * the web `RunnerVersionSkewBanner.tsx` list items.
  */
@@ -54,6 +77,11 @@ data class RunnerSkewRowUi(
     /** Restart enabled only when newer-on-disk AND supervised. */
     val canRestart: Boolean,
     val restarting: Boolean,
+    /**
+     * Why Restart waits while it is disabled (web `restartTitle`): no newer
+     * CLI on disk, or no supervisor; null while the button is live.
+     */
+    val restartBlock: RunnerSkewRestartBlock? = null,
 )
 
 /** Snapshot the banner renders. */
@@ -95,13 +123,15 @@ class RunnerSkewChrome(
                         .map { machine ->
                             val metadata = machine.metadata
                             val newerOnDisk = RunnerSkew.cliBinaryUpdatedOnDisk(metadata)
+                            val supervised = metadata?.supervisedRestart == true
                             RunnerSkewRowUi(
                                 machineId = machine.id,
                                 host = metadata?.displayName ?: metadata?.host ?: machine.id,
                                 cliVersion = metadata?.happyCliVersion,
                                 newerBinaryOnDisk = newerOnDisk,
-                                canRestart = newerOnDisk && metadata?.supervisedRestart == true,
+                                canRestart = newerOnDisk && supervised,
                                 restarting = restarting == machine.id,
+                                restartBlock = RunnerSkewRestartBlock.of(newerOnDisk, supervised),
                             )
                         },
                     minimized = isMin,
@@ -177,8 +207,8 @@ internal fun friendlyRestartError(message: String?): String {
  * a manual restart exit, or a one-line minimized chip. Hidden entirely while
  * snoozed or when nothing is skewed. Declared omissions vs the web card: the
  * handoff hint paragraph and the disabled-restart button tooltips (hover-only
- * affordances; the inline needs-newer-binary/needs-supervisor hints cover the
- * information).
+ * affordances; the web tooltip's own sentence — no newer CLI on disk, or no
+ * supervisor — is the line under a row whose Restart waits).
  */
 @Composable
 fun RunnerSkewBanner(chrome: RunnerSkewChrome, modifier: Modifier = Modifier) {
@@ -266,40 +296,58 @@ private fun RunnerSkewRowCard(row: RunnerSkewRowUi, onRestart: () -> Unit) {
         color = SkewAmber.copy(alpha = 0.08f),
         contentColor = skewAmberText(),
         shape = MaterialTheme.shapes.small,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp).testTag("runner-version-skew-banner-${row.machineId}"),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(row.host, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    row.cliVersion?.let { version ->
-                        Text(
-                            text = " · CLI $version",
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+        Column {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(row.host, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        row.cliVersion?.let { version ->
+                            Text(
+                                text = " · CLI $version",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
+                    Text(
+                        text = stringResource(
+                            if (row.newerBinaryOnDisk) R.string.runner_skew_binary_updated_hint
+                            else R.string.runner_skew_upgrade_cli_first,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = skewAmberHint(),
+                    )
                 }
+                TextButton(onClick = onRestart, enabled = row.canRestart && !row.restarting) {
+                    Text(
+                        text = stringResource(
+                            when {
+                                row.restarting -> R.string.runner_skew_restarting
+                                row.canRestart -> R.string.runner_skew_restart
+                                else -> R.string.runner_skew_restart_unavailable
+                            },
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+            // The web tooltip's sentence (`restartTitle`), said under the row:
+            // a finger has no hover, and "Upgrade CLI first" alone would
+            // misname a host whose CLI is already newer and only unsupervised.
+            row.restartBlock?.let { block ->
                 Text(
-                    text = stringResource(
-                        if (row.newerBinaryOnDisk) R.string.runner_skew_binary_updated_hint
-                        else R.string.runner_skew_upgrade_cli_first,
-                    ),
+                    text = stringResource(block.reasonRes),
                     style = MaterialTheme.typography.labelSmall,
                     color = skewAmberHint(),
-                )
-            }
-            TextButton(onClick = onRestart, enabled = row.canRestart && !row.restarting) {
-                Text(
-                    text = stringResource(
-                        when {
-                            row.restarting -> R.string.runner_skew_restarting
-                            row.canRestart -> R.string.runner_skew_restart
-                            else -> R.string.runner_skew_restart_unavailable
-                        },
-                    ),
-                    maxLines = 1,
+                    modifier = Modifier
+                        .padding(start = 8.dp, end = 8.dp, bottom = 6.dp)
+                        .testTag("runner-skew-restart-reason"),
                 )
             }
         }
