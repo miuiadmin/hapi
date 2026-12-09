@@ -131,6 +131,13 @@ export interface SpawnPlanContext {
     purpose?: 'spawn' | 'switch'
     /** With `switch`: the model the session is on now, as stored (see `CatalogPlanInput.wasModel`). */
     wasModel?: string | null
+    /**
+     * The plan is for a process the machine's runner is about to start: one of an
+     * earlier build is ended first (the hub does that for a dsh session of a machine
+     * whose own routes it writes back beside the catalog's, see
+     * `wantsNewDshProcess`). What the running process could take is then not asked.
+     */
+    freshProcess?: boolean
 }
 
 type CatalogMutation = (current: ModelCatalog | null) => ModelCatalogMutation<null> | null
@@ -422,6 +429,25 @@ export class ModelCatalogService {
      * refuse such a plan whole: its own word is taken. A session being started
      * (or opened again) gets a process of its machine's runner.
      */
+    /**
+     * Whether a dsh session of this machine that runs in a process of an earlier
+     * build needs that process replaced to be offered every model of the catalog:
+     * the machine's own dsh routes another tool wrote (only there is a process of
+     * an earlier build short of models — it cannot be given them beside the
+     * catalog's routes), and its runner writes them back beside the catalog's, so a
+     * process it starts is not short. Read from the catalog as it stands.
+     */
+    async wantsNewDshProcess(machineId: string): Promise<boolean> {
+        const catalog = await this.load()
+        const dsh = catalog?.machines[machineId]?.dsh
+        if (!catalog || dsh?.status !== 'routes') return false
+        if (!this.besideCapable(this.deps.getMachine(machineId))) return false
+        // Read before its runner could tell its routes whole: the plan for the next process could not carry them
+        // beside the catalog's either, so that process is kept until the machine is read again (as a registering
+        // runner makes it).
+        return (dsh.ownRoutes ?? []).every((route) => route.config !== undefined)
+    }
+
     private canMountBeside(machineId: string, sessionId: string | undefined): boolean {
         const machine = this.deps.getMachine(machineId)
         if (!this.besideCapable(machine)) return false
@@ -870,10 +896,11 @@ export class ModelCatalogService {
             online,
             purpose: ctx.purpose ?? 'spawn',
             ...(ctx.wasModel !== undefined ? { wasModel: ctx.wasModel } : {}),
-            // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
-            ...(ctx.purpose === 'switch' && session ? { canRelay: session.metadata?.capabilities?.modelRelay === true } : {}),
+            // A live session's process may be one of an earlier build: a model picked for it now is one that process can run —
+            // unless that process is ended first and the plan is for the one the runner starts (see `SpawnPlanContext.freshProcess`).
+            ...(ctx.purpose === 'switch' && session && ctx.freshProcess !== true ? { canRelay: session.metadata?.capabilities?.modelRelay === true } : {}),
             // The machine's own dsh routes may be written back beside the catalog's: said by the session's process, else by the machine's runner.
-            canMountBeside: this.canMountBeside(ctx.machineId, ctx.sessionId),
+            canMountBeside: ctx.freshProcess === true ? this.besideCapable(this.deps.getMachine(ctx.machineId)) : this.canMountBeside(ctx.machineId, ctx.sessionId),
         })
         // A plan the contract would refuse is never handed out: the runner would refuse the whole session
         // ("Invalid session launch plan"). Checked before a session token is asked for.

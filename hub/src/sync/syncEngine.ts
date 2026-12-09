@@ -613,6 +613,8 @@ export class SyncEngine {
      * the process ends; not kept across a restart of the hub.
      */
     private readonly plannedProcesses = new Set<string>()
+    /** dsh sessions whose process of an earlier build this hub's run opened again on the installed build (once each; see `earlierDshProcess`). */
+    private readonly dshProcessesReplaced = new Set<string>()
     /** The token of the last plan a session's process took, per session: a token minted for a push nothing took is withdrawn, unless a plan carrying it was taken in the same moment. */
     private readonly tokensDelivered = new Map<string, string>()
     /** Where every gateway the catalog has had lives, and which machines held its key — by id, kept across the catalog being switched off, so that a gateway read again under a new id is known for the old one. */
@@ -4084,6 +4086,10 @@ export class SyncEngine {
             payload.localId
             && this.store.messages.lookupQueuedMessage(this.store.messageTargetSessionId(sessionId), payload.localId).status === 'invoked'
         )
+        // A dsh session still running in a process of an earlier build is opened again on the installed build before
+        // the message: that process is short of models, and the next one is not. One that stays as it was is written to as before.
+        const earlier = await this.earlierDshProcess(sessionId)
+        if (earlier) await this.reopenEarlierDshProcess(earlier)
         if (!duplicateOfInvoked && !this.sessionCache.getSession(sessionId)?.thinking) {
             this.automaticTitleSuggestionService.onTurnStarted(sessionId)
         }
@@ -4311,6 +4317,91 @@ export class SyncEngine {
             this.holdTasksUntilOnline(sessionId)
         }
         return { outcome, pausedTasks }
+    }
+
+    /**
+     * A dsh session that runs in a process of an earlier build, on a machine
+     * whose own routes another tool wrote and whose runner writes them back
+     * beside the catalog's. Such a process cannot be given the machine's own
+     * routes beside the catalog's (`modelCatalogRoutes` is what it did not
+     * say), so its list is short of models; a process the runner starts now is
+     * not. Null when the session's process is one to keep: not a dsh session a
+     * runner started and the hub may plan for, already of this build, opened
+     * once in this hub's run, a terminal of the user's own, or on a machine
+     * whose runner cannot.
+     */
+    private async earlierDshProcess(sessionId: string): Promise<Session | null> {
+        const session = this.sessionCache.getSession(sessionId)
+        const metadata = session?.metadata
+        if (!session?.active || !metadata || metadata.flavor !== 'dsh' || !metadata.machineId) return null
+        const capabilities = metadata.capabilities
+        // One a runner started takes the hub's plan; one started from a terminal is not the runner's to open again.
+        if (capabilities?.modelCatalogLaunch !== true || capabilities.modelCatalogRoutes === true) return null
+        // A terminal the user typed in is not replaced under their hands.
+        if (session.agentState?.startingMode === 'pty') return null
+        if (this.dshProcessesReplaced.has(sessionId)) return null
+        return await this.modelCatalog.wantsNewDshProcess(metadata.machineId) ? session : null
+    }
+
+    /** Nothing under way in the session that ending its process would cut: no turn, no request to answer, no job of its own running. */
+    private dshProcessIsIdle(session: Session): boolean {
+        return !session.thinking
+            && Object.keys(session.agentState?.requests ?? {}).length === 0
+            && this.store.sessionJobs.getPrimaryRunning(session.id) === null
+    }
+
+    /**
+     * Ends the process of a dsh session of an earlier build, so that the
+     * session runs next in a process of the build installed now — the one its
+     * machine's runner starts. Only where that can only go well: the session
+     * is idle, nothing of its history is under way, and the runner can bring
+     * the session back (one it could not is left as it is). Whether the
+     * session's process is gone.
+     */
+    private async endEarlierDshProcess(session: Session): Promise<boolean> {
+        const sessionId = session.id
+        const namespace = session.namespace
+        if (!this.dshProcessIsIdle(session)) return false
+        if (this.historyActionsInFlight.has(sessionId) || this.archivedForkPending(sessionId, namespace) || this.openCodeRewindPending(sessionId)) return false
+        if (this.resolveLocalResumeTarget(sessionId, namespace).type !== 'success') return false
+        // Once in this hub's run, whatever comes of it: a process that is of the installed build and did not say so is not helped by another.
+        this.dshProcessesReplaced.add(sessionId)
+        const state: ForceStopUnderWay = { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false }
+        this.stops.stopping.set(sessionId, state)
+        let ended = false
+        try {
+            ended = await this.endSessionProcess(sessionId, namespace, session.metadata!, state)
+            if (ended) {
+                state.processEnded = true
+                await this.settleEndedProcess(sessionId, state)
+            }
+        } catch (error) {
+            console.warn(`[MODEL CATALOG] the process of dsh session ${sessionId} could not be ended to open it on the installed build (${error instanceof Error ? error.message : String(error)})`)
+        } finally {
+            if (this.stops.stopping.get(sessionId) === state) this.stops.stopping.delete(sessionId)
+        }
+        return ended && this.sessionCache.getSession(sessionId)?.active !== true
+    }
+
+    /**
+     * Opens a session again whose process was just ended (see
+     * `endEarlierDshProcess`): the runner starts it from the build installed
+     * now, on what the session's row says. Whether it came back.
+     */
+    private async resumeEndedSession(session: Session): Promise<boolean> {
+        // Opened again already, by whoever came first.
+        if (this.sessionCache.getSession(session.id)?.active === true) return true
+        const resumed = await this.resumeSession(session.id, session.namespace)
+        if (resumed.type !== 'success') {
+            console.warn(`[MODEL CATALOG] dsh session ${session.id} was to be opened again on the installed build and did not come back (${resumed.code}); it takes a reopen`)
+            return false
+        }
+        return true
+    }
+
+    /** Ends the process of a dsh session of an earlier build and opens the session again on the installed build (see `endEarlierDshProcess`). Whether the session runs again. */
+    private async reopenEarlierDshProcess(session: Session): Promise<boolean> {
+        return await this.endEarlierDshProcess(session) && await this.resumeEndedSession(session)
     }
 
     /** One more Abort, and a moment for the agent to show that it stopped. */
@@ -6830,8 +6921,23 @@ export class SyncEngine {
         /** Set by callers that are not a model pick from the catalog. */
         extra?: { launch?: ModelLaunchPlan; respawn?: boolean }
     ): Promise<void> {
-        const session = this.sessionCache.getSession(sessionId)
+        let session = this.sessionCache.getSession(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
+        // A model picked for a dsh session that still runs in a process of an earlier build, on a machine whose runner
+        // writes its own routes back beside the catalog's: the session is opened again on the installed build first —
+        // that process is short of models and the next one is not — and the pick is for the process that comes.
+        if (config.model !== undefined && config.model !== null && session && this.dshProcessIsIdle(session) && await this.earlierDshProcess(sessionId)) {
+            const forTheNext = await this.planCatalogModelSwitch(sessionId, session, config, true)
+            if (await this.endEarlierDshProcess(session)) {
+                // The pick is the session's, for the process that comes — which is started on it now (or, if it does not
+                // come back, at the next reopen).
+                this.sessionCache.applySessionConfig(sessionId, typeof forTheNext?.model === 'string' ? { ...config, model: forTheNext.model } : config)
+                if (forTheNext) this.noteModelSwitch(sessionId, forTheNext)
+                this.releaseSessionModelCatalog(sessionId, config)
+                await this.resumeEndedSession(session)
+                return
+            }
+        }
         // A model picked from the hub's catalog names a gateway. The session's
         // agent is told to run on it first; a pick this machine cannot use is refused.
         const planned = await this.planCatalogModelSwitch(sessionId, session, config)
@@ -7237,13 +7343,15 @@ export class SyncEngine {
     private async planCatalogModelSwitch(
         sessionId: string,
         session: Session | undefined,
-        config: { model?: unknown }
+        config: { model?: unknown },
+        /** The plan is for the process the runner is about to start (the running one is ended first): what that one could take is not asked. */
+        freshProcess = false
     ): Promise<{ model?: string | null; launch?: ModelLaunchPlan; sourceId: string | null } | null> {
         const machineId = session?.metadata?.machineId
         if (config.model === undefined || !machineId) return null
         const agent = session.metadata?.flavor ?? 'claude'
         if (agent !== 'claude' && agent !== 'dsh') return null
-        const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, wasModel: session.model ?? null, sessionId, purpose: 'switch' })
+        const plan = await this.modelCatalog.planFor({ machineId, agent, model: config.model as string | null, wasModel: session.model ?? null, sessionId, purpose: 'switch', ...(freshProcess ? { freshProcess: true } : {}) })
         if (plan?.unavailable) throw new ModelUnavailableError(plan.unavailable)
         // The catalog cannot answer (it is switched off, its service threw, or the plan did not fit the contract) and the pick names a
         // model of the catalog: refused, as a start is — the catalog's value is not handed to the process as a model name it does not know.
@@ -7252,12 +7360,13 @@ export class SyncEngine {
         }
         if (!plan) return null
         // A session that is not running has no process whose build could matter — nothing is sent to one, and the
-        // next process is started from the plan. Only a running one is asked what it can do.
-        const running = session?.active === true
+        // next process is started from the plan. Only a running one is asked what it can do — not one that is ended
+        // before the plan is applied: the runner starts its successor from the installed build, which takes a plan.
+        const running = session?.active === true && !freshProcess
         // A model of the machine's own gateway needs no plan and no relay: never waited for, never refused —
         // switched as before the catalog when the process has not said it takes a plan, or said it does not.
         if (!running || plan.ownGateway) {
-            return { model: plan.model, launch: session.metadata?.capabilities?.modelRelay === true ? plan.launch : undefined, sourceId: plan.sourceId }
+            return { model: plan.model, launch: freshProcess || session.metadata?.capabilities?.modelRelay === true ? plan.launch : undefined, sourceId: plan.sourceId }
         }
         const capabilities = (await this.sessionCapabilities(session))?.capabilities
         if (capabilities?.modelRelay !== true) {
@@ -10027,11 +10136,16 @@ export class SyncEngine {
         const machineId = session?.metadata?.machineId
         // A session whose agent process predates the catalog switches models the way it always did.
         if (machineId && session.metadata?.capabilities?.modelCatalogLaunch === true) {
+            // One still running in a process of an earlier build, on a machine whose runner writes its own routes back
+            // beside the catalog's, is opened again on the installed build the moment a model is picked for it: its
+            // list is what that process will have.
+            const replaced = session.active === true && session.metadata.capabilities.modelCatalogRoutes !== true
+                && session.agentState?.startingMode !== 'pty' && this.dshProcessIsIdle(session) && await this.modelCatalog.wantsNewDshProcess(machineId)
             const fromCatalog = await this.modelCatalog.listDshModels(machineId, {
                 model: session.model,
                 modelSourceId: session.metadata?.modelSourceId,
-                canRelay: session.metadata?.capabilities?.modelRelay === true,
-                canBeside: session.metadata?.capabilities?.modelCatalogRoutes === true,
+                canRelay: replaced || session.metadata?.capabilities?.modelRelay === true,
+                canBeside: replaced || session.metadata?.capabilities?.modelCatalogRoutes === true,
             })
             if (fromCatalog) {
                 // The live process alone knows which model the session is on right now and which reasoning efforts it offers.

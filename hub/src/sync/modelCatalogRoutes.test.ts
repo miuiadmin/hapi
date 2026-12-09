@@ -979,7 +979,12 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         const dir = mkdtempSync(join(tmpdir(), 'hapi-model-catalog-routes-engine-'))
         dirs.push(dir)
         const store = new Store(':memory:')
-        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        // The socket server as far as the engine speaks to it (a session's end is told to its rooms).
+        const io = {
+            of: () => ({ to: () => ({ emit() {} }), adapter: { rooms: new Map() }, sockets: new Map() }),
+            emit() {},
+        }
+        const engine = new SyncEngine(store, io as never, new RpcRegistry(), { broadcast() {} } as never)
         engine.stop()
         engine.setSettingsDataDirForTests(dir)
         engine.setModelRelay(new ModelRelayService({ dataDir: dir }))
@@ -1162,14 +1167,126 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect(pushed.launch.dsh.ownRoutes).toHaveLength(7)
         expect(engine.getSession(current.id)?.metadata?.modelSourceId).toBe(gxId)
 
-        // A session whose process is of an earlier build: its list does not offer the other gateway's model, and a plan for it
-        // carries none of the machine's own routes — the row is left alone, as before.
+        // A session whose process is of an earlier build: its list is what the process it is opened again on has (below), and a plan
+        // its runner-started process could not be replaced for carries none of the machine's own routes — the row is left alone, as before.
         const earlier = session(engine, 'routes-earlier', 'm-work', { modelCatalogLaunch: true, modelRelay: true })
-        expect((await engine.listDshModelsForSession(earlier.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(false)
+        expect((await engine.listDshModelsForSession(earlier.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(true)
         await engine.applySessionConfig(earlier.id, { model: dshModelValue(gxRoute, 'gpt-x') })
         const kept = calls.configured.at(-1)!.extra as { launch: { dsh: { routes: Array<{ route: string }>; ownRoutes?: unknown[] } } }
         expect(kept.launch.dsh.ownRoutes).toBeUndefined()
         expect(kept.launch.dsh.routes.map((route) => route.route)).toEqual([gxRoute])
+    }, SLOW)
+
+    it('on the machine with routes whose runner can write its own routes back: a dsh session still running in a process of an earlier build is offered every model, and is opened again on the installed build before the message it is given or the model picked for it', async () => {
+        const { dir, store, engine, gateway, calls, reports, addMachine } = make()
+        reports['m-work'] = routesReportWhole()
+        reports['m-gx'] = gxReport()
+        addMachine('m-gx', CURRENT)
+        const machines = engine as unknown as { machineCache: { getMachine(machineId: string): Machine } }
+        machines.machineCache.getMachine('m-work')!.metadata!.capabilities = [...BESIDE]
+        await engine.getModelCatalog().collectMachine('m-work')
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-gx')
+        const catalog = await read(dir)
+        const dsId = catalog.machines['m-work']!.dsh!.ownSourceId!
+        const homeId = catalog.machines['m-home']!.dsh!.ownSourceId!
+        const gxId = catalog.machines['m-gx']!.dsh!.ownRoutes![0]!.sourceId!
+        const gxRoute = `hapi-${gxId.slice(4)}`
+        // The runner ending a process, and starting one: what it was asked.
+        const stopped: string[] = []
+        gateway.rpcGateway.stopRunnerSession = (async (_machineId: string, target: string) => { stopped.push(target); return 'stopped' as const }) as never
+        const given: Array<{ method: string; params: { model?: string; resumeSessionId?: string; launch?: { dsh?: { routes: unknown[]; ownRoutes?: unknown[] } } } }> = []
+        ;(gateway.rpcGateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = (async (method: string, params: unknown) => {
+            given.push({ method, params: params as never })
+            // A session opened again is the same session; one started new is a new one.
+            return { type: 'success', sessionId: (params as { sessionId?: string }).sessionId ?? 'spawned' }
+        }) as never
+        engine.forceStopWaits.settleMs = 5
+        engine.forceStopWaits.socketLeaveMs = 50
+        ;(engine as unknown as { waitForSessionActive: (sessionId: string) => Promise<boolean> }).waitForSessionActive = async () => true
+        const cache = engine as unknown as { sessionCache: { refreshSession(sessionId: string): unknown } }
+        /** A dsh session of the machine whose process is of the build before (it says nothing of the catalog's routes beside the machine's own), on a model under the pointed fixed route. */
+        const earlier = async (key: string, capabilities: Record<string, boolean> = { modelCatalogLaunch: true, modelRelay: true }) => {
+            // Started by the machine's runner, as a session the hub plans for is; on a model under the pointed fixed route.
+            const created = engine.getOrCreateSession(key, { path: '/tmp/project', host: 'm-work.local', flavor: 'dsh', machineId: 'm-work', capabilities, startedBy: 'runner' }, { requests: {}, completedRequests: {} }, 'default')
+            await engine.applySessionConfig(created.id, { model: dshModelValue('deepseek-official', 'glm-5.3') })
+            const row = engine.getSession(created.id)!
+            store.sessions.updateSessionMetadata(row.id, { ...row.metadata!, dshSessionId: `dsh-native-${key}` }, row.metadataVersion, 'default')
+            cache.sessionCache.refreshSession(row.id)
+            const back = engine.getSession(row.id)!
+            ;(back as { active: boolean }).active = true
+            return back
+        }
+        const spawns = (): typeof given => given.filter((call) => call.method === 'm-work:spawn-happy-session')
+        const own = (id: string): string[] => {
+            const row = engine.getSession(id)
+            return row ? [row.model ?? 'null', row.metadata?.modelSourceId ?? 'null', row.active ? 'active' : 'inactive', row.metadata?.lifecycleState ?? '-'] : ['gone']
+        }
+
+        // Its list: what the process it is opened again on has — its own routes with their models, the other gateway's model on its route, the pointed route's.
+        const idle = await earlier('routes-earlier-idle')
+        expect((await engine.listDshModelsForSession(idle.id)).availableModels!.map((row) => (JSON.parse(row.modelId) as string[]).join(' '))).toEqual([
+            'deepseek-official deepseek-v4-flash',
+            ...Object.keys(ROUTES).flatMap((routeId) => routeModels(routeId).map((definition) => `${routeId} ${definition.id}`)),
+            `${gxRoute} gpt-x`,
+            'deepseek-official glm-5.3',
+        ])
+        expect(stopped).toEqual([])
+
+        // A model picked for it: its process is ended and the session opened again on the installed build, on that model,
+        // with the plan for the process that comes (the machine's own routes beside the catalog's). Nothing is asked of the old process.
+        await engine.applySessionConfig(idle.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        expect(stopped).toEqual([idle.id])
+        expect(calls.configured.filter((call) => (call.extra as { respawn?: boolean } | undefined)?.respawn === true && JSON.stringify(call.config).includes('gpt-x'))).toEqual([])
+        expect(spawns()).toHaveLength(1)
+        expect(spawns()[0]!.params.model).toBe(dshModelValue(gxRoute, 'gpt-x'))
+        expect(spawns()[0]!.params.launch?.dsh?.routes).toEqual([expect.objectContaining({ route: gxRoute })])
+        expect(spawns()[0]!.params.launch?.dsh?.ownRoutes).toHaveLength(7)
+        expect(own(idle.id)).toEqual([dshModelValue(gxRoute, 'gpt-x'), gxId, 'active', '-'])
+        // The token it had is gone with its process; the session that came back is given its own when it starts.
+
+        // A message for another such session: the same before the message, which then goes to the process that came.
+        const writing = await earlier('routes-earlier-writing')
+        await engine.sendMessage(writing.id, { text: 'hello again', localId: 'local-earlier-1' })
+        expect(stopped).toEqual([idle.id, writing.id])
+        expect(spawns()).toHaveLength(2)
+        expect(spawns()[1]!.params.resumeSessionId).toBe('dsh-native-routes-earlier-writing')
+        expect(spawns()[1]!.params.launch?.dsh?.ownRoutes).toHaveLength(7)
+        expect(own(writing.id)).toEqual([dshModelValue('deepseek-official', 'glm-5.3'), homeId, 'active', '-'])
+        expect(store.messages.getAllMessages(writing.id)).toHaveLength(1)
+        // Nothing is done twice: a session once opened again is left to the process that came, whatever it says.
+        ;(engine.getSession(writing.id) as { active: boolean }).active = true
+        await engine.sendMessage(writing.id, { text: 'and still', localId: 'local-earlier-2' })
+        expect(stopped).toEqual([idle.id, writing.id])
+
+        // One whose process is of this build is asked as it is: the plan is pushed to it, nothing is ended.
+        const current = await earlier('routes-current', { modelCatalogLaunch: true, modelRelay: true, modelCatalogRoutes: true })
+        await engine.applySessionConfig(current.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        expect(stopped).toEqual([idle.id, writing.id])
+        const pushed = calls.configured.at(-1) as unknown as { config: { model: string }; extra: { launch: { dsh: { ownRoutes?: unknown[] } } } }
+        expect(pushed.config).toEqual({ model: dshModelValue(gxRoute, 'gpt-x') })
+        expect(pushed.extra.launch.dsh.ownRoutes).toHaveLength(7)
+        expect(own(current.id)).toEqual([dshModelValue(gxRoute, 'gpt-x'), gxId, 'active', '-'])
+
+        // A turn under way in the process of an earlier build: the message goes to it, as before — it is opened again when it is idle.
+        const busy = await earlier('routes-earlier-busy')
+        engine.handleSessionAlive({ sid: busy.id, time: Date.now(), thinking: true })
+        expect((await engine.listDshModelsForSession(busy.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(false)
+        await engine.sendMessage(busy.id, { text: 'while you are at it', localId: 'local-earlier-3' })
+        expect(stopped).toEqual([idle.id, writing.id])
+        // A session the runner could not bring back (no native session of dsh behind it) is left as it is.
+        const unresumable = engine.getOrCreateSession('routes-earlier-unresumable', { path: '/tmp/project', host: 'm-work.local', flavor: 'dsh', machineId: 'm-work', capabilities: { modelCatalogLaunch: true, modelRelay: true }, startedBy: 'runner' }, { requests: {}, completedRequests: {} }, 'default')
+        await engine.applySessionConfig(unresumable.id, { model: dshModelValue('deepseek-official', 'glm-5.3') })
+        ;(engine.getSession(unresumable.id) as { active: boolean }).active = true
+        await engine.applySessionConfig(unresumable.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        expect(stopped).toEqual([idle.id, writing.id])
+        // One started from a terminal is not the runner's to open again.
+        const terminal = await earlier('routes-earlier-terminal', { modelCatalogLaunch: true, modelRelay: true })
+        ;((terminal.agentState ?? {}) as { startingMode?: string }).startingMode = 'pty'
+        await engine.sendMessage(terminal.id, { text: 'from a terminal', localId: 'local-earlier-4' })
+        expect(stopped).toEqual([idle.id, writing.id])
+        expect(own(terminal.id)[2]).toBe('active')
+        expect(dsId).not.toBe(homeId)
     }, SLOW)
 
     it('does not offer a gateway through a machine whose runner is connected but of a build that cannot make the call for it, and says that machine needs an update', async () => {
