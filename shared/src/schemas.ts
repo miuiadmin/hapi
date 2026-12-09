@@ -61,6 +61,11 @@ const SessionCapabilitiesSchema = z.object({
     modelCatalogLaunch: z.boolean().optional(),
     /** The wrapper's session proxy talks to the hub's entry for gateways whose key is on another machine, and reads framed answers (a wrapper of a CLI started from a keyless launch plan). */
     modelRelay: z.boolean().optional(),
+    /**
+     * This session's wrapper writes dsh routes of the catalog beside the machine's own — it takes a launch plan
+     * that repeats the machine's `llm-pi-ai` row with both (a wrapper of an earlier build would refuse such a plan whole).
+     */
+    modelCatalogRoutes: z.boolean().optional(),
     conversationHistory: ConversationHistoryCapabilitiesSchema.optional()
 })
 

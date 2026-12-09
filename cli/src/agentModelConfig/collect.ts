@@ -10,9 +10,11 @@ import {
     gatewayUrl,
     CollectModelSetupResponseSchema,
     CollectModelSetupV2ResponseSchema,
+    CollectModelSetupV3ResponseSchema,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
+    type CollectModelSetupV3Response,
     type ModelCatalogAgent,
     type ModelCatalogAgentStatus,
 } from '@hapi/protocol/modelCatalog'
@@ -389,6 +391,14 @@ export interface OwnRoute {
     key: string | null
     /** The route names this machine itself: it cannot work from anywhere else. */
     machineLocal: boolean
+    /**
+     * The route's definition as dsh composes it, everything included: what a
+     * hub that can write the catalog's routes beside the machine's own is told
+     * (the read of shape 3), and what it then repeats in every launch plan.
+     * Nothing secret is in it — a route with a credential written into it made
+     * the machine `legacy` before this was reached.
+     */
+    config?: Record<string, unknown>
 }
 
 /** What this machine uses for dsh, as read. Keys are in memory only: they are never reported, only whether there is one. */
@@ -642,6 +652,7 @@ async function collectDshSetup(deps: CollectModelSetupDeps): Promise<DshSetup> {
                 apiKeyEnv: routeKeyEnv ?? null,
                 key: routeKey,
                 machineLocal: isLoopbackUrl(provider.baseURL),
+                config: provider,
             })
         }
     }
@@ -717,28 +728,44 @@ export async function readMachineSetup(
 /**
  * The answer for the hub, in the shape it asked for. No key value is in it,
  * whichever shape:
- *   · shape 2 (a hub of this build): `hasKey` says whether there is one, and
- *     the machine's dsh routes are reduced to what the hub may keep;
- *   · shape 1 (a hub of the previous build, which expects keys): the same
+ *   · shape 3 (a hub that writes the catalog's dsh routes beside the machine's
+ *     own): `hasKey` says whether there is one, and each of the machine's dsh
+ *     routes is told whole — the name of the variable its key lives in
+ *     included, since that is what the hub repeats when it writes the row back;
+ *   · shape 2 (a hub of the build before): `hasKey` says whether there is one,
+ *     and the machine's dsh routes are reduced to what that hub may keep;
+ *   · shape 1 (a hub of the build before that, which expects keys): the same
  *     picture with every key simply absent — such a hub then reads the
  *     machine as one without keys and leaves its sessions alone.
  */
-export function keylessAnswerOf(setup: MachineSetup, shape: 1 | 2): CollectModelSetupV2Response | CollectModelSetupResponse {
+export function keylessAnswerOf(setup: MachineSetup, shape: 1 | 2 | 3): CollectModelSetupV3Response | CollectModelSetupV2Response | CollectModelSetupResponse {
     const answer: Record<string, unknown> = {}
     if (setup.claude) {
         const { key, ...rest } = setup.claude
-        answer.claude = shape === 2 ? { ...rest, hasKey: key !== null } : rest
+        answer.claude = shape !== 1 ? { ...rest, hasKey: key !== null } : rest
     }
     if (setup.dsh) {
         // The name of the variable the fixed route key lives in stays on this machine, like the key.
         const { key, apiKeyEnv: fixedKeyName, routes, ...rest } = setup.dsh
-        if (shape === 2) {
+        if (shape === 3) {
+            answer.dsh = {
+                ...rest,
+                hasKey: key !== null,
+                routes: routes.map((route) => ({
+                    routeId: route.routeId,
+                    displayName: route.displayName,
+                    ...(route.config ? { config: route.config } : {}),
+                    hasKey: route.key !== null,
+                    machineLocal: route.machineLocal,
+                })),
+            }
+        } else if (shape === 2) {
             answer.dsh = {
                 ...rest,
                 hasKey: key !== null,
                 routes: routes.map((route) => {
-                    // The name of the variable a key lives in is not the hub's to know either.
-                    const { apiKeyEnv: _name, key: routeKey, ...said } = route
+                    // The name of the variable a key lives in is not that hub's to know, nor is the route's definition whole.
+                    const { apiKeyEnv: _name, key: routeKey, config: _definition, ...said } = route
                     return { ...said, hasKey: routeKey !== null }
                 }),
             }
@@ -746,7 +773,7 @@ export function keylessAnswerOf(setup: MachineSetup, shape: 1 | 2): CollectModel
             answer.dsh = { ...rest, apiKey: null }
         }
     }
-    return answer as CollectModelSetupV2Response | CollectModelSetupResponse
+    return answer as CollectModelSetupV3Response | CollectModelSetupV2Response | CollectModelSetupResponse
 }
 
 /**
@@ -758,9 +785,9 @@ export function keylessAnswerOf(setup: MachineSetup, shape: 1 | 2): CollectModel
 export async function collectModelSetup(
     request?: CollectModelSetupRequest | unknown,
     deps: CollectModelSetupDeps = {}
-): Promise<CollectModelSetupV2Response | CollectModelSetupResponse> {
+): Promise<CollectModelSetupV3Response | CollectModelSetupV2Response | CollectModelSetupResponse> {
     let agents: readonly ModelCatalogAgent[] = ['claude', 'dsh']
-    let shape: 1 | 2 = 1
+    let shape: 1 | 2 | 3 = 1
     // An RPC sent without parameters arrives as null; that means "both agents", in the shape an older hub reads.
     if (request !== undefined && request !== null) {
         const parsed = CollectModelSetupRequestSchema.safeParse(request)
@@ -770,10 +797,12 @@ export async function collectModelSetup(
         if (parsed.data.agents !== undefined) {
             agents = parsed.data.agents
         }
-        if (parsed.data.shape === 2) shape = 2
+        if (parsed.data.shape !== undefined) shape = parsed.data.shape
     }
     const answer = keylessAnswerOf(await readMachineSetup(deps, { agents }), shape)
-    const checked = shape === 2 ? CollectModelSetupV2ResponseSchema.safeParse(answer) : CollectModelSetupResponseSchema.safeParse(answer)
+    const checked = shape === 3 ? CollectModelSetupV3ResponseSchema.safeParse(answer)
+        : shape === 2 ? CollectModelSetupV2ResponseSchema.safeParse(answer)
+            : CollectModelSetupResponseSchema.safeParse(answer)
     if (!checked.success) {
         // Which fields are wrong, never what they hold.
         const wrong = checked.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`).join('; ')

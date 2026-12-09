@@ -123,6 +123,7 @@ import {
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
+    type CollectModelSetupV3Response,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
@@ -251,7 +252,7 @@ export class ApiMachineClient {
         private readonly onSessionWake?: (sessionId: string) => void,
         deps: {
             agentModelConfigService?: AgentModelConfigService
-            collectModelSetup?: (params: unknown) => Promise<CollectModelSetupV2Response | CollectModelSetupResponse>
+            collectModelSetup?: (params: unknown) => Promise<CollectModelSetupV3Response | CollectModelSetupV2Response | CollectModelSetupResponse>
             probeModelSources?: (params: unknown) => Promise<ProbeModelSourcesResponse>
             isRelaySuperseded?: () => boolean
             hubEntryManager?: HubEntryManager
@@ -325,7 +326,7 @@ export class ApiMachineClient {
             }
         )
 
-        this.rpcHandlerManager.registerHandler<CollectModelSetupRequest | undefined, CollectModelSetupV2Response | CollectModelSetupResponse>(
+        this.rpcHandlerManager.registerHandler<CollectModelSetupRequest | undefined, CollectModelSetupV3Response | CollectModelSetupV2Response | CollectModelSetupResponse>(
             RPC_METHODS.CollectModelSetup,
             async (params) => {
                 if (deps.collectModelSetup) {

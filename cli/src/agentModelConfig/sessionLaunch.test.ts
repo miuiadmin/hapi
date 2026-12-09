@@ -706,6 +706,44 @@ describe('catalog DSH overlay: the fixed route of a machine whose own routes ano
         expect(ids(buildCatalogDshOverlayYaml([], undefined, { original, models: [] }))).toEqual([])
     })
 
+    it('writes the machine\'s own routes back beside the catalog\'s, each as the machine has it with the models the plan lists — and no such row without them', () => {
+        /** What the hub says of one of the machine's own routes: its definition as the machine has it (no model list), and the models the session lists on it. */
+        const ownRoutes = [{
+            route: 'gateway',
+            config: { displayName: 'Gateway A', apiKeyEnv: 'GW_A_DSH_KEY', api: 'openai-responses', baseURL: 'https://gw-a.example.com/v1', reasoning: 'high' },
+            models: [
+                // Its own, as it defines them.
+                { model: { id: 'gpt-6.1-sol' }, raw: { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', input: ['text', 'image'], reasoningEfforts: { low: 'low' } } },
+                // One the catalog adds, with no definition of its own: the plan's word about it, with an output cap.
+                { model: { id: 'gpt-6.2-astra', name: 'GPT 6.2 Astra' } },
+            ],
+        }]
+        const catalogRoute = { route: 'hapi-bbbbbbbb', displayName: 'B', baseUrl: 'https://b.example.com', apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb', apiKey: TOKEN, models: [] }
+        const providersOf = (yaml: string) => (parseYaml(yaml) as Array<{ id: string; config: { providers?: Record<string, Record<string, unknown>> } }>).find((entry) => entry.id === 'llm-pi-ai')?.config.providers
+        // Beside a route of the catalog: the machine's own first, as it defines it (everything it said kept), then the catalog's.
+        const beside = providersOf(buildCatalogDshOverlayYaml([catalogRoute], undefined, undefined, ownRoutes))!
+        expect(Object.keys(beside)).toEqual(['gateway', 'hapi-bbbbbbbb'])
+        expect(beside.gateway).toEqual({
+            displayName: 'Gateway A', apiKeyEnv: 'GW_A_DSH_KEY', api: 'openai-responses', baseURL: 'https://gw-a.example.com/v1', reasoning: 'high',
+            models: [
+                { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', input: ['text', 'image'], reasoningEfforts: { low: 'low' }, maxTokens: 131072 },
+                { id: 'gpt-6.2-astra', name: 'GPT 6.2 Astra', maxTokens: 131072 },
+            ],
+        })
+        // With no route of the catalog: the row is still written, for the machine's own routes alone.
+        const alone = providersOf(buildCatalogDshOverlayYaml([], undefined, undefined, ownRoutes))!
+        expect(Object.keys(alone)).toEqual(['gateway'])
+        // Without them, on a machine whose fixed route is pointed, that row is not written at all: the machine's own stands.
+        expect(providersOf(buildCatalogDshOverlayYaml([], undefined, { original, models: [], baseURL: PROXY }))).toBeUndefined()
+        // The name of where a key lives is in the file; no key value is.
+        const text = buildCatalogDshOverlayYaml([catalogRoute], undefined, undefined, ownRoutes)
+        expect(text).toContain('apiKeyEnv: GW_A_DSH_KEY')
+        expect(text).not.toContain(TOKEN)
+        // A route of the machine's own that carries a credential: refused before anything is written.
+        expect(() => buildCatalogDshOverlayYaml([], undefined, undefined, [{ ...ownRoutes[0]!, config: { ...ownRoutes[0]!.config, apiKey: 'written-into-the-route' } }])).toThrow(/carries a credential/)
+        expect(() => buildCatalogDshOverlayYaml([], undefined, undefined, [{ ...ownRoutes[0]!, models: [{ model: { id: 'x' }, raw: { id: 'x', apiKey: 'a-key-in-a-model' } }] }])).toThrow(/carries a credential/)
+    })
+
     it('writes the pointed route without the token; a machine route that carries a credential is refused before anything is written', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'hapi-session-launch-fixed-'))
         dirs.push(dir)

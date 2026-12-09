@@ -97,10 +97,12 @@ import type {
 import {
     CollectModelSetupResponseSchema,
     CollectModelSetupV2ResponseSchema,
+    CollectModelSetupV3ResponseSchema,
     ProbeModelSourcesResponseSchema,
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
+    type CollectModelSetupV3Response,
     type ModelLaunchPlan,
     parseClaudeCatalogValue,
     parseDshModelValue,
@@ -474,11 +476,14 @@ export class RpcGateway {
     }
 
     /**
-     * Read what a machine uses. Asked with `{ shape: 2 }` a runner of this build answers without any
-     * key value; the answer of a runner of an earlier build (which still holds keys) is read as it is.
+     * Read what a machine uses. Asked with `{ shape: 3 }` or `{ shape: 2 }` a runner of this build
+     * answers without any key value (the first with each of the machine's own dsh routes whole); the
+     * answer of a runner of an earlier build (which still holds keys) is read as it is.
      */
-    async collectModelSetup(machineId: string, request: CollectModelSetupRequest = {}): Promise<CollectModelSetupV2Response | CollectModelSetupResponse> {
+    async collectModelSetup(machineId: string, request: CollectModelSetupRequest = {}): Promise<CollectModelSetupV3Response | CollectModelSetupV2Response | CollectModelSetupResponse> {
         const result = await this.machineRpc(machineId, RPC_METHODS.CollectModelSetup, request, MODEL_CATALOG_RPC_TIMEOUT_MS)
+        const whole = CollectModelSetupV3ResponseSchema.safeParse(result)
+        if (whole.success) return whole.data
         const current = CollectModelSetupV2ResponseSchema.safeParse(result)
         return current.success ? current.data : CollectModelSetupResponseSchema.parse(result)
     }

@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { parse as parseYaml } from 'yaml'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { CollectModelSetupResponseSchema, CollectModelSetupV2ResponseSchema, type CollectModelSetupRequest } from '@hapi/protocol/modelCatalog'
+import { CollectModelSetupResponseSchema, CollectModelSetupV2ResponseSchema, CollectModelSetupV3ResponseSchema, type CollectModelSetupRequest } from '@hapi/protocol/modelCatalog'
 import { configuration } from '@/configuration'
 import { DSH_BASE_DUMP, fakeDsh } from '@/test/fakeDsh'
 import { heldKeysOf } from '@/modelRelay/machineKeys'
@@ -53,7 +53,7 @@ describe('collectModelSetup', () => {
     })
 
     it('refuses a request that is not one, without echoing it', async () => {
-        await expect(collectModelSetup({ agents: ['claude'], shape: 3 }, { claudeSettingsPath: '/nonexistent/settings.json', env: {} })).rejects.toThrow('Invalid collect-model-setup request')
+        await expect(collectModelSetup({ agents: ['claude'], shape: 4 }, { claudeSettingsPath: '/nonexistent/settings.json', env: {} })).rejects.toThrow('Invalid collect-model-setup request')
         await expect(collectModelSetup({ agents: ['nope'] })).rejects.toThrow('Invalid collect-model-setup request')
         await expect(collectModelSetup({ agents: ['claude'], claudeKey: 'sk-never-echoed' })).rejects.toThrow(/^Invalid collect-model-setup request$/)
     })
@@ -784,6 +784,25 @@ describe('collectModelSetup', () => {
         expect(older.dsh).not.toHaveProperty('routes')
         expect(older.dsh).not.toHaveProperty('apiKeyEnv')
         expect(older.dsh).not.toHaveProperty('hasKey')
+
+        // Shape 3 — a hub that writes the catalog's routes beside the machine's own: each route whole, as dsh composes it on
+        // this machine, the name of the variable its key lives in included. A name is not a key: no key value is in it.
+        const whole = CollectModelSetupV3ResponseSchema.parse(keylessAnswerOf(setup, 3))
+        expect(whole.claude).toEqual(current.claude)
+        expect(whole.dsh).toMatchObject({ status: 'routes', hasKey: true })
+        expect(whole.dsh?.routes).toEqual([
+            { routeId: 'gwB', displayName: 'Gateway B', hasKey: true, machineLocal: false, config: { displayName: 'Gateway B', apiKeyEnv: 'GW_B_API_KEY', api: 'anthropic-messages', baseURL: 'https://gw-b.example.com', reasoning: 'low', models: [{ id: 'sonnet-x', name: 'Sonnet X' }] } },
+            { routeId: 'no-key', displayName: 'No key here', hasKey: false, machineLocal: false, config: { displayName: 'No key here', apiKeyEnv: 'MISSING_KEY', api: 'openai-completions', baseURL: 'https://nokey.example.com/v1', models: [{ id: 'm2' }] } },
+        ])
+        for (const secret of ['sk-claude-machine-key', 'sk-fixed-route-key', 'key-b-from-the-file']) expect(JSON.stringify(whole), secret).not.toContain(secret)
+        // Asked of this runner by the hub, it answers in that shape.
+        const asked = await collectModelSetup({ shape: 3 }, {
+            claudeSettingsPath: join(dir, 'claude-settings.json'),
+            dshHome,
+            runDsh: rawDsh(`${DSH_BASE_DUMP}\n${piAiRow}`),
+            env: { ANTHROPIC_BASE_URL: 'https://gw.example.com', ANTHROPIC_API_KEY: 'sk-claude-machine-key', DEEPSEEK_API_KEY: 'sk-fixed-route-key', HOME: dir },
+        })
+        expect(CollectModelSetupV3ResponseSchema.safeParse(asked).success).toBe(true)
 
         // Neither answer holds a key, nor the name of a variable one lives in.
         for (const answer of [current, older]) {

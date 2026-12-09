@@ -6,6 +6,7 @@ import {
     CollectModelSetupRequestSchema,
     CollectModelSetupResponseSchema,
     CollectModelSetupV2ResponseSchema,
+    CollectModelSetupV3ResponseSchema,
     DSH_DEFAULT_PROTOCOL,
     DSH_PROTOCOLS,
     MODEL_CALL_PREFIX,
@@ -413,9 +414,22 @@ describe('model catalog contract', () => {
         expect(REQUIRED_MACHINE_CAPABILITIES).not.toContain(MACHINE_CAPABILITIES.ModelRelay)
         // The capability of the design that was not taken is gone.
         expect('ModelCatalogRoutes' in MACHINE_CAPABILITIES).toBe(false)
+        // The one that writes the machine's own dsh routes back beside the catalog's: advertised by this generation, required of none.
+        expect(MACHINE_CAPABILITIES.ModelCatalogBesideOwnRoutes).toBe('model-catalog-beside-own-routes')
+        expect(CURRENT_MACHINE_CAPABILITIES).toContain(MACHINE_CAPABILITIES.ModelCatalogBesideOwnRoutes)
+        expect(REQUIRED_MACHINE_CAPABILITIES).not.toContain(MACHINE_CAPABILITIES.ModelCatalogBesideOwnRoutes)
+        // A plan may name the machine's own routes to write back: the name of a route is the machine's own, never one the hub gives its routes.
+        expect(ModelLaunchPlanSchema.safeParse({ catalogRevision: 1, dsh: { routes: [], ownRoutes: [{ route: 'gateway', config: { apiKeyEnv: 'A_KEY' }, models: [{ model: { id: 'm' }, raw: { id: 'm' } }] }] } }).success).toBe(true)
+        expect(ModelLaunchPlanSchema.safeParse({ catalogRevision: 1, dsh: { routes: [], ownRoutes: [{ route: 'hapi-aaaaaaaa', config: {}, models: [] }] } }).success).toBe(false)
+        expect(ModelLaunchPlanSchema.safeParse({ catalogRevision: 1, dsh: { routes: [], ownRoutes: [{ route: 'gateway', config: {}, models: [{ model: { id: 'm' }, extra: true }] }] } }).success).toBe(false)
+        // The read of shape 3 takes each route whole; a route reduced as in shape 2 is not one of it.
+        expect(CollectModelSetupRequestSchema.safeParse({ shape: 3 }).success).toBe(true)
+        expect(CollectModelSetupRequestSchema.safeParse({ shape: 4 }).success).toBe(false)
+        expect(CollectModelSetupV3ResponseSchema.safeParse({ dsh: { status: 'routes', baseUrl: null, hasKey: false, defaultModelId: null, models: [], routes: [{ routeId: 'gateway', displayName: 'A', config: { apiKeyEnv: 'A_KEY' }, hasKey: true, machineLocal: false }] } }).success).toBe(true)
+        expect(CollectModelSetupV3ResponseSchema.safeParse({ dsh: { status: 'routes', baseUrl: null, hasKey: false, defaultModelId: null, models: [], routes: [{ routeId: 'gateway', displayName: 'A', api: 'a', models: [], hasKey: true, machineLocal: false }] } }).success).toBe(false)
         // The wrapper says of a session that its proxy can talk to the hub's entry; what it said under the old name is not kept.
         const metadata = MetadataSchema.parse({ path: '/tmp', host: 'h', capabilities: { modelRelay: true, modelCatalogLaunch: true, modelCatalogRoutes: true } })
-        expect(metadata.capabilities).toEqual({ modelRelay: true, modelCatalogLaunch: true })
+        expect(metadata.capabilities).toEqual({ modelRelay: true, modelCatalogLaunch: true, modelCatalogRoutes: true })
     })
 
     it('reads the dsh routes of a machine with every protocol, and tells the wire protocols apart', () => {

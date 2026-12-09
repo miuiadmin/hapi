@@ -111,6 +111,10 @@ export function namesTheSameModel(one: string, other: string): boolean {
 function isMissing(row: ModelCatalogModel): boolean {
     return (row as { missing?: unknown }).missing === true
 }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
 const ALIAS_SEAT_KEYS: ReadonlyArray<[string, string]> = [
     ['opus', 'ANTHROPIC_DEFAULT_OPUS_MODEL'],
     ['sonnet', 'ANTHROPIC_DEFAULT_SONNET_MODEL'],
@@ -253,6 +257,14 @@ export interface CatalogPlanInput {
      * known to be one or the other; a session being started always can.
      */
     canRelay?: boolean
+    /**
+     * The session's process can be given the machine's own dsh routes written
+     * back beside the catalog's — on a machine whose own routes another tool
+     * wrote, that is what puts every model of the catalog into its sessions
+     * (see `buildModelLaunchPlan`). False for a process of an earlier build,
+     * which would refuse such a plan whole.
+     */
+    canMountBeside?: boolean
 }
 
 export interface CatalogPlan {
@@ -685,7 +697,15 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     // on dsh's fixed route, with the machine's own configuration.
     // dsh, on a machine whose own routes another tool wrote (`routes`): that
     // row is left alone, and the fixed route is pointed at the session's proxy
-    // with the gateways reached through the hub under it.
+    // with the gateways reached through the hub under it. A patch replaces the
+    // row whole, so the catalog's routes are mounted in it only where the
+    // machine's own can be written back beside them (`beside`: the runner told
+    // each of them whole, and the session's process takes such a plan) — then
+    // every other gateway is a route of the session too, as on a machine the
+    // hub fills, and each of the machine's own routes lists what the owner
+    // ticked on its gateway besides the models it defines itself. Without it,
+    // a route of the catalog is mounted for one session only, and only under
+    // the name that session gives it (see `mounted`).
     const machineDsh = catalog.machines[machineId]?.dsh
     const ownId = ownSourceId(catalog, machineId, 'dsh')
     const parsed = typeof input.model === 'string' ? parseDshModelValue(input.model) : null
@@ -701,6 +721,13 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     const sessionRoute = parsed ? catalogRouteOf(input.model) : null
     const own = machineDsh?.status === 'managed' ? dshOwnRoute(catalog, machineId, parsed?.route === DSH_OWN_ROUTE ? parsed.modelId : undefined) : undefined
     const ownGateways = heldHere(catalog, machineId, 'dsh')
+    const machineOwnRoutes = machineDsh?.status === 'routes' ? (machineDsh.ownRoutes ?? []) : []
+    /**
+     * This plan writes the machine's own routes back beside the catalog's: a
+     * machine whose own routes another tool wrote, each of them told whole by
+     * its runner, for a process that takes such a plan.
+     */
+    const beside = machineDsh?.status === 'routes' && input.canMountBeside === true && machineOwnRoutes.every((route) => route.config !== undefined)
     let routes: CatalogDshLaunch['routes'] = []
     // The fixed route of a machine whose own routes another tool wrote, as the hub has it pointed at the session's proxy.
     let fixed = input.canRelay === false ? undefined : fixedRoute(catalog, machineId, online,
@@ -726,13 +753,31 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
         // the provider of the session's model up by that name when it resumes the session — without it the session
         // would not open. The same for the model a switch leaves. A model that is under the pointed fixed route too
         // goes on there (see (a)); the route stays for the resume.
-        const kept = new Map<string, CatalogDshRoute>()
+        const mounted = new Map<string, CatalogDshRoute>()
         for (const value of [input.model, input.wasModel]) {
             const named = catalogRouteOf(value)
-            if (!named || kept.has(named.routeName)) continue
-            kept.set(named.routeName, catalogRoute(catalog, named.source, machineId, named.modelId, named.routeName))
+            if (!named || mounted.has(named.routeName)) continue
+            mounted.set(named.routeName, catalogRoute(catalog, named.source, machineId, named.modelId, named.routeName))
         }
-        routes = [...kept.values()]
+        if (beside) {
+            // Every other gateway the machine reaches through the hub that is not one of its own routes and not
+            // under the pointed fixed route: a route of the session, as on a machine the hub fills. A gateway
+            // the session already has a route for keeps the name the session gives it.
+            const sources = new Set([...mounted.values()].map((route) => route.sourceId))
+            for (const source of catalog.sources) {
+                if (!source.dsh || ownGateways.has(source.id) || sources.has(source.id)) continue
+                if (fixed?.models.some((entry) => entry.sourceId === source.id)) continue
+                if (!accessTo(catalog, machineId, source.id, 'dsh', online).available) continue
+                mounted.set(catalogRouteName(source.id), catalogRoute(catalog, source, machineId, currentModelId))
+                sources.add(source.id)
+            }
+        }
+        routes = withinPlanLimit(
+            [...mounted.values()],
+            (route) => route.route === parsed?.route,
+            (route) => modelsOf(catalog, route.sourceId, 'dsh').some((row) => row.shownInPicker && route.models.some((model) => model.id === row.model)),
+            MODEL_LAUNCH_LIMITS.routes,
+        )
     }
     let elsewhere = [...new Set([...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...(fixed?.models.map((entry) => entry.sourceId) ?? [])])]
     // The token is for as many gateways as a plan may name: past that, the fixed route keeps the models of the gateways that fit.
@@ -741,8 +786,65 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
         fixed = { ...fixed, models: fixed.models.filter((entry) => fits.has(entry.sourceId)) }
         elsewhere = [...new Set([...routes.filter((route) => !route.keyHere).map((route) => route.sourceId), ...fixed.models.map((entry) => entry.sourceId)])]
     }
-    const dshLaunch: CatalogDshLaunch | undefined = own || routes.length > 0 || fixed
-        ? { ...(own ? { own } : {}), ...(fixed ? { fixed } : {}), routes }
+    // The machine's own routes, written back beside the catalog's: each as the machine has it, with the models
+    // the session lists on it — its own as it defines them, shown as the route lists them until the owner decides
+    // about one, then the models of the catalog the owner ticked on the gateway the route was filed under.
+    const ownRouteRows: NonNullable<CatalogDshLaunch['ownRoutes']> = []
+    if (beside) {
+        // The model the session is on: the one a switch leaves, else the one its value names — the model picked now is not on it yet.
+        const sessionParsed = typeof (input.purpose === 'switch' ? input.wasModel : input.model) === 'string' ? parseDshModelValue((input.purpose === 'switch' ? input.wasModel : input.model) as string) : null
+        const onThisRoute = (routeId: string, modelId: string): boolean => sessionParsed?.route === routeId && sessionParsed.modelId === modelId
+        const rowOn = (sourceId: string | undefined, modelId: string) => sourceId
+            ? catalog.models.find((row) => row.sourceId === sourceId && row.model === modelId && row.agents.includes('dsh'))
+            : undefined
+        for (const route of machineOwnRoutes) {
+            const { models: defined, ...config } = route.config!
+            const asDefined = new Map<string, Record<string, unknown>>()
+            for (const model of Array.isArray(defined) ? defined : []) {
+                if (isRecord(model) && typeof model.id === 'string') asDefined.set(model.id, model)
+            }
+            const listed: Array<{ model: DshModelEntry; raw?: Record<string, unknown> }> = []
+            for (const model of route.models) {
+                const row = rowOn(route.sourceId, model.id)
+                if (row && !row.shownInPicker && !onThisRoute(route.routeId, model.id)) continue
+                // Said of itself what the machine's definition says, within what a plan may say; the definition goes with it, as it is.
+                const definition = asDefined.get(model.id)
+                listed.push({
+                    model: planModelEntry({
+                        id: model.id,
+                        name: model.name ?? nameWithin(isRecord(definition) ? definition.name : undefined),
+                        contextWindow: boundWithin(isRecord(definition) ? definition.contextWindow : undefined, MODEL_BOUNDS.contextWindow),
+                        maxTokens: boundWithin(isRecord(definition) ? definition.maxTokens : undefined, MODEL_BOUNDS.maxTokens),
+                    }),
+                    ...(definition ? { raw: definition } : {}),
+                })
+            }
+            if (route.sourceId) {
+                for (const row of modelsOf(catalog, route.sourceId, 'dsh')) {
+                    if (route.models.some((model) => model.id === row.model)) continue
+                    if (!row.shownInPicker && !onThisRoute(route.routeId, row.model)) continue
+                    const definition = isRecord(row.dshModel) ? row.dshModel : undefined
+                    listed.push({
+                        // Called what the owner calls it, else what its definition on the gateway does, else by its id.
+                        model: planModelEntry({
+                            id: row.model,
+                            name: nameWithin(row.name) ?? nameWithin(definition?.name),
+                            contextWindow: boundWithin(definition?.contextWindow, MODEL_BOUNDS.contextWindow),
+                            maxTokens: boundWithin(definition?.maxTokens, MODEL_BOUNDS.maxTokens),
+                        }),
+                        ...(definition && definition.id === row.model ? { raw: definition } : {}),
+                    })
+                }
+            }
+            ownRouteRows.push({
+                route: route.routeId,
+                config,
+                models: withinPlanLimit(listed, (entry) => onThisRoute(route.routeId, entry.model.id), () => true, MODEL_LAUNCH_LIMITS.routeModels),
+            })
+        }
+    }
+    const dshLaunch: CatalogDshLaunch | undefined = own || routes.length > 0 || fixed || ownRouteRows.length > 0
+        ? { ...(own ? { own } : {}), ...(fixed ? { fixed } : {}), routes, ...(ownRouteRows.length > 0 ? { ownRoutes: ownRouteRows } : {}) }
         : undefined
     const plan: CatalogPlan = {
         sourceId: null,
@@ -750,7 +852,6 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
         ...(dshLaunch ? { launch: { catalogRevision: catalog.revision, dsh: dshLaunch } } : {}),
     }
     if (elsewhere.length > 0) plan.relay = { sources: elsewhere }
-    const ownRoutes = machineDsh?.status === 'routes' ? (machineDsh.ownRoutes ?? []) : []
 
     // (a) A route of the catalog.
     if (parsed && sourceIdOfCatalogRoute(parsed.route)) {
@@ -758,11 +859,11 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
         const sourceId = canonicalGatewayId(catalog, sourceIdOfCatalogRoute(parsed.route) as string, 'dsh')
         const access = accessTo(catalog, machineId, sourceId, 'dsh', online)
         const onFixed = fixed?.models.some((entry) => entry.sourceId === sourceId && entry.model.id === parsed.modelId)
-        if (routes.some((route) => route.sourceId === sourceId)) {
+        // The routes the plan mounts for this gateway: on a machine that mounts none by itself, only the session's own.
+        const mounted = routes.filter((route) => route.sourceId === sourceId)
+        if (mounted.length > 0) {
             plan.sourceId = sourceId
             if (machineDsh?.status === 'routes') {
-                // The session's route, kept for it alone (see above): its gateway is not one this machine mounts
-                // whatever the state of its key.
                 if (onFixed && access.available) {
                     // The model is under the pointed fixed route too, where the machine's own routes stay beside it:
                     // the session goes on with the same model, named the way this machine reaches it.
@@ -772,11 +873,27 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
                     // keeps it, and the plan says so, so that a new one is not started on it; picked now, it is refused.
                     if (input.purpose === 'switch') return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' } }
                     plan.targetUnavailable = { model: parsed.modelId, reasonCode: access.reasonCode ?? 'unreachable' }
+                } else if (!mounted.some((route) => route.route === parsed.route)) {
+                    // The gateway's route is mounted under another name than the value gives (the one the session gives
+                    // it): the model goes on under the name the plan mounts it by.
+                    const instead = mounted.find((route) => route.models.some((model) => model.id === parsed.modelId))
+                    if (instead) {
+                        plan.model = dshModelValue(instead.route, parsed.modelId)
+                    } else if (input.purpose === 'switch') {
+                        // Listed by none of them: refused when picked now, never run something else.
+                        return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: 'not-mounted' } }
+                    } else {
+                        // A session being started goes on one of the route's models instead.
+                        const first = fixed ? firstFixedModel(catalog, machineId, fixed, online) : undefined
+                        plan.model = first ? dshModelValue(DSH_OWN_ROUTE, first.model.id) : null
+                        plan.sourceId = first?.sourceId ?? ownId ?? null
+                        plan.fallback = { from: input.model ?? '', to: plan.model ?? '', reasonCode: 'not-mounted' }
+                        return plan
+                    }
                 }
             }
         } else if (input.purpose === 'switch') {
             // Picked just now, and the gateway is not mounted on this machine: refuse the pick, never run something else.
-            const access = accessTo(catalog, machineId, sourceId, 'dsh', online)
             return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: access.available ? 'not-mounted' : (access.reasonCode ?? 'unreachable') } }
         } else {
             // The gateway is not in the catalog any more (it was read again at another address, or the catalog was
@@ -800,8 +917,15 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
     }
     // (b) A model of one of the machine's own dsh routes: dsh runs it as it is.
     //     The gateway it names is the one the route was filed under, when it is one.
-    const ownRoute = parsed ? ownRoutes.find((route) => route.routeId === parsed.route) : undefined
+    const ownRoute = parsed ? machineOwnRoutes.find((route) => route.routeId === parsed.route) : undefined
     if (parsed && ownRoute) {
+        // Where the plan writes the route back, the session lists what the plan says and nothing else: a model the
+        // owner unticked is not run when picked now (the list does not offer it).
+        const written = ownRouteRows.find((row) => row.route === ownRoute.routeId)
+        if (written && !written.models.some((entry) => entry.model.id === parsed.modelId)) {
+            if (input.purpose === 'switch') return { sourceId: null, ownGateway: false, unavailable: { model: parsed.modelId, reasonCode: 'not-mounted' } }
+            return { ...plan, sourceId: ownId ?? null, ownGateway: false, model: null, fallback: { from: input.model ?? '', to: '', reasonCode: 'not-mounted' } }
+        }
         plan.sourceId = ownRoute.sourceId ?? null
         plan.ownGateway = true
         return plan
@@ -887,6 +1011,11 @@ export interface CurrentModel {
      * catalog's at all: the runner's own answer is used, as it was.
      */
     canRelay?: boolean
+    /**
+     * Whether the list is for a session whose process can be given the machine's own
+     * dsh routes written back beside the catalog's (see `CatalogPlanInput.canMountBeside`).
+     */
+    canBeside?: boolean
 }
 
 function reasonWords(access: GatewayAccess): string | undefined {
@@ -960,7 +1089,8 @@ export function dshPickerRows(
     catalog: ModelCatalog,
     machineId: string,
     online: OnlineLookup,
-    current?: CurrentModel
+    current?: CurrentModel,
+    canMountBeside: boolean = current?.canBeside === true
 ): DshModelSummary[] {
     const rows: DshModelSummary[] = []
     const parsed = typeof current?.model === 'string' ? parseDshModelValue(current.model) : null
@@ -971,6 +1101,7 @@ export function dshPickerRows(
         model: current?.model ?? null,
         modelSourceId: current?.modelSourceId ?? null,
         online,
+        canMountBeside,
     })
     // The gateway the session's model is on is the one its stored value names, when it names one — also when that
     // gateway cannot be used just now: the plan would move the session elsewhere when it next starts, but the list
@@ -991,10 +1122,6 @@ export function dshPickerRows(
     // with every model the route lists (as it had them before the catalog), then its fixed route as the
     // hub has it point at the session's proxy — the models of the gateways reached through the hub.
     if (machine?.status === 'routes') {
-        // A route of the catalog this session keeps (the model it is on names one, and the machine mounts none by
-        // itself): listed as on a machine the hub fills, in place of the machine's own routes — the process of such a
-        // session has that route, and not those.
-        const kept = plan.launch?.dsh?.routes ?? []
         // The route as the machine lists it first: its own — the gateway behind it, with the models the owner has ticked.
         if (machine.ownSourceId) {
             const ownName = catalog.sources.find((candidate) => candidate.id === machine.ownSourceId)?.name ?? machine.ownSourceId
@@ -1011,7 +1138,101 @@ export function dshPickerRows(
                 })
             }
         }
-        // The route of the catalog this session keeps, as on a machine the hub fills: the gateway's ticked models, and the one the session is on.
+        // The fixed route as the hub points it: the ticked models of the gateways reached through the
+        // hub (and the one the session is on, even when it was unticked), whether the gateway can be
+        // used just now or not — one that cannot is greyed, with the reason.
+        // Built with the session's model kept, as the plan is: past the route's limit its row must still be there.
+        const fixed = fixedRoute(catalog, machineId, online, parsed?.route === DSH_OWN_ROUTE ? { sourceId: current?.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
+        const currentFixed = parsed?.route === DSH_OWN_ROUTE ? fixed?.models.find((entry) => entry.model.id === parsed.modelId) : undefined
+        const pushFixedEntries = (): void => {
+            for (const entry of fixed?.models ?? []) {
+                // The gateway behind the route itself is listed above, as the machine's own.
+                if (entry.sourceId === machine.ownSourceId) continue
+                if (entry !== currentFixed && !catalogRowOf(catalog, entry)?.shownInPicker) continue
+                const row = catalogRowOf(catalog, entry)
+                const source = catalog.sources.find((candidate) => candidate.id === entry.sourceId)
+                rows.push({
+                    modelId: dshModelValue(DSH_OWN_ROUTE, entry.model.id),
+                    // Named as the route lists it.
+                    name: entry.model.name ?? entry.model.id,
+                    sourceId: entry.sourceId,
+                    sourceName: source?.dsh?.routeName ?? source?.name ?? entry.sourceId,
+                    ...withAccess(accessTo(catalog, machineId, entry.sourceId, 'dsh', online), row ?? undefined),
+                    ...isCurrent(entry.sourceId, entry.model.id, DSH_OWN_ROUTE),
+                })
+            }
+        }
+
+        // Where the plan writes the machine's own routes back beside the catalog's, the session has all of them
+        // whichever model it is on, and a route of the catalog for every other gateway it reaches through the hub.
+        const repeated = plan.launch?.dsh?.ownRoutes
+        if (repeated) {
+            const machineOwnRoutes = machine.ownRoutes ?? []
+            // Each of the machine's own routes, with the models the plan lists on it: its own as it defines them
+            // (shown as the route lists them, until the owner decides about one), then the ones the catalog adds.
+            for (const written of repeated) {
+                // The owner's name for this group: what the machine's route shows, else the gateway's name.
+                const ownRoute = machineOwnRoutes.find((route) => route.routeId === written.route)
+                const groupName = ownRoute?.displayName || catalog.sources.find((candidate) => candidate.id === ownRoute?.sourceId)?.name || written.route
+                for (const { model } of written.models) {
+                    rows.push({
+                        modelId: dshModelValue(written.route, model.id),
+                        name: model.name ?? model.id,
+                        ...(ownRoute?.sourceId ? { sourceId: ownRoute.sourceId } : {}),
+                        sourceName: groupName,
+                        available: true,
+                        ...isCurrent(ownRoute?.sourceId, model.id, written.route),
+                    })
+                }
+            }
+            // A route of the catalog for every other gateway with dsh models that is not under the pointed
+            // fixed route — named as the plan mounts it for this session (a gateway the session names by an id
+            // it had keeps that name), else by its route of now: greyed with the reason when it cannot be used.
+            const mounted = plan.launch?.dsh?.routes ?? []
+            const underFixed = new Set(fixed?.models.map((entry) => entry.sourceId))
+            const ownRouteSources = new Set(machineOwnRoutes.map((route) => route.sourceId).filter((id): id is string => Boolean(id)))
+            for (const source of orderedSources(catalog, machineId, 'dsh')) {
+                if (!source.dsh || ownRouteSources.has(source.id) || underFixed.has(source.id)) continue
+                const routeName = mounted.find((route) => route.sourceId === source.id)?.route ?? catalogRouteName(source.id)
+                const access = accessTo(catalog, machineId, source.id, 'dsh', online)
+                let currentListed = false
+                for (const model of modelsOf(catalog, source.id, 'dsh')) {
+                    const current = isCurrent(source.id, model.model, routeName).isCurrent
+                    if (!model.shownInPicker && !current) continue
+                    if (current) currentListed = true
+                    rows.push({
+                        modelId: dshModelValue(routeName, model.model),
+                        name: dshModelLabel(model),
+                        sourceId: source.id,
+                        sourceName: source.dsh?.routeName ?? source.name,
+                        ...withAccess(access, model),
+                        ...(current ? { isCurrent: true } : {}),
+                    })
+                }
+                // The model the session is on stays listed even after it was unticked.
+                if (!currentListed && currentModelId && currentSourceId === source.id) {
+                    rows.push({
+                        modelId: dshModelValue(routeName, currentModelId),
+                        name: currentModelId,
+                        sourceId: source.id,
+                        sourceName: source.dsh?.routeName ?? source.name,
+                        ...withAccess(access),
+                        isCurrent: true,
+                    })
+                }
+            }
+        }
+
+        if (repeated) {
+            pushFixedEntries()
+            return rows
+        }
+
+        // A process of an earlier build (or a runner that told less than each route whole): the machine's own
+        // routes are in the session only while no route of the catalog is — such a one is mounted in their place.
+        // A route of the catalog this session keeps is listed as on a machine the hub fills, in place of the
+        // machine's own routes — the process of such a session has that route, and not those.
+        const kept = plan.launch?.dsh?.routes ?? []
         for (const route of kept) {
             const source = catalog.sources.find((candidate) => candidate.id === route.sourceId)
             if (!source) continue
@@ -1066,28 +1287,7 @@ export function dshPickerRows(
             // The model the session is on stays listed even when the route no longer lists it.
             if (!currentListed && parsed?.route === route.routeId && currentModelId) push(currentModelId, currentModelId)
         }
-        // The fixed route as the hub points it: the ticked models of the gateways reached through the
-        // hub (and the one the session is on, even when it was unticked), whether the gateway can be
-        // used just now or not — one that cannot is greyed, with the reason.
-        // Built with the session's model kept, as the plan is: past the route's limit its row must still be there.
-        const fixed = fixedRoute(catalog, machineId, online, parsed?.route === DSH_OWN_ROUTE ? { sourceId: current?.modelSourceId ?? null, modelId: parsed.modelId } : undefined)
-        const currentFixed = parsed?.route === DSH_OWN_ROUTE ? fixed?.models.find((entry) => entry.model.id === parsed.modelId) : undefined
-        for (const entry of fixed?.models ?? []) {
-            // The gateway behind the route itself is listed above, as the machine's own.
-            if (entry.sourceId === machine.ownSourceId) continue
-            if (entry !== currentFixed && !catalogRowOf(catalog, entry)?.shownInPicker) continue
-            const row = catalogRowOf(catalog, entry)
-            const source = catalog.sources.find((candidate) => candidate.id === entry.sourceId)
-            rows.push({
-                modelId: dshModelValue(DSH_OWN_ROUTE, entry.model.id),
-                // Named as the route lists it.
-                name: entry.model.name ?? entry.model.id,
-                sourceId: entry.sourceId,
-                sourceName: source?.dsh?.routeName ?? source?.name ?? entry.sourceId,
-                ...withAccess(accessTo(catalog, machineId, entry.sourceId, 'dsh', online), row ?? undefined),
-                ...isCurrent(entry.sourceId, entry.model.id, DSH_OWN_ROUTE),
-            })
-        }
+        pushFixedEntries()
         return rows
     }
 

@@ -510,7 +510,7 @@ describe('model catalog plans', () => {
         model: string | null = null,
         purpose: 'spawn' | 'switch' = 'spawn',
         who: OnlineLookup = allOnline,
-        extra: { canRelay?: boolean } = {}
+        extra: { canRelay?: boolean; canMountBeside?: boolean; wasModel?: string | null } = {}
     ) => buildModelLaunchPlan({ catalog: c, machineId: 'm-company', agent: 'dsh', model, online: who, purpose, ...extra })
     const HOME_FIXED = [
         { sourceId: HOME, model: { id: 'glm-5.4' } },
@@ -968,5 +968,135 @@ describe('model catalog plans', () => {
         // With the machine that holds DeepSeek's key offline, its model is greyed, not gone.
         const away = dshPickerRows(catalog(), 'm-home', online('m-home'))
         expect(away.slice(-1).map((row) => [row.available, row.unavailableReason])).toEqual([[false, 'machine-offline']])
+    })
+
+    /** What the machine told whole of its own route: its definition as dsh composes it, the name of its key's variable included. */
+    const OWN_ROUTE_CONFIG = { displayName: 'Company gateway, gpt models', api: 'openai-responses', baseURL: COMPANY_URL, apiKeyEnv: 'COMPANY_DSH_KEY', models: [{ id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', maxTokens: 32000 }] }
+    /** The company machine as a runner that can write the catalog's routes beside its own tells it: each of its own routes whole. */
+    function withWhole(c: ModelCatalog): ModelCatalog {
+        c.machines['m-company']!.dsh!.ownRoutes![0]!.config = structuredClone(OWN_ROUTE_CONFIG)
+        return c
+    }
+    const ASTRA = { id: 'gpt-6.2-astra', name: 'GPT 6.2 Astra', contextWindow: 400000, maxTokens: 64000 }
+    /** The company machine, told whole, with a second gateway spoken to with another protocol and a ticked model its own route does not define. */
+    function besideCatalog(): ModelCatalog {
+        const c = withWhole(withCompany(catalog()))
+        c.sources.push(source(GPT, 'GPT gateway', 'https://gw-a.example.com/v1', { dsh: { protocol: 'openai-responses' } }))
+        c.models.push(row('m_00000021', GPT, 'gpt-x', ['dsh'], true, { dshModel: { id: 'gpt-x', name: 'GPT X', contextWindow: 200000, maxTokens: 64000 } }))
+        c.machines['m-gpt'] = { name: 'GPT box', collectedAt: 8, dsh: { status: 'managed', ownSourceId: GPT, defaultModelId: 'gpt-x', ownModels: [{ id: 'gpt-x', name: 'GPT X', contextWindow: 200000, maxTokens: 64000 }] } }
+        c.models.push(row('m_00000022', COMPANY, 'gpt-6.2-astra', ['dsh'], true, { dshModel: ASTRA }))
+        return c
+    }
+
+    it('on a machine whose own dsh routes another tool wrote, told whole by a runner that can write them back beside the catalog\'s: every other gateway it reaches is a route of the session, and each of its own routes lists what the owner ticked', () => {
+        const c = besideCatalog()
+        const { models: _defined, ...definition } = OWN_ROUTE_CONFIG
+        const result = companyPlan(c, null, 'spawn', allOnline, { canMountBeside: true })
+        // The machine's own route as the machine has it, without its model list, with the models the session lists on it:
+        // its own as it defines them, then the model the owner ticked on its gateway that the route itself does not define.
+        expect(result.launch?.dsh?.ownRoutes).toEqual([{
+            route: 'gateway',
+            config: definition,
+            models: [
+                { model: { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', maxTokens: 32000 }, raw: OWN_ROUTE_CONFIG.models[0] },
+                { model: ASTRA, raw: ASTRA },
+            ],
+        }])
+        // The other gateway the machine reaches through the hub: a route of the session, as on a machine the hub fills.
+        expect(result.launch?.dsh?.routes.map((route) => [route.route, route.sourceId, route.api, route.keyHere])).toEqual([['hapi-dddddddd', GPT, 'openai-responses', false]])
+        // Nothing of the machine's own routes under the pointed fixed route; the rest as for any session.
+        expect(result.launch?.dsh?.fixed?.models.map((entry) => entry.sourceId)).toEqual([DS, HOME, HOME, HOME, DS, HOME])
+        expect(result.relay).toEqual({ sources: [GPT, DS, HOME] })
+        expect(result).toMatchObject({ model: dshModelValue('deepseek-official', 'deepseek-v4-flash'), sourceId: DS, ownGateway: false })
+        expect(ModelLaunchPlanSchema.safeParse(result.launch).success).toBe(true)
+        // The name of where the key lives is in it, no key.
+        expect(JSON.stringify(result.launch)).toContain('"apiKeyEnv":"COMPANY_DSH_KEY"')
+        expect(JSON.stringify(result.launch)).not.toMatch(/"apiKey"/)
+
+        // The machine that holds the other gateway's key is away: its route is not mounted; the machine's own routes still are.
+        const away = companyPlan(c, null, 'spawn', online('m-company'), { canMountBeside: true })
+        expect(away.launch?.dsh?.routes).toEqual([])
+        expect(away.launch?.dsh?.ownRoutes?.[0]?.route).toBe('gateway')
+
+        // Without the word that the session's process takes it (one of an earlier build): the row is left alone, as before.
+        const before = companyPlan(c)
+        expect(before.launch?.dsh?.ownRoutes).toBeUndefined()
+        expect(before.launch?.dsh?.routes).toEqual([])
+        // Nor for a machine whose routes the runner told less than whole.
+        const less = besideCatalog()
+        delete less.machines['m-company']!.dsh!.ownRoutes![0]!.config
+        expect(companyPlan(less, null, 'spawn', allOnline, { canMountBeside: true }).launch?.dsh?.ownRoutes).toBeUndefined()
+
+        // Picked now, a model of the other gateway: kept on its route, with the machine's own routes beside it.
+        const picked = companyPlan(c, dshModelValue('hapi-dddddddd', 'gpt-x'), 'switch', allOnline, { canMountBeside: true })
+        expect(picked).toMatchObject({ sourceId: GPT, ownGateway: false })
+        expect(picked.model).toBeUndefined()
+        expect(picked.launch?.dsh?.routes.map((route) => route.route)).toEqual(['hapi-dddddddd'])
+        expect(picked.launch?.dsh?.ownRoutes?.[0]?.route).toBe('gateway')
+        // The gateway away: refused, as any other's.
+        expect(companyPlan(c, dshModelValue('hapi-dddddddd', 'gpt-x'), 'switch', online('m-company'), { canMountBeside: true })).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'gpt-x', reasonCode: 'machine-offline' } })
+
+        // A model of the machine's own route the route itself does not define: run as its own, on the route that lists it now.
+        const own = companyPlan(c, dshModelValue('gateway', 'gpt-6.2-astra'), 'switch', allOnline, { canMountBeside: true })
+        expect(own).toMatchObject({ sourceId: COMPANY, ownGateway: true })
+        expect(own.launch?.dsh?.ownRoutes?.[0]?.models.map((entry) => entry.model.id)).toEqual(['gpt-6.1-sol', 'gpt-6.2-astra'])
+        // A switch from the other gateway's route: that route stays mounted for the resume, beside the machine's own.
+        const switched = buildModelLaunchPlan({ catalog: c, machineId: 'm-company', agent: 'dsh', model: dshModelValue('gateway', 'gpt-6.2-astra'), wasModel: dshModelValue('hapi-dddddddd', 'gpt-x'), online: allOnline, purpose: 'switch', canMountBeside: true })!
+        expect(switched.launch?.dsh?.routes.map((route) => route.route)).toEqual(['hapi-dddddddd'])
+        expect(switched.relay).toEqual({ sources: [GPT, DS, HOME] })
+
+        // The owner unticks that model: it is no longer written into the route, and a pick of it now is refused — never run as something else.
+        c.models.find((model) => model.id === 'm_00000022')!.shownInPicker = false
+        expect(companyPlan(c, null, 'spawn', allOnline, { canMountBeside: true }).launch?.dsh?.ownRoutes?.[0]?.models.map((entry) => entry.model.id)).toEqual(['gpt-6.1-sol'])
+        expect(companyPlan(c, dshModelValue('gateway', 'gpt-6.2-astra'), 'switch', allOnline, { canMountBeside: true })).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'gpt-6.2-astra', reasonCode: 'not-mounted' } })
+        // A session that is on it keeps it, for the resume.
+        c.machines['m-company']!.dsh!.defaultModelId = 'gpt-6.2-astra'
+        expect(companyPlan(c, dshModelValue('gateway', 'gpt-6.2-astra'), 'spawn', allOnline, { canMountBeside: true })).toMatchObject({ sourceId: COMPANY, ownGateway: true })
+        expect(companyPlan(c, dshModelValue('gateway', 'gpt-6.2-astra'), 'spawn', allOnline, { canMountBeside: true }).launch?.dsh?.ownRoutes?.[0]?.models.map((entry) => entry.model.id)).toEqual(['gpt-6.1-sol', 'gpt-6.2-astra'])
+        c.machines['m-company']!.dsh!.defaultModelId = 'deepseek-v4-flash'
+        c.models.find((model) => model.id === 'm_00000022')!.shownInPicker = true
+    })
+
+    it('lists for dsh on a machine whose own routes are written back beside the catalog\'s: its own fixed route, its own routes with what the owner ticked, a route for every other gateway, then the pointed route\\\'s — every model the owner ticked, on the machine', () => {
+        const c = besideCatalog()
+        const rows = dshPickerRows(c, 'm-company', allOnline, undefined, true)
+        expect(rows.map((row) => [row.modelId, row.name, row.sourceId, row.sourceName, row.available ?? true])).toEqual([
+            [dshModelValue('deepseek-official', 'deepseek-v4-flash'), 'deepseek-v4-flash', DS, 'DeepSeek', true],
+            [dshModelValue('gateway', 'gpt-6.1-sol'), 'GPT 6.1 Sol', COMPANY, 'Company gateway, gpt models', true],
+            [dshModelValue('gateway', 'gpt-6.2-astra'), 'GPT 6.2 Astra', COMPANY, 'Company gateway, gpt models', true],
+            [dshModelValue('hapi-dddddddd', 'gpt-x'), 'GPT X', GPT, 'GPT gateway', true],
+            [dshModelValue('deepseek-official', 'glm-5.4'), 'glm-5.4', HOME, 'Home gateway', true],
+            [dshModelValue('deepseek-official', 'glm-5.3-flash'), 'glm-5.3-flash', HOME, 'Home gateway', true],
+            [dshModelValue('deepseek-official', 'glm-5.3'), 'GLM-5.3', HOME, 'Home gateway', true],
+        ])
+        // Every ticked dsh model the machine can use is on the list.
+        const ticked = c.models.filter((model) => model.agents.includes('dsh') && model.shownInPicker).map((model) => model.model).sort()
+        expect(rows.map((row) => JSON.parse(row.modelId)[1]).sort()).toEqual(ticked)
+        // The machine that holds the other gateway's key is away: its model stays listed, greyed, with the reason.
+        const away = dshPickerRows(c, 'm-company', online('m-company'), undefined, true)
+        expect(away.find((row) => row.modelId === dshModelValue('hapi-dddddddd', 'gpt-x'))).toMatchObject({ available: false, unavailableReason: 'machine-offline' })
+        expect(away.find((row) => row.modelId === dshModelValue('gateway', 'gpt-6.1-sol'))).toMatchObject({ available: true })
+        // The row of the session's own model, on its own route and on a route of the catalog, is the one marked current.
+        const onOwn = dshPickerRows(c, 'm-company', allOnline, { model: dshModelValue('gateway', 'gpt-6.2-astra'), modelSourceId: COMPANY, canBeside: true })
+        expect(onOwn.filter((row) => row.isCurrent).map((row) => row.modelId)).toEqual([dshModelValue('gateway', 'gpt-6.2-astra')])
+        const onGpt = dshPickerRows(c, 'm-company', allOnline, { model: dshModelValue('hapi-dddddddd', 'gpt-x'), modelSourceId: GPT, canBeside: true })
+        expect(onGpt.filter((row) => row.isCurrent).map((row) => row.modelId)).toEqual([dshModelValue('hapi-dddddddd', 'gpt-x')])
+        // A session that names the other gateway by an id it had: its route is mounted under that name, and its rows name it so.
+        c.sources.find((source) => source.id === GPT)!.dshFormerIds = ['src_99999999']
+        const byOldName = dshModelValue('hapi-99999999', 'gpt-x')
+        expect(companyPlan(c, byOldName, 'spawn', allOnline, { canMountBeside: true }).launch?.dsh?.routes.map((route) => route.route)).toEqual(['hapi-99999999'])
+        const onOld = dshPickerRows(c, 'm-company', allOnline, { model: byOldName, modelSourceId: GPT, canBeside: true })
+        expect(onOld.filter((row) => row.sourceId === GPT).map((row) => [row.modelId, row.isCurrent === true])).toEqual([[byOldName, true]])
+        expect(onOld.filter((row) => row.sourceId === COMPANY).map((row) => row.modelId)).toEqual([dshModelValue('gateway', 'gpt-6.1-sol'), dshModelValue('gateway', 'gpt-6.2-astra')])
+        // A switch to the gateway's name of now: that route is mounted, and the one the session names stays beside it, for the resume.
+        const toNow = companyPlan(c, dshModelValue('hapi-dddddddd', 'gpt-x'), 'switch', allOnline, { canMountBeside: true, wasModel: byOldName })!
+        expect(toNow).toMatchObject({ sourceId: GPT, ownGateway: false })
+        expect(toNow.model).toBeUndefined()
+        expect(toNow.launch?.dsh?.routes.map((route) => route.route)).toEqual(['hapi-dddddddd', 'hapi-99999999'])
+        // A session whose process is of an earlier build: the list as before — the machine's own routes only while it is on none of the catalog's.
+        const earlier = dshPickerRows(c, 'm-company', allOnline, { model: byOldName, modelSourceId: GPT })
+        expect(earlier.some((row) => row.sourceId === COMPANY)).toBe(false)
+        expect(earlier.filter((row) => row.isCurrent).map((row) => row.modelId)).toEqual([byOldName])
+        expect(dshPickerRows(c, 'm-company', allOnline).some((row) => row.sourceId === GPT)).toBe(false)
     })
 })

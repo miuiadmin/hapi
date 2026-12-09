@@ -7,6 +7,7 @@ import {
     MODEL_CATALOG_READ_VERSION,
     dshModelValue,
     type CollectModelSetupV2Response,
+    type CollectModelSetupV3Response,
     type ModelCatalog,
     type ProbeModelSourcesRequest,
     type ProbeModelSourcesResponse,
@@ -112,6 +113,27 @@ function routesReportWithFixed(): CollectModelSetupV2Response {
     }
 }
 
+/** What a runner that can write the catalog's routes beside the machine's own says of the same routes: each one whole, the name of its key's variable included — never a key. */
+function routesReportWhole(): CollectModelSetupV3Response {
+    return {
+        dsh: {
+            ...routesReportWithFixed().dsh!,
+            routes: Object.entries(ROUTES).map(([routeId, config]) => ({ routeId, displayName: config.displayName as string, config: structuredClone(config), hasKey: READ[routeId]!.hasKey, machineLocal: READ[routeId]!.machineLocal })),
+        },
+    }
+}
+
+/** Another machine whose one dsh route leads to a gateway spoken to with another protocol: on the machine with routes, a route of the catalog beside its own. */
+const GX_URL = 'https://gw-x.example.com/v1'
+function gxReport(): CollectModelSetupV2Response {
+    return {
+        dsh: {
+            status: 'routes', baseUrl: null, hasKey: false, defaultModelId: 'gpt-x', models: [{ id: 'gpt-x', name: 'GPT X' }],
+            routes: [{ routeId: 'gx', displayName: 'GX', api: 'openai-responses', baseUrl: GX_URL, models: [{ id: 'gpt-x', name: 'GPT X' }], hasKey: true, machineLocal: false }],
+        },
+    }
+}
+
 function homeReport(): CollectModelSetupV2Response {
     return {
         claude: { status: 'managed', baseUrl: HOME_URL, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } },
@@ -129,6 +151,8 @@ const rowsOf = (catalog: ModelCatalog, sourceId: string | undefined) => catalog.
 
 const OLD_RUNNER = [MACHINE_CAPABILITIES.ModelCatalog]
 const CURRENT = [MACHINE_CAPABILITIES.ModelCatalog, MACHINE_CAPABILITIES.ModelRelay]
+/** A runner that tells each of its machine's own dsh routes whole, and writes them back beside the catalog's in a session it starts. */
+const BESIDE = [...CURRENT, MACHINE_CAPABILITIES.ModelCatalogBesideOwnRoutes]
 
 function machine(id: string, capabilities: readonly string[] = CURRENT, active = true): Machine {
     return { id, namespace: 'default', active, metadata: { host: `${id}.local`, displayName: id, capabilities: [...capabilities] } } as unknown as Machine
@@ -460,10 +484,12 @@ interface Harness {
     collectCalls: string[]
     collectRequests: unknown[]
     probeCalls: Array<{ machineId: string; request: ProbeModelSourcesRequest }>
-    reports: Record<string, CollectModelSetupV2Response | Error>
+    reports: Record<string, CollectModelSetupV2Response | CollectModelSetupV3Response | Error>
     relay: { catalogs: Array<ModelCatalog | null>; tokens: Array<{ sessionId: string; machine: string; gateways: Array<{ sourceId: string; agent: string }> }> }
     clock: { now: number }
     changed: number[]
+    /** What the hub knows of a session: whether it is running, and what its process said it can do. */
+    sessions: Record<string, { active?: boolean; metadata?: { modelSourceId?: string; capabilities?: Record<string, boolean> } | null }>
 }
 
 function setup(machines: Array<[string, Machine]>): Harness {
@@ -480,6 +506,7 @@ function setup(machines: Array<[string, Machine]>): Harness {
         relay: { catalogs: [], tokens: [] },
         clock: { now: 1_000 },
         changed: [],
+        sessions: {},
     }
     const deps: ModelCatalogServiceDeps = {
         dataDir: () => harness.dir,
@@ -499,7 +526,7 @@ function setup(machines: Array<[string, Machine]>): Harness {
         },
         listMachines: () => [...harness.machines.values()],
         getMachine: (machineId) => harness.machines.get(machineId),
-        getSession: () => undefined,
+        getSession: (sessionId) => harness.sessions[sessionId],
         onCatalogChanged: () => { harness.changed.push(1) },
         now: () => harness.clock.now,
         relay: {
@@ -762,6 +789,105 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         expect(kept!.unavailable).toBeUndefined()
     }, SLOW)
 
+    it('asks a runner that can write the catalog\'s routes beside the machine\'s own for each of its routes whole, and reads a machine again that was read before its runner could', async () => {
+        const h = setup([['m-work', machine('m-work', BESIDE)]])
+        h.reports['m-work'] = routesReportWhole()
+        await h.service.collectMachine('m-work')
+        expect(h.collectRequests).toEqual([{ shape: 3 }])
+        // Kept with each route, as the machine has it: the name of where its key lives is in it, no key.
+        const catalog = (await stored(h))!
+        expect(ownRoutesOf(catalog).map((route) => [route.routeId, route.config?.apiKeyEnv])).toEqual(Object.entries(ROUTES).map(([routeId, config]) => [routeId, config.apiKeyEnv]))
+        expect(JSON.stringify(catalog)).not.toMatch(/"apiKey"/)
+        // The page never sees a route's configuration.
+        expect(JSON.stringify(await h.service.status())).not.toContain('apiKeyEnv')
+
+        // A runner of the build before: asked as it was, and nothing of its routes is kept whole.
+        const before = setup([['m-work', machine('m-work', CURRENT)]])
+        await before.service.collectMachine('m-work')
+        expect(before.collectRequests).toEqual([{ shape: 2 }])
+        expect(ownRoutesOf(await stored(before)).every((route) => route.config === undefined)).toBe(true)
+        // Its runner is updated and registers again: the machine is read once more, whole this time — what was read stays until then.
+        before.machines.set('m-work', machine('m-work', BESIDE))
+        before.reports['m-work'] = routesReportWhole()
+        await before.service.ensureCollected('m-work')
+        expect(before.collectRequests).toEqual([{ shape: 2 }, { shape: 3 }])
+        expect(ownRoutesOf(await stored(before)).every((route) => route.config !== undefined)).toBe(true)
+        // And not again for the same reason.
+        await before.service.ensureCollected('m-work')
+        expect(before.collectRequests).toHaveLength(2)
+    }, SLOW)
+
+    it('writes the machine\'s own routes back beside the catalog\'s for its dsh sessions: every model the owner ticked is on the machine, and a session whose process is of an earlier build gets the plan of before', async () => {
+        const h = setup([['m-work', machine('m-work', BESIDE)], ['m-home', machine('m-home')], ['m-gx', machine('m-gx', CURRENT)]])
+        h.reports['m-work'] = routesReportWhole()
+        h.reports['m-home'] = homeReport()
+        h.reports['m-gx'] = gxReport()
+        await h.service.collectMachine('m-work')
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-gx')
+        const catalog = (await stored(h))!
+        const homeId = catalog.machines['m-home']!.dsh!.ownSourceId!
+        const dsId = catalog.machines['m-work']!.dsh!.ownSourceId!
+        const gxId = catalog.machines['m-gx']!.dsh!.ownRoutes![0]!.sourceId!
+        // What each of the machine's routes says about itself, without its model list.
+        const definitionOf = (routeId: string): Record<string, unknown> => { const { models: _models, ...definition } = ROUTES[routeId]!; return definition }
+        // A new session: the machine's own routes repeated, each as the machine has it with the models it defines itself; a route of the catalog for the
+        // other gateway spoken to with another protocol, reached through the machine that holds its key; the fixed route as for any session.
+        const plan = (await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 's-new' }))!
+        const repeated = plan.launch!.dsh!.ownRoutes!
+        expect(repeated.map((route) => route.route)).toEqual(Object.keys(ROUTES))
+        for (const [routeId, config] of Object.entries(ROUTES)) {
+            const route = repeated.find((candidate) => candidate.route === routeId)!
+            expect(route.config).toEqual(definitionOf(routeId))
+            expect(route.models).toEqual((config.models as Record<string, unknown>[]).map((definition) => ({ model: expect.objectContaining({ id: definition.id }), raw: definition })))
+        }
+        expect(plan.launch!.dsh!.routes!.map((route) => [route.route, route.sourceId, route.api])).toEqual([[`hapi-${gxId.slice(4)}`, gxId, 'openai-responses']])
+        expect(plan.launch!.dsh!.fixed!.models.map((entry) => [entry.sourceId, entry.model.id])).toEqual([[dsId, 'deepseek-v4-flash'], [homeId, 'glm-5.3']])
+        expect(plan.launch!.relay).toEqual({ token: 'token-1-of-s-new', sources: [gxId, dsId, homeId] })
+        expect(plan).toMatchObject({ model: dshModelValue('deepseek-official', 'deepseek-v4-flash'), sourceId: dsId })
+        expect(JSON.stringify(plan.launch)).not.toMatch(/"apiKey"/)
+
+        // The picker of the machine: every route of its own with its models, the other gateway's model on its route, the pointed route's — every ticked dsh model it can use.
+        const rows = (await h.service.listDshModels('m-work'))!.availableModels!
+        expect(rows.map((row) => [row.modelId, row.sourceId, row.available ?? true])).toEqual([
+            [dshModelValue('deepseek-official', 'deepseek-v4-flash'), dsId, true],
+            ...Object.entries(ROUTES).flatMap(([routeId, route]) => (route.models as Record<string, unknown>[]).map((definition) => [dshModelValue(routeId, definition.id as string), sourceOfRoute(catalog, routeId)?.id, true])),
+            [dshModelValue(`hapi-${gxId.slice(4)}`, 'gpt-x'), gxId, true],
+            [dshModelValue('deepseek-official', 'glm-5.3'), homeId, true],
+        ])
+        // Every ticked dsh model the machine can use is on the list — and nothing else but a model of one of its own routes that was filed under no gateway.
+        const ticked = catalog.models.filter((model) => model.agents.includes('dsh') && model.shownInPicker).map((model) => model.model).sort()
+        const listed = rows.map((row) => JSON.parse(row.modelId)[1])
+        expect(listed.filter((id) => id !== 'vendor-m-1').sort()).toEqual(ticked)
+        // The machine that holds the other gateway's key is away: its model stays listed, greyed, with the reason.
+        h.machines.set('m-gx', machine('m-gx', CURRENT, false))
+        const greyed = (await h.service.listDshModels('m-work'))!.availableModels!
+        expect(greyed.find((row) => row.sourceId === gxId)).toMatchObject({ available: false, unavailableReason: 'machine-offline' })
+        // Its route is not mounted, and a pick of its model is refused.
+        const away = (await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 's-away' }))!
+        expect(away.launch!.dsh!.routes).toEqual([])
+        expect(away.launch!.dsh!.ownRoutes).toHaveLength(7)
+        expect(await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue(`hapi-${gxId.slice(4)}`, 'gpt-x'), sessionId: 's-away', purpose: 'switch' })).toEqual({ sourceId: null, ownGateway: false, unavailable: { model: 'gpt-x', reasonCode: 'machine-offline' } })
+        h.machines.set('m-gx', machine('m-gx', CURRENT))
+
+        // A pick of that model for a running session whose process said it takes such a plan: kept on its route, the machine's own beside it.
+        h.sessions['s-live'] = { active: true, metadata: { capabilities: { modelRelay: true, modelCatalogRoutes: true } } }
+        const picked = (await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue(`hapi-${gxId.slice(4)}`, 'gpt-x'), sessionId: 's-live', purpose: 'switch' }))!
+        expect(picked).toMatchObject({ sourceId: gxId, ownGateway: false })
+        expect(picked.launch!.dsh!.routes!.map((route) => route.sourceId)).toEqual([gxId])
+        expect(picked.launch!.dsh!.ownRoutes).toHaveLength(7)
+        // A session whose process is of an earlier build: such a plan it would refuse whole — it gets the plan of before, its row untouched.
+        h.sessions['s-old'] = { active: true, metadata: { capabilities: { modelRelay: true } } }
+        const old = (await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 's-old' }))!
+        expect(old.launch!.dsh!.ownRoutes).toBeUndefined()
+        expect(old.launch!.dsh!.routes).toEqual([])
+        // A pick of the other gateway's model for it still runs — on the one route of the catalog mounted in place of the machine's own, as before this build.
+        const viaAlias = (await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue(`hapi-${gxId.slice(4)}`, 'gpt-x'), sessionId: 's-old', purpose: 'switch' }))!
+        expect(viaAlias).toMatchObject({ sourceId: gxId, ownGateway: false })
+        expect(viaAlias.launch!.dsh!.ownRoutes).toBeUndefined()
+        expect(viaAlias.launch!.dsh!.routes!.map((route) => route.route)).toEqual([`hapi-${gxId.slice(4)}`])
+    }, SLOW)
+
     it('lets the other machines use those gateways through it, while it is connected', async () => {
         const h = setup([['m-work', machine('m-work')], ['m-home', machine('m-home')]])
         h.reports['m-home'] = homeReport()
@@ -859,7 +985,7 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         engine.setModelRelay(new ModelRelayService({ dataDir: dir }))
         const gateway = engine as unknown as { rpcGateway: RpcGateway }
         const calls = { configured: [] as Array<{ config: unknown; extra: unknown }> }
-        const reports: Record<string, CollectModelSetupV2Response> = { 'm-home': homeReport(), 'm-work': routesReport() }
+        const reports: Record<string, CollectModelSetupV2Response | CollectModelSetupV3Response> = { 'm-home': homeReport(), 'm-work': routesReport() }
         gateway.rpcGateway.collectModelSetup = (async (machineId: string) => structuredClone(reports[machineId] ?? routesReport())) as never
         gateway.rpcGateway.probeModelSources = (async (_machineId: string, request: ProbeModelSourcesRequest) => ({
             results: request.sources.map((source) => ({ id: source.id, claude: { state: 'reachable' as const, reasonCode: 'ok' }, dsh: { state: 'reachable' as const, reasonCode: 'ok' } })),
@@ -986,6 +1112,64 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         await engine.applySessionConfig(old.id, { model: dshModelValue('deepseek-official', 'deepseek-v4-flash') })
         expect(calls.configured.at(-1)).toEqual({ config: { model: dshModelValue('deepseek-official', 'deepseek-v4-flash') }, extra: undefined })
         expect(engine.getSession(old.id)?.metadata?.modelSourceId).toBe(catalog.machines['m-work']!.dsh!.ownSourceId)
+    }, SLOW)
+
+    it('on the machine with routes whose runner can write its own routes back beside the catalog\'s: a new session gets both, a running session whose process said it takes such a plan too — and one of an earlier build the plan of before', async () => {
+        const { dir, engine, gateway, calls, reports, addMachine } = make()
+        reports['m-work'] = routesReportWhole()
+        reports['m-gx'] = gxReport()
+        addMachine('m-gx', CURRENT)
+        // The machine's runner, of the build that can: what it says of itself on its socket.
+        const machines = engine as unknown as { machineCache: { getMachine(machineId: string): Machine } }
+        machines.machineCache.getMachine('m-work')!.metadata!.capabilities = [...BESIDE]
+        await engine.getModelCatalog().collectMachine('m-work')
+        await engine.getModelCatalog().collectMachine('m-home')
+        await engine.getModelCatalog().collectMachine('m-gx')
+        const catalog = await read(dir)
+        const homeId = catalog.machines['m-home']!.dsh!.ownSourceId!
+        const dsId = catalog.machines['m-work']!.dsh!.ownSourceId!
+        const gxId = catalog.machines['m-gx']!.dsh!.ownRoutes![0]!.sourceId!
+        const gxRoute = `hapi-${gxId.slice(4)}`
+        const given: Array<{ method: string; params: { launch?: { dsh?: { routes: unknown[]; ownRoutes?: unknown[]; fixed?: unknown }; relay?: { sources: string[] } } } }> = []
+        ;(gateway.rpcGateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = (async (method: string, params: unknown) => {
+            given.push({ method, params: params as never })
+            return { type: 'success', sessionId: 'spawned' }
+        }) as never
+        // A new session there: the machine's own routes written back, each as the machine has it; the other gateway's model on a route
+        // of the catalog beside them; the fixed route pointed as for any session; a token for what is reached through the hub.
+        await gateway.rpcGateway.spawnSession('m-work', '/tmp/project', 'dsh', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'work-beside')
+        const launch = given.find((call) => call.method === 'm-work:spawn-happy-session')!.params.launch!
+        expect(launch.dsh!.ownRoutes!.map((route) => (route as { route: string }).route)).toEqual(Object.keys(ROUTES))
+        expect(launch.dsh!.routes).toEqual([expect.objectContaining({ route: gxRoute, sourceId: gxId, api: 'openai-responses', keyHere: false })])
+        expect((launch.dsh!.fixed as { models: Array<{ sourceId: string }> }).models.map((entry) => entry.sourceId)).toEqual([dsId, homeId])
+        expect(launch.relay!.sources).toEqual([gxId, dsId, homeId])
+        expect(JSON.stringify(launch)).not.toMatch(/"apiKey"/)
+
+        // The session's picker: every group of the machine, then the other gateway's model on its route, then the pointed route's.
+        const current = session(engine, 'routes-beside', 'm-work', { modelCatalogLaunch: true, modelRelay: true, modelCatalogRoutes: true })
+        const rows = (await engine.listDshModelsForSession(current.id)).availableModels!
+        expect(rows.map((row) => (JSON.parse(row.modelId) as string[]).join(' '))).toEqual([
+            'deepseek-official deepseek-v4-flash',
+            ...Object.keys(ROUTES).flatMap((routeId) => routeModels(routeId).map((definition) => `${routeId} ${definition.id}`)),
+            `${gxRoute} gpt-x`,
+            'deepseek-official glm-5.3',
+        ])
+        // Picking that model: the process is given the plan with the machine's own routes beside the catalog's.
+        await engine.applySessionConfig(current.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        const pushed = calls.configured.at(-1)!.extra as { respawn: boolean; launch: { dsh: { routes: Array<{ route: string }>; ownRoutes?: unknown[] } } }
+        expect(pushed.respawn).toBe(true)
+        expect(pushed.launch.dsh.routes.map((route) => route.route)).toEqual([gxRoute])
+        expect(pushed.launch.dsh.ownRoutes).toHaveLength(7)
+        expect(engine.getSession(current.id)?.metadata?.modelSourceId).toBe(gxId)
+
+        // A session whose process is of an earlier build: its list does not offer the other gateway's model, and a plan for it
+        // carries none of the machine's own routes — the row is left alone, as before.
+        const earlier = session(engine, 'routes-earlier', 'm-work', { modelCatalogLaunch: true, modelRelay: true })
+        expect((await engine.listDshModelsForSession(earlier.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(false)
+        await engine.applySessionConfig(earlier.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        const kept = calls.configured.at(-1)!.extra as { launch: { dsh: { routes: Array<{ route: string }>; ownRoutes?: unknown[] } } }
+        expect(kept.launch.dsh.ownRoutes).toBeUndefined()
+        expect(kept.launch.dsh.routes.map((route) => route.route)).toEqual([gxRoute])
     }, SLOW)
 
     it('does not offer a gateway through a machine whose runner is connected but of a build that cannot make the call for it, and says that machine needs an update', async () => {

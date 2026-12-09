@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { MODEL_CATALOG_READ_VERSION, type CollectModelSetupResponse, type CollectModelSetupV2Response, type ModelCatalog } from '@hapi/protocol/modelCatalog'
+import { MODEL_CATALOG_READ_VERSION, ModelCatalogSchema, type CollectModelSetupResponse, type CollectModelSetupV2Response, type CollectModelSetupV3Response, type ModelCatalog } from '@hapi/protocol/modelCatalog'
 import { __resetSettingsReadCacheForTests, getSettingsFile, writeSettings, type Settings } from './settings'
 import {
     MAX_CATALOG_SOURCES,
@@ -317,6 +317,31 @@ describe('a runner\'s answer, whichever shape it comes in', () => {
         })
         // Nothing said, nothing kept.
         expect(machineReportOf({})).toEqual({})
+    })
+
+    it('reads a route told whole (the read of shape 3) as the reduced picture beside its definition, and keeps that definition with the route in the catalog', () => {
+        const definition = { displayName: 'Gateway A', api: 'openai-responses', baseURL: `${GW}/v1`, apiKeyEnv: 'GW_A_DSH_KEY', reasoning: 'high', models: [{ id: 'gpt-x', name: 'GPT X', maxTokens: 128000 }] }
+        const answer: CollectModelSetupV3Response = {
+            claude: { status: 'managed', baseUrl: HOME, authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats },
+            dsh: { status: 'routes', baseUrl: null, hasKey: false, defaultModelId: null, models: [], ownLlmConfig: { maxTokens: 1 }, routes: [{ routeId: 'gateway', displayName: 'Gateway A', config: definition, hasKey: true, machineLocal: false }] },
+        }
+        const report = machineReportOf(answer)
+        expect(report.dsh?.routes).toEqual([route({ config: definition })])
+        // Kept with the route in the catalog — what a launch plan writes back beside the catalog's routes. The name of
+        // where the key lives is in it; no key is.
+        const catalog = mergeCollectedSetup(null, 'm1', 'One', report, 1000)
+        const filed = catalog.sources.find((source) => source.dsh)!
+        expect(catalog.machines.m1?.dsh?.ownRoutes).toEqual([{ routeId: 'gateway', displayName: 'Gateway A', sourceId: filed.id, models: [{ id: 'gpt-x', name: 'GPT X' }], config: definition }])
+        expect([filed.dsh?.protocol, filed.dsh?.provider]).toEqual(['openai-responses', { reasoning: 'high' }])
+        expect(ModelCatalogSchema.safeParse(catalog).success).toBe(true)
+        expect(JSON.stringify(catalog)).toContain('"apiKeyEnv":"GW_A_DSH_KEY"')
+        expect(JSON.stringify(catalog)).not.toMatch(/"apiKey"/)
+        // A credential written into the definition: a route the hub cannot repeat — the machine's dsh is left alone, as before.
+        const withSecret = machineReportOf({ ...answer, dsh: { ...answer.dsh!, routes: [{ routeId: 'gateway', displayName: 'Gateway A', config: { ...definition, apiKey: 'written-into-the-route' }, hasKey: true, machineLocal: false }] } })
+        const held = mergeCollectedSetup(null, 'm1', 'One', withSecret, 1000)
+        expect(held.machines.m1?.dsh).toMatchObject({ status: 'legacy' })
+        expect(held.machines.m1?.dsh?.ownRoutes).toBeUndefined()
+        expect(JSON.stringify(held)).not.toContain('written-into-the-route')
     })
 
     it('keeps of an older runner\'s answer, which carries key values, only whether there is a key; its routes are reduced to what the current shape sends', () => {

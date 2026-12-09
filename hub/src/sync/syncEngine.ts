@@ -10031,6 +10031,7 @@ export class SyncEngine {
                 model: session.model,
                 modelSourceId: session.metadata?.modelSourceId,
                 canRelay: session.metadata?.capabilities?.modelRelay === true,
+                canBeside: session.metadata?.capabilities?.modelCatalogRoutes === true,
             })
             if (fromCatalog) {
                 // The live process alone knows which model the session is on right now and which reasoning efforts it offers.

@@ -46,6 +46,13 @@ export const MACHINE_CAPABILITIES = {
     ModelCatalog: RPC_METHODS.CollectModelSetup,
     /** The runner holds its machine's keys itself: it answers the keyless read, probes with its own keys, starts sessions from a keyless launch plan, and answers other machines' sessions through its relay socket. */
     ModelRelay: 'model-relay',
+    /**
+     * The runner tells each of its machine's own dsh routes whole (the read of shape 3), and starts a dsh
+     * session with the catalog's routes written back beside them — so every model of the catalog is
+     * offered on a machine whose own routes another tool wrote. A runner of an earlier build cannot
+     * (a patch replaces that row whole), and the hub offers such a machine only what lies on its own routes.
+     */
+    ModelCatalogBesideOwnRoutes: 'model-catalog-beside-own-routes',
 } as const
 
 export type MachineCapability =
@@ -64,6 +71,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.AgentModelConfig,
     MACHINE_CAPABILITIES.ModelCatalog,
     MACHINE_CAPABILITIES.ModelRelay,
+    MACHINE_CAPABILITIES.ModelCatalogBesideOwnRoutes,
 ]
 
 /**

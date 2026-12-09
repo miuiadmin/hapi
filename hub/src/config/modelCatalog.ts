@@ -12,6 +12,7 @@ import {
     stripClaude1mSuffix,
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
+    type CollectModelSetupV3Response,
     type DshProtocol,
     type ModelCatalog,
     type ModelCatalogAgent,
@@ -640,7 +641,9 @@ function mergeOwnRoutes(
             }
             sourceId = source.id
         }
-        ownRoutes.push({ routeId: route.routeId, displayName, models, ...(sourceId ? { sourceId } : {}) })
+        // What a runner that can repeat the row told whole stays with the route: it is what a launch plan writes back.
+        if (route.config !== undefined && !isRecord(route.config)) return { ownRoutes: [], held: 'carry a route definition that is not plain data' }
+        ownRoutes.push({ routeId: route.routeId, displayName, models, ...(sourceId ? { sourceId } : {}), ...(route.config !== undefined ? { config: route.config } : {}) })
     }
     return { ownRoutes }
 }
@@ -705,7 +708,7 @@ export interface MachineReport {
     }
 }
 
-/** One of the machine's own dsh routes as the hub may hear of it: no key value, and not the name of the variable a key lives in. */
+/** One of the machine's own dsh routes as the hub may hear of it: no key value. */
 export interface OwnRouteReport {
     routeId: string
     displayName: string
@@ -718,9 +721,15 @@ export interface OwnRouteReport {
     models: Record<string, unknown>[]
     hasKey: boolean
     machineLocal: boolean
+    /**
+     * The route's definition as the machine has it, everything included — the name of the variable its
+     * key lives in too, which is not a key. Only a runner that can write the catalog's routes beside the
+     * machine's own tells it (the read of shape 3): it is what the hub repeats in a launch plan then.
+     */
+    config?: Record<string, unknown>
 }
 
-/** Fields of a `llm-pi-ai` provider that are not repeated: the route's address and the name of the variable its key lives in. */
+/** Fields of a `llm-pi-ai` provider that are not repeated in the reduced picture of a route: its address and the name of the variable its key lives in. */
 const ROUTE_FIELDS_KEPT_APART = new Set(['displayName', 'api', 'baseURL', 'apiKeyEnv', 'apiKey', 'models'])
 
 /**
@@ -751,12 +760,38 @@ function ownRoutesOfRow(piAi: { providers: Record<string, unknown>; keys: Record
     return out
 }
 
+/** One of the machine's own dsh routes as a runner that can repeat the row tells it (the read of shape 3): its definition whole, and whether its key was read. */
+type WholeOwnRoute = NonNullable<CollectModelSetupV3Response['dsh']>['routes'] extends readonly (infer Route)[] ? Route : never
+
+const isWholeOwnRoute = (route: OwnRouteReport | WholeOwnRoute): route is WholeOwnRoute => isRecord(route.config) && !('api' in route)
+
+/**
+ * A route told whole (the read of shape 3) as the reduced picture the catalog
+ * works with: its protocol, address, the rest of what it said, and its model
+ * definitions — read out of its definition — beside that definition itself.
+ */
+function ownRouteOfWhole(route: { routeId: string; displayName: string; config: Record<string, unknown>; hasKey: boolean; machineLocal: boolean }): OwnRouteReport {
+    // A credential written into the definition stays in `config`, where the catalog's own check finds it.
+    const { displayName: _name, api, baseURL, apiKeyEnv: _keyName, models, ...provider } = route.config
+    return {
+        routeId: route.routeId,
+        displayName: route.displayName,
+        api: typeof api === 'string' ? api : '',
+        ...(typeof baseURL === 'string' ? { baseUrl: baseURL } : {}),
+        ...(Object.keys(provider).length > 0 ? { provider } : {}),
+        models: (Array.isArray(models) ? models : []).filter(isRecord),
+        hasKey: route.hasKey,
+        machineLocal: route.machineLocal,
+        config: route.config,
+    }
+}
+
 /**
  * A runner's answer as one picture. A runner of the earlier shape (it still
  * sends key values) is read the same way: of a key only the fact that there is
  * one is kept — the value is dropped here and goes no further.
  */
-export function machineReportOf(answer: CollectModelSetupResponse | CollectModelSetupV2Response): MachineReport {
+export function machineReportOf(answer: CollectModelSetupResponse | CollectModelSetupV2Response | CollectModelSetupV3Response): MachineReport {
     const report: MachineReport = {}
     if (answer.claude) {
         const claude = answer.claude
@@ -782,7 +817,10 @@ export function machineReportOf(answer: CollectModelSetupResponse | CollectModel
         if (dsh.note) entry.note = dsh.note
         if (dsh.ownLlmConfig) entry.ownLlmConfig = dsh.ownLlmConfig
         if ('piAi' in dsh && dsh.piAi) entry.routes = ownRoutesOfRow(dsh.piAi)
-        else if ('routes' in dsh && dsh.routes) entry.routes = dsh.routes
+        else if ('routes' in dsh && dsh.routes) {
+            // A route told whole (the read of shape 3) is read out of its definition; the reduced one is taken as it is.
+            entry.routes = (dsh.routes as readonly (OwnRouteReport | WholeOwnRoute)[]).map((route) => (isWholeOwnRoute(route) ? ownRouteOfWhole(route) : route))
+        }
         report.dsh = entry
     }
     return report

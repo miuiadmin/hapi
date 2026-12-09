@@ -2,6 +2,7 @@ import {
     MODEL_CALL_PREFIX,
     ModelLaunchPlanSchema,
     SessionLaunchPlanSchema,
+    findInlineSecret,
     type ModelLaunchPlan,
     type SessionLaunchPlan,
 } from '@hapi/protocol/modelCatalog'
@@ -19,7 +20,10 @@ import { getActiveHubBaseUrl } from '@/api/hubEntryManager'
  * Code keeps it. Every other gateway is reached through the hub's entry, with
  * the session's token where its key would be (`framed`: the answer comes in
  * frames). dsh's own gateways are reached through dsh's own routes, whose keys
- * dsh reads itself; a catalog route is never one of them.
+ * dsh reads itself; a catalog route is never one of them. On a machine whose
+ * own routes another tool wrote, mounting a route of the catalog means writing
+ * that row back with the machine's own routes in it too: the plan names them
+ * (`ownRoutes`), and they go into the wrapper's plan as the machine has them.
  *
  * The result exists in the wrapper's memory only and is written nowhere.
  */
@@ -80,8 +84,24 @@ function fromModelPlan(plan: ModelLaunchPlan, hubEntry: string, claudeKey: Claud
                 models: plan.dsh.fixed.models.map((entry) => ({ sourceId: entry.sourceId, entry: entryFor(hubEntry, 'dsh', entry.sourceId), apiKey: relay.token, model: entry.model })),
             }
         }
-        if (plan.dsh.own || routes.length > 0 || fixed) {
-            out.dsh = { ...(plan.dsh.own ? { own: plan.dsh.own } : {}), ...(fixed ? { fixed } : {}), routes }
+        // The machine's own routes beside the catalog's: as the machine has them. A route (or a model of one) that
+        // carries a credential written into it is not one the hub may have sent: the plan is not used then.
+        let ownRoutes: NonNullable<SessionLaunchPlan['dsh']>['ownRoutes']
+        if (plan.dsh.ownRoutes && plan.dsh.ownRoutes.length > 0) {
+            ownRoutes = plan.dsh.ownRoutes.map((route) => {
+                if (findInlineSecret(route.config) || route.models.some((entry) => findInlineSecret(entry.raw ?? {}))) {
+                    throw new LaunchNotResolvableError(`The machine's own dsh route "${route.route}" in the launch plan carries a credential written into it; the plan is not used`)
+                }
+                return { route: route.route, config: route.config, models: route.models }
+            })
+        }
+        if (plan.dsh.own || routes.length > 0 || fixed || ownRoutes) {
+            out.dsh = {
+                ...(plan.dsh.own ? { own: plan.dsh.own } : {}),
+                ...(fixed ? { fixed } : {}),
+                routes,
+                ...(ownRoutes ? { ownRoutes } : {}),
+            }
         }
     }
     return SessionLaunchPlanSchema.parse(out)

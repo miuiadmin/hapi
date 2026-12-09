@@ -315,15 +315,22 @@ export const ModelCatalogMachineSchema = z.object({
         /** The model a new dsh session on this machine starts with (`null` = dsh's own default). */
         defaultModelId: z.string().max(256).nullable(),
         /**
-         * The machine's own `llm-pi-ai` routes as its picker lists them — a name and a list of models each,
-         * never a route's configuration. `sourceId` is the catalog gateway a route was filed under: only a
-         * route whose key the runner read, and which does not name this machine itself, is one for others.
+         * The machine's own `llm-pi-ai` routes as its picker lists them — a name and a list of models each.
+         * `sourceId` is the catalog gateway a route was filed under: only a route whose key the runner
+         * read, and which does not name this machine itself, is one for others.
          */
         ownRoutes: z.array(z.object({
             routeId: z.string().min(1).max(128),
             displayName: z.string().max(128),
             sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN).optional(),
             models: z.array(DshModelEntrySchema).max(512),
+            /**
+             * The route's definition as the machine has it, models included (see the read of shape 3):
+             * nothing secret is in it — `apiKeyEnv` names the variable the key lives in. It is what a
+             * launch plan repeats when the catalog's routes are written beside the machine's own. Absent
+             * for a record read from a runner of an earlier build, or a route that could not be repeated.
+             */
+            config: z.record(z.string(), z.unknown()).optional(),
         }).strict()).max(64).optional(),
         /** The machine's own `llm-deepseek` configuration as dsh composes it today, without anything secret: repeated when the catalog adds models to that route, since a patch replaces the whole config. */
         ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
@@ -361,8 +368,11 @@ export const CollectModelSetupRequestSchema = z.object({
     /**
      * `2`: the answer of the shape that carries no key value (`hasKey` says whether there is one).
      * Only a runner with the `model-relay` capability understands it, so the hub asks only such a runner.
+     * `3`: the same, with each of the machine's own dsh routes whole (`config`) — asked only of a runner
+     * with the `model-catalog-beside-own-routes` capability, the one that can write that row back with
+     * the catalog's routes beside the machine's own.
      */
-    shape: z.literal(2).optional(),
+    shape: z.union([z.literal(2), z.literal(3)]).optional(),
 }).strict()
 
 export type CollectModelSetupRequest = z.infer<typeof CollectModelSetupRequestSchema>
@@ -410,6 +420,36 @@ export type CollectModelSetupResponse = z.infer<typeof CollectModelSetupResponse
  * value in it, and the machine's own dsh routes reduced to what the hub may
  * keep — no key, and not even the name of the variable a key lives in.
  */
+/** dsh's part of the answer of shape 2: `routes` are the machine's own, reduced to what a hub of either later shape may keep. */
+const CollectModelSetupV2DshSchema = z.object({
+    status: ModelCatalogAgentStatusSchema,
+    note: optionalTrimmedString(256),
+    /** The gateway of the fixed route; `null` when that route names no address. */
+    baseUrl: gatewayUrl.nullable(),
+    /** Whether the runner read the key of the fixed route. */
+    hasKey: z.boolean(),
+    defaultModelId: z.string().max(256).nullable(),
+    models: z.array(DshModelEntrySchema).max(512),
+    /** The `llm-deepseek` configuration as dsh composes it on this machine, without anything secret. */
+    ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
+    /** The machine's own `llm-pi-ai` routes, one entry each. */
+    routes: z.array(z.object({
+        routeId: z.string().min(1).max(128),
+        displayName: z.string().max(64),
+        /** The protocol of the route (its `api`); one the catalog does not know stays the machine's own. */
+        api: z.string().min(1).max(64),
+        baseUrl: gatewayUrl.optional(),
+        /** What the route said besides its address, key and models (for example `reasoning`), as it was. */
+        provider: z.record(z.string(), z.unknown()).optional(),
+        /** The route's model definitions as it has them. */
+        models: z.array(z.record(z.string(), z.unknown())).max(512),
+        /** Whether the runner read the route's key. */
+        hasKey: z.boolean(),
+        /** The route names this machine itself: it cannot work from anywhere else. */
+        machineLocal: z.boolean(),
+    }).strict()).max(64).optional(),
+}).strict()
+
 export const CollectModelSetupV2ResponseSchema = z.object({
     claude: z.object({
         status: ModelCatalogAgentStatusSchema,
@@ -421,37 +461,36 @@ export const CollectModelSetupV2ResponseSchema = z.object({
         seats: z.record(z.string(), z.string()),
         models: z.array(z.object({ value: z.string().min(1).max(256), displayName: z.string().max(128).optional() }).strict()).max(64).optional(),
     }).strict().optional(),
-    dsh: z.object({
-        status: ModelCatalogAgentStatusSchema,
-        note: optionalTrimmedString(256),
-        /** The gateway of the fixed route; `null` when that route names no address. */
-        baseUrl: gatewayUrl.nullable(),
-        /** Whether the runner read the key of the fixed route. */
-        hasKey: z.boolean(),
-        defaultModelId: z.string().max(256).nullable(),
-        models: z.array(DshModelEntrySchema).max(512),
-        /** The `llm-deepseek` configuration as dsh composes it on this machine, without anything secret. */
-        ownLlmConfig: z.record(z.string(), z.unknown()).optional(),
-        /** The machine's own `llm-pi-ai` routes, one entry each. */
+    dsh: CollectModelSetupV2DshSchema.optional(),
+}).strict()
+
+export type CollectModelSetupV2Response = z.infer<typeof CollectModelSetupV2ResponseSchema>
+
+/**
+ * The answer of a runner asked with `shape: 3`: the picture of shape 2, with
+ * each of the machine's own dsh routes whole. `config` is the route's
+ * definition as dsh composes it on the machine — its protocol, its address,
+ * the name of the variable its key lives in (`apiKeyEnv`), its models as it
+ * defines them, and whatever else it says. A name of where a key lives is in
+ * it, never a key: a route with a credential written into it makes the
+ * machine `legacy`, and is not asked for in this shape.
+ */
+export const CollectModelSetupV3ResponseSchema = CollectModelSetupV2ResponseSchema.extend({
+    dsh: CollectModelSetupV2DshSchema.extend({
         routes: z.array(z.object({
             routeId: z.string().min(1).max(128),
             displayName: z.string().max(64),
-            /** The protocol of the route (its `api`); one the catalog does not know stays the machine's own. */
-            api: z.string().min(1).max(64),
-            baseUrl: gatewayUrl.optional(),
-            /** What the route said besides its address, key and models (for example `reasoning`), as it was. */
-            provider: z.record(z.string(), z.unknown()).optional(),
-            /** The route's model definitions as it has them. */
-            models: z.array(z.record(z.string(), z.unknown())).max(512),
+            /** The route's definition as dsh composes it on this machine; nothing secret is in it. */
+            config: z.record(z.string(), z.unknown()),
             /** Whether the runner read the route's key. */
             hasKey: z.boolean(),
             /** The route names this machine itself: it cannot work from anywhere else. */
             machineLocal: z.boolean(),
         }).strict()).max(64).optional(),
-    }).strict().optional(),
+    }),
 }).strict()
 
-export type CollectModelSetupV2Response = z.infer<typeof CollectModelSetupV2ResponseSchema>
+export type CollectModelSetupV3Response = z.infer<typeof CollectModelSetupV3ResponseSchema>
 
 // ---------------------------------------------------------------------------
 // Hub -> runner: try gateways from one machine. The request carries NO KEY: the runner tries, with the key
@@ -612,6 +651,25 @@ export const ModelLaunchPlanSchema = z.object({
             models: z.array(FixedRouteModelSchema).max(MODEL_LAUNCH_LIMITS.fixedModels),
             original: z.record(z.string(), z.unknown()),
         }).strict().optional(),
+        /**
+         * The machine's own `llm-pi-ai` routes, to be written back beside the
+         * catalog's `routes` (a patch replaces that row whole, so mounting a
+         * route of the catalog on a machine whose own routes another tool wrote
+         * means repeating its own). Each as the machine has it, with the models
+         * the session lists on it: its own as it defines them, then the ones
+         * the catalog adds. Only for a runner that can take it.
+         */
+        ownRoutes: z.array(z.object({
+            /** The machine's own name for the route — never one the hub gives its own, which that route would be written over by. */
+            route: z.string().min(1).max(128).refine((route) => !CATALOG_DSH_ROUTE_PATTERN.test(route)),
+            /** The route's definition as the machine has it, without its model list. Nothing secret in it. */
+            config: z.record(z.string(), z.unknown()),
+            models: z.array(z.object({
+                model: DshModelEntrySchema,
+                /** The model's definition as the machine's route has it, written as it is in place of the typed entry. */
+                raw: z.record(z.string(), z.unknown()).optional(),
+            }).strict()).max(MODEL_LAUNCH_LIMITS.routeModels),
+        }).strict()).max(64).optional(),
     }).strict().optional(),
     /**
      * The session's token for the gateways that are not on this machine: the
@@ -691,6 +749,15 @@ export const SessionLaunchPlanSchema = z.object({
                 model: DshModelEntrySchema,
             }).strict()).max(500),
         }).strict().optional(),
+        /** The machine's own `llm-pi-ai` routes, written back beside the catalog's `routes` with these models on each. */
+        ownRoutes: z.array(z.object({
+            route: z.string().min(1).max(128).refine((route) => !CATALOG_DSH_ROUTE_PATTERN.test(route)),
+            config: z.record(z.string(), z.unknown()),
+            models: z.array(z.object({
+                model: DshModelEntrySchema,
+                raw: z.record(z.string(), z.unknown()).optional(),
+            }).strict()).max(2000),
+        }).strict()).max(64).optional(),
     }).strict().optional(),
 }).strict()
 

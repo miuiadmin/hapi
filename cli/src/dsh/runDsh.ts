@@ -110,6 +110,7 @@ export async function runDsh(opts: {
             own: dshLaunch.own,
             fixed: fixedRouteInUse ? dshLaunch.fixed : undefined,
             fixedRouteBaseUrl: sessionModelProxy?.fixedRouteBaseUrl,
+            ownRoutes: dshLaunch.ownRoutes,
         })
         applyCatalogRouteKeysToEnv(routesForChild)
         if (fixedRouteInUse) applyFixedRouteKeyToEnv(sessionModelProxy!.token)
@@ -124,7 +125,7 @@ export async function runDsh(opts: {
     // Whether this wrapper can take the hub's plan is said by who started it, and said from the first
     // metadata the session is reported with (see the capabilities write below for what it means).
     const canTakeHubPlan = startedBy === 'runner'
-    const capabilitiesOfThisWrapper = { capabilities: { modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan } }
+    const capabilitiesOfThisWrapper = { capabilities: { modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan, modelCatalogRoutes: canTakeHubPlan } }
     const bootstrap = opts.existingSessionId
         ? await bootstrapExistingSession({
             sessionId: opts.existingSessionId,
@@ -177,7 +178,10 @@ export async function runDsh(opts: {
     // said it. No other write here rebuilds `capabilities`.
     session.updateMetadata((metadata) => ({
         ...metadata,
-        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan, dshDurableDelivery: true }
+        // `modelCatalogRoutes`: this wrapper writes the machine's own dsh routes back beside the catalog's
+        // (`ownRoutes` of a plan), so the hub may mount a route of the catalog on a machine whose own routes
+        // another tool wrote. A wrapper of an earlier build would refuse such a plan whole, and says nothing of the kind.
+        capabilities: { ...metadata.capabilities, modelCatalogLaunch: canTakeHubPlan, modelRelay: canTakeHubPlan, modelCatalogRoutes: canTakeHubPlan, dshDurableDelivery: true }
     }))
 
     const queue = new MessageQueue2<DshMode>((mode) => hashObject(mode))

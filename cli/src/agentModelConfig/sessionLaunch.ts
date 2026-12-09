@@ -196,6 +196,8 @@ export function filterClaudeLaunchEnv(env: Record<string, string>): Record<strin
 
 /** What the hub says the machine's own dsh route lists: its configuration as the machine has it, with every model of the catalog. */
 export type CatalogDshOwn = NonNullable<SessionLaunchPlan['dsh']>['own']
+/** One of the machine's own `llm-pi-ai` routes as the wrapper writes it back: its definition as the machine has it, and the models the session lists on it. */
+export type CatalogDshOwnRoute = NonNullable<NonNullable<SessionLaunchPlan['dsh']>['ownRoutes']>[number]
 /** The machine's fixed dsh route as the hub has it pointed at the session's proxy (a machine whose own routes another tool wrote). */
 export type CatalogDshFixed = NonNullable<SessionLaunchPlan['dsh']>['fixed']
 /** The environment variable the pointed fixed route reads its key from: this session's proxy token, as for a route of the catalog. */
@@ -290,7 +292,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 class RouteTableRefusedError extends Error {}
 
 /** A catalog route says something besides its address, key and models (or a model's definition does) that could be a credential: it is not written anywhere. */
-function refuseSecrets(where: 'provider' | 'models' | 'fixedRoute', value: unknown): void {
+function refuseSecrets(where: 'provider' | 'models' | 'fixedRoute' | 'ownRoute', value: unknown): void {
     const secret = findInlineSecret(value)
     if (secret) throw new RouteTableRefusedError(`A dsh route of the launch plan carries a credential (${where}.${secret}); the plan is not used`)
 }
@@ -323,10 +325,15 @@ function dshProviderOfRoute(route: CatalogDshRoute): Record<string, unknown> {
 
 /**
  * Serialize the catalog's DSH overlay.
- *   · The `llm-pi-ai` row holds the catalog's routes alone (and says `providers: {}`
- *     when there are none) — only ever written for a machine whose own `llm-pi-ai`
- *     is empty, one hapi manages the dsh of; a machine whose routes another tool
- *     wrote gets no such row.
+ *   · The `llm-pi-ai` row holds the catalog's routes (and says `providers: {}`
+ *     when there are none) — written for a machine whose own `llm-pi-ai` is
+ *     empty, one hapi manages the dsh of. On a machine whose routes another tool
+ *     wrote it is written only with `ownRoutes`, the machine's own routes
+ *     repeated: each as the machine has it, with the models the plan lists on
+ *     it (its own as it defines them, then the catalog's), beside the catalog's.
+ *     A patch replaces the row whole, so that is the only way a route of the
+ *     catalog is in such a session with the machine's own routes still in it.
+ *     Without `ownRoutes` such a machine gets no row at all.
  *   · The fixed route: with `own` (a machine hapi manages), the machine's own
  *     configuration repeated with every model of the catalog; with `fixed` (a
  *     machine whose own routes another tool wrote), the route pointed at the
@@ -344,8 +351,22 @@ export function buildCatalogDshOverlayYaml(
     routes: readonly CatalogDshRoute[],
     own?: CatalogDshOwn,
     fixed?: { original: Record<string, unknown>; baseURL?: string; models: DshModelEntry[] },
+    ownRoutes?: readonly CatalogDshOwnRoute[],
 ): string {
     const providers: Record<string, Record<string, unknown>> = {}
+    // The machine's own routes first, each as the machine has it with the models the plan lists on it.
+    for (const route of ownRoutes ?? []) {
+        refuseSecrets('ownRoute', route.config)
+        const { models: _replaced, ...definition } = route.config
+        providers[route.route] = {
+            ...definition,
+            models: route.models.map(({ model, raw }) => {
+                if (!isPlainRecord(raw) || raw.id !== model.id) return dshPiAiEntryOf(model)
+                refuseSecrets('models', raw)
+                return withOutputCap(raw)
+            }),
+        }
+    }
     for (const route of routes) {
         providers[route.route] = dshProviderOfRoute(route)
     }
@@ -367,11 +388,10 @@ export function buildCatalogDshOverlayYaml(
         }
     }
     // The `llm-pi-ai` row: with the catalog's routes, or empty on a machine whose dsh the hub
-    // fills (`own`, or nothing of its own). Never on a machine whose own routes another tool
-    // wrote (`fixed`): a patch replaces the row whole, so writing it — empty or not — would
-    // take that machine's own routes out of the session. Such a machine gets no row at all
-    // unless the catalog has routes for it, which it never does.
-    if (routes.length > 0 || (!own && !fixed)) {
+    // fills (`own`, or nothing of its own). On a machine whose own routes another tool wrote
+    // (`fixed`) only together with `ownRoutes`, the machine's own repeated: a patch replaces the
+    // row whole, so writing it without them would take the machine's own routes out of the session.
+    if (routes.length > 0 || (!own && !fixed) || (ownRoutes?.length ?? 0) > 0) {
         entries.push({ id: DSH_PLUGIN_IDS.piAi, config: { providers } })
     }
     return serializeDshOverlay(entries) + '\n'
@@ -437,13 +457,14 @@ function overlayWriteError(what: 'read' | 'write', error: unknown): Error {
  */
 export async function writeCatalogDshOverlay(
     routes: readonly CatalogDshRoute[],
-    options: { overlayPath?: string; baseDir?: string; own?: CatalogDshOwn; fixed?: CatalogDshFixed; fixedRouteBaseUrl?: string } = {},
+    options: { overlayPath?: string; baseDir?: string; own?: CatalogDshOwn; fixed?: CatalogDshFixed; fixedRouteBaseUrl?: string; ownRoutes?: readonly CatalogDshOwnRoute[] } = {},
 ): Promise<{ path: string; changed: boolean }> {
     const targetPath = options.overlayPath ?? catalogDshOverlayPath(options.baseDir)
     const nextText = buildCatalogDshOverlayYaml(
         routes,
         options.own,
         options.fixed ? { original: options.fixed.original, baseURL: options.fixedRouteBaseUrl, models: options.fixed.models.map((entry) => entry.model) } : undefined,
+        options.ownRoutes,
     )
 
     try {

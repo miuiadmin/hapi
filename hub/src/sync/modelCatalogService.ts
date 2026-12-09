@@ -15,6 +15,7 @@ import {
     type CollectModelSetupRequest,
     type CollectModelSetupResponse,
     type CollectModelSetupV2Response,
+    type CollectModelSetupV3Response,
     type ModelCallAuditResponse,
     type ModelLaunchPlan,
     type ModelCatalog,
@@ -103,11 +104,11 @@ const FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/
 
 export interface ModelCatalogServiceDeps {
     dataDir: () => string | null
-    collect: (machineId: string, request: CollectModelSetupRequest) => Promise<CollectModelSetupResponse | CollectModelSetupV2Response>
+    collect: (machineId: string, request: CollectModelSetupRequest) => Promise<CollectModelSetupResponse | CollectModelSetupV2Response | CollectModelSetupV3Response>
     probe: (machineId: string, request: ProbeModelSourcesRequest) => Promise<ProbeModelSourcesResponse>
     listMachines: () => Machine[]
     getMachine: (machineId: string) => Machine | undefined
-    getSession: (sessionId: string) => { metadata?: { modelSourceId?: string; capabilities?: { modelRelay?: boolean } | null } | null } | undefined
+    getSession: (sessionId: string) => { active?: boolean; metadata?: { modelSourceId?: string; capabilities?: { modelRelay?: boolean; modelCatalogRoutes?: boolean } | null } | null } | undefined
     /** The catalog changed on disk, so what the pickers show changed with it. */
     onCatalogChanged: (change: { catalog: ModelCatalog | null }) => void
     /** Calls between runners: gives a session its token for the gateways whose key is on another machine. Absent in a hub without the relay. */
@@ -402,6 +403,32 @@ export class ModelCatalogService {
         return machine?.namespace === 'default' && machine.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.ModelRelay) === true
     }
 
+    /**
+     * The machine's runner tells each of its machine's own dsh routes whole,
+     * and starts a dsh session with the catalog's routes written back beside
+     * them: on a machine whose own routes another tool wrote, every model of
+     * the catalog can be offered to its sessions. A runner of an earlier build
+     * cannot (a patch replaces that row whole); such a machine's sessions are
+     * offered what lies on its own routes, as before.
+     */
+    private besideCapable(machine: Machine | undefined): boolean {
+        return machine?.namespace === 'default' && machine.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.ModelCatalogBesideOwnRoutes) === true
+    }
+
+    /**
+     * Whether a plan for a session on this machine may write the machine's own
+     * dsh routes back beside the catalog's. A session that is running has a
+     * process of one build or the other, and one of an earlier build would
+     * refuse such a plan whole: its own word is taken. A session being started
+     * (or opened again) gets a process of its machine's runner.
+     */
+    private canMountBeside(machineId: string, sessionId: string | undefined): boolean {
+        const machine = this.deps.getMachine(machineId)
+        if (!this.besideCapable(machine)) return false
+        const session = sessionId ? this.deps.getSession(sessionId) : undefined
+        return session?.active === true ? session.metadata?.capabilities?.modelCatalogRoutes === true : true
+    }
+
     private isActive(catalog: ModelCatalog, machineId: string, agent: ModelCatalogAgent): boolean {
         return this.capable(this.deps.getMachine(machineId)) && isActiveFor(catalog, machineId, agent)
     }
@@ -583,7 +610,11 @@ export class ModelCatalogService {
         const record = catalog?.machines[machineId]
         if (record && this.now() - record.collectedAt < RECOLLECT_AFTER_MS) {
             const fromOlderAnswer = record.readWith !== MODEL_CATALOG_READ_VERSION
-            if (!fromOlderAnswer) {
+            // A machine whose own dsh routes another tool wrote, read before its runner could tell them whole: read again, so that
+            // the catalog's routes can be written beside them (what was read is kept until then).
+            const withoutDefinitions = record.dsh?.status === 'routes' && this.besideCapable(this.deps.getMachine(machineId))
+                && (record.dsh.ownRoutes ?? []).some((route) => route.config === undefined)
+            if (!fromOlderAnswer && !withoutDefinitions) {
                 await this.probeMachine(machineId)
                 return
             }
@@ -623,8 +654,9 @@ export class ModelCatalogService {
         const fingerprint = this.latestFingerprint.get(machineId)
         let read = false
         try {
-            // Asked for the shape of answer that carries no key value; only a runner that can give it is read at all.
-            const report = machineReportOf(await this.deps.collect(machineId, { shape: 2 }))
+            // Asked for the shape of answer that carries no key value; only a runner that can give it is read at all. Of one that can
+            // write the catalog's routes beside the machine's own, each of the machine's own dsh routes is asked for whole.
+            const report = machineReportOf(await this.deps.collect(machineId, { shape: this.besideCapable(machine) ? 3 : 2 }))
             const name = machineName(machine)
             await this.commit((current) => ({ catalog: mergeCollectedSetup(current, machineId, name, report, this.now(), { ...(fingerprint ? { setupFingerprint: fingerprint } : {}), readWith: MODEL_CATALOG_READ_VERSION }), result: null, ...(switchedOn ? { switchedOnByOwner: true } : {}) }))
             read = true
@@ -840,6 +872,8 @@ export class ModelCatalogService {
             ...(ctx.wasModel !== undefined ? { wasModel: ctx.wasModel } : {}),
             // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
             ...(ctx.purpose === 'switch' && session ? { canRelay: session.metadata?.capabilities?.modelRelay === true } : {}),
+            // The machine's own dsh routes may be written back beside the catalog's: said by the session's process, else by the machine's runner.
+            canMountBeside: this.canMountBeside(ctx.machineId, ctx.sessionId),
         })
         // A plan the contract would refuse is never handed out: the runner would refuse the whole session
         // ("Invalid session launch plan"). Checked before a session token is asked for.
@@ -902,7 +936,9 @@ export class ModelCatalogService {
         return {
             success: true,
             catalogRevision: catalog.revision,
-            availableModels: dshPickerRows(catalog, machineId, this.isOnline, this.asTheCatalogNames(catalog, machineId, current)),
+            availableModels: dshPickerRows(catalog, machineId, this.isOnline, this.asTheCatalogNames(catalog, machineId, current),
+                // A session that is running says of its own process; the list of a machine is for sessions it is about to start.
+                current?.canBeside ?? this.besideCapable(this.deps.getMachine(machineId))),
         }
     }
 

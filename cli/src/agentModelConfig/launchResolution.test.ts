@@ -280,6 +280,44 @@ describe('resolveModelLaunch: dsh', () => {
         }
         await expect(resolveModelLaunch(plan, { hubEntry: HUB })).rejects.toThrow('The hub named no way to a gateway the fixed route lists')
     })
+
+    /** What the hub says of one of the machine's own `llm-pi-ai` routes: its definition as the machine has it, and the models the session lists on it. */
+    type OwnRoute = NonNullable<NonNullable<ModelLaunchPlan['dsh']>['ownRoutes']>[number]
+    const ownRoute = (config: Record<string, unknown>, models: OwnRoute['models'] = []): OwnRoute => ({ route: 'gateway', config, models })
+
+    it('passes the machine\'s own routes through as the machine has them, with the models the plan lists on each — beside the catalog\'s routes', async () => {
+        const plan: ModelLaunchPlan = {
+            catalogRevision: 8,
+            dsh: {
+                routes: [remoteDshRoute],
+                ownRoutes: [ownRoute(
+                    { displayName: 'Gateway A', apiKeyEnv: 'GW_A_DSH_KEY', api: 'openai-responses', baseURL: 'https://gw-a.example.com/v1', reasoning: 'high' },
+                    [
+                        { model: { id: 'gpt-6.1-sol' }, raw: { id: 'gpt-6.1-sol', name: 'GPT 6.1 Sol', maxTokens: 32000, input: ['text', 'image'] } },
+                        { model: { id: 'gpt-6.2-astra', name: 'GPT 6.2 Astra', contextWindow: 400000 } },
+                    ],
+                )],
+                fixed: { original: { maxTokens: 1 }, models: [{ sourceId: 'src_aaaaaaaa', model: { id: 'glm-5.4' } }] },
+            },
+            relay: { token: TOKEN, sources: ['src_bbbbbbbb', 'src_aaaaaaaa'] },
+        }
+        const resolved = await resolveModelLaunch(plan, { hubEntry: HUB })
+        // As the machine has it: the name of where the key lives is in it, and nothing was added to it — no token, no entry.
+        expect(resolved.dsh?.ownRoutes).toEqual(plan.dsh?.ownRoutes)
+        expect(resolved.dsh?.routes.map((route) => route.route)).toEqual(['hapi-bbbbbbbb'])
+        expect(JSON.stringify(resolved.dsh?.ownRoutes)).not.toContain(TOKEN)
+        expect(SessionLaunchPlanSchema.parse(resolved)).toEqual(resolved)
+        // Alone, with no route of the catalog and nothing pointed: still a dsh part, for that row alone.
+        const alone = await resolveModelLaunch({ catalogRevision: 8, dsh: { routes: [], ownRoutes: plan.dsh!.ownRoutes } }, { hubEntry: HUB })
+        expect(alone.dsh).toEqual({ routes: [], ownRoutes: plan.dsh!.ownRoutes })
+    })
+
+    it('refuses a plan whose own route — or a model of one — carries a credential written into it, naming nothing in it', async () => {
+        await expect(resolveModelLaunch({ catalogRevision: 8, dsh: { routes: [], ownRoutes: [ownRoute({ apiKey: 'written-into-the-route' })] } }, { hubEntry: HUB }))
+            .rejects.toThrow(/^The machine's own dsh route "gateway" in the launch plan carries a credential written into it; the plan is not used$/)
+        await expect(resolveModelLaunch({ catalogRevision: 8, dsh: { routes: [], ownRoutes: [ownRoute({}, [{ model: { id: 'x' }, raw: { id: 'x', apiKey: 'a-key-in-a-model' } }])] } }, { hubEntry: HUB }))
+            .rejects.toThrow(LaunchNotResolvableError)
+    })
 })
 
 describe('resolveModelLaunch: plans of either shape', () => {
