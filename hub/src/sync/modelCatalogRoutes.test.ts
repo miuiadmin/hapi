@@ -1189,7 +1189,8 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         reports['m-gx'] = gxReport()
         addMachine('m-gx', CURRENT)
         const machines = engine as unknown as { machineCache: { getMachine(machineId: string): Machine } }
-        machines.machineCache.getMachine('m-work')!.metadata!.capabilities = [...BESIDE]
+        // The machine's runner, signed with a certificate: the processes it starts are of a code identity the system already knows.
+        machines.machineCache.getMachine('m-work')!.metadata!.capabilities = [...BESIDE, MACHINE_CAPABILITIES.StableProcessIdentity]
         await engine.getModelCatalog().collectMachine('m-work')
         await engine.getModelCatalog().collectMachine('m-home')
         await engine.getModelCatalog().collectMachine('m-gx')
@@ -1292,6 +1293,23 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         await engine.sendMessage(terminal.id, { text: 'from a terminal', localId: 'local-earlier-4' })
         expect(stopped).toEqual([idle.id, writing.id])
         expect(own(terminal.id)[2]).toBe('active')
+
+        // A machine whose runner is a new code identity with every build (no certificate behind it): a process it starts may
+        // wait for a permission someone has to give by hand, so nothing is ended — until a process of the installed build has
+        // come up in the same part of the user's home, which says whatever is asked there was answered.
+        machines.machineCache.getMachine('m-work')!.metadata!.capabilities = [...BESIDE]
+        // No process of the installed build is up in that part of the user's home (the one that ran there is gone).
+        ;(engine.getSession(current.id) as { active: boolean }).active = false
+        const unsigned = await earlier('routes-earlier-unsigned')
+        await engine.applySessionConfig(unsigned.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        // Dealt with as before: the plan its running process can take is pushed to that process, and nothing is ended.
+        expect(stopped).toEqual([idle.id, writing.id])
+        expect(own(unsigned.id)).toEqual([dshModelValue(gxRoute, 'gpt-x'), gxId, 'active', '-'])
+        // One comes up there: the next pick replaces the process.
+        ;(engine.getSession(current.id) as { active: boolean }).active = true
+        await engine.applySessionConfig(unsigned.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        expect(stopped).toEqual([idle.id, writing.id, unsigned.id])
+        expect(own(unsigned.id)[2]).toBe('active')
         expect(dsId).not.toBe(homeId)
     }, SLOW)
 

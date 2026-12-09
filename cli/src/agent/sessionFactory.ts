@@ -15,6 +15,7 @@ import { getInvokedCwd } from '@/utils/invokedCwd'
 import { getProcessStartMarker } from '@/utils/process'
 import { readWorktreeEnv } from '@/utils/worktreeEnv'
 import { CURRENT_MACHINE_CAPABILITIES, MACHINE_CAPABILITIES } from '@hapi/protocol/runnerCapabilities'
+import { hasStableProcessIdentity } from '@/utils/codeIdentity'
 import { resolveDshHistoricalToolchain } from '@/dsh/utils/dshHistoricalForkSupport'
 import { exportHapiBotEnv, exportHapiSessionEnv } from '@/agent/hapiSessionEnv'
 import packageJson from '../../package.json'
@@ -102,7 +103,9 @@ export function buildMachineMetadata(options?: {
     return {
         ...base,
         capabilities: [...CURRENT_MACHINE_CAPABILITIES,
-            ...(resolveDshHistoricalToolchain() ? [MACHINE_CAPABILITIES.DshHistoricalFork] : [])],
+            ...(resolveDshHistoricalToolchain() ? [MACHINE_CAPABILITIES.DshHistoricalFork] : []),
+            // Of what the system says of this executable's signature, not of the generation (see `hasStableProcessIdentity`).
+            ...(hasStableProcessIdentity() ? [MACHINE_CAPABILITIES.StableProcessIdentity] : [])],
         ...(typeof startedCliMtimeMs === 'number' ? { startedCliMtimeMs } : {}),
         ...(typeof installedCliMtimeMs === 'number' ? { installedCliMtimeMs } : {}),
         // Always boolean so hub merge can clear a prior true on unsupervised restart.

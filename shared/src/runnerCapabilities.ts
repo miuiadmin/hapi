@@ -53,6 +53,21 @@ export const MACHINE_CAPABILITIES = {
      * (a patch replaces that row whole), and the hub offers such a machine only what lies on its own routes.
      */
     ModelCatalogBesideOwnRoutes: 'model-catalog-beside-own-routes',
+    /**
+     * The processes this runner starts are of a code identity the operating
+     * system already knows: a new one needs no permission that someone has to
+     * give by hand. macOS asks once per code identity for the user's folders
+     * (Documents, the Desktop, Downloads): a runner signed with a certificate
+     * keeps one identity across builds, while one that carries the linker's
+     * ad-hoc signature is a new identity with every build — its first process
+     * in such a folder waits for someone to click Allow, with every other
+     * process's access to that folder waiting behind it. The hub ends and
+     * opens again a session's process on a machine that says it; on another,
+     * only once a process of the installed build has come up in the same
+     * folder of the user's. Said by the runner of what it found of itself, so
+     * it is not among the ones every generation carries.
+     */
+    StableProcessIdentity: 'stable-process-identity',
 } as const
 
 export type MachineCapability =

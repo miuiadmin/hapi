@@ -339,6 +339,12 @@ const FORCE_STOP_UNARCHIVE_RECHECK_MS = [5_000, 12_000]
 /** How long a stop the hub could only record stays armed: it is sent again when the session reports running. */
 const PENDING_ABORT_TTL_MS = 10 * 60_000
 const STOP_POLL_MS = 50
+/** The part of the user's home a directory is in, as far as what macOS asks permission for is concerned: `~/Documents`, `~/Desktop`, … */
+function homeAreaOf(path: string | undefined | null): string | null {
+    if (typeof path !== 'string' || !path.startsWith('/')) return null
+    const segments = path.split('/').filter(Boolean).slice(0, 3)
+    return segments.length > 0 ? `/${segments.join('/')}` : null
+}
 
 export type ForceStopResult = {
     outcome: ForceStopOutcome
@@ -4340,7 +4346,31 @@ export class SyncEngine {
         // A terminal the user typed in is not replaced under their hands.
         if (session.agentState?.startingMode === 'pty') return null
         if (this.dshProcessesReplaced.has(sessionId)) return null
-        return await this.modelCatalog.wantsNewDshProcess(metadata.machineId) ? session : null
+        if (!await this.modelCatalog.wantsNewDshProcess(metadata.machineId)) return null
+        return this.newDshProcessNeedsNoByHandPermission(session) ? session : null
+    }
+
+    /**
+     * Whether a process the machine's runner starts now needs no permission
+     * of the operating system that someone would have to give by hand
+     * (`MACHINE_CAPABILITIES.StableProcessIdentity`). A runner that does not
+     * say so is a new code identity with every build, and macOS asks of each
+     * one, once, before its first process touches one of the user's folders —
+     * the session would hang on a dialog nobody may be there to answer, with
+     * every other process's access to that folder waiting behind it. On such
+     * a machine a session is opened again only once a process of the
+     * installed build has come up in the same part of the user's home (the
+     * first three segments of its path): whatever was asked there was
+     * answered.
+     */
+    private newDshProcessNeedsNoByHandPermission(session: Session): boolean {
+        const machineId = session.metadata!.machineId!
+        if (this.getMachineByNamespace(machineId, session.namespace)?.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.StableProcessIdentity) === true) return true
+        const area = homeAreaOf(session.metadata?.path)
+        if (area === null) return false
+        return this.sessionCache.getSessions().some((other) => other.id !== session.id && other.active === true
+            && other.metadata?.machineId === machineId && other.metadata?.flavor === 'dsh'
+            && other.metadata?.capabilities?.modelCatalogRoutes === true && homeAreaOf(other.metadata?.path) === area)
     }
 
     /** Nothing under way in the session that ending its process would cut: no turn, no request to answer, no job of its own running. */
