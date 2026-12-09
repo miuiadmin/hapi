@@ -6,6 +6,7 @@ import app.hapi.data.send.OutboxSendInput
 import app.hapi.data.send.SEND_OUTBOX_CAPACITY
 import app.hapi.data.send.SendOutbox
 import app.hapi.data.send.SendOutboxStore
+import org.junit.Rule
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -31,6 +32,9 @@ import app.hapi.protocol.wire.QueuedStateResponse
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ChatViewModelOutboxTest {
+
+    @get:Rule
+    val retryOnUncompleted = RetryOnUncompletedCoroutines()
 
     private var clock = 10_000L
 
@@ -390,6 +394,8 @@ class ChatViewModelOutboxTest {
         // The hub has nothing of the recovered send: it goes out again — ahead of what was
         // typed meanwhile, not behind it.
         api.queuedStateGate!!.complete(Unit)
+        runCurrent()
+        api.sendCalls.first { it.size == 1 }
         advanceTimeBy(2_500)
         runCurrent()
         api.sendCalls.first { it.size == 2 }

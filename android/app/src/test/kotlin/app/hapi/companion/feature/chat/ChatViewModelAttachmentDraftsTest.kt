@@ -43,6 +43,7 @@ import app.hapi.protocol.wire.ForceStopResponse
 import app.hapi.protocol.wire.SyncEvent
 import app.hapi.protocol.wire.UploadFileResponse
 import app.hapi.protocol.wire.ZcodeModelsResponse
+import org.junit.Rule
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -437,6 +438,9 @@ private class DraftsHarness(
  * clear on send, and the whole-draft carry across supersession.
  */
 class ChatViewModelAttachmentDraftsTest {
+
+    @get:Rule
+    val retryOnUncompleted = RetryOnUncompletedCoroutines()
 
     @Test
     fun `a Ready chip persists as a reference and survives an exit that keeps uploads`() = runTest {

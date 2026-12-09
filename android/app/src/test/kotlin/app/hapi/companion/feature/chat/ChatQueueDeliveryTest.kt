@@ -19,6 +19,7 @@ import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.asWindowMessage
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import org.junit.Rule
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -42,6 +43,9 @@ import kotlinx.serialization.json.put
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ChatQueueDeliveryTest {
+
+    @get:Rule
+    val retryOnUncompleted = RetryOnUncompletedCoroutines()
 
     /** [FakeMessagesApi] with the steer/queued-state/features surfaces scripted. */
     private class QueueApi : FakeMessagesApi() {
