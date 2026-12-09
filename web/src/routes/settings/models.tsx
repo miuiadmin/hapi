@@ -102,6 +102,8 @@ export default function SettingsModelsPage() {
     // Why confirming an unreadable list did not reach the hub, when it did not.
     const [acknowledgeError, setAcknowledgeError] = useState<string | null>(null)
     const [machineAction, setMachineAction] = useState<MachineAction | null>(null)
+    // Why reading every machine again did not work, when it did not.
+    const [readAllError, setReadAllError] = useState<string | null>(null)
     const [machineError, setMachineError] = useState<{ machineId: string; message: string } | null>(null)
     // Said under a machine's row when the hub did not carry out an action of the page and it is not a failure: with
     // the machine's last check as the status had it then, so the note goes once the status shows a later one.
@@ -168,9 +170,30 @@ export default function SettingsModelsPage() {
 
     return (
         <SettingsPageContent description={t('settings.models.description')}>
-            <div role="status" className={`text-sm leading-snug ${HINT_CLASS}`}>
-                {line}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div role="status" className={`min-w-0 text-sm leading-snug ${HINT_CLASS}`}>
+                    {line}
+                </div>
+                {/* The list is what the machines have: read them all again, here and now. */}
+                {catalog ? (
+                    <button
+                        type="button"
+                        disabled={mutations.recollectAll.isPending || machineAction !== null || query.isFetching}
+                        onClick={() => {
+                            setReadAllError(null)
+                            mutations.recollectAll.mutateAsync().catch((error: unknown) => {
+                                setReadAllError(apiErrorMessage(error, t('modelCatalog.readAllError')))
+                            })
+                        }}
+                        className="shrink-0 rounded-lg border border-[var(--app-border)] px-3 py-1.5 text-sm font-medium text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)] disabled:opacity-50"
+                    >
+                        {t(mutations.recollectAll.isPending ? 'modelCatalog.recollectingAll' : 'modelCatalog.recollectAll')}
+                    </button>
+                ) : null}
             </div>
+            {readAllError ? (
+                <div role="alert" className={`text-sm leading-snug ${ERROR_CLASS}`}>{readAllError}</div>
+            ) : null}
 
             {query.isLoading ? (
                 <SettingsSection>

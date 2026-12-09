@@ -202,7 +202,8 @@ describe('model catalog store', () => {
         expect(upsertSource(catalog, `https://g${MAX_CATALOG_SOURCES - 1}.example.com/`, 'claude', { machineName: 'One' }).name).toBe(`Gateway ${MAX_CATALOG_SOURCES - 1}`)
 
         const read = mergeCollectedSetup(catalog, 'm1', 'One', { claude: claudeReport(), dsh: dshReport() }, 1000)
-        expect(read.sources).toHaveLength(MAX_CATALOG_SOURCES)
+        // The list is what machines hold: none of the stored gateways is anyone's, so a read leaves none of them (and the next gateway fits again).
+        expect(read.sources).toHaveLength(0)
         expect(read.machines.m1?.claude).toMatchObject({ status: 'managed', note: 'the catalog holds as many gateways as it can' })
         expect(read.machines.m1?.claude?.ownSourceId).toBeUndefined()
         expect(read.machines.m1?.dsh).toMatchObject({ status: 'managed', note: 'the catalog holds as many gateways as it can' })

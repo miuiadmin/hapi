@@ -17,7 +17,7 @@ import {
     type ProbeModelSourcesResponse,
 } from '@hapi/protocol/modelCatalog'
 import { __resetSettingsReadCacheForTests, getSettingsFile } from '../config/settings'
-import { mergeCollectedSetup, updateModelCatalog } from '../config/modelCatalog'
+import { mergeCollectedSetup, readModelCatalog, updateModelCatalog } from '../config/modelCatalog'
 import type { ModelRelayService } from '../relay/modelRelay'
 import type { Machine } from './machineCache'
 import { ModelCatalogService, type ModelCatalogServiceDeps } from './modelCatalogService'
@@ -590,6 +590,79 @@ describe('model catalog service', () => {
         delete (older.relay as Partial<ReturnType<typeof fakeRelay>>).refusedWithoutToken
         delete (older.relay as Partial<ReturnType<typeof fakeRelay>>).rateLimited
         expect(await older.service.calls()).toEqual({ retainedDays: MODEL_RELAY_AUDIT_DAYS, calls: [] })
+    })
+
+    it('reads an online machine again every ten minutes or so, whatever its runner said of its files: the list follows what the machine has', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-work')
+        expect(h.collectCalls).toHaveLength(2)
+        // A heartbeat soon after: nothing read again.
+        h.clock.now += 5 * 60_000
+        h.service.handleMachineAlive('m-home', true)
+        await delay(30)
+        expect(h.collectCalls).toHaveLength(2)
+        // Ten minutes after its last read: read again, and the gateway it changed to is what is listed.
+        h.reports['m-home'] = { ...homeReport, claude: { status: 'managed', baseUrl: 'https://new-home.example.com', authEnvName: 'ANTHROPIC_AUTH_TOKEN', hasKey: true, seats: { ANTHROPIC_MODEL: 'glm-5.4[1m]' } } }
+        h.clock.now += 6 * 60_000
+        h.service.handleMachineAlive('m-home', true)
+        await until(() => h.collectCalls.length === 3, 'the read after ten minutes')
+        await until(async () => (await h.service.status()).catalog?.sources.some((source) => source.baseUrl === 'https://new-home.example.com') === true, 'the new gateway listed')
+        // Read from the page: every machine that is online, at once.
+        await h.service.collectAll()
+        expect(h.collectCalls.slice(3).sort()).toEqual(['m-home', 'm-work'])
+    })
+
+    it('lists each machine with the groups it has, as it lists them itself', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-work')
+        const status = await h.service.status()
+        // The home machine: one gateway for both agents — Claude Code's, and the one behind dsh's default route.
+        expect(status.machines.find((row) => row.machineId === 'm-home')?.groups?.map((group) => [group.sourceId, group.name, group.agents, group.dsh])).toEqual([
+            [await sourceIdOf(h, HOME), '家里的网关', ['claude', 'dsh'], { fixed: true }],
+        ])
+        // The company machine: Claude Code's gateway, and no group for dsh (it has none).
+        expect(status.machines.find((row) => row.machineId === 'm-work')?.groups?.map((group) => [group.sourceId, group.agents, group.dsh])).toEqual([
+            [await sourceIdOf(h, WORK), ['claude'], undefined],
+        ])
+        // A machine the catalog has no record of: none said.
+        expect(status.machines.find((row) => row.machineId === 'm-old')?.groups).toBeUndefined()
+    })
+
+    it('a machine that is away while the same machine is online under another id is a ghost of it: not listed, and its record goes', async () => {
+        const h = await setup()
+        const identity = { host: 'macbook.local', homeDir: '/Users/someone' }
+        const withIdentity = (id: string, active: boolean): Machine => ({ ...machine(id, { active, name: '家里' }), metadata: { ...machine(id).metadata, ...identity } } as Machine)
+        h.machines.set('m-home', withIdentity('m-home', true))
+        h.machines.set('m-ghost', withIdentity('m-ghost', true))
+        h.reports['m-ghost'] = homeReport
+        await h.service.collectMachine('m-home')
+        await h.service.collectMachine('m-ghost')
+        expect((await h.service.status()).machines.map((row) => row.machineId)).toContain('m-ghost')
+        // The machine's runner registered again under another id: the row of before is away, the machine is online.
+        h.machines.set('m-ghost', withIdentity('m-ghost', false))
+        expect((await h.service.status()).machines.map((row) => row.machineId)).not.toContain('m-ghost')
+        await until(async () => (await readModelCatalog(h.dir))?.machines['m-ghost'] === undefined, 'the ghost\'s record gone')
+        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.online).toBe(true)
+    })
+
+    it('a machine forgotten while it is away stays forgotten until it is back: not listed, and listed again when it returns', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-work')
+        h.machines.set('m-work', machine('m-work', { active: false }))
+        const status = await h.service.forgetMachine('m-work')
+        expect(status.machines.map((row) => row.machineId)).not.toContain('m-work')
+        expect((await readModelCatalog(h.dir))?.forgotten).toEqual(['m-work'])
+        // Listed by the hub still, and away: not shown, and its record does not come back.
+        expect((await h.service.status()).machines.map((row) => row.machineId)).not.toContain('m-work')
+        await h.service.collectAll()
+        expect((await h.service.status()).machines.map((row) => row.machineId)).not.toContain('m-work')
+        // Back: remembered again, and read like a machine new to the hub.
+        h.machines.set('m-work', machine('m-work'))
+        h.service.handleMachineAlive('m-work', true)
+        await until(async () => (await readModelCatalog(h.dir))?.forgotten === undefined, 'remembered again')
+        expect((await h.service.status()).machines.map((row) => row.machineId)).toContain('m-work')
     })
 
     it('reads a machine again, once, when all it has is a record read by an earlier version of the hub', async () => {

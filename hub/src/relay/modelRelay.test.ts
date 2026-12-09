@@ -846,6 +846,45 @@ describe('the entry a session calls', () => {
         expect(h.relay.recentCalls(1)[0]).toMatchObject({ gateway: WORK })
     })
 
+    it('an id whose dsh side went to another gateway calls that gateway for dsh — and for Claude Code the gateway that kept its Claude side', async () => {
+        const h = make({ tokenIdleMs: 60_000 })
+        const work = h.connect('m-work')
+        const dsBox = h.connect('m-ds')
+        // The catalog as it was when the session was given its token: one gateway, both sides.
+        h.relay.setCatalog(catalog())
+        const token = h.token('s1', 'm-home', [[WORK, 'dsh'], [WORK, 'claude']])
+        // A machine reaches that address through a route of its own now: the dsh side is filed as that route's gateway,
+        // which keeps the old id as the one its dsh side had; the old gateway keeps its Claude side.
+        const MOVED = 'src_dddddddd'
+        const after = catalog()
+        const { dsh: _dsh, ...claudeSide } = after.sources.find((source) => source.id === WORK)!
+        after.sources = [...after.sources.map((source) => (source.id === WORK ? claudeSide : source)), { id: MOVED, name: 'Work, dsh', baseUrl: 'https://work.example.com/api', discoveredAt: null, dsh: { protocol: 'openai-responses' }, dshFormerIds: [WORK] }]
+        after.machines = {
+            ...after.machines,
+            'm-ds': { ...after.machines['m-ds']!, dsh: { ...after.machines['m-ds']!.dsh!, ownRoutes: [{ routeId: 'deepseek', displayName: 'DeepSeek', sourceId: DS, models: [] }, { routeId: 'work', displayName: 'Work', sourceId: MOVED, models: [] }] } },
+        }
+        h.relay.setCatalog(after)
+        // dsh goes on naming the old id: the call goes through to the gateway that took that side.
+        const dshCall = await call(h, request(token, 'dsh', WORK, MESSAGES, { body: BODY }), 'dsh', WORK, MESSAGES)
+        expect(dshCall.status).toBe(200)
+        // Asked of the machine that holds that gateway's key now (the one that reaches it through its route).
+        const open = said(dsBox).filter((frame) => frame.t === 'open').at(-1)
+        expect(open).toMatchObject({ source: { id: MOVED, agent: 'dsh', gatewayBase: 'https://work.example.com/api' } })
+        h.relay.onMessage(asSocket(dsBox), JSON.stringify({ t: 'end', id: open!.id }))
+        await readAnswer(dshCall.body!)
+        expect(rows(h)[0]).toMatchObject({ gateway: MOVED, end: 'ok' })
+        // Claude Code naming the same id: the gateway that kept its Claude side, as before.
+        const claudeCall = await call(h, request(token, 'claude', WORK, MESSAGES, { body: BODY }), 'claude', WORK, MESSAGES)
+        expect(claudeCall.status).toBe(200)
+        const claudeOpen = said(work).filter((frame) => frame.t === 'open').at(-1)
+        expect(claudeOpen).toMatchObject({ source: { id: WORK, agent: 'claude' } })
+        h.relay.onMessage(asSocket(work), JSON.stringify({ t: 'end', id: claudeOpen!.id }))
+        await readAnswer(claudeCall.body!)
+        // Each runner that holds a key was told of the token under the catalog's id of what it holds.
+        expect(said(dsBox).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ sources: [expect.objectContaining({ id: MOVED })] })
+        expect(said(work).filter((frame) => frame.t === 'register').at(-1)).toMatchObject({ sources: [expect.objectContaining({ id: WORK })] })
+    })
+
     it('finds the token wherever the caller\'s protocol keeps its key, and names the model from the body or, for the google protocol, from the path', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const work = h.connect('m-work')

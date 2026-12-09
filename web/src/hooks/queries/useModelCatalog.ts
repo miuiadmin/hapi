@@ -210,5 +210,14 @@ export function useModelCatalogMutations(api: ApiClient | null) {
         onSuccess: (response) => takeCatalogResponse(queryClient, response),
     })
 
-    return { setShown, updateSource, setSourceAddress, updateModel, addModel, discover, recollect, probe, deleteSource, deleteModel, removeMachine, acknowledgeUnreadable, disable }
+    // Reads every machine that is online again: the list is what they have now.
+    const recollectAll = useMutation({
+        mutationFn: async () => {
+            if (!api) throw new Error('API unavailable')
+            return await api.recollectModelCatalog()
+        },
+        onSuccess: (response) => takeCatalogResponse(queryClient, response),
+    })
+
+    return { setShown, updateSource, setSourceAddress, updateModel, addModel, discover, recollect, probe, deleteSource, deleteModel, removeMachine, acknowledgeUnreadable, disable, recollectAll }
 }

@@ -193,6 +193,14 @@ export const ModelCatalogSourceSchema = z.object({
      * these means this gateway.
      */
     formerIds: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).max(64).optional(),
+    /**
+     * Ids of gateways whose Claude Code side was filed under this one when
+     * the catalog was read (a machine stopped holding a key of that one for
+     * Claude Code, and this gateway at the same address holds one): their
+     * Claude Code sessions and tokens are this gateway's. The gateway that
+     * had the id may still be there for dsh (`dsh.formerIds`).
+     */
+    claudeFormerIds: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).max(64).optional(),
     /** Set once a machine was read that holds a Claude Code key for this gateway. */
     claude: z.object({
         /** Which environment variable Claude Code reads the key from on the machines that use this gateway. */
@@ -210,6 +218,15 @@ export const ModelCatalogSourceSchema = z.object({
      * front), so each route is its own source, keyed here.
      */
     dshRoute: optionalTrimmedString(64),
+    /**
+     * Ids of gateways whose dsh side was filed under this one when the
+     * catalog was read (a machine stopped holding a key of that one for dsh,
+     * and this gateway at the same address holds one — a route of the
+     * machine's own that was filed under another id before): their dsh
+     * sessions and tokens are this gateway's. The gateway that had the id
+     * may still be there for Claude Code (`claudeFormerIds`).
+     */
+    dshFormerIds: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)).max(64).optional(),
     /** Set once a machine was read that holds a dsh key for this gateway. */
     dsh: z.object({
         /** The name the machine's route shows (the owner's name for the group). */
@@ -323,6 +340,14 @@ export const ModelCatalogSchema = z.object({
     sources: z.array(ModelCatalogSourceSchema).max(64),
     models: z.array(ModelCatalogModelSchema).max(4000),
     machines: z.record(z.string().min(1).max(128), ModelCatalogMachineSchema),
+    /**
+     * Machines the owner forgot while they were away: their records are gone,
+     * and they are not listed again until the machine is back (it registers,
+     * and is read like a machine new to the hub). A machine the hub still
+     * knows under another id — the same host and home directory, registered
+     * anew — is not listed either, remembered or not.
+     */
+    forgotten: z.array(z.string().min(1).max(128)).max(64).optional(),
 })
 
 export type ModelCatalog = z.infer<typeof ModelCatalogSchema>
@@ -713,9 +738,37 @@ export const ModelCatalogMachineStatusSchema = z.object({
         claude: z.string().regex(MODEL_SOURCE_ID_PATTERN).nullable(),
         dsh: z.array(z.string().regex(MODEL_SOURCE_ID_PATTERN)),
     }),
+    /**
+     * The groups this machine has, as it lists them itself: what it uses for
+     * Claude Code (its gateway), then what it uses for dsh — its default
+     * route first, then each of its own routes in its order. A gateway that
+     * serves both agents on this machine is one group, named for both. A dsh
+     * route whose key the runner could not read has no catalog gateway: its
+     * models are named as the route lists them, and nothing can be ticked.
+     * Absent until the machine was read.
+     */
+    groups: z.array(z.object({
+        /** The catalog gateway; absent for a dsh route with no gateway of the catalog. */
+        sourceId: z.string().regex(MODEL_SOURCE_ID_PATTERN).optional(),
+        /** What the machine calls it: the dsh route's own name, else the gateway's name. */
+        name: z.string().max(128),
+        /** The agents this machine uses this group for. */
+        agents: z.array(ModelCatalogAgentSchema).min(1).max(2),
+        /** How dsh reaches it on this machine: its default route (`fixed`), and the ids of its own routes that lead here (`routes`). */
+        dsh: z.object({
+            fixed: z.literal(true).optional(),
+            routes: z.array(z.string().min(1).max(128)).max(8).optional(),
+        }).strict().optional(),
+        /** Of a dsh route with no catalog gateway: its models as the route lists them. */
+        routeModels: z.array(z.object({ id: z.string().min(1).max(256), name: optionalTrimmedString(256) }).strict()).max(512).optional(),
+        /** How many models the catalog holds for this group, for these agents. */
+        models: z.number().int(),
+    }).strict()).max(128).optional(),
 })
 
 export type ModelCatalogMachineStatus = z.infer<typeof ModelCatalogMachineStatusSchema>
+/** One group of a machine, as the settings page lists it per machine. */
+export type ModelCatalogGroupView = NonNullable<ModelCatalogMachineStatus['groups']>[number]
 
 export const ModelCatalogStatusResponseSchema = z.object({
     /**

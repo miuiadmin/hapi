@@ -267,6 +267,35 @@ function ModelRow(props: {
     )
 }
 
+/** One card of the list: a gateway with its models, and — when the hub says which — the machine whose group it is and how that machine uses it. */
+type Card = {
+    source: ModelCatalogSourceView
+    models: ModelCatalogModel[]
+    visible: ModelCatalogModel[]
+    shownCount: number
+    group?: { machine: ModelCatalogMachineStatus; agents: readonly ModelCatalogAgent[]; fixed: boolean; routes: readonly string[]; alsoOn: ModelCatalogMachineStatus[] }
+}
+
+const GROUP_BADGE_CLASS = 'rounded border border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-1.5 py-0.5 text-[11px] leading-tight text-[var(--app-fg)]'
+
+/** What a group is for on its machine: which agent uses it, and — for dsh — whether it is the default route or one of the machine's own routes. */
+function GroupBadges(props: { group: NonNullable<Card['group']>; t: Translate }) {
+    const { group, t } = props
+    const usage = group.agents.includes('claude') && group.agents.includes('dsh')
+        ? t('modelCatalog.group.both')
+        : group.agents.includes('dsh') ? t('modelCatalog.group.dshOnly') : t('modelCatalog.group.ccOnly')
+    return (
+        <>
+            <span className={GROUP_BADGE_CLASS}>{usage}</span>
+            {group.fixed ? <span className={GROUP_BADGE_CLASS}>{t('modelCatalog.group.dshDefault')}</span> : null}
+            {group.routes.length > 0 ? <span className={`${GROUP_BADGE_CLASS} font-mono`}>{t('modelCatalog.group.dshRoutes', { routes: group.routes.join(', ') })}</span> : null}
+            {group.alsoOn.map((machine) => (
+                <span key={machine.machineId} className={GROUP_BADGE_CLASS}>{t('modelCatalog.group.alsoOn', { machine: machine.name })}</span>
+            ))}
+        </>
+    )
+}
+
 export function ModelCatalogList(props: ModelCatalogListProps) {
     const { t } = useTranslation()
     const [search, setSearch] = useState('')
@@ -303,6 +332,43 @@ export function ModelCatalogList(props: ModelCatalogListProps) {
         }).filter((group) => (props.agentFilter === undefined || group.models.length > 0) && (query.length === 0 || group.visible.length > 0))
     }, [props.sources, props.models, props.agentFilter, query])
 
+    // The hub says of each machine which groups it has (as the machine lists them itself): every gateway goes under the
+    // first machine that has it as a group, with what that machine uses it for; a gateway that is no machine's group
+    // comes last, apart. A hub of an earlier build says nothing of the kind: then one flat list.
+    const grouped = props.agentFilter === undefined && props.machines.some((machine) => Array.isArray(machine.groups))
+    const placements = useMemo(() => {
+        if (!grouped) return null
+        const bySource = new Map<string, NonNullable<Card['group']>>()
+        for (const machine of props.machines) {
+            if (machine.gone) continue
+            for (const group of machine.groups ?? []) {
+                if (!group.sourceId) continue
+                const found = bySource.get(group.sourceId)
+                if (found) found.alsoOn.push(machine)
+                else bySource.set(group.sourceId, { machine, agents: group.agents, fixed: group.dsh?.fixed === true, routes: group.dsh?.routes ?? [], alsoOn: [] })
+            }
+        }
+        return bySource
+    }, [grouped, props.machines])
+    const sections = useMemo(() => {
+        if (!placements) return null
+        const cardsOf = (machine: ModelCatalogMachineStatus): Card[] => groups
+            .filter((group) => placements.get(group.source.id)?.machine.machineId === machine.machineId)
+            .map((group) => ({ ...group, group: placements.get(group.source.id) }))
+        // A route of the machine's own that reaches no gateway the hub knows is one of its groups still: said by what the route lists.
+        const ofMachines = props.machines.filter((machine) => !machine.gone).map((machine) => ({
+            key: machine.machineId,
+            machine,
+            cards: cardsOf(machine),
+            own: (machine.groups ?? []).filter((group) => !group.sourceId),
+        }))
+        const unassigned: Card[] = groups.filter((group) => !placements.has(group.source.id))
+        return [
+            ...ofMachines.filter((section) => section.cards.length > 0 || section.own.length > 0),
+            ...(unassigned.length > 0 ? [{ key: 'unassigned', machine: null, cards: unassigned }] : []),
+        ]
+    }, [placements, groups, props.machines])
+
     function toggleCollapsed(sourceId: string) {
         setCollapsed((current) => {
             const next = new Set(current)
@@ -310,6 +376,81 @@ export function ModelCatalogList(props: ModelCatalogListProps) {
             else next.add(sourceId)
             return next
         })
+    }
+
+    function renderCard({ source, models, visible, shownCount, group }: Card) {
+        // Searching opens every group: a hit must not hide behind a folded heading.
+        const folded = query.length === 0 && collapsed.has(source.id)
+        const unticked = visible.filter((model) => !model.shownInPicker).map((model) => model.id)
+        const ticked = visible.filter((model) => model.shownInPicker).map((model) => model.id)
+        return (
+            <section
+                key={source.id}
+                aria-label={source.name}
+                className="overflow-hidden rounded-xl border border-[var(--app-border)] bg-[var(--app-bg)] shadow-sm"
+            >
+                <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+                    <button
+                        type="button"
+                        aria-expanded={!folded}
+                        onClick={() => toggleCollapsed(source.id)}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                    >
+                        <ChevronRightIcon
+                            className={`h-4 w-4 shrink-0 text-[var(--app-hint)] transition-transform ${folded ? '' : 'rotate-90'}`}
+                        />
+                        <span className="truncate text-sm font-semibold text-[var(--app-fg)]">{source.name}</span>
+                        {/* What this group is for on its machine: DSH's groups are for DSH, Claude Code's for Claude Code. */}
+                        {group ? <GroupBadges group={group} t={t} /> : null}
+                        <span className="shrink-0 text-xs text-[var(--app-hint)]">
+                            {t('modelCatalog.shownCount', { shown: shownCount, total: models.length })}
+                        </span>
+                    </button>
+                    {props.onToggleMany && !folded && visible.length > 1 ? (
+                        <button
+                            type="button"
+                            disabled={props.disabled}
+                            onClick={() => props.onToggleMany?.(unticked.length > 0 ? unticked : ticked, unticked.length > 0)}
+                            className={SMALL_BUTTON_CLASS}
+                        >
+                            {unticked.length > 0 ? t('modelCatalog.tickAll') : t('modelCatalog.untickAll')}
+                        </button>
+                    ) : null}
+                </div>
+
+                {!folded ? (
+                    <div className="divide-y divide-[var(--app-divider)] border-t border-[var(--app-divider)]">
+                        {props.renderSourceHeaderExtra ? (
+                            <div>{props.renderSourceHeaderExtra(source)}</div>
+                        ) : null}
+                        {visible.length === 0 ? (
+                            <div className="px-3 py-3 text-xs text-[var(--app-hint)]">
+                                {query.length > 0 ? t('modelCatalog.noSearchResults') : t('modelCatalog.noModels')}
+                            </div>
+                        ) : (
+                            visible.map((model) => (
+                                <ModelRow
+                                    key={model.id}
+                                    model={model}
+                                    agentFilter={props.agentFilter}
+                                    chips={machinesInOrder.map((machine) => chipForMachine(machine, model, props.agentFilter, t))}
+                                    disabled={Boolean(props.disabled)}
+                                    compact={Boolean(props.compact)}
+                                    onToggle={(shownInPicker) => props.onToggleModel(model.id, shownInPicker)}
+                                    onRename={props.onRenameModel
+                                        ? (name) => props.onRenameModel!(model.id, name)
+                                        : undefined}
+                                    onDelete={props.onDeleteModel ? () => props.onDeleteModel!(model) : undefined}
+                                />
+                            ))
+                        )}
+                        {props.renderSourceFooter ? (
+                            <div>{props.renderSourceFooter(source)}</div>
+                        ) : null}
+                    </div>
+                ) : null}
+            </section>
+        )
     }
 
     return (
@@ -327,80 +468,58 @@ export function ModelCatalogList(props: ModelCatalogListProps) {
                 <div className="rounded-xl border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-4 text-center text-sm text-[var(--app-hint)]">
                     {query.length > 0 ? t('modelCatalog.noSearchResults') : t('modelCatalog.noModels')}
                 </div>
-            ) : (
-                <div className="space-y-3">
-                    {groups.map(({ source, models, visible, shownCount }) => {
-                        // Searching opens every group: a hit must not hide behind a folded heading.
-                        const folded = query.length === 0 && collapsed.has(source.id)
-                        const unticked = visible.filter((model) => !model.shownInPicker).map((model) => model.id)
-                        const ticked = visible.filter((model) => model.shownInPicker).map((model) => model.id)
+            ) : sections ? (
+                // Per machine, the groups it has — as many as it lists itself — each saying what it is for.
+                <div className="space-y-5">
+                    {sections.map((section) => {
+                        const count = section.cards.length + ('own' in section ? section.own.length : 0)
+                        const title = section.machine ? section.machine.name : t('modelCatalog.group.unassigned')
                         return (
-                            <section
-                                key={source.id}
-                                aria-label={source.name}
-                                className="overflow-hidden rounded-xl border border-[var(--app-border)] bg-[var(--app-bg)] shadow-sm"
-                            >
-                                <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-                                    <button
-                                        type="button"
-                                        aria-expanded={!folded}
-                                        onClick={() => toggleCollapsed(source.id)}
-                                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                                    >
-                                        <ChevronRightIcon
-                                            className={`h-4 w-4 shrink-0 text-[var(--app-hint)] transition-transform ${folded ? '' : 'rotate-90'}`}
-                                        />
-                                        <span className="truncate text-sm font-semibold text-[var(--app-fg)]">{source.name}</span>
-                                        <span className="shrink-0 text-xs text-[var(--app-hint)]">
-                                            {t('modelCatalog.shownCount', { shown: shownCount, total: models.length })}
-                                        </span>
-                                    </button>
-                                    {props.onToggleMany && !folded && visible.length > 1 ? (
-                                        <button
-                                            type="button"
-                                            disabled={props.disabled}
-                                            onClick={() => props.onToggleMany?.(unticked.length > 0 ? unticked : ticked, unticked.length > 0)}
-                                            className={SMALL_BUTTON_CLASS}
-                                        >
-                                            {unticked.length > 0 ? t('modelCatalog.tickAll') : t('modelCatalog.untickAll')}
-                                        </button>
+                            <section key={section.key} aria-label={title} className="space-y-3">
+                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-1">
+                                    <h3 className="text-base font-semibold text-[var(--app-fg)]">{title}</h3>
+                                    {section.machine ? (
+                                        <>
+                                            <span
+                                                aria-hidden="true"
+                                                className={`inline-block h-2 w-2 shrink-0 rounded-full ${section.machine.online ? 'bg-emerald-500' : 'bg-[var(--app-border)]'}`}
+                                            />
+                                            <span className={`text-xs ${section.machine.online ? 'text-emerald-700 dark:text-emerald-400' : 'text-[var(--app-hint)]'}`}>
+                                                {t(section.machine.online ? 'modelCatalog.machineStatus.online' : 'modelCatalog.machineStatus.offline')}
+                                            </span>
+                                        </>
                                     ) : null}
+                                    <span className="text-xs text-[var(--app-hint)]">
+                                        {t(count === 1 ? 'modelCatalog.group.count.one' : 'modelCatalog.group.count.other', { count })}
+                                    </span>
                                 </div>
-
-                                {!folded ? (
-                                    <div className="divide-y divide-[var(--app-divider)] border-t border-[var(--app-divider)]">
-                                        {props.renderSourceHeaderExtra ? (
-                                            <div>{props.renderSourceHeaderExtra(source)}</div>
-                                        ) : null}
-                                        {visible.length === 0 ? (
-                                            <div className="px-3 py-3 text-xs text-[var(--app-hint)]">
-                                                {query.length > 0 ? t('modelCatalog.noSearchResults') : t('modelCatalog.noModels')}
+                                <div className="space-y-3">
+                                    {section.cards.map(renderCard)}
+                                    {'own' in section ? section.own.map((group) => (
+                                        <section key={`own:${group.name}`} aria-label={group.name} className="overflow-hidden rounded-xl border border-[var(--app-border)] bg-[var(--app-bg)] shadow-sm">
+                                            <div className="flex flex-wrap items-center gap-2 px-3 py-2.5">
+                                                <span className="truncate text-sm font-semibold text-[var(--app-fg)]">{group.name}</span>
+                                                <GroupBadges group={{ machine: section.machine!, agents: group.agents, fixed: group.dsh?.fixed === true, routes: group.dsh?.routes ?? [], alsoOn: [] }} t={t} />
                                             </div>
-                                        ) : (
-                                            visible.map((model) => (
-                                                <ModelRow
-                                                    key={model.id}
-                                                    model={model}
-                                                    agentFilter={props.agentFilter}
-                                                    chips={machinesInOrder.map((machine) => chipForMachine(machine, model, props.agentFilter, t))}
-                                                    disabled={Boolean(props.disabled)}
-                                                    compact={Boolean(props.compact)}
-                                                    onToggle={(shownInPicker) => props.onToggleModel(model.id, shownInPicker)}
-                                                    onRename={props.onRenameModel
-                                                        ? (name) => props.onRenameModel!(model.id, name)
-                                                        : undefined}
-                                                    onDelete={props.onDeleteModel ? () => props.onDeleteModel!(model) : undefined}
-                                                />
-                                            ))
-                                        )}
-                                        {props.renderSourceFooter ? (
-                                            <div>{props.renderSourceFooter(source)}</div>
-                                        ) : null}
-                                    </div>
-                                ) : null}
+                                            {/* What the route lists, as the machine has it: there is no gateway behind it here to tick, rename or read again. */}
+                                            <div className="divide-y divide-[var(--app-divider)] border-t border-[var(--app-divider)]">
+                                                {(group.routeModels ?? []).map((entry) => (
+                                                    <div key={entry.id} className="px-3 py-2.5 text-sm text-[var(--app-fg)]">
+                                                        {entry.name ?? entry.id}
+                                                        {entry.name ? <span className="ml-2 font-mono text-xs text-[var(--app-hint)]">{entry.id}</span> : null}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        </section>
+                                    )) : null}
+                                </div>
                             </section>
                         )
                     })}
+                </div>
+            ) : (
+                <div className="space-y-3">
+                    {groups.map(renderCard)}
                 </div>
             )}
         </div>

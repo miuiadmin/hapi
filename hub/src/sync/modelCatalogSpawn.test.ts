@@ -682,7 +682,7 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             expect(promptsOf(h, row.id)).toEqual([expect.objectContaining({ text: 'good morning' })])
         })
 
-        it('a renewal push that succeeds makes the session current again: the "from before the change" note goes', async () => {
+        it('a session whose row says it runs on a plan from before is given the plan of now as soon as the list is whole again: the note goes, and the next prompt has nothing to renew', async () => {
             const h = make()
             const { row, token } = await relayed(h, 'stale-then-renewed')
             await token()
@@ -694,30 +694,35 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
 
             // Switched back on from the page (a machine read by the owner): every gateway has a new id; the session's model is found on the gateway as it is now.
             h.gateway.collectModelSetup = async (machineId: string) => structuredClone(report(machineId === 'm-work' ? 'work' : 'home', machineId === 'm-work' ? WORK : HOME)) as never
-            await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
-            for (let i = 0; i < 100 && !(await readModelCatalog(h.dir))?.machines['m-home']; i += 1) await new Promise((resolve) => setTimeout(resolve, 20))
-            await h.engine.whenCatalogChangesSettled()
             const pushes = h.configured.length
             const warn = spyOn(console, 'warn').mockImplementation(() => {})
             try {
-                await h.engine.sendMessage(row.id, { text: 'good morning' })
+                await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
+                for (let i = 0; i < 100 && !(await readModelCatalog(h.dir))?.machines['m-home']; i += 1) await new Promise((resolve) => setTimeout(resolve, 20))
+                await h.engine.whenCatalogChangesSettled()
             } finally {
                 warn.mockRestore()
             }
+            // Not left for its next prompt: the session is given the plan for the gateway as it is now as soon as its machine is read again, and the hub holds the token.
             const pushed = h.configured.slice(pushes)
             expect(pushed).toHaveLength(1)
             expect((pushed[0]!.extra as { launch: ModelLaunchPlan }).launch.claude).toMatchObject({ keyHere: false, env: { ANTHROPIC_MODEL: 'shared-model' } })
-            // The process took the plan of now: what it runs on is not from before any change.
             expect(staleNote(h, row.id)).toBeUndefined()
+            expect(h.engine.getModelRelay()!.touch(row.id)).toBe(true)
+            // The next prompt: nothing left to renew.
+            const before = h.configured.length
+            await h.engine.sendMessage(row.id, { text: 'good morning' })
+            expect(h.configured.slice(before)).toHaveLength(0)
         })
 
-        it('after the catalog was switched off and read again and the hub restarted, a session that recorded the gateway of before is renewed on the gateway that has its model', async () => {
+        it('after the catalog was switched off and read again, a session that recorded the gateway of before is renewed on the gateway that has its model — at once, and it stays renewed through a restart of the hub', async () => {
             const h = make()
             const { row, token } = await relayed(h, 'renewed-after-restart')
             await token()
             const workBefore = h.engine.getSession(row.id)?.metadata?.modelSourceId
             // The catalog is switched off (every token withdrawn) and read again from the page: every gateway has a new id.
             await h.engine.getModelCatalog().disable()
+            const pushes = h.configured.length
             await h.engine.getModelCatalog().collectMachine('m-work', { byOwner: true })
             for (let i = 0; i < 100 && !(await readModelCatalog(h.dir))?.machines['m-home']; i += 1) await new Promise((resolve) => setTimeout(resolve, 20))
             await h.engine.whenCatalogChangesSettled()
@@ -725,19 +730,45 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             const workAfter = (await readModelCatalog(h.dir))!.sources.find((source) => source.baseUrl === WORK)!.id
             expect(workAfter).not.toBe(workBefore)
             expect(h.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workAfter)
-
-            // The hub restarts, and the first prompt of the day comes: the plan is pushed and the hub holds the token the process was given.
-            const restarted = h.restart()
-            ;(restarted.engine.getSession(row.id) as { active: boolean }).active = true
-            expect(restarted.engine.getModelRelay()!.touch(row.id)).toBe(false)
-            const pushes = h.configured.length
-            await restarted.engine.sendMessage(row.id, { text: 'good morning' })
+            // The session, whose row said it ran on a plan from before, was given the plan of now as soon as the list was whole again: not left for its next prompt.
             const pushed = h.configured.slice(pushes)
             expect(pushed).toHaveLength(1)
             const launch = (pushed[0]!.extra as { launch: ModelLaunchPlan }).launch
             expect(launch.claude).toMatchObject({ sourceId: workAfter, keyHere: false })
             expect(launch.relay?.sources).toEqual([workAfter])
+            expect(h.engine.getSession(row.id)?.metadata?.modelPlanStale).toBeUndefined()
+            expect(h.engine.getModelRelay()!.touch(row.id)).toBe(true)
+
+            // The hub restarts: the token the process was given is still the one the hub holds, and the first prompt of the day has nothing to renew.
+            const restarted = h.restart()
+            ;(restarted.engine.getSession(row.id) as { active: boolean }).active = true
             expect(restarted.engine.getModelRelay()!.touch(row.id)).toBe(true)
+            expect(restarted.engine.getSession(row.id)?.metadata?.modelSourceId).toBe(workAfter)
+            expect(restarted.engine.getSession(row.id)?.metadata?.modelPlanStale).toBeUndefined()
+            const before = h.configured.length
+            await restarted.engine.sendMessage(row.id, { text: 'good morning' })
+            expect(h.configured.slice(before)).toHaveLength(0)
+        })
+
+        it('a machine that holds a gateway\'s key is back: a session whose row says it runs on a plan from before is given the plan of now at once — its token is back and the note goes', async () => {
+            const h = make()
+            const { row, token } = await relayed(h, 'stale-then-machine-back')
+            await token()
+            // The company machine, which holds the key of the session's gateway, is away: the session's token is gone and its row says what it runs on is from before.
+            h.workOffline()
+            h.clock.now += 13 * 60 * 60_000
+            h.engine.getModelRelay()!.sweep()
+            expect(h.engine.getModelRelay()!.touch(row.id)).toBe(false)
+            ;(h.engine as unknown as { sessionCache: { setModelPlanStale: (sessionId: string, stale: { reasonCode: string; at: number }) => void } }).sessionCache.setModelPlanStale(row.id, { reasonCode: 'gateway-changed', at: Date.now() })
+            const pushes = h.configured.length
+            // Back: nothing is left for the session's next prompt.
+            h.workOnline()
+            for (let i = 0; i < 100 && h.configured.length === pushes; i += 1) await new Promise((resolve) => setTimeout(resolve, 20))
+            await h.engine.whenCatalogChangesSettled()
+            expect(h.configured.slice(pushes)).toHaveLength(1)
+            expect((h.configured.at(-1)!.extra as { launch: ModelLaunchPlan }).launch.claude).toMatchObject({ keyHere: false, env: { ANTHROPIC_MODEL: 'shared-model' } })
+            expect(h.engine.getModelRelay()!.touch(row.id)).toBe(true)
+            expect(staleNote(h, row.id)).toBeUndefined()
         })
 
         it('a session that records a gateway the catalog does not know is renewed on the gateway that has its model, not left without a token', async () => {
@@ -1238,21 +1269,25 @@ describe('how a session of the model catalog starts, reopens and forks', () => {
             ;(h.engine.getSession(row.id) as { active: boolean }).active = true
             expect(fallbackNote(h.engine, row.id)).toMatchObject({ from: on, fromSourceId: workId })
 
-            // Up again, the gateway read at another address: the running session is given the launch of now, with the route as it is now.
+            // Up again, the gateway read at another address: the running session is given the launch of now, with the gateway as it is now —
+            // under the name the session's model gives it (dsh looks the provider of a session's model up by it to resume the session).
             h.workOnline()
             const pushes = h.configured.length
             await readWorkAgain(h, WORK2)
             const newId = await h.sourceAt(WORK2)
             const pushed = h.configured.slice(pushes)
             expect(pushed).toHaveLength(1)
-            expect((pushed[0]!.extra as { launch: ModelLaunchPlan }).launch.dsh?.routes.map((route) => route.route)).toContain(`hapi-${newId.slice(4)}`)
-            // A launch mounts routes; it does not say which model dsh runs on. The process still runs the default, so the note stands — naming the model's route as it is now.
-            expect(fallbackNote(h.engine, row.id)).toMatchObject({ from: dshModelValue(`hapi-${newId.slice(4)}`, 'work-dsh-default'), toSourceId: expect.any(String) })
+            const routes = (pushed[0]!.extra as { launch: ModelLaunchPlan }).launch.dsh?.routes ?? []
+            expect(routes.filter((route) => route.sourceId === newId).map((route) => route.route)).toEqual([`hapi-${workId.slice(4)}`])
+            expect(routes.some((route) => route.route === `hapi-${newId.slice(4)}`)).toBe(false)
+            // A launch mounts routes; it does not say which model dsh runs on. The process still runs the default, so the note stands.
+            expect(fallbackNote(h.engine, row.id)).toMatchObject({ from: on })
             expect(staleNote(h, row.id)).toBeUndefined()
 
-            // The reopen brings the session back to its model, under the route as it is now.
+            // The reopen brings the session back to its model, by the name its route keeps.
             expect((await reopen(h.engine, row.id)).type).toBe('success')
-            expect(lastSpawn(h.spawns()).model).toBe(dshModelValue(`hapi-${newId.slice(4)}`, 'work-dsh-default'))
+            expect(lastSpawn(h.spawns()).model).toBe(on)
+            expect(lastSpawn(h.spawns()).launch?.dsh?.routes.map((route) => [route.route, route.sourceId])).toEqual([[`hapi-${workId.slice(4)}`, newId]])
             expect(fallbackNote(h.engine, row.id)).toBeUndefined()
         })
 

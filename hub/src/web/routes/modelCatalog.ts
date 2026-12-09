@@ -121,7 +121,14 @@ export function createModelCatalogRoutes(getSyncEngine: () => SyncEngine | null)
         return await run(c, engine, () => engine.getModelCatalog().setShown(body))
     })
 
-    // Forget a machine the hub no longer lists (`gone: true` in the status): its record goes.
+    // The page's "read again" for every machine that is online: the list is what they have now.
+    app.post('/model-catalog/collect', async (c) => {
+        const engine = catalog(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        return await run(c, engine, () => engine.getModelCatalog().collectAll())
+    })
+
+    // Forget a machine the hub no longer lists, or one that is away (`gone: true` or offline in the status): its record goes.
     app.delete('/model-catalog/machines/:id', async (c) => {
         const engine = catalog(c, getSyncEngine)
         if (engine instanceof Response) return engine

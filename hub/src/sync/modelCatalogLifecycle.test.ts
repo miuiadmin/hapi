@@ -153,7 +153,7 @@ describe('keeping the catalog tidy', () => {
         while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true })
     })
 
-    it('lets the owner delete a gateway nobody holds a key for, with its models; one some machine holds is refused, naming the machines', async () => {
+    it('refuses to delete a gateway some machine holds the key of, naming the machines', async () => {
         const h = await setup()
         await h.service.collectMachine('m-home')
         const held = await sourceAt(h, HOME_URL)
@@ -163,17 +163,22 @@ describe('keeping the catalog tidy', () => {
         expect(refused.machines).toEqual(['m-home'])
         expect(refused.message).toContain('m-home')
         expect((await h.service.status()).catalog?.sources).toHaveLength(1)
+    })
 
-        // The machine moves to another address: the old gateway is left with nobody holding its key.
+    it('a gateway nobody holds a key for any more goes by itself when a machine is read, with its models: what is read is what is listed', async () => {
+        const h = await setup()
+        await h.service.collectMachine('m-home')
+        const oldId = (await sourceAt(h, HOME_URL)).id
+        // The machine moves to another address: its old gateway has nobody left holding its key.
         h.reports['m-home'] = claudeOn(NEW)
         await h.service.collectMachine('m-home')
-        const old = await sourceAt(h, HOME_URL)
-        expect((await h.service.status()).machines.find((row) => row.machineId === 'm-home')?.holds.claude).not.toBe(old.id)
-        const after = await h.service.deleteSource(old.id)
-        expect(after.catalog?.sources.map((source) => source.baseUrl)).toEqual([NEW])
-        expect(after.catalog?.models.every((row) => row.sourceId !== old.id)).toBe(true)
-        // Gone from the file too.
+        const status = await h.service.status()
+        expect(status.catalog?.sources.map((source) => source.baseUrl)).toEqual([NEW])
+        expect(status.catalog?.models.every((row) => row.sourceId !== oldId)).toBe(true)
+        expect(status.machines.find((row) => row.machineId === 'm-home')?.holds.claude).not.toBe(oldId)
+        // Gone from the file too, and nothing of it comes back at a restart.
         expect(stored(h).sources).toHaveLength(1)
+        expect((await (await restart(h)).status()).catalog?.sources.map((source) => source.baseUrl)).toEqual([NEW])
     })
 
     it('lets the owner delete a model; one a machine still runs on is refused, naming the machine', async () => {
@@ -191,10 +196,10 @@ describe('keeping the catalog tidy', () => {
         const after = await h.service.deleteModel(listed.id)
         expect(after.catalog?.models.some((row) => row.id === listed.id)).toBe(false)
         expect((await h.service.deleteModel(wrong.id)).catalog?.models.some((row) => row.id === wrong.id)).toBe(false)
-        // A model the machine used to run on and no longer does (the owner never ticked it) can go too.
+        // A model the machine used to run on and no longer does (the owner never ticked it) goes by itself at the next read.
         h.reports['m-home'] = claudeOn(HOME_URL, ['m-3', 'm-4'])
         await h.service.collectMachine('m-home')
-        expect((await h.service.deleteModel(inUse.id)).catalog?.models.some((row) => row.id === inUse.id)).toBe(false)
+        expect((await h.service.status()).catalog?.models.some((row) => row.id === inUse.id)).toBe(false)
         await expect(h.service.deleteModel('m_zzzzzzzz')).rejects.toThrow('Model not found')
     })
 
@@ -235,28 +240,22 @@ describe('keeping the catalog tidy', () => {
         expect((await h.service.updateSource(home.id, { name: (await sourceAt(h, HOME_URL)).name })).catalog?.sources).toHaveLength(2)
     })
 
-    it('stops showing the models of a gateway nobody holds a key for any more, unless the owner ticked them', async () => {
+    it('the models a machine ran on and no longer does go by itself at its next read, unless the owner decided about their tick', async () => {
         const h = await setup()
         await h.service.collectMachine('m-home')
         const home = await sourceAt(h, HOME_URL)
-        const untickedByOwner = await rowOf(h, 'm-1')
-        await h.service.setShown({ ids: [untickedByOwner.id], shown: true })
-        const listed = await rowOf(h, `${home.id}-listed-claude`)
-        await h.service.setShown({ ids: [listed.id], shown: true })
-
-        // The machine moves away: its old gateway has nobody left holding its key.
-        const oldId = home.id
-        h.reports['m-home'] = claudeOn(NEW)
+        const usedToRun = await rowOf(h, 'm-2')
+        const tickedByOwner = await rowOf(h, 'm-1')
+        await h.service.setShown({ ids: [tickedByOwner.id], shown: true })
+        // The machine now runs on other models.
+        h.reports['m-home'] = claudeOn(HOME_URL, ['m-3', 'm-4'])
         await h.service.collectMachine('m-home')
-        const status = await h.service.status()
-        const rowsOfOld = (model: string) => status.catalog!.models.filter((row) => row.model === model && row.sourceId === oldId)
-        // Shown only because the machine used them: not shown any more.
-        expect(rowsOfOld('m-2').map((row) => [row.shownInPicker, row.tickChosen])).toEqual([[false, undefined]])
-        // The owner's ticks are theirs: kept.
-        expect(rowsOfOld('m-1').map((row) => [row.shownInPicker, row.tickChosen])).toEqual([[true, true]])
-        expect(rowsOfOld(`${oldId}-listed-claude`).map((row) => [row.shownInPicker, row.tickChosen])).toEqual([[true, true]])
-        // The gateway the machine moved to shows what it runs on, as before.
-        expect(status.catalog!.models.filter((row) => row.sourceId !== oldId && row.shownInPicker).length).toBeGreaterThan(0)
+        const models = (await h.service.status()).catalog!.models
+        expect(models.some((row) => row.id === usedToRun.id)).toBe(false)
+        // The owner's tick is theirs: the model stays, ticked.
+        expect(models.find((row) => row.id === tickedByOwner.id)).toMatchObject({ shownInPicker: true, tickChosen: true })
+        // What it runs on now is shown.
+        expect(models.filter((row) => row.sourceId === home.id && row.shownInPicker).map((row) => row.model)).toEqual(expect.arrayContaining(['m-3', 'm-4']))
     })
 
     it('drops the models a gateway no longer lists when it is discovered again, unless the owner ticked them: those stay, marked missing', async () => {
@@ -360,11 +359,11 @@ describe('what the hub hands out', () => {
                 expect(errors).toEqual([])
                 const fixed = plan!.launch!.dsh!.fixed!.models
                 expect(fixed).toHaveLength(MODEL_LAUNCH_LIMITS.fixedModels)
-                // What the session starts on comes first: with no model chosen, the first ticked model of a gateway that can be used.
-                expect(fixed.slice(0, 3).map((entry) => entry.model.id)).toEqual(['a-0', 'a-1', 'a-2'])
+                // What the session starts on comes first: the model the machine's own dsh starts on (the gateway behind the route, first under it).
+                expect(fixed.slice(0, 3).map((entry) => entry.model.id)).toEqual(['own-model', 'a-0', 'a-1'])
                 // Then the rest in the gateways' order, as many as fit: every model of the first gateway, the first ones of the second.
                 expect(fixed.filter((entry) => entry.sourceId === 'src_aaaaaaab').map((entry) => entry.model.id)).toEqual(Array.from({ length: count }, (_unused, i) => `a-${i}`))
-                expect(fixed.filter((entry) => entry.sourceId === 'src_aaaaaaac').map((entry) => entry.model.id)).toEqual(Array.from({ length: MODEL_LAUNCH_LIMITS.fixedModels - count }, (_unused, i) => `b-${i}`))
+                expect(fixed.filter((entry) => entry.sourceId === 'src_aaaaaaac').map((entry) => entry.model.id)).toEqual(Array.from({ length: MODEL_LAUNCH_LIMITS.fixedModels - count - 1 }, (_unused, i) => `b-${i}`))
                 // A plan that fits is handed out with its token: one for both gateways under the route.
                 expect(h.tokens.length).toBeGreaterThan(0)
             } finally {

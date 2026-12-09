@@ -247,17 +247,19 @@ describe('reading a machine with dsh routes of its own', () => {
         expect(sourceOfRoute(third, 'gwAAnthropic')?.dsh?.routeName).toBe('Renamed on the machine')
         expect(sourceOfRoute(third, 'gwAAnthropic')?.id).not.toBe(byName(third, 'Gateway A, gpt models').id)
         expect(sourceOfRoute(third, 'gwAGemini')?.dsh).toMatchObject({ protocol: 'google-generative-ai' })
-        // The gateways of a route that lost its key, and of one that is gone, stay in the list. Their models do too, but
-        // what was shown only because the machine used them is not shown any more: nobody holds the gateway's key.
-        expect(third.sources).toHaveLength(first.sources.length)
-        expect(third.sources.map((source) => source.id)).toEqual(first.sources.map((source) => source.id))
-        const outOfReach = new Set([byName(third, 'Gateway B').id, byName(third, 'A proxy on this machine').id])
+        // The gateway of a route that lost its key, and of one that is gone, go with their models: the list is what
+        // the machine holds a key for now, not what it held before. What it still has is as it was, under the same ids.
+        const kept = new Set([byName(third, 'Gateway A, gpt models'), byName(third, 'Gateway A, gemini protocol'), byName(third, 'Gateway A, anthropic protocol'), byName(third, 'Gateway A, second key')].map((source) => source.id))
+        expect(kept.size).toBe(4)
+        expect(third.sources.map((source) => source.id).sort()).toEqual([...kept].sort())
         const shape = (row: ModelCatalog['models'][number]) => [row.id, row.model, row.agents, row.origin]
-        expect(third.models.map(shape)).toEqual(first.models.map(shape))
-        expect(third.models.filter((row) => outOfReach.has(row.sourceId)).map((row) => [row.model, row.shownInPicker])).toEqual([['sonnet-x', false], ['local-m-1', false]])
-        expect(third.models.filter((row) => !outOfReach.has(row.sourceId))).toEqual(first.models.filter((row) => !outOfReach.has(row.sourceId)))
-        expect(keyHoldersOf(third, byName(third, 'Gateway B').id, 'dsh')).toEqual([])
+        expect(third.models.map(shape)).toEqual(first.models.filter((row) => kept.has(row.sourceId)).map(shape))
+        expect(third.models.map((row) => row.model).sort()).toEqual(['claude-x', 'gemini-4-neon', 'gpt-6.1-sol', 'gpt-6.2-astra', 'gpt-6.3-sol'])
         expect(keyHoldersOf(third, sourceOfRoute(third, 'gwA')!.id, 'dsh')).toEqual(['m-work'])
+        // And read once more as it is now, nothing moves.
+        const fourth = mergeCollectedSetup(third, 'm-work', 'Work', { dsh: { ...routesReport().dsh!, routes: routes.filter((route) => route.routeId !== 'local-proxy') } }, 400)
+        expect(fourth.sources).toEqual(third.sources)
+        expect(fourth.models).toEqual(third.models)
     })
 
     it('keeps the gateways an earlier version filed apart for the same route, and gives every route its own group', () => {
@@ -329,13 +331,15 @@ describe('reading a machine with dsh routes of its own', () => {
         inModel[1]!.models[0] = { ...inModel[1]!.models[0] as Record<string, unknown>, headers: { Authorization: 'Bearer written-into-a-model' } }
         expect(mergeCollectedSetup(null, 'm-work', 'Work', { dsh: { ...routesReport().dsh!, routes: inModel } }, 100).machines['m-work']?.dsh?.note).toContain('(models.headers.Authorization)')
 
-        // What was carried before is not kept: the machine's dsh is left whole to the tool that manages it; its gateways stay for the others.
+        // The machine's dsh is left whole to the tool that manages it, and its gateways stay for the others: its keys
+        // did not go anywhere, so what it was last read with stays what it holds.
         const before = mergeCollectedSetup(null, 'm-work', 'Work', routesReport(), 100)
         const after = mergeCollectedSetup(before, 'm-work', 'Work', report, 200)
         expect(after.machines['m-work']?.dsh).toMatchObject({ status: 'legacy' })
-        expect(after.machines['m-work']?.dsh?.ownRoutes).toBeUndefined()
+        expect(after.machines['m-work']?.dsh?.ownRoutes).toEqual(before.machines['m-work']?.dsh?.ownRoutes)
         expect(after.machines['m-work']?.dsh?.ownModels).toBeUndefined()
-        expect(after.sources).toHaveLength(before.sources.length)
+        expect(after.sources).toEqual(before.sources)
+        expect(after.models).toEqual(before.models)
 
         // Too large to carry, and nothing said at all.
         const tooLarge = routesOfRunner()
@@ -612,6 +616,25 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         expect(await readModelCatalog(h.dir)).toBeNull()
     }, SLOW)
 
+    it('says of a machine which groups it has, as it lists them itself: the gateway behind its default route first, then each of its own routes in its order', async () => {
+        const h = setup([['m-work', machine('m-work')]])
+        h.reports['m-work'] = routesReportWithFixed()
+        await h.service.collectMachine('m-work')
+        const catalog = (await stored(h))!
+        const row = (await h.service.status()).machines.find((machine) => machine.machineId === 'm-work')!
+        expect(row.groups?.map((group) => [group.sourceId, group.name, group.agents, group.dsh, group.models, group.routeModels?.map((model) => model.id)])).toEqual([
+            [catalog.machines['m-work']!.dsh!.ownSourceId, catalog.sources.find((source) => source.id === catalog.machines['m-work']!.dsh!.ownSourceId)!.name, ['dsh'], { fixed: true }, 1, undefined],
+            [sourceOfRoute(catalog, 'gwA')!.id, 'Gateway A, gpt models', ['dsh'], { routes: ['gwA'] }, 2, undefined],
+            [sourceOfRoute(catalog, 'gwB')!.id, 'Gateway B', ['dsh'], { routes: ['gwB'] }, 1, undefined],
+            [sourceOfRoute(catalog, 'gwAGemini')!.id, 'Gateway A, gemini protocol', ['dsh'], { routes: ['gwAGemini'] }, 1, undefined],
+            [sourceOfRoute(catalog, 'gwAAnthropic')!.id, 'Gateway A, anthropic protocol', ['dsh'], { routes: ['gwAAnthropic'] }, 1, undefined],
+            [sourceOfRoute(catalog, 'gwASecondKey')!.id, 'Gateway A, second key', ['dsh'], { routes: ['gwASecondKey'] }, 1, undefined],
+            // A route whose key could not be read is the machine's own still: said by what the route lists, with no gateway behind it.
+            [undefined, 'Vendor C', ['dsh'], { routes: ['vendor-c'] }, 1, ['vendor-m-1']],
+            [sourceOfRoute(catalog, 'local-proxy')!.id, 'A proxy on this machine', ['dsh'], { routes: ['local-proxy'] }, 1, undefined],
+        ])
+    })
+
     it('leaves a machine whose routes were read for a runner that can no longer carry them', async () => {
         const h = setup([['m-work', machine('m-work')]])
         await h.service.collectMachine('m-work')
@@ -696,40 +719,41 @@ describe('the catalog service with a machine that has dsh routes of its own', ()
         const catalog = (await stored(h))!
         const homeId = catalog.machines['m-home']!.dsh!.ownSourceId!
         const dsId = catalog.machines['m-work']!.dsh!.ownSourceId!
-        // The fixed route: built from the machine's own route (nothing secret in it), with every model of the home
-        // gateway — the one it reaches through the hub. No route of the catalog: the machine's own row is left alone.
+        // The fixed route: built from the machine's own route (nothing secret in it), as the machine lists it itself —
+        // the gateway behind it first (the machine's own, what its dsh starts on), then every model of the home gateway,
+        // the one it reaches through the hub. No route of the catalog: the machine's own row is left alone.
+        const ownFixed = { sourceId: dsId, model: { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' } }
         const plan = (await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: null, sessionId: 's-1' }))!
         expect(plan.launch!.dsh).toEqual({
             routes: [],
-            fixed: { original: { maxTokens: 128000, models: [{ id: 'deepseek-v4-flash' }] }, models: [{ sourceId: homeId, model: { id: 'glm-5.3', name: 'GLM 5.3' } }] },
+            fixed: { original: { maxTokens: 128000, models: [{ id: 'deepseek-v4-flash' }] }, models: [ownFixed, { sourceId: homeId, model: { id: 'glm-5.3', name: 'GLM 5.3' } }] },
         })
-        expect(plan.launch!.relay).toEqual({ token: 'token-1-of-s-1', sources: [homeId] })
-        expect(h.relay.tokens).toEqual([{ sessionId: 's-1', machine: 'm-work', gateways: [{ sourceId: homeId, agent: 'dsh' }] }])
-        expect(plan).toMatchObject({ model: dshModelValue('deepseek-official', 'glm-5.3'), sourceId: homeId, ownGateway: false })
+        expect(plan.launch!.relay).toEqual({ token: 'token-1-of-s-1', sources: [dsId, homeId] })
+        expect(h.relay.tokens).toEqual([{ sessionId: 's-1', machine: 'm-work', gateways: [{ sourceId: dsId, agent: 'dsh' }, { sourceId: homeId, agent: 'dsh' }] }])
+        // No model chosen: the model the machine's own dsh starts on.
+        expect(plan).toMatchObject({ model: dshModelValue('deepseek-official', 'deepseek-v4-flash'), sourceId: dsId, ownGateway: false })
         expect(JSON.stringify(plan.launch)).not.toMatch(/"apiKey"/)
         expect(dsId).not.toBe(homeId)
 
-        // The DeepSeek gateway the machine holds the key of itself is not under the pointed route (in a session of the hub's
-        // that route leads elsewhere): a pick of its model now is refused.
-        expect(await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue('deepseek-official', 'deepseek-v4-flash'), sessionId: 's-1', purpose: 'switch' })).toMatchObject({ unavailable: { model: 'deepseek-v4-flash', reasonCode: 'not-mounted' } })
+        // The DeepSeek gateway behind the machine's fixed route is first under the pointed route: a pick of its model is kept.
+        expect(await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue('deepseek-official', 'deepseek-v4-flash'), sessionId: 's-1', purpose: 'switch' })).toMatchObject({ sourceId: dsId, ownGateway: false })
 
-        // The picker: its own routes as the machine has them, then the pointed route with the home gateway's ticked model.
+        // The picker: the machine's own fixed route first (the gateway behind it), then its own routes as the machine has
+        // them, then the pointed route with the home gateway's ticked model.
         const rows = (await h.service.listDshModels('m-work'))!.availableModels!
-        // Its own routes first, each as its own group, then the pointed fixed route.
-        expect([...new Set(rows.slice(0, 10).map((row) => JSON.parse(row.modelId)[0]))]).toEqual([
-            ...Object.keys(ROUTES),
-            'deepseek-official',
+        expect(rows.slice(0, 9).map((row) => [row.modelId, row.sourceId])).toEqual([
+            [dshModelValue('deepseek-official', 'deepseek-v4-flash'), dsId],
+            ...Object.entries(ROUTES).flatMap(([routeId, route]) => (route.models as Record<string, unknown>[]).map((definition) => [dshModelValue(routeId, definition.id as string), sourceOfRoute(catalog, routeId)?.id])),
         ])
-        // The pointed fixed route comes after the machine's own rows — one per route it has, eight of them.
-        expect(rows.slice(8).map((row) => [row.modelId, row.sourceId, row.available, row.unavailableReason])).toEqual([[dshModelValue('deepseek-official', 'glm-5.3'), homeId, true, undefined]])
+        expect(rows.slice(9).map((row) => [row.modelId, row.sourceId, row.available, row.unavailableReason])).toEqual([[dshModelValue('deepseek-official', 'glm-5.3'), homeId, true, undefined]])
 
         // The home machine goes away: the model stays under the route, greyed with the reason, and a pick of it is refused.
         h.machines.set('m-home', machine('m-home', CURRENT, false))
         const away = (await h.service.listDshModels('m-work'))!.availableModels!
-        // Eight rows for the machine's own gateways (one per route), then the pointed route's model.
-        expect(away).toHaveLength(9)
-        expect(away.slice(0, 8).every((row) => row.available === true)).toBe(true)
-        expect(away[8]).toMatchObject({ sourceId: homeId, available: false, unavailableReason: 'machine-offline' })
+        // The machine's own rows (its fixed route's model and one per route model, eight), then the pointed route's model.
+        expect(away).toHaveLength(10)
+        expect(away.slice(0, 9).every((row) => row.available === true)).toBe(true)
+        expect(away[9]).toMatchObject({ sourceId: homeId, available: false, unavailableReason: 'machine-offline' })
         expect(await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue('deepseek-official', 'glm-5.3'), sessionId: 's-2', purpose: 'switch' })).toMatchObject({ unavailable: { model: 'glm-5.3', reasonCode: 'machine-offline' } })
         // A session that already has the model keeps it: the route still lists it, and the machine may come back.
         const kept = await h.service.planFor({ machineId: 'm-work', agent: 'dsh', model: dshModelValue('deepseek-official', 'glm-5.3'), sessionId: 's-2' })
@@ -924,17 +948,22 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         // machine's own route, with the home gateway's model under it — and a token for that gateway.
         await gateway.rpcGateway.spawnSession('m-work', '/tmp/project', 'dsh', undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'work-spawned')
         const onWork = given.find((call) => call.method === 'm-work:spawn-happy-session')!.params.launch!
-        const pointed = { original: { maxTokens: 128000, models: [{ id: 'deepseek-v4-flash' }] }, models: [{ sourceId: homeId, model: { id: 'glm-5.3', name: 'GLM 5.3' } }] }
+        const dsId = catalog.machines['m-work']!.dsh!.ownSourceId!
+        const pointed = {
+            original: { maxTokens: 128000, models: [{ id: 'deepseek-v4-flash' }] },
+            models: [{ sourceId: dsId, model: { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash' } }, { sourceId: homeId, model: { id: 'glm-5.3', name: 'GLM 5.3' } }],
+        }
         expect(onWork.dsh).toEqual({ routes: [], fixed: pointed })
-        expect(onWork.relay!.sources).toEqual([homeId])
+        expect(onWork.relay!.sources).toEqual([dsId, homeId])
         expect(onWork.relay!.token.length).toBeGreaterThanOrEqual(16)
         expect(JSON.stringify(onWork)).not.toMatch(/"apiKey"/)
 
-        // The session's picker: one group per route with the models that route defines, then the pointed route with
-        // the home gateway's model.
+        // The session's picker: the machine's own fixed route first (the gateway behind it), then one group per route
+        // with the models that route defines, then the pointed route with the home gateway's model.
         const current = session(engine, 'routes-pointed', 'm-work', { modelCatalogLaunch: true, modelRelay: true })
         const rows = (await engine.listDshModelsForSession(current.id)).availableModels!
         expect(rows.map((row) => (JSON.parse(row.modelId) as string[]).join(' '))).toEqual([
+            'deepseek-official deepseek-v4-flash',
             ...Object.keys(ROUTES).flatMap((routeId) => routeModels(routeId).map((definition) => `${routeId} ${definition.id}`)),
             'deepseek-official glm-5.3',
         ])
@@ -942,7 +971,7 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         await engine.applySessionConfig(current.id, { model: dshModelValue('deepseek-official', 'glm-5.3') })
         expect(calls.configured.at(-1)).toMatchObject({
             config: { model: dshModelValue('deepseek-official', 'glm-5.3') },
-            extra: { respawn: true, launch: { dsh: { routes: [], fixed: pointed }, relay: { sources: [homeId] } } },
+            extra: { respawn: true, launch: { dsh: { routes: [], fixed: pointed }, relay: { sources: [dsId, homeId] } } },
         })
         expect(engine.getSession(current.id)?.metadata?.modelSourceId).toBe(homeId)
 

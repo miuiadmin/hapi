@@ -142,6 +142,97 @@ describe('a catalog stored by an earlier version, read now', () => {
         expect(canonicalGatewayId(plain, plain.sources[0]!.id)).toBe(plain.sources[0]!.id)
     })
 
+    describe('a gateway no machine holds a key for any more', () => {
+        const GW = 'https://llm-gateway.example.com/v1'
+        /** Two machines as a real pair: the company one with dsh routes of its own, the home one managed. */
+        const machines = (companyRouteSourceId: string): ModelCatalog['machines'] => ({
+            company: {
+                name: '公司', collectedAt: 5,
+                claude: { status: 'managed', ownSourceId: 'src_8a1cdb8b', seats: { ANTHROPIC_MODEL: 'qwen4-max' } },
+                dsh: { status: 'routes', ownSourceId: 'src_d4981a1a', defaultModelId: 'deepseek-v4-flash', ownRoutes: [{ routeId: 'gateway', displayName: 'gateway', sourceId: companyRouteSourceId, models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt-6.2-astra' }] }] },
+            },
+            home: { name: '家里', collectedAt: 6, claude: { status: 'managed', ownSourceId: 'src_2a4de0c9', seats: { ANTHROPIC_MODEL: 'glm-5.4' } } },
+        })
+        /** The list as an upgrade left it: the company's route filed again under a new id, the old id still there with the owner's ticks. */
+        const stranded = (): ModelCatalog => ({
+            revision: 9, updatedAt: 1,
+            sources: [
+                { id: 'src_a8498be4', name: '模型网关-gpt', baseUrl: GW, discoveredAt: null, dsh: { protocol: 'openai-responses', routeName: 'gateway' } },
+                { id: 'src_c12b178c', name: 'gateway', baseUrl: GW, discoveredAt: null, dsh: { protocol: 'openai-responses', routeName: 'gateway' }, dshRoute: 'gateway' },
+                { id: 'src_8a1cdb8b', name: '公司的网关', baseUrl: 'https://gw.example.com', discoveredAt: null, claude: { authEnvName: 'ANTHROPIC_API_KEY', context1m: false }, dsh: {} },
+                { id: 'src_69706024', name: 'gateway-copy-2', baseUrl: 'https://gw.example.com/', discoveredAt: null, dsh: {}, dshRoute: 'gateway-copy-2' },
+                { id: 'src_d4981a1a', name: 'DeepSeek', baseUrl: 'https://api.deepseek.example.com/anthropic', discoveredAt: null, dsh: {} },
+                { id: 'src_2a4de0c9', name: '家里的网关', baseUrl: 'https://home.example.com', discoveredAt: null, claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false }, formerIds: ['src_1a2b3c4d'] },
+            ],
+            models: [
+                // Ticked by the owner on the old id; the new id lists the same model, never decided about.
+                { id: 'm_00000001', sourceId: 'src_a8498be4', model: 'gpt-6.2-sol', agents: ['dsh'], shownInPicker: true, tickChosen: true, origin: 'machine', dshModel: { id: 'gpt-6.2-sol', name: 'Sol' } },
+                { id: 'm_00000011', sourceId: 'src_c12b178c', model: 'gpt-6.2-sol', agents: ['dsh'], shownInPicker: false, origin: 'machine', dshModel: { id: 'gpt-6.2-sol', name: 'Sol' } },
+                // Ticked on the old id, and the new id does not have it.
+                { id: 'm_00000002', sourceId: 'src_a8498be4', model: 'gpt-6.1-sol', agents: ['dsh'], shownInPicker: true, tickChosen: true, origin: 'machine' },
+                // Unticked by the owner on the old id, and in use on the new one (the route lists it).
+                { id: 'm_00000003', sourceId: 'src_a8498be4', model: 'gpt-6.2-astra', agents: ['dsh'], shownInPicker: false, tickChosen: true, origin: 'machine' },
+                // A bare listing on the old id: nobody showed it, nobody decided about it.
+                { id: 'm_00000004', sourceId: 'src_a8498be4', model: 'gpt-6.0-sol', agents: ['dsh'], shownInPicker: false, origin: 'discovered' },
+                // The claude gateway's dsh side: ticked on the old id, held by nobody; the new id is held through the machine's route.
+                { id: 'm_00000005', sourceId: 'src_8a1cdb8b', model: 'qwen4-max', agents: ['claude', 'dsh'], shownInPicker: true, tickChosen: true, origin: 'machine' },
+                { id: 'm_00000006', sourceId: 'src_8a1cdb8b', model: 'glm-5.4-glm', agents: ['dsh'], shownInPicker: true, tickChosen: true, origin: 'machine' },
+                { id: 'm_00000007', sourceId: 'src_69706024', model: 'glm-5.4-glm', agents: ['dsh'], shownInPicker: false, origin: 'machine' },
+            ],
+            machines: { ...machines('src_c12b178c'), company: { ...machines('src_c12b178c').company!, dsh: { ...machines('src_c12b178c').company!.dsh!, ownRoutes: [
+                { routeId: 'gateway', displayName: 'gateway', sourceId: 'src_c12b178c', models: [{ id: 'gpt-6.2-sol' }, { id: 'gpt-6.2-astra' }] },
+                { routeId: 'gateway-copy-2', displayName: 'gateway-copy-2', sourceId: 'src_69706024', models: [{ id: 'glm-5.4-glm' }] },
+            ] } } },
+        })
+
+        it('is not a group of its own: its models go to the gateways at the same address that are held, with the owner\'s ticks, and its id means the gateway that took them', () => {
+            const settled = read({ modelCatalog: stranded() })!
+            expect(settled.sources.map((source) => [source.id, source.dsh !== undefined, source.claude !== undefined])).toEqual([
+                ['src_c12b178c', true, false], ['src_8a1cdb8b', false, true], ['src_69706024', true, false], ['src_d4981a1a', true, false], ['src_2a4de0c9', false, true],
+            ])
+            const gpt = settled.models.filter((row) => row.sourceId === 'src_c12b178c')
+            // Ticked on the old id: ticked on the new one, and the row that is there keeps its definition and its id.
+            expect(gpt.find((row) => row.model === 'gpt-6.2-sol')).toMatchObject({ id: 'm_00000011', shownInPicker: true, tickChosen: true, dshModel: { id: 'gpt-6.2-sol', name: 'Sol' } })
+            // Ticked on the old id and not on the new one: carried, under an id derived from both.
+            expect(gpt.find((row) => row.model === 'gpt-6.1-sol')).toMatchObject({ shownInPicker: true, tickChosen: true, origin: 'machine' })
+            expect(gpt.find((row) => row.model === 'gpt-6.1-sol')!.id).not.toBe('m_00000002')
+            // The owner unticked it: the new gateway's use of it does not tick it.
+            expect(gpt.find((row) => row.model === 'gpt-6.2-astra')).toMatchObject({ shownInPicker: false, tickChosen: true })
+            // A bare listing is not carried: the gateway that stands in lists its own.
+            expect(gpt.some((row) => row.model === 'gpt-6.0-sol')).toBe(false)
+            // What the old id means now, for dsh alone; its claude side is its own still.
+            expect(settled.sources.find((source) => source.id === 'src_c12b178c')).toMatchObject({ dshFormerIds: ['src_a8498be4'] })
+            expect(canonicalGatewayId(settled, 'src_a8498be4', 'dsh')).toBe('src_c12b178c')
+            expect(canonicalGatewayId(settled, 'src_a8498be4')).toBe('src_c12b178c')
+            // The claude gateway keeps its Claude side (held) and loses its dsh side (held by nobody) to the route's gateway.
+            expect(settled.sources.find((source) => source.id === 'src_8a1cdb8b')).toMatchObject({ claude: { authEnvName: 'ANTHROPIC_API_KEY' } })
+            expect(settled.sources.find((source) => source.id === 'src_69706024')).toMatchObject({ dshFormerIds: ['src_8a1cdb8b'] })
+            expect(canonicalGatewayId(settled, 'src_8a1cdb8b', 'claude')).toBe('src_8a1cdb8b')
+            expect(canonicalGatewayId(settled, 'src_8a1cdb8b', 'dsh')).toBe('src_69706024')
+            expect(settled.models.find((row) => row.model === 'qwen4-max')).toMatchObject({ sourceId: 'src_8a1cdb8b', agents: ['claude'], shownInPicker: true, tickChosen: true })
+            expect(settled.models.find((row) => row.model === 'glm-5.4-glm')).toMatchObject({ sourceId: 'src_69706024', shownInPicker: true, tickChosen: true })
+            expect(settled.models.every((row) => row.sourceId !== 'src_a8498be4')).toBe(true)
+            // Read again: the same, under the same ids.
+            expect(read({ modelCatalog: settled })).toEqual(settled)
+        })
+
+        it('stays while no machine was read since it was stored and nothing else is at its address: a machine may hold its key again at its next read', () => {
+            const catalog = stranded()
+            for (const source of catalog.sources) if (source.id !== 'src_a8498be4') source.baseUrl = `https://${source.id}.example.com`
+            const kept = read({ modelCatalog: catalog })!
+            expect(kept.sources.some((source) => source.id === 'src_a8498be4')).toBe(true)
+        })
+
+        it("names the gateway the plain name again when what it was told apart from is gone", () => {
+            const catalog = stranded()
+            catalog.sources.find((source) => source.id === 'src_c12b178c')!.name = 'gateway (2)'
+            // Another gateway of that name stays: the number stays too.
+            const two = read({ modelCatalog: { ...structuredClone(catalog), sources: [...structuredClone(catalog.sources).filter((source) => source.id !== 'src_a8498be4'), { id: 'src_0a0b0c0d', name: 'gateway', baseUrl: 'https://other.example.com', discoveredAt: null, claude: { authEnvName: 'ANTHROPIC_AUTH_TOKEN', context1m: false } }] } })!
+            expect(two.sources.find((source) => source.id === 'src_c12b178c')!.name).toBe('gateway (2)')
+            expect(read({ modelCatalog: catalog })!.sources.find((source) => source.id === 'src_c12b178c')!.name).toBe('gateway')
+        })
+    })
+
     it("keeps the owner's untick when two spellings are merged: the other spelling having the model in use does not tick it", () => {
         const catalog: ModelCatalog = {
             revision: 3, updatedAt: 1,

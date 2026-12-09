@@ -34,12 +34,14 @@ import {
     acknowledgeUnreadableCatalog,
     canonicalGatewayId,
     disableModelCatalog,
+    machineGroups,
     machineReportOf,
     machinesHoldingOf,
     machinesUsingModel,
     mergeCollectedSetup,
     mergeProbedModels,
     readModelCatalogDisabled,
+    readModelCatalogFromSettings,
     readModelCatalogUnreadable,
     readdressSource,
     gatewayNameTaken,
@@ -53,6 +55,7 @@ import {
     upsertModel,
     type ModelCatalogMutation,
 } from '../config/modelCatalog'
+import type { Settings } from '../config/settings'
 import type { ModelRelayService } from '../relay/modelRelay'
 import type { RpcRegisterEvent } from '../socket/handlers/cli'
 import type { Machine } from './machineCache'
@@ -90,6 +93,8 @@ import {
 
 const RECOLLECT_AFTER_MS = 7 * 24 * 60 * 60 * 1000
 const REPROBE_EVERY_MS = 10 * 60 * 1000
+/** An online machine is read again this often, whatever its runner said of its files: the list follows what the machine has, even when a change went unseen. */
+const RECOLLECT_EVERY_MS = 10 * 60 * 1000
 /** Another tool rewrote a machine's setup files: the machine is read again at most this often. */
 const RECOLLECT_AT_MOST_EVERY_MS = 60 * 1000
 /** A read that keeps failing for the same change is tried this many times, then left alone until the files change again. */
@@ -123,6 +128,8 @@ export interface SpawnPlanContext {
     sessionId?: string
     /** `switch` when the model was picked just now (see `CatalogPlanInput.purpose`). */
     purpose?: 'spawn' | 'switch'
+    /** With `switch`: the model the session is on now, as stored (see `CatalogPlanInput.wasModel`). */
+    wasModel?: string | null
 }
 
 type CatalogMutation = (current: ModelCatalog | null) => ModelCatalogMutation<null> | null
@@ -182,6 +189,14 @@ const unreadableRefused = (): ModelCatalogError => new ModelCatalogError(
     'A catalog that could not be read was set aside, and nothing is written in its place until this is acknowledged on the page',
     409,
 )
+
+/** The one machine a row of the hub's list is — its namespace, host and home directory — or null when the row does not say. */
+function identityOf(machine: Machine): string | null {
+    const metadata = machine.metadata as { host?: unknown; homeDir?: unknown } | undefined
+    const host = typeof metadata?.host === 'string' ? metadata.host.trim() : ''
+    const homeDir = typeof metadata?.homeDir === 'string' ? metadata.homeDir.trim() : ''
+    return host && homeDir ? `${machine.namespace}|${host}|${homeDir}` : null
+}
 
 function machineName(machine: Machine): string {
     const metadata = machine.metadata as { displayName?: unknown; host?: unknown } | undefined
@@ -300,7 +315,12 @@ export class ModelCatalogService {
                     // the catalog is not touched. One that cannot be read is not set aside either — it may be the very
                     // one that still holds the keys, and the migration, when it is tried again, only looks at the catalog itself.
                     if (this.broken) read = null
-                    else if (state.kind === 'ok') read = state.catalog
+                    else if (state.kind === 'ok') {
+                        read = state.catalog
+                        // What reading put right (spellings of one address merged, a gateway folded into the one that took it
+                        // over) is written back once, so that the file says what is served.
+                        if (!state.settled) await this.settleStored(dataDir)
+                    }
                     else if (state.kind === 'unreadable') {
                         // Said with where it does not fit the contract, never with what is in it; set aside whole.
                         console.error(`[MODEL CATALOG] the stored catalog cannot be read (it does not fit the contract at ${state.paths.slice(0, 5).join(', ')}); it is set aside under "modelCatalogUnreadable", and nothing is written in its place until this is acknowledged on the page`)
@@ -322,6 +342,15 @@ export class ModelCatalogService {
             })().finally(() => { this.loading = null })
         }
         return await this.loading
+    }
+
+    /** Writes the file as this version reads it, changing nothing of it: the stored catalog becomes what is served. */
+    private async settleStored(dataDir: string): Promise<void> {
+        try {
+            await updateModelCatalog<null>(dataDir, (current) => (current ? { catalog: readModelCatalogFromSettings({ modelCatalog: current } as Settings), result: null } : null), this.now)
+        } catch (error) {
+            this.warn(`the stored catalog could not be written back as it reads now: ${describe(error)}`)
+        }
     }
 
     /**
@@ -431,12 +460,67 @@ export class ModelCatalogService {
     handleMachineAlive(machineId: string, online: boolean, setupFingerprint?: string): void {
         if (this.broken) return
         this.reachability.notePresence(machineId, online, this.now())
+        if (online) {
+            // A machine back that was forgotten is a machine new to the hub again.
+            void this.unforgetMachine(machineId)
+            // And one that is the same machine as a row that is away: that row is a ghost (it registered again under another id).
+            void this.forgetGhosts()
+        }
         if (online && setupFingerprint && FINGERPRINT_PATTERN.test(setupFingerprint)) {
             this.latestFingerprint.set(machineId, setupFingerprint)
             void this.followSetupChange(machineId, setupFingerprint).catch(() => undefined)
         }
         if (!online) return
+        void this.readIfStale(machineId).catch(() => undefined)
         void this.probeMachine(machineId).catch(() => undefined)
+    }
+
+    /**
+     * Reads an online machine again when its last read is a while ago, whatever its runner said of its files: the list
+     * is what the machine has now, even after a change that left no trace the runner looks for. Not while the owner
+     * has the catalog switched off, and not a machine that was never read (that is `ensureCollected`'s to do).
+     */
+    private async readIfStale(machineId: string): Promise<void> {
+        if (this.inFlight.has(`collect:${machineId}`) || !this.capable(this.deps.getMachine(machineId))) return
+        const record = (await this.load())?.machines[machineId]
+        if (!record || this.now() - record.collectedAt < RECOLLECT_EVERY_MS) return
+        if (await this.isSwitchedOff()) return
+        await this.collectMachine(machineId)
+    }
+
+    /**
+     * Machines the hub lists that are away while the same machine is online under another id (its runner
+     * registered again: the row of before is a ghost), and machines the owner forgot while they were away.
+     * Neither is listed, and a ghost's record goes.
+     */
+    private superseded(): Set<string> {
+        const all = this.deps.listMachines()
+        const online = new Set(all.filter((machine) => machine.active).map(identityOf).filter((id): id is string => id !== null))
+        return new Set(all.filter((machine) => !machine.active && identityOf(machine) !== null && online.has(identityOf(machine)!)).map((machine) => machine.id))
+    }
+
+    /** The records of ghosts are taken out of the catalog (their gateways are held by the machine that is really there). */
+    private async forgetGhosts(): Promise<void> {
+        const ghosts = this.superseded()
+        if (ghosts.size === 0) return
+        await this.commit((current) => {
+            if (!current || ![...ghosts].some((id) => current.machines[id])) return null
+            const next = copyOf(current)
+            for (const id of ghosts) removeMachine(next, id)
+            return { catalog: next, result: null }
+        }).catch(() => undefined)
+    }
+
+    /** A machine the owner forgot is back: remembered again from now on. */
+    private async unforgetMachine(machineId: string): Promise<void> {
+        await this.commit((current) => {
+            if (!current?.forgotten?.includes(machineId)) return null
+            const forgotten = current.forgotten.filter((id) => id !== machineId)
+            const next = copyOf(current)
+            if (forgotten.length === 0) delete next.forgotten
+            else next.forgotten = forgotten
+            return { catalog: next, result: null }
+        }).catch(() => undefined)
     }
 
     /**
@@ -716,9 +800,9 @@ export class ModelCatalogService {
      * that machine; this machine's gateway at the same address is another
      * service, and moving a session to it would change what it runs on.
      */
-    private gatewayNamed(catalog: ModelCatalog, sourceId: string | null | undefined): string | null {
+    private gatewayNamed(catalog: ModelCatalog, sourceId: string | null | undefined, agent?: ModelCatalogAgent): string | null {
         if (!sourceId) return null
-        return canonicalGatewayId(catalog, sourceId)
+        return canonicalGatewayId(catalog, sourceId, agent)
     }
 
     /** A session's model value with the gateway it names put as the catalog holds it now. */
@@ -726,13 +810,13 @@ export class ModelCatalogService {
         if (typeof model !== 'string') return model
         const claude = parseClaudeCatalogValue(model)
         if (claude) {
-            const id = this.gatewayNamed(catalog, claude.sourceId)
+            const id = this.gatewayNamed(catalog, claude.sourceId, 'claude')
             return id === claude.sourceId ? model : claudeCatalogValue(id!, claude.model)
         }
         const dsh = parseDshModelValue(model)
         const sourceId = dsh ? sourceIdOfCatalogRoute(dsh.route) : null
         if (!dsh || !sourceId) return model
-        const id = this.gatewayNamed(catalog, sourceId)
+        const id = this.gatewayNamed(catalog, sourceId, 'dsh')
         return id === sourceId ? model : dshModelValue(catalogRouteName(id!), dsh.modelId)
     }
 
@@ -748,10 +832,12 @@ export class ModelCatalogService {
             catalog,
             machineId: ctx.machineId,
             agent: ctx.agent,
-            model: this.modelNamed(catalog, ctx.model ?? null),
-            modelSourceId: this.gatewayNamed(catalog, session?.metadata?.modelSourceId ?? null),
+            // The value as stored: the plan finds the gateway it names as the catalog holds it now (see `modelNamed`).
+            model: ctx.model ?? null,
+            modelSourceId: this.gatewayNamed(catalog, session?.metadata?.modelSourceId ?? null, ctx.agent),
             online,
             purpose: ctx.purpose ?? 'spawn',
+            ...(ctx.wasModel !== undefined ? { wasModel: ctx.wasModel } : {}),
             // A live session's process may be one of an earlier build: a model picked for it now is one that process can run.
             ...(ctx.purpose === 'switch' && session ? { canRelay: session.metadata?.capabilities?.modelRelay === true } : {}),
         })
@@ -824,8 +910,13 @@ export class ModelCatalogService {
     private asTheCatalogNames(catalog: ModelCatalog, machineId: string, current?: CurrentModel): CurrentModel | undefined {
         if (!current) return current
         const model = this.modelNamed(catalog, current.model)
-        const modelSourceId = this.gatewayNamed(catalog, current.modelSourceId)
+        const modelSourceId = this.gatewayNamed(catalog, current.modelSourceId, this.agentOf(current))
         return model === current.model && modelSourceId === (current.modelSourceId ?? null) ? current : { ...current, model, modelSourceId }
+    }
+
+    /** The agent a current-model value speaks for: dsh's values are pairs in a string the Claude ones never take. */
+    private agentOf(current: CurrentModel): ModelCatalogAgent | undefined {
+        return parseDshModelValue(current.model ?? '') ? 'dsh' : parseClaudeCatalogValue(current.model ?? '') ? 'claude' : undefined
     }
 
     // -----------------------------------------------------------------------
@@ -839,9 +930,15 @@ export class ModelCatalogService {
         for (const machineId of Object.keys(catalog?.machines ?? {})) {
             if (!machines.has(machineId)) machines.set(machineId, undefined)
         }
+        // A ghost's record goes as soon as it is seen; the page then does not list it.
+        void this.forgetGhosts().catch(() => undefined)
+        const notListed = this.superseded()
+        const forgotten = new Set(catalog?.forgotten ?? [])
         const sourceIds = catalog?.sources.map((source) => source.id) ?? []
         const rows: ModelCatalogMachineStatus[] = []
         for (const [machineId, machine] of machines) {
+            // The same machine is online under another id, or the owner forgot it while it is away: not listed until it is back.
+            if (notListed.has(machineId) || (machine?.active !== true && forgotten.has(machineId))) continue
             const collected = catalog?.machines[machineId]
             const capable = this.capable(machine)
             // The hub no longer lists it: it is gone, not "a runner that needs an upgrade"; its name is the one last read.
@@ -868,6 +965,8 @@ export class ModelCatalogService {
                 dsh: agentStatus('dsh'),
                 reachability: this.reachability.view(machineId, sourceIds),
                 holds: catalog ? this.holdsOf(catalog, machineId) : { claude: null, dsh: [] },
+                // The groups this machine has, as it lists them itself.
+                ...(catalog ? { groups: machineGroups(catalog, machineId) } : {}),
             })
         }
         // Whether the owner switched the catalog off, and whether a catalog waits to be acknowledged, is in the settings file.
@@ -892,18 +991,47 @@ export class ModelCatalogService {
         }
     }
 
-    /** Forget a machine the hub no longer lists: its record goes, and what was shown only because it used it is not shown any more. */
+    /**
+     * Forget a machine the hub no longer lists, or one that is away: its record goes, and what was shown only
+     * because it used it is not shown any more. A machine the hub still lists is remembered as forgotten, so
+     * that it is not listed again until it is back.
+     */
     async forgetMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
         this.assertServable()
         let forgot = false
         await this.commit((current) => {
-            if (!current?.machines[machineId]) return null
+            if (!current) return null
+            const listed = this.deps.listMachines().some((machine) => machine.id === machineId)
+            if (!current.machines[machineId] && !(listed && !current.forgotten?.includes(machineId))) return null
             forgot = true
             const next = copyOf(current)
             removeMachine(next, machineId)
+            if (listed) next.forgotten = [...new Set([...(next.forgotten ?? []), machineId])].slice(-64)
             return { catalog: next, result: null }
         })
         if (forgot) this.logChange(`forgot machine ${machineId}`)
+        return await this.status()
+    }
+
+    /**
+     * Reads every machine the hub lists that is online and can be read — the page's "read again" for all of them: the
+     * list is what they have now. The owner's read, as one machine's is: it switches a switched-off catalog back on.
+     * A machine that cannot be read is said in the log and left to the next read; the others are read all the same.
+     */
+    async collectAll(): Promise<ModelCatalogStatusResponse> {
+        this.assertServable()
+        if (await this.isUnreadable()) throw unreadableRefused()
+        let first = true
+        for (const machine of this.deps.listMachines()) {
+            if (!machine.active || !this.capable(machine)) continue
+            try {
+                await this.collectMachine(machine.id, first ? { byOwner: true } : {})
+            } catch (error) {
+                if (error instanceof ModelCatalogError && error.code === 'catalog-unreadable') throw error
+                this.warn(`could not read the gateways and models of machine ${machine.id}: ${describe(error)}`)
+            }
+            first = false
+        }
         return await this.status()
     }
 

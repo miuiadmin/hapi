@@ -25,6 +25,7 @@ const addModelCatalogModel = vi.fn()
 const updateModelCatalogModel = vi.fn()
 const discoverModelCatalogSource = vi.fn()
 const recollectModelCatalogMachine = vi.fn()
+const recollectModelCatalog = vi.fn()
 const probeModelCatalogMachine = vi.fn()
 const deleteModelCatalog = vi.fn()
 const setModelCatalogSourceAddress = vi.fn()
@@ -45,6 +46,7 @@ vi.mock('@/lib/app-context', () => ({
             updateModelCatalogModel,
             discoverModelCatalogSource,
             recollectModelCatalogMachine,
+            recollectModelCatalog,
             probeModelCatalogMachine,
             deleteModelCatalog,
             setModelCatalogSourceAddress,
@@ -242,6 +244,7 @@ describe('SettingsModelsPage (the tick list)', () => {
         updateModelCatalogModel.mockResolvedValue(status())
         discoverModelCatalogSource.mockResolvedValue(status())
         recollectModelCatalogMachine.mockResolvedValue(status())
+        recollectModelCatalog.mockResolvedValue(status())
         probeModelCatalogMachine.mockResolvedValue(status())
         deleteModelCatalog.mockResolvedValue({ disabled: true, broken: null, unreadable: false, catalog: null, machines: [HOME_MAC, WORK_MAC] })
         setModelCatalogSourceAddress.mockResolvedValue(status())
@@ -347,6 +350,85 @@ describe('SettingsModelsPage (the tick list)', () => {
         // The machine list follows the gateways, each with the two ways to ask it again.
         expect(screen.getAllByRole('button', { name: 'Read again' })).toHaveLength(2)
         expect(screen.getAllByRole('button', { name: 'Test connection' })).toHaveLength(2)
+    })
+
+    it('lists the groups per machine, as many as the machine has, each saying whether it is for Claude Code or for DSH', async () => {
+        // The hub says of each machine which groups it has: the home machine's gateway is Claude Code's and the one behind dsh's default
+        // route; the company machine has Claude Code's gateway, the one behind its dsh default route, and two routes of its own.
+        const DS_FIXED: ModelCatalogSourceView = { ...WORK, id: 'src_dsfix001', name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/anthropic' }
+        const GPT: ModelCatalogSourceView = { ...WORK, id: 'src_gptrt001', name: 'gateway', baseUrl: 'https://llm-gateway.example.com/v1' }
+        const grouped = status({
+            catalog: {
+                revision: 3, updatedAt: 1000,
+                sources: [HOME, WORK, DS_FIXED, GPT],
+                models: [...MODELS,
+                    model({ id: 'm_dsflash01', sourceId: 'src_dsfix001', model: 'deepseek-v4-flash', agents: ['dsh'] }),
+                    model({ id: 'm_gptsol001', sourceId: 'src_gptrt001', model: 'gpt-6.2-sol', agents: ['dsh'] }),
+                    // A gateway that is no machine's group: listed apart, so that nothing is hidden.
+                    model({ id: 'm_orphan01', sourceId: 'src_orph0001', model: 'orphan-model', agents: ['claude'] }),
+                ],
+                machines: undefined,
+            } as unknown as ModelCatalogStatusResponse['catalog'],
+            machines: [
+                { ...HOME_MAC, groups: [{ sourceId: HOME.id, name: HOME.name, agents: ['claude', 'dsh'], dsh: { fixed: true }, models: 3 }] },
+                { ...WORK_MAC, groups: [
+                    { sourceId: WORK.id, name: WORK.name, agents: ['claude'], models: 1 },
+                    { sourceId: DS_FIXED.id, name: 'DeepSeek', agents: ['dsh'], dsh: { fixed: true }, models: 1 },
+                    { sourceId: GPT.id, name: 'gateway', agents: ['dsh'], dsh: { routes: ['gateway'] }, models: 1 },
+                    { name: 'vendor', agents: ['dsh'], dsh: { routes: ['vendor-c'] }, models: 1, routeModels: [{ id: 'vendor-m-1' }] },
+                ] },
+            ],
+        })
+        grouped.catalog!.sources.push({ ...WORK, id: 'src_orph0001', name: 'Orphan gateway', baseUrl: 'https://orphan.example.com' })
+        getModelCatalog.mockResolvedValue(grouped)
+        renderPage()
+
+        // Each machine is a section of its own, with as many groups as it has — the company machine: Claude Code's, dsh's default route, and two of its own.
+        const home = await screen.findByRole('region', { name: 'Home Mac' })
+        const company = screen.getByRole('region', { name: 'Company Mac' })
+        expect(within(home).getByRole('heading', { name: 'Home Mac' })).toBeInTheDocument()
+        expect(within(home).getByText('1 group')).toBeInTheDocument()
+        expect(within(company).getByText('4 groups')).toBeInTheDocument()
+        expect(within(home).getAllByRole('region')).toHaveLength(1)
+        expect(within(company).getAllByRole('region')).toHaveLength(4)
+        // Each group says what it is for: DSH's groups are for DSH, Claude Code's for Claude Code; which route of the machine's own it is.
+        const homeGateway = within(home).getByRole('region', { name: 'Home gateway' })
+        expect(within(homeGateway).getByText('For Claude Code and DSH')).toBeInTheDocument()
+        expect(within(homeGateway).getByText('DSH default route')).toBeInTheDocument()
+        const workGateway = within(company).getByRole('region', { name: 'Work gateway' })
+        expect(within(workGateway).getByText('For Claude Code only')).toBeInTheDocument()
+        expect(within(company).getByRole('region', { name: 'gateway' }).textContent).toContain('DSH route gateway')
+        expect(within(company).getByRole('region', { name: 'gateway' }).textContent).toContain('For DSH only')
+        // A route of the machine's own that reaches no gateway the hub knows is still one of its groups: said by what the route lists.
+        expect(within(company).getByRole('region', { name: 'vendor' }).textContent).toContain('vendor-m-1')
+        // Every gateway once: the same gateway under two machines would be one card, saying so.
+        expect(screen.getAllByRole('region', { name: 'gateway' })).toHaveLength(1)
+        expect(screen.getByRole('checkbox', { name: 'GLM-5.4' })).toBeInTheDocument()
+        // A gateway no machine has as a group is not hidden: apart, under a heading that says so.
+        const apart = screen.getByRole('region', { name: 'Not a group of any machine' })
+        expect(within(apart).getByRole('region', { name: 'Orphan gateway' })).toBeInTheDocument()
+        // The machine status table follows, as before.
+        expect(screen.getByRole('heading', { name: 'Machines' })).toBeInTheDocument()
+    })
+
+    it('reads every machine again when asked, and says why when that did not work', async () => {
+        renderPage()
+        await screen.findByRole('region', { name: 'Home gateway' })
+        fireEvent.click(screen.getByRole('button', { name: 'Read all machines again' }))
+        await waitFor(() => expect(recollectModelCatalog).toHaveBeenCalledTimes(1))
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Read all machines again' })).toBeEnabled())
+
+        recollectModelCatalog.mockRejectedValueOnce(new Error('The hub could not reach a machine'))
+        fireEvent.click(screen.getByRole('button', { name: 'Read all machines again' }))
+        expect(await screen.findByRole('alert')).toHaveTextContent('The hub could not reach a machine')
+    })
+
+    it('lets a machine that is away be forgotten, until it is back', async () => {
+        getModelCatalog.mockResolvedValue(status({ machines: [{ ...WORK_MAC, online: false }, HOME_MAC] }))
+        renderPage()
+        await screen.findByRole('heading', { name: 'Machines' })
+        expect(within(machineRow('Company Mac')).getByRole('button', { name: 'Forget this machine' })).toBeInTheDocument()
+        expect(within(machineRow('Home Mac')).queryByRole('button', { name: 'Forget this machine' })).toBeNull()
     })
 
     it('says plainly when no machine holds the key of a gateway, and when the one that does is away', async () => {

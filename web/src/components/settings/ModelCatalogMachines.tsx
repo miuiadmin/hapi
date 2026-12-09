@@ -38,7 +38,8 @@ export type MachineAction = { machineId: string; kind: 'recollect' | 'probe' }
  * things: the list is read from the machine, its sessions call through the
  * hub's entry on its runner's relay line), what it does with each agent, when
  * its last read failed and why, and the two ways to ask it again. A machine
- * the hub no longer knows is set apart, cannot be asked, and can be forgotten.
+ * the hub no longer knows is set apart and cannot be asked; it, or one that is
+ * away, can be forgotten — until it is back.
  */
 export function ModelCatalogMachines(props: {
     machines: readonly ModelCatalogMachineStatus[]
@@ -48,7 +49,7 @@ export function ModelCatalogMachines(props: {
     note?: { machineId: string; message: string } | null
     onRecollect: (machineId: string) => void
     onProbe: (machineId: string) => void
-    /** Forgets a machine the hub no longer knows; absent hides the action. */
+    /** Forgets a machine the hub no longer knows, or one that is away; absent hides the action. */
     onForget?: (machineId: string) => void
 }) {
     const { t } = useTranslation()
@@ -115,7 +116,8 @@ export function ModelCatalogMachines(props: {
                                     >
                                         {busy === 'probe' ? t('modelCatalog.machine.probing') : t('modelCatalog.machine.probe')}
                                     </button>
-                                    {machine.gone && props.onForget ? (
+                                    {/* A machine the hub no longer knows, or one that is away and not wanted in the list: forgotten until it is back. */}
+                                    {(machine.gone || !machine.online) && props.onForget ? (
                                         <button
                                             type="button"
                                             disabled={busy !== null}

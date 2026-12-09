@@ -557,9 +557,15 @@ export class ModelRelayService {
                 const key = gatewayKey(source.id, agent)
                 this.gateways.set(key, { id: source.id, agent, protocol: agent === 'dsh' ? dshProtocolOf(source) : 'anthropic-messages', gatewayBase: source.baseUrl })
                 this.holders.set(key, keyHoldersOf(catalog as ModelCatalog, source.id, agent))
-                if (Array.isArray(formerIds)) for (const formerId of formerIds) if (typeof formerId === 'string') this.formerKeys.set(gatewayKey(formerId, agent), key)
+                // … and the ids this gateway took over for this agent alone (the other agent's side of the gateway that had them is still its own).
+                const sideIds = (source as { claudeFormerIds?: unknown; dshFormerIds?: unknown })[agent === 'claude' ? 'claudeFormerIds' : 'dshFormerIds']
+                for (const formerId of [...(Array.isArray(formerIds) ? formerIds : []), ...(Array.isArray(sideIds) ? sideIds : [])]) {
+                    if (typeof formerId === 'string') this.formerKeys.set(gatewayKey(formerId, agent), key)
+                }
             }
         }
+        // A gateway that is back under an id something was folded into it under is that gateway again, not the other one.
+        for (const key of this.gateways.keys()) this.formerKeys.delete(key)
         if (this.sockets.size > 0) {
             for (const [sessionId, record] of this.sessions) for (const token of record.tokens) this.register(sessionId, record, token)
         }

@@ -2425,6 +2425,15 @@ export class ApiClient {
         )
     }
 
+    /** Reads every machine that is online again, from the page: the list is what they have now. */
+    async recollectModelCatalog(): Promise<ModelCatalogStatusResponse> {
+        return await this.request<ModelCatalogStatusResponse>('/api/model-catalog/collect', {
+            method: 'POST',
+            body: '{}',
+            timeoutMs: 180_000,
+        })
+    }
+
     async recollectModelCatalogMachine(machineId: string): Promise<ModelCatalogStatusResponse> {
         return await this.request<ModelCatalogStatusResponse>(
             `/api/model-catalog/machines/${encodeURIComponent(machineId)}/collect`,

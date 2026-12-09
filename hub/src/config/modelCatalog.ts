@@ -18,6 +18,7 @@ import {
     type ModelCatalogAgentStatus,
     type ModelCatalogMachine,
     type ModelCatalogModel,
+    type ModelCatalogGroupView,
     type ModelCatalogSource,
 } from '@hapi/protocol/modelCatalog'
 import { getSettingsFile, readSettingsOrThrow, readSettingsOrThrowCached, updateSettings, type Settings } from './settings'
@@ -46,14 +47,18 @@ export function readModelCatalogFromSettings(settings: Settings): ModelCatalog |
 /** What the settings file holds of the catalog: nothing, one this version can read, or one it cannot (with where it does not fit the contract). */
 export type StoredCatalogState =
     | { kind: 'none' }
-    | { kind: 'ok'; catalog: ModelCatalog }
+    | { kind: 'ok'; catalog: ModelCatalog; settled: boolean }
     | { kind: 'unreadable'; raw: unknown; paths: string[] }
 
 export function readModelCatalogStateFromSettings(settings: Settings): StoredCatalogState {
     if (settings.modelCatalog === undefined) return { kind: 'none' }
     const parsed = ModelCatalogSchema.safeParse(settings.modelCatalog)
     // As this version reads it, whatever version wrote it: see `canonicalize`.
-    return parsed.success ? { kind: 'ok', catalog: canonicalize(parsed.data) } : { kind: 'unreadable', raw: settings.modelCatalog, paths: parsed.error.issues.map((issue) => issue.path.join('.')) }
+    if (!parsed.success) return { kind: 'unreadable', raw: settings.modelCatalog, paths: parsed.error.issues.map((issue) => issue.path.join('.')) }
+    const catalog = canonicalize(parsed.data, { afterRead: false })
+    // `settled`: reading put something right (spellings of one address merged, a loopback gateway split), so the file
+    // says something else than what is served until it is written back.
+    return { kind: 'ok', catalog, settled: JSON.stringify(catalog) === JSON.stringify(parsed.data) }
 }
 
 export async function readModelCatalogState(dataDir: string): Promise<StoredCatalogState> {
@@ -874,6 +879,12 @@ export function mergeCollectedSetup(
             if (dsh.status === 'managed' || dsh.status === 'routes') entry.ownModels = dsh.models
             if (notes.length > 0) note = [note, ...notes].filter(Boolean).join('; ').slice(0, 256)
         }
+        // A machine whose dsh the hub leaves alone (it cannot repeat what the machine has) keeps the gateways it was
+        // last read with: its keys did not go anywhere, and the other machines reach them through it as before.
+        if (entry.status === 'legacy') {
+            if (previous?.dsh?.ownRoutes) entry.ownRoutes = previous.dsh.ownRoutes
+            if (previous?.dsh?.ownSourceId) entry.ownSourceId = previous.dsh.ownSourceId
+        }
         if (note) entry.note = note
         Object.assign(machine, { dsh: entry })
     }
@@ -882,10 +893,41 @@ export function mergeCollectedSetup(
     machine.setupFingerprint = stamps.setupFingerprint ?? previous?.setupFingerprint
     machine.readWith = stamps.readWith ?? MODEL_CATALOG_READ_VERSION
     catalog.machines = { ...catalog.machines, [machineId]: machine as ModelCatalog['machines'][string] }
+    // A gateway the machine reached before and no longer does — it moved to another address — is the one in its place now, for this machine.
+    linkMovedGateways(catalog, previous, machineId)
     unshowModelsNobodyUses(catalog)
-    // A stored catalog from before gateways were filed by address alone may still list one endpoint twice (once per
-    // protocol, under an auto-made name). Writing this read back merges them, so the file stops drifting from what it says.
-    return canonicalize(catalog)
+    // What the machines hold now is the list: a gateway this read found nobody holding any more is not kept (see `settle`).
+    return canonicalize(catalog, { afterRead: true })
+}
+
+/**
+ * A machine that reached a gateway the last time it was read and reaches
+ * another one now — the same one at another address, or the one put in its
+ * place — left nobody holding the key of the first (for that agent): the
+ * gateway in its place now takes over its id, as the gateway that stayed
+ * takes over the one merged into it. Its models and ticks go there (see
+ * `settle`), and what named the old gateway — sessions, tokens — means the
+ * new one. Nothing is linked when another machine still holds the old one:
+ * it is its own still.
+ */
+function linkMovedGateways(catalog: ModelCatalog, previous: ModelCatalog['machines'][string] | undefined, machineId: string): void {
+    if (!previous) return
+    const machine = catalog.machines[machineId]
+    if (!machine) return
+    const link = (agent: ModelCatalogAgent, was: string | undefined, now: string | undefined): void => {
+        if (!was || !now || was === now) return
+        const old = catalog.sources.find((source) => source.id === was)
+        const next = catalog.sources.find((source) => source.id === now)
+        // The old gateway has a side for the agent, and nobody holds its key any more; the new one has a side for it too.
+        if (!old || !next || old[agent] === undefined || next[agent] === undefined || keyHoldersOf(catalog, was, agent).length > 0) return
+        addFormerIds(next, agent, [was, ...formerIdsOf(old, agent)])
+    }
+    link('claude', previous.claude?.ownSourceId, machine.claude?.ownSourceId)
+    link('dsh', previous.dsh?.ownSourceId, machine.dsh?.ownSourceId)
+    for (const route of previous.dsh?.ownRoutes ?? []) {
+        const again = machine.dsh?.ownRoutes?.find((candidate) => candidate.routeId === route.routeId)
+        link('dsh', route.sourceId, again?.sourceId)
+    }
 }
 
 /** The models a launch plan may carry where the contract caps a list: the current one first, then the ticked ones, then the rest — each group in the order given, none twice, at most `limit`. */
@@ -959,8 +1001,16 @@ export function readdressSource(catalog: ModelCatalog, sourceId: string, baseUrl
  * merged into another gateway on read (a former id of it) is that gateway's;
  * any other id is itself.
  */
-export function canonicalGatewayId(catalog: ModelCatalog, id: string): string {
-    if (catalog.sources.some((source) => source.id === id)) return id
+export function canonicalGatewayId(catalog: ModelCatalog, id: string, agent?: ModelCatalogAgent): string {
+    // A gateway that is its own still — with the side of the agent asked for, when one is.
+    const own = catalog.sources.find((source) => source.id === id)
+    if (own && (!agent || own[agent] !== undefined)) return id
+    // For an agent, a gateway that took over that agent's side of the one named is asked first: the whole of a
+    // gateway's former ids may have gone to another gateway for the other agent.
+    if (agent) {
+        const heir = catalog.sources.find((source) => formerIdsOf(source, agent).includes(id))
+        if (heir) return heir.id
+    }
     return catalog.sources.find((source) => source.formerIds?.includes(id))?.id ?? id
 }
 
@@ -976,7 +1026,8 @@ export function machinesUsingModel(catalog: ModelCatalog, row: ModelCatalogModel
     for (const [machineId, machine] of Object.entries(catalog.machines)) {
         const claude = row.agents.includes('claude') && machine.claude?.ownSourceId === row.sourceId && claudeModelsInUse(machine.claude.seats).includes(id)
         const dsh = row.agents.includes('dsh') && machine.dsh && (
-            (machine.dsh.ownSourceId === row.sourceId && (machine.dsh.ownModels ?? []).some((entry) => entry.id === row.model))
+            // What the machine's default route starts on counts as used, as a model of that route does.
+            (machine.dsh.ownSourceId === row.sourceId && ((machine.dsh.ownModels ?? []).some((entry) => entry.id === row.model) || machine.dsh.defaultModelId === row.model))
             || (machine.dsh.ownRoutes ?? []).some((route) => route.sourceId === row.sourceId && route.models.some((entry) => entry.id === row.model))
         )
         if (claude || dsh) out.push(machineId)
@@ -1160,6 +1211,9 @@ function mergeByAddress(catalog: ModelCatalog): void {
         const [keep, gone] = byHolders
         if (gone.claude) keep.claude = { ...gone.claude, ...keep.claude }
         if (gone.dsh) keep.dsh = { ...gone.dsh, ...keep.dsh }
+        // What each agent's side of the gateway merged away stood for before is this gateway's now too.
+        addFormerIds(keep, 'claude', formerIdsOf(gone, 'claude'))
+        addFormerIds(keep, 'dsh', formerIdsOf(gone, 'dsh'))
         if (isAutoName(keep) && !isAutoName(gone)) keep.name = gone.name
         else if (isAutoName(keep) && isAutoName(gone) && !keep.name.endsWith('的网关') && gone.name.endsWith('的网关')) keep.name = gone.name
         if (keep.discoveredAt === null) keep.discoveredAt = gone.discoveredAt
@@ -1192,7 +1246,7 @@ function mergeByAddress(catalog: ModelCatalog): void {
     }
 }
 
-function canonicalize(catalog: ModelCatalog): ModelCatalog {
+function canonicalize(catalog: ModelCatalog, options: { afterRead: boolean }): ModelCatalog {
     const next: ModelCatalog = {
         ...catalog,
         // The address stays as it was stored (a runner of an earlier build matches its key by it); gateways are merged by its normalized form.
@@ -1202,6 +1256,231 @@ function canonicalize(catalog: ModelCatalog): ModelCatalog {
     }
     splitLoopback(next)
     mergeByAddress(next)
+    settle(next, options)
     return next
 }
 
+// ---------------------------------------------------------------------------
+// What the machines hold, and nothing else
+// ---------------------------------------------------------------------------
+
+/** The ids a gateway had for an agent: those of the whole gateway, and those of that agent's side. */
+function formerIdsOf(source: ModelCatalogSource, agent: ModelCatalogAgent): string[] {
+    const own = agent === 'claude' ? source.claudeFormerIds : source.dshFormerIds
+    return [...new Set([...(source.formerIds ?? []), ...(own ?? [])])]
+}
+
+type FormerIdsKey = 'claudeFormerIds' | 'dshFormerIds'
+
+/** Remembers, on one agent's side of a gateway, the ids that side of other gateways had. */
+function addFormerIds(source: ModelCatalogSource, agent: ModelCatalogAgent, ids: readonly string[]): void {
+    const key: FormerIdsKey = agent === 'claude' ? 'claudeFormerIds' : 'dshFormerIds'
+    const next = [...new Set([...(source[key] ?? []), ...ids])].sort().slice(0, 64)
+    if (next.length === 0) delete source[key]
+    else source[key] = next
+}
+
+/**
+ * The gateways that stand in for one, for an agent, with a machine that holds
+ * a key for them for that agent: those that say they took its id over (the
+ * gateway in a machine's place now that the one it reached before moved; see
+ * `linkMovedGateways`), then those at the same address (on a loopback
+ * address, the same machine's). In the order of the catalog.
+ */
+function successorsOf(catalog: ModelCatalog, source: ModelCatalogSource, agent: ModelCatalogAgent): ModelCatalogSource[] {
+    const held = (candidate: ModelCatalogSource): boolean => keyHoldersOf(catalog, candidate.id, agent).length > 0
+    const heirs = catalog.sources.filter((candidate) => candidate !== source && candidate[agent] !== undefined && formerIdsOf(candidate, agent).includes(source.id) && held(candidate))
+    const atAddress = catalog.sources.filter((candidate) =>
+        candidate !== source && candidate[agent] !== undefined
+        && normalizeGatewayUrl(candidate.baseUrl) === normalizeGatewayUrl(source.baseUrl)
+        && !(isLoopbackGatewayUrl(source.baseUrl) && candidate.machineId !== source.machineId)
+        && held(candidate))
+    return [...heirs, ...atAddress.filter((candidate) => !heirs.includes(candidate))]
+}
+
+/** Whether one of the machines' own dsh routes, filed under a gateway, defines a model by this id. */
+function routeDefines(catalog: ModelCatalog, sourceId: string, modelId: string): boolean {
+    for (const machine of Object.values(catalog.machines)) {
+        if ((machine.dsh?.ownRoutes ?? []).some((route) => route.sourceId === sourceId && route.models.some((entry) => entry.id === modelId))) return true
+    }
+    return false
+}
+
+const ORIGIN_RANK = { machine: 0, manual: 1, discovered: 2 } as const
+
+/**
+ * Puts a model row under the gateway that stands in for its own. The row that
+ * is there for that model keeps its definition and takes what the other row
+ * decided (the owner's tick above all); a model the gateway did not have gets
+ * a row of its own, under an id derived from both, so that reading again
+ * finds the same.
+ */
+function carryRow(catalog: ModelCatalog, row: ModelCatalogModel, agent: ModelCatalogAgent, into: ModelCatalogSource): void {
+    const existing = catalog.models.find((candidate) => candidate.sourceId === into.id && candidate.model === row.model && candidate.agents.includes(agent))
+    if (!existing) {
+        if (catalog.models.length >= MAX_CATALOG_MODELS) return
+        const derived = derivedId('m', row.id, into.id)
+        catalog.models.push({
+            ...structuredClone(row),
+            id: catalog.models.some((candidate) => candidate.id === derived) ? newCatalogModelId() : derived,
+            sourceId: into.id,
+            agents: [agent],
+        })
+        return
+    }
+    existing.agents = [...new Set([...existing.agents, agent])].sort()
+    // The owner's tick is theirs: a side they decided about says what is shown.
+    existing.shownInPicker = row.tickChosen === true && existing.tickChosen !== true
+        ? row.shownInPicker
+        : (existing.tickChosen === true ? existing.shownInPicker : (existing.shownInPicker || row.shownInPicker))
+    if (existing.tickChosen === true || row.tickChosen === true) existing.tickChosen = true
+    else existing.tickChosen = existing.tickChosen ?? row.tickChosen
+    if (existing.tickChosen === undefined) delete existing.tickChosen
+    if (ORIGIN_RANK[row.origin] < ORIGIN_RANK[existing.origin]) existing.origin = row.origin
+    existing.name = existing.name ?? row.name
+    existing.claudeModel = existing.claudeModel ?? row.claudeModel
+    existing.dshModel = existing.dshModel ?? row.dshModel
+    if (existing.missing || row.missing) existing.missing = true
+}
+
+/**
+ * The list is what the machines hold, and nothing else. A gateway's side no
+ * machine holds a key for any more — a machine's route filed under another id
+ * after a change of how gateways are told apart, a gateway a machine moved
+ * away from — is not a group of its own: its models go to the gateways at the
+ * same address that do hold one for that agent (each to the route that
+ * defines it), carrying the owner's ticks, and sessions that name the old id
+ * mean the gateway that took them. A gateway nobody holds a key for, for any
+ * agent, is gone. A model a machine ran on and no longer does is gone too,
+ * unless the owner decided about its tick: what is read is what is listed.
+ *
+ * A gateway at an address nothing else holds is kept while no machine was
+ * read (`afterRead: false`, a catalog as it was stored): a machine may hold
+ * its key again at its next read, and the owner's ticks on it are worth
+ * waiting for. Once a machine was read (`afterRead: true`) it is gone: what
+ * was read is all there is.
+ *
+ * Reading again finds everything as it left it: the rows it moves get ids
+ * derived from what they are.
+ */
+function settle(catalog: ModelCatalog, options: { afterRead: boolean }): void {
+    /** Per gateway that gave up a side: which gateway took it, and the ids that mean the taker now. */
+    const tookOver = new Map<string, Map<ModelCatalogSource, Set<string>>>()
+    const remember = (gone: string, heir: ModelCatalogSource | undefined, ids: readonly string[]): void => {
+        if (!heir || ids.length === 0) return
+        const heirs = tookOver.get(gone) ?? new Map()
+        heirs.set(heir, new Set([...(heirs.get(heir) ?? []), ...ids]))
+        tookOver.set(gone, heirs)
+    }
+    for (const source of [...catalog.sources]) {
+        for (const agent of ['claude', 'dsh'] as const) {
+            const rows = catalog.models.filter((row) => row.sourceId === source.id && row.agents.includes(agent))
+            if (source[agent] !== undefined && keyHoldersOf(catalog, source.id, agent).length > 0) continue
+            const successors = successorsOf(catalog, source, agent)
+            // Nothing at this address stands in for it, and no machine was read since it was stored: kept until one is.
+            if (successors.length === 0 && !options.afterRead) continue
+            // The gateway the owner knows as the same one (the route shows the same name, or the gateway has it): the rest goes there too.
+            const primary = successors.find((candidate) =>
+                (agent === 'dsh' && source.dsh?.routeName !== undefined && candidate.dsh?.routeName === source.dsh.routeName) || candidate.name === source.name)
+                ?? successors[0]
+            for (const row of rows) {
+                // Nothing but a listing — found on the gateway, shown by nobody, decided about by nobody: the gateway that stands in lists its own.
+                if (!row.shownInPicker && row.tickChosen !== true && row.origin !== 'machine') continue
+                const targets = !primary ? [] : agent === 'dsh'
+                    ? [...new Set([...successors.filter((candidate) => routeDefines(catalog, candidate.id, row.model)), primary])]
+                    : [primary]
+                for (const target of targets) carryRow(catalog, row, agent, target)
+            }
+            // What that side had under it is no longer under this gateway.
+            for (const row of rows) {
+                if (row.agents.length > 1) row.agents = row.agents.filter((other) => other !== agent)
+            }
+            catalog.models = catalog.models.filter((row) => !(row.sourceId === source.id && row.agents.includes(agent)))
+            if (source[agent] !== undefined) {
+                const ids = [...formerIdsOf(source, agent), source.id]
+                if (primary) addFormerIds(primary, agent, ids)
+                remember(source.id, primary, ids)
+                delete source[agent]
+            }
+        }
+    }
+    for (const source of [...catalog.sources]) {
+        if (source.claude !== undefined || source.dsh !== undefined) continue
+        const heirs = [...(tookOver.get(source.id)?.entries() ?? [])]
+        // Every side of it went to one other gateway: that gateway is what its ids mean, for every agent alike.
+        if (heirs.length === 1 && heirs[0]![0] !== source) {
+            const [heir, ids] = heirs[0]!
+            heir.formerIds = [...new Set([...(heir.formerIds ?? []), ...ids])].sort().slice(0, 64)
+        }
+        tookOver.delete(source.id)
+        catalog.models = catalog.models.filter((row) => row.sourceId !== source.id)
+        catalog.sources.splice(catalog.sources.indexOf(source), 1)
+    }
+    // A name that was made unique against a gateway that is gone is the plain name again, when nothing else has it.
+    for (const source of catalog.sources) {
+        const plain = /^(.*) \(\d+\)$/.exec(source.name)?.[1]
+        if (plain && !catalog.sources.some((other) => other !== source && other.name === plain)) source.name = plain
+    }
+    // What a machine ran on and no longer does is not in the list either, unless the owner decided about its tick.
+    // Said by a read of a machine, which is where "no longer" is known.
+    if (options.afterRead) {
+        for (const row of [...catalog.models]) {
+            if (row.origin === 'machine' && row.tickChosen !== true && machinesUsingModel(catalog, row).length === 0) {
+                catalog.models.splice(catalog.models.indexOf(row), 1)
+            }
+        }
+        unshowModelsNobodyUses(catalog)
+    }
+}
+
+/** The groups a machine has, as it lists them itself (see `ModelCatalogGroupView`); undefined for a machine the catalog has no record of. */
+export function machineGroups(catalog: ModelCatalog, machineId: string): ModelCatalogGroupView[] | undefined {
+    const machine = catalog.machines[machineId]
+    if (!machine) return undefined
+    const groups: ModelCatalogGroupView[] = []
+    const agentsOf = new Map<string, Set<ModelCatalogAgent>>()
+    /** The group of a gateway the machine uses, as it is listed for this machine already, else a new one at the end. */
+    const groupOf = (sourceId: string): ModelCatalogGroupView | undefined => {
+        let group = groups.find((candidate) => candidate.sourceId === sourceId)
+        if (group) return group
+        const source = catalog.sources.find((candidate) => candidate.id === sourceId)
+        if (!source) return undefined
+        group = { sourceId, name: source.name, agents: [], models: 0 }
+        groups.push(group)
+        agentsOf.set(sourceId, new Set())
+        return group
+    }
+    const withAgent = (sourceId: string | undefined, agent: ModelCatalogAgent): ModelCatalogGroupView | undefined => {
+        const group = sourceId ? groupOf(sourceId) : undefined
+        if (group && sourceId) agentsOf.get(sourceId)!.add(agent)
+        return group
+    }
+    // Claude Code: the machine's gateway.
+    withAgent(machine.claude?.ownSourceId, 'claude')
+    // dsh: the gateway behind its default route, then each of its own routes in its order.
+    const fixed = withAgent(machine.dsh?.ownSourceId, 'dsh')
+    if (fixed) fixed.dsh = { ...fixed.dsh, fixed: true }
+    for (const route of machine.dsh?.ownRoutes ?? []) {
+        const group = withAgent(route.sourceId, 'dsh')
+        if (group) {
+            // A route of the machine's own is named as the machine names it.
+            group.name = route.displayName || group.name
+            group.dsh = { ...group.dsh, routes: [...new Set([...(group.dsh?.routes ?? []), route.routeId])].slice(0, 8) }
+            continue
+        }
+        groups.push({
+            name: route.displayName || route.routeId,
+            agents: ['dsh'],
+            dsh: { routes: [route.routeId] },
+            routeModels: route.models.map((entry) => ({ id: entry.id, ...(entry.name ? { name: entry.name } : {}) })),
+            models: route.models.length,
+        })
+    }
+    for (const group of groups) {
+        if (!group.sourceId) continue
+        const agents = agentsOf.get(group.sourceId) ?? new Set()
+        group.agents = (['claude', 'dsh'] as const).filter((agent) => agents.has(agent))
+        group.models = catalog.models.filter((row) => row.sourceId === group.sourceId && row.agents.some((agent) => agents.has(agent))).length
+    }
+    return groups
+}
