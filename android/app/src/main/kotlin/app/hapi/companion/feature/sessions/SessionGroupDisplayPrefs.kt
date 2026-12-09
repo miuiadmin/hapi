@@ -3,6 +3,7 @@ package app.hapi.companion.feature.sessions
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -33,6 +34,8 @@ interface SessionGroupDisplayPrefs {
 
     /** Float a group to the top, or stop doing so. */
     suspend fun setPinned(hubKey: String, groupKey: String, pinned: Boolean)
+
+    suspend fun replace(hubKey: String, settings: GroupDisplaySettings)
 
     companion object {
         /**
@@ -75,6 +78,10 @@ interface SessionGroupDisplayPrefs {
 /** In-memory implementation for tests and previews. */
 class InMemorySessionGroupDisplayPrefs : SessionGroupDisplayPrefs {
     private val state = MutableStateFlow<Map<String, GroupDisplaySettings>>(emptyMap())
+
+    override suspend fun replace(hubKey: String, settings: GroupDisplaySettings) {
+        state.update { it + (hubKey to settings) }
+    }
 
     override fun settings(hubKey: String): Flow<GroupDisplaySettings> =
         state.map { it[hubKey] ?: GroupDisplaySettings() }

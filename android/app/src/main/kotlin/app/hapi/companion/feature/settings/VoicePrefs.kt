@@ -50,6 +50,8 @@ enum class VoicePersonalityPreset(val storageKey: String) {
     }
 }
 
+internal fun normalizeVoiceTranscriptionMode(raw: String?): String = if (raw == "realtime") "realtime" else "standard"
+
 data class VoiceSettings(
     val voiceMode: VoiceInputMode = VoiceInputMode.DICTATION,
     val backend: String? = null,
@@ -108,7 +110,7 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         elevenLabsVoiceId = prefs[ELEVENLABS_VOICE_KEY]?.takeIf { it.isNotBlank() },
         geminiVoiceId = prefs[GEMINI_VOICE_KEY]?.takeIf { it.isNotBlank() },
         qwenVoiceId = prefs[QWEN_VOICE_KEY]?.takeIf { it.isNotBlank() },
-        transcriptionMode = if (prefs[TRANSCRIPTION_MODE_KEY] == "realtime") "realtime" else "standard",
+        transcriptionMode = normalizeVoiceTranscriptionMode(prefs[TRANSCRIPTION_MODE_KEY]),
         proactiveOpening = prefs[PROACTIVE_KEY] ?: false,
         responseLength = VoiceResponseLength.fromStorageKey(prefs[RESPONSE_LENGTH_KEY]),
         preset = VoicePersonalityPreset.fromStorageKey(prefs[PRESET_KEY]),
@@ -124,7 +126,7 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         if (next.elevenLabsVoiceId.isNullOrBlank()) prefs.remove(ELEVENLABS_VOICE_KEY) else prefs[ELEVENLABS_VOICE_KEY] = next.elevenLabsVoiceId
         if (next.geminiVoiceId.isNullOrBlank()) prefs.remove(GEMINI_VOICE_KEY) else prefs[GEMINI_VOICE_KEY] = next.geminiVoiceId
         if (next.qwenVoiceId.isNullOrBlank()) prefs.remove(QWEN_VOICE_KEY) else prefs[QWEN_VOICE_KEY] = next.qwenVoiceId
-        prefs[TRANSCRIPTION_MODE_KEY] = next.transcriptionMode
+        prefs[TRANSCRIPTION_MODE_KEY] = normalizeVoiceTranscriptionMode(next.transcriptionMode)
         prefs[PROACTIVE_KEY] = next.proactiveOpening
         prefs[RESPONSE_LENGTH_KEY] = next.responseLength.storageKey
         prefs[PRESET_KEY] = next.preset.storageKey

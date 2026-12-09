@@ -1,25 +1,26 @@
 package app.hapi.companion.feature.settings
 
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
-import app.hapi.companion.feature.chat.composer.DictationPrefs
+import app.hapi.companion.di.DataStoreSessionGroupDisplayPrefs
+import app.hapi.companion.feature.chat.composer.DataStoreDictationPrefs
+import app.hapi.companion.feature.directorybrowser.DataStoreDirectoryBrowserPrefs
+import app.hapi.companion.feature.files.DirectorySort
+import app.hapi.companion.feature.files.DirectorySortDirection
+import app.hapi.companion.feature.files.DirectorySortField
+import app.hapi.companion.feature.files.DirectorySortPrefs
 import app.hapi.companion.feature.files.MarkdownPreviewPrefs
+import app.hapi.companion.feature.sessions.DataStoreSessionExportFormatStore
 import app.hapi.companion.feature.sessions.GroupDisplaySettings
-import app.hapi.companion.feature.sessions.InMemorySessionGroupDisplayPrefs
-import app.hapi.companion.feature.sessions.InMemorySessionListOrderStore
-import app.hapi.companion.feature.sessions.SessionExportFormatStore
+import app.hapi.companion.feature.sessions.SessionListOrderPrefs
+import app.hapi.companion.feature.sessions.SessionListStatus
+import app.hapi.companion.feature.terminal.TerminalFontPrefs
 import app.hapi.companion.ui.theme.ColorThemePreset
-import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.theme.ThemeColorAppearance
+import app.hapi.companion.ui.theme.ThemeColorKey
 import app.hapi.protocol.chat.SessionExportFormat
-import app.hapi.protocol.wire.HapiJson
+import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import java.io.File
-import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -27,242 +28,253 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Rule
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
-private class BackupFakeDictationPrefs : DictationPrefs {
-    val providerFlow = MutableStateFlow<String?>(null)
-    val langFlow = MutableStateFlow<String?>(null)
-    override val providerId: Flow<String?> = providerFlow
-    override val language: Flow<String?> = langFlow
-    override suspend fun setProviderId(providerId: String?) { providerFlow.value = providerId }
-    override suspend fun setLanguage(code: String?) { langFlow.value = code }
-}
-
-private class BackupFakeExportFormatStore : SessionExportFormatStore {
-    var current: SessionExportFormat = SessionExportFormat.JSON
-    override suspend fun read(): SessionExportFormat = current
-    override suspend fun write(format: SessionExportFormat) { current = format }
-}
-
-@RunWith(RobolectricTestRunner::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "w412dp-h915dp-xxhdpi")
 class SettingsBackupTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val tmp = TemporaryFolder()
 
-    private fun newGateway(tempDir: File): Triple<SettingsBackupGateway, ThemePrefs, LanguagePrefs> {
-        val dsScope = CoroutineScope(Dispatchers.IO + Job())
-        val dataStore = PreferenceDataStoreFactory.create(scope = dsScope) {
-            File(tempDir, "prefs-${System.nanoTime()}.preferences_pb")
-        }
-        val themePrefs = ThemePrefs(dataStore)
-        val languagePrefs = LanguagePrefs(dataStore)
-        val gw = SettingsBackupGateway(
-            hubUrl = "https://hub.test",
-            themePrefs = themePrefs,
-            languagePrefs = languagePrefs,
-            displayPrefs = InMemoryDisplayPrefs(),
-            chatPrefs = InMemoryChatPrefs(),
-            codeWrapPrefs = CodeWrapPrefs(dataStore),
-            markdownPreviewPrefs = MarkdownPreviewPrefs(dataStore),
-            sessionListOrderPrefs = InMemorySessionListOrderStore(),
-            sessionExportFormatStore = BackupFakeExportFormatStore(),
-            dictationPrefs = BackupFakeDictationPrefs(),
-            sessionGroupDisplayPrefs = InMemorySessionGroupDisplayPrefs(),
+    private class TerminalFont : TerminalFontPrefs {
+        private var current: Int? = null
+        override fun load() = current
+        override fun save(sizeSp: Int) { current = sizeSp }
+        override fun reset() { current = null }
+    }
+
+    private class Stores(scope: CoroutineScope, file: File) {
+        val data = PreferenceDataStoreFactory.create(scope = scope) { file }
+        val theme = ThemePrefs(data)
+        val language = LanguagePrefs(data)
+        val display = DataStoreDisplayPrefs(data)
+        val chat = DataStoreChatPrefs(data)
+        val wrap = CodeWrapPrefs(data)
+        val markdown = MarkdownPreviewPrefs(data)
+        val order = SessionListOrderPrefs(data)
+        val format = DataStoreSessionExportFormatStore(data)
+        val dictation = DataStoreDictationPrefs(data)
+        val groups = DataStoreSessionGroupDisplayPrefs(data)
+        val voice = DataStoreVoicePrefs(data)
+        val shortcuts = DataStoreChatShortcutsPrefs(data)
+        val directorySort = DirectorySortPrefs(data)
+        val browser = DataStoreDirectoryBrowserPrefs(data)
+        val terminal = TerminalFont()
+
+        fun gateway() = SettingsBackupGateway(
+            hubUrl = HUB,
+            themePrefs = theme,
+            languagePrefs = language,
+            displayPrefs = display,
+            chatPrefs = chat,
+            codeWrapPrefs = wrap,
+            markdownPreviewPrefs = markdown,
+            sessionListOrderPrefs = order,
+            sessionExportFormatStore = format,
+            dictationPrefs = dictation,
+            sessionGroupDisplayPrefs = groups,
+            voicePrefs = voice,
+            chatShortcutsPrefs = shortcuts,
+            directorySortPrefs = directorySort,
+            directoryBrowserPrefs = browser,
+            terminalFontPrefs = terminal,
+            passthrough = SettingsBackupPassthrough(data),
             nowIso = { "2026-12-06T20:00:00Z" },
         )
-        return Triple(gw, themePrefs, languagePrefs)
     }
 
-    @Test
-    fun `exports web-compatible hapi-web-settings v1 json and restores into a fresh store`() = runBlocking {
-        val tmp = kotlin.io.path.createTempDirectory("hapi-backup-test").toFile()
+    private suspend fun withStores(block: suspend (Stores) -> Unit) {
+        val job = SupervisorJob()
+        val scope = CoroutineScope(Dispatchers.IO + job)
         try {
-            val dsScope = CoroutineScope(Dispatchers.IO + Job())
-            val ds1 = PreferenceDataStoreFactory.create(scope = dsScope) { File(tmp, "p1.preferences_pb") }
-            val theme1 = ThemePrefs(ds1)
-            val lang1 = LanguagePrefs(ds1)
-            val display1 = InMemoryDisplayPrefs()
-            val chat1 = InMemoryChatPrefs()
-            val wrap1 = CodeWrapPrefs(ds1)
-            val md1 = MarkdownPreviewPrefs(ds1)
-            val order1 = InMemorySessionListOrderStore()
-            val export1 = BackupFakeExportFormatStore()
-            val dict1 = BackupFakeDictationPrefs()
-            val groups1 = InMemorySessionGroupDisplayPrefs()
-
-            theme1.setMode(ThemeMode.OLED)
-            theme1.setPreset(ColorThemePreset.NORD)
-            lang1.setLanguage(AppLanguage.SIMPLIFIED_CHINESE)
-            display1.update {
-                it.copy(
-                    sessionPreviewLimit = 12,
-                    showActiveSessionsOnly = true,
-                    fontScale = AppFontScale.L,
-                )
-            }
-            chat1.update {
-                it.copy(
-                    enterBehavior = ComposerEnterBehavior.SEND,
-                    toolGroupBackground = ChatSurfaceColor.SOFT_BLUE,
-                    conciseView = true,
-                )
-            }
-            wrap1.setWrap(true)
-            md1.setSource(true)
-            order1.setSort(SessionListSort.Created)
-            order1.setActiveFirst(false)
-            export1.write(SessionExportFormat.MARKDOWN)
-            dict1.setProviderId("groq")
-            dict1.setLanguage("zh-CN")
-            groups1.setName("https://hub.test", "m1::/repo", "Main App")
-            groups1.setPinned("https://hub.test", "m1::/repo", true)
-
-            val gw1 = SettingsBackupGateway(
-                hubUrl = "https://hub.test",
-                themePrefs = theme1,
-                languagePrefs = lang1,
-                displayPrefs = display1,
-                chatPrefs = chat1,
-                codeWrapPrefs = wrap1,
-                markdownPreviewPrefs = md1,
-                sessionListOrderPrefs = order1,
-                sessionExportFormatStore = export1,
-                dictationPrefs = dict1,
-                sessionGroupDisplayPrefs = groups1,
-                nowIso = { "2026-12-06T20:00:00Z" },
-            )
-            val json = gw1.exportJson()
-            val decoded = HapiJson.decodeFromString(SettingsBackupFile.serializer(), json)
-            assertEquals("hapi-web-settings", decoded.format)
-            assertEquals(1, decoded.version)
-            assertEquals("oled", decoded.settings["hapi-appearance"])
-            assertEquals("preset:soft-blue", decoded.settings["hapi-tool-group-bg"])
-
-            val ds2 = PreferenceDataStoreFactory.create(scope = dsScope) { File(tmp, "p2.preferences_pb") }
-            val theme2 = ThemePrefs(ds2)
-            val lang2 = LanguagePrefs(ds2)
-            val display2 = InMemoryDisplayPrefs()
-            val chat2 = InMemoryChatPrefs()
-            val wrap2 = CodeWrapPrefs(ds2)
-            val md2 = MarkdownPreviewPrefs(ds2)
-            val order2 = InMemorySessionListOrderStore()
-            val export2 = BackupFakeExportFormatStore()
-            val dict2 = BackupFakeDictationPrefs()
-            val groups2 = InMemorySessionGroupDisplayPrefs()
-            val gw2 = SettingsBackupGateway(
-                hubUrl = "https://hub.test",
-                themePrefs = theme2,
-                languagePrefs = lang2,
-                displayPrefs = display2,
-                chatPrefs = chat2,
-                codeWrapPrefs = wrap2,
-                markdownPreviewPrefs = md2,
-                sessionListOrderPrefs = order2,
-                sessionExportFormatStore = export2,
-                dictationPrefs = dict2,
-                sessionGroupDisplayPrefs = groups2,
-            )
-
-            val importedLang = gw2.importJson(json)
-            assertEquals(AppLanguage.SIMPLIFIED_CHINESE, importedLang)
-            assertEquals(ThemeMode.OLED, theme2.settings.first().mode)
-            assertEquals(ColorThemePreset.NORD, theme2.settings.first().preset)
-            assertEquals(12, display2.settings.first().sessionPreviewLimit)
-            assertTrue(display2.settings.first().showActiveSessionsOnly)
-            assertEquals(AppFontScale.L, display2.settings.first().fontScale)
-            assertEquals(ComposerEnterBehavior.SEND, chat2.settings.first().enterBehavior)
-            assertEquals(ChatSurfaceColor.SOFT_BLUE, chat2.settings.first().toolGroupBackground)
-            assertTrue(chat2.settings.first().conciseView)
-            assertTrue(wrap2.wrap.first())
-            assertTrue(md2.source.first())
-            assertEquals(SessionListSort.Created, order2.order.first().sort)
-            assertFalse(order2.order.first().activeFirst)
-            assertEquals(SessionExportFormat.MARKDOWN, export2.read())
-            assertEquals("groq", dict2.providerId.first())
-            assertEquals("zh-CN", dict2.language.first())
-            assertEquals(
-                GroupDisplaySettings(names = mapOf("m1::/repo" to "Main App"), pinned = setOf("m1::/repo")),
-                groups2.settings("https://hub.test").first(),
-            )
-
-            // Importing minimal valid file resets omitted keys back to defaults.
-            val resetLang = gw2.importJson("""{"format":"hapi-web-settings","version":1,"settings":{}}""")
-            assertEquals(AppLanguage.SYSTEM, resetLang)
-            assertEquals(ThemeMode.SYSTEM, theme2.settings.first().mode)
-            assertFalse(wrap2.wrap.first())
-            assertNull(dict2.providerId.first())
-            assertEquals(GroupDisplaySettings(), groups2.settings("https://hub.test").first())
+            block(Stores(scope, File(tmp.root, "settings.preferences_pb")))
         } finally {
-            tmp.deleteRecursively()
+            job.cancelAndJoin()
         }
     }
 
     @Test
-    fun `rejects invalid settings files without touching existing preferences`() = runBlocking {
-        val tmp = kotlin.io.path.createTempDirectory("hapi-backup-bad").toFile()
-        try {
-            val (gw, theme, lang) = newGateway(tmp)
-            theme.setMode(ThemeMode.DARK)
-            lang.setLanguage(AppLanguage.JAPANESE)
+    fun `Web full fixture applies, old aliases lose, and export remains a v1 file`() = runTest {
+        withStores { s ->
+            val fixture = fixture()
+            assertEquals(54, fixture.settings.size)
+            assertEquals(fixture.settings.keys, WebSettingsKey.entries.map { it.storageKey }.toSet())
+            assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(fixture)))
+            assertEquals(ThemeMode.OLED, s.theme.settings.first().mode)
+            assertEquals(ColorThemePreset.NORD, s.theme.settings.first().preset)
+            assertEquals("#a0b1c2", s.theme.themeColors.first()[ThemeColorAppearance.LIGHT]?.get(ThemeColorKey.BACKGROUND)?.hex)
+            assertEquals("#aaccee", s.theme.themeColors.first()[ThemeColorAppearance.DARK]?.get(ThemeColorKey.ACCENT)?.hex)
+            assertEquals("#123456", s.theme.themeColors.first()[ThemeColorAppearance.OLED]?.get(ThemeColorKey.USER_BUBBLE)?.hex)
+            assertEquals(17, s.terminal.load())
+            assertEquals(DirectorySort(DirectorySortField.MODIFIED, DirectorySortDirection.DESC), s.directorySort.sort.first())
+            assertTrue(s.browser.readShowHidden())
+            assertTrue(s.display.settings.first().appBadgeEnabled)
+            assertEquals(AppFontScale.XL, s.display.settings.first().fontScale)
+            assertEquals(12, s.display.settings.first().sessionPreviewLimit)
+            assertEquals(PinInProgressMode.JOBS, s.display.settings.first().pinInProgressMode)
+            assertFalse(s.display.settings.first().headerMetadata.agent)
+            assertTrue(s.display.settings.first().headerMetadata.createdAt)
+            assertEquals(SessionListStatus.Archived, s.order.status.first())
+            assertEquals(true, s.order.unreadOnly.first())
+            assertEquals(SessionListOrder(SessionListSort.Created, activeFirst = false), s.order.order.first())
+            assertEquals(ToolCardDisplayMode.COMPACT, s.chat.settings.first().toolCardDisplayMode)
+            assertEquals(ChatSurfaceColor.SOFT_BLUE, s.chat.settings.first().toolGroupBackground)
+            assertEquals(ComposerEnterBehavior.SEND, s.chat.settings.first().enterBehavior)
+            assertEquals("alt+k", s.shortcuts.shortcuts.first()[ChatShortcutAction.SEND])
+            assertTrue(s.wrap.wrap.first())
+            assertTrue(s.markdown.source.first())
+            assertEquals(SessionExportFormat.MARKDOWN, s.format.read())
+            assertEquals(GroupDisplaySettings(mapOf("m1::/repo" to "Repo"), setOf("m1::/repo")), s.groups.settings(HUB).first())
+            assertEquals("groq", s.dictation.providerId.first())
+            assertEquals("ja", s.dictation.language.first())
+            assertEquals(VoiceSettings(
+                voiceMode = VoiceInputMode.ASSISTANT, backend = "gemini-live", elevenLabsVoiceId = "modern-voice",
+                geminiVoiceId = "Kore", qwenVoiceId = "Tina", transcriptionMode = "realtime", proactiveOpening = true,
+                responseLength = VoiceResponseLength.BRIEF, preset = VoicePersonalityPreset.WARM, identity = "Guide", character = "Patient",
+            ), s.voice.settings.first())
 
-            assertFailsWith<Exception> { gw.importJson("not-json") }
-            assertFailsWith<IllegalArgumentException> { gw.importJson("""{"format":"other","version":1,"settings":{}}""") }
-            assertFailsWith<IllegalArgumentException> { gw.importJson("""{"format":"hapi-web-settings","version":2,"settings":{}}""") }
-            assertEquals(ThemeMode.DARK, theme.settings.first().mode)
-            assertEquals(AppLanguage.JAPANESE, lang.language.first())
-        } finally {
-            tmp.deleteRecursively()
+            // A new gateway reads the opaque Web settings from DataStore. Native edits own their fields.
+            s.voice.update { it.copy(identity = "Updated on Android") }
+            val androidExport = decode(s.gateway().exportJson())
+            assertEquals("hapi-web-settings", androidExport.format)
+            assertEquals(1, androidExport.version)
+            assertEquals("2026-12-06T20:00:00Z", androidExport.exportedAt)
+            assertEquals("zh-CN", androidExport.settings["hapi-lang"])
+            assertEquals("archived", androidExport.settings["hapi-session-list-status"])
+            assertEquals("true", androidExport.settings["hapi-session-list-unread-only"])
+            assertEquals("compact", androidExport.settings["hapi-tool-card-display-mode"])
+            assertEquals("modern-voice", androidExport.settings["hapi-voice-elevenlabs"])
+            assertEquals("custom:#abcdef", androidExport.settings["hapi-user-message-bg"])
+            val legacy = setOf("hapi-show-active-sessions-only", "hapi-tool-grouping-mode", "hapi-terminal-tool-display-mode", "hapi-voice-id")
+            assertEquals(fixture.settings.keys - legacy, androidExport.settings.keys)
+            for (key in WebSettingsKey.entries.filter { it.webOnly }) {
+                assertEquals(fixture.settings[key.storageKey], androidExport.settings[key.storageKey], key.storageKey)
+            }
+            val personality = androidExport.settings.getValue("hapi-voice-personality").asSettingsObject()!!
+            assertEquals("Updated on Android", personality.string("identity"))
+            assertEquals(JsonPrimitive(0.62), (personality["elevenLabs"] as JsonObject)["stability"])
+            assertEquals(JsonPrimitive(false), (personality["gemini"] as JsonObject)["affective_dialog"])
+            val toolbar = androidExport.settings.getValue("hapi-composer-toolbar-layout").asSettingsObject()!!
+            assertEquals(listOf("terminal", "voiceMic", "switch", "abort").map(::JsonPrimitive), (toolbar["hidden"] as JsonArray).toList())
         }
     }
 
     @Test
-    fun `backup row renders export import buttons and inline import error`() {
-        var exported = 0
-        var imported = 0
-        compose.setContent {
-            HapiTheme(darkTheme = false, dynamicColor = false) {
-                SettingsGeneralContent(
-                    theme = ThemeSettings(),
-                    language = AppLanguage.SYSTEM,
-                    hubUrl = "https://hub.test",
-                    hubInfo = HubInfoState.Loading,
-                    isOwner = false,
-                    hubSettings = null,
-                    hubSettingsSaveError = null,
-                    onUpdateHubSettings = {},
-                    dictationState = DictationSettingsUiState(),
-                    onSetDictationProvider = {},
-                    onSetDictationLanguage = {},
-                    onOpenMachines = {},
-                    onSetThemeMode = {},
-                    onSetDynamicColor = {},
-                    onSetPreset = {},
-                    onSetLanguage = {},
-                    onRetryHubInfo = {},
-                    backupSupported = true,
-                    backupImportError = true,
-                    onExportBackup = { exported++ },
-                    onImportBackup = { imported++ },
-                    onBack = {},
-                )
-            }
+    fun `legacy aliases resolve and output modern canonical keys`() = runTest {
+        withStores { s ->
+            val legacy = SettingsBackupFile(settings = mapOf(
+                "hapi-lang" to "zh-Hans",
+                "hapi-show-active-sessions-only" to "true",
+                "hapi-tool-grouping-mode" to "classified",
+                "hapi-terminal-tool-display-mode" to "detailed",
+                "hapi-voice-id" to "old-voice",
+                "hapi-voice-personality" to """{"customPrompt":" Legacy notes "}""",
+            ))
+            assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(legacy)))
+            val out = decode(s.gateway().exportJson()).settings
+            assertEquals("zh-CN", out["hapi-lang"])
+            assertEquals("active", out["hapi-session-list-status"])
+            assertEquals("detailed", out["hapi-tool-card-display-mode"])
+            assertEquals("old-voice", out["hapi-voice-elevenlabs"])
+            assertEquals("Legacy notes", out["hapi-voice-personality"]?.asSettingsObject()?.string("character"))
+
+            s.gateway().importJson(encode(legacy.copy(settings = legacy.settings + ("hapi-session-list-status" to "all"))))
+            assertEquals(SessionListStatus.All, s.order.status.first())
         }
-        compose.waitForIdle()
-        compose.onNodeWithTag("settings-backup-export").performScrollTo().performClick()
-        compose.onNodeWithTag("settings-backup-import").performScrollTo().performClick()
-        compose.onNodeWithTag("settings-backup-import-error").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("This file is not a HAPI settings export.").assertIsDisplayed()
-        assertEquals(1, exported)
-        assertEquals(1, imported)
     }
+
+    @Test
+    fun `empty replacement resets shared fields and residuals but not Android-only preferences or another Hub`() = runTest {
+        withStores { s ->
+            s.gateway().importJson(encode(fixture()))
+            s.theme.setDynamicColor(true)
+            s.voice.update { it.copy(soundChimes = false, diagnosticLog = true) }
+            s.groups.setName("https://other.test", "m2::/repo", "Do not touch")
+
+            val cleared = s.gateway().importJson("""{"format":"hapi-web-settings","version":1,"settings":{}}""")
+            assertEquals(AppLanguage.SYSTEM, cleared)
+            assertEquals(ThemeSettings(dynamicColor = true), s.theme.settings.first())
+            assertTrue(s.theme.themeColors.first().isEmpty())
+            assertEquals(DisplaySettings(), s.display.settings.first())
+            assertEquals(ChatSettings(), s.chat.settings.first())
+            assertEquals(SessionListOrder.Default, s.order.order.first())
+            assertEquals(SessionListStatus.All, s.order.status.first())
+            assertEquals(false, s.order.unreadOnly.first())
+            assertEquals(DirectorySort.DEFAULT, s.directorySort.sort.first())
+            assertFalse(s.browser.readShowHidden())
+            assertFalse(s.wrap.wrap.first())
+            assertFalse(s.markdown.source.first())
+            assertNull(s.terminal.load())
+            assertNull(s.dictation.providerId.first())
+            assertNull(s.dictation.language.first())
+            assertEquals(SessionExportFormat.JSON, s.format.read())
+            assertEquals(GroupDisplaySettings(), s.groups.settings(HUB).first())
+            assertEquals(mapOf("m2::/repo" to "Do not touch"), s.groups.settings("https://other.test").first().names)
+            assertEquals(VoiceSettings(soundChimes = false, diagnosticLog = true), s.voice.settings.first())
+            assertEquals(ChatShortcuts.DEFAULT, s.shortcuts.shortcuts.first())
+            val out = decode(s.gateway().exportJson()).settings
+            assertTrue(WebSettingsKey.entries.filter { it.webOnly }.all { it.storageKey !in out })
+            assertNull(out["hapi-voice-personality"])
+            assertNull(out["hapi-composer-toolbar-layout"])
+            assertEquals("default", out["hapi-user-message-bg"])
+        }
+    }
+
+    @Test
+    fun `bad envelopes are zero writes and unknown or oversized passthrough entries are ignored`() = runTest {
+        withStores { s ->
+            s.gateway().importJson(encode(fixture()))
+            val before = s.data.data.first().asMap()
+            val exportBefore = s.gateway().exportJson()
+            val invalid = listOf(
+                "not-json", "null", "[]", "{}",
+                """{"format":"other","version":1,"settings":{}}""",
+                """{"format":"hapi-web-settings","version":"1","settings":{}}""",
+                """{"format":"hapi-web-settings","version":2,"settings":{}}""",
+                """{"format":"hapi-web-settings","version":01,"settings":{}}""",
+                """{"format":"hapi-web-settings","version":1,"settings":{"hapi-lang":unguarded}}""",
+                """{"format":"hapi-web-settings","version":1,"settings":[]}""",
+                """{"format":"hapi-web-settings","version":1,"settings":null}""",
+                """{"format":"hapi-web-settings","version":1,"settings":{}} trailing""",
+                " ".repeat(MAX_SETTINGS_BACKUP_BYTES) + "{}",
+            )
+            for (raw in invalid) {
+                assertFailsWith<Exception> { s.gateway().importJson(raw) }
+                assertEquals(before, s.data.data.first().asMap())
+                assertEquals(exportBefore, s.gateway().exportJson())
+            }
+            val settings = buildJsonObject {
+                put("hapi-lang", 12) // native reset, not string-coercion
+                put("hapi-machine-labels", "中".repeat(24_000)) // 72 KiB UTF-8
+                put("hapi-smooth-list-indicators", true) // removes the old opaque string value
+                put("hapi.composer.richMentions", "0")
+                put("hapi_hub_url", "https://external.test")
+                put("hapi-auth", "fixture-value")
+                put("hapi-voice-personality", """{"unexpected":"ignore","preset":"bogus","responseLength":"bogus"}""")
+            }
+            s.gateway().importJson(buildJsonObject {
+                put("format", "hapi-web-settings")
+                put("version", 1)
+                put("settings", settings)
+            }.toString())
+            val out = decode(s.gateway().exportJson()).settings
+            assertEquals("0", out["hapi.composer.richMentions"])
+            assertTrue(setOf("hapi-lang", "hapi-auth", "hapi_hub_url", "hapi-machine-labels", "hapi-smooth-list-indicators", "hapi-voice-personality").none(out::containsKey))
+        }
+    }
+
+    private fun fixture(): SettingsBackupFile = decode(checkNotNull(javaClass.getResource("/settings/web-settings-v1.json")).readText())
+    private fun decode(raw: String): SettingsBackupFile = Json.decodeFromString(SettingsBackupFile.serializer(), raw)
+    private fun encode(file: SettingsBackupFile): String = Json { encodeDefaults = true }.encodeToString(SettingsBackupFile.serializer(), file)
+
+    private companion object { const val HUB = "https://hub.test" }
 }

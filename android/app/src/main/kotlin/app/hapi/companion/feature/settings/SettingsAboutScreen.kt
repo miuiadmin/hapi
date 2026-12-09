@@ -1,0 +1,180 @@
+package app.hapi.companion.feature.settings
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.core.os.LocaleListCompat
+import app.hapi.companion.BuildConfig
+import app.hapi.companion.R
+import app.hapi.companion.di.localizedForAppLanguage
+import app.hapi.companion.ui.components.HapiToastWords
+import app.hapi.companion.ui.components.LocalHapiToasts
+import app.hapi.companion.ui.components.PrivacyPolicyLink
+import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.protocol.wire.SUPPORTED_PROTOCOL_VERSION
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.time.LocalDate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** The in-app Settings → About destination; transfers use Android's document picker. */
+@Composable
+internal fun SettingsAboutScreen(gateway: SettingsBackupGateway, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val toasts = LocalHapiToasts.current
+    var busy by remember { mutableStateOf(false) }
+    var error by rememberSaveable { mutableStateOf<Int?>(null) }
+
+    val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val payload = gateway.exportJson().toByteArray(Charsets.UTF_8)
+                    require(payload.size <= MAX_SETTINGS_BACKUP_BYTES)
+                    checkNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write(payload) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                error = R.string.settings_about_backup_export_error
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val importBackup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                val language = withContext(Dispatchers.IO) {
+                    val raw = checkNotNull(context.contentResolver.openInputStream(uri)).use { it.readSettingsBackup() }
+                    gateway.importJson(raw)
+                }
+                val localized = context.localizedForAppLanguage(language)
+                toasts.show(HapiToastWords(title = localized.getString(R.string.settings_about_backup_imported)))
+                AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(language.localeTags))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                error = R.string.settings_about_backup_import_error
+            } finally {
+                busy = false
+            }
+        }
+    }
+    SettingsAboutContent(
+        onBack = onBack,
+        busy = busy,
+        error = error,
+        onExportBackup = {
+            error = null
+            try {
+                export.launch("hapi-settings-${LocalDate.now()}.json")
+            } catch (_: Exception) {
+                error = R.string.settings_about_backup_export_error
+            }
+        },
+        onImportBackup = {
+            error = null
+            try {
+                importBackup.launch(arrayOf("application/json", "*/*"))
+            } catch (_: Exception) {
+                error = R.string.settings_about_backup_import_error
+            }
+        },
+    )
+}
+
+@Composable
+internal fun SettingsAboutContent(
+    onBack: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    busy: Boolean = false,
+    error: Int? = null,
+) {
+    SettingsPage(
+        title = stringResource(R.string.settings_section_about),
+        description = stringResource(R.string.settings_category_about_summary),
+        onBack = onBack,
+    ) {
+        SettingsSection(title = null) {
+            SettingsWebsiteRow()
+            SettingsDivider()
+            SettingsRow(label = stringResource(R.string.settings_app_version), value = BuildConfig.VERSION_NAME)
+            SettingsDivider()
+            SettingsRow(label = stringResource(R.string.settings_protocol_version), value = SUPPORTED_PROTOCOL_VERSION.toString())
+            SettingsDivider()
+            PrivacyPolicyLink()
+        }
+        SettingsSection(title = null) {
+            SettingsRow(
+                label = stringResource(R.string.settings_about_backup_title),
+                description = stringResource(R.string.settings_about_backup_description),
+            )
+            Row(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsFilledButton(stringResource(R.string.settings_about_backup_export), onExportBackup, Modifier.testTag("settings-backup-export"), enabled = !busy)
+                SettingsFilledButton(stringResource(R.string.settings_about_backup_import), onImportBackup, Modifier.testTag("settings-backup-import"), enabled = !busy)
+            }
+            if (error != null) {
+                Text(
+                    text = stringResource(error),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp).testTag(
+                        if (error == R.string.settings_about_backup_export_error) "settings-backup-export-error" else "settings-backup-import-error",
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SettingsWebsiteRow() {
+    val uriHandler = LocalUriHandler.current
+    SettingsRow(
+        label = stringResource(R.string.settings_about_website),
+        trailing = { Text("hapi.run", color = MaterialTheme.hapiTokens.link) },
+        onClick = { runCatching { uriHandler.openUri("https://hapi.run") } },
+        modifier = Modifier.testTag("settings-about-website"),
+    )
+}
+
+/** Bound reads up front, including providers that don't report a document size. */
+private fun InputStream.readSettingsBackup(): String {
+    val bytes = ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    while (true) {
+        val size = read(buffer)
+        if (size < 0) break
+        require(size <= MAX_SETTINGS_BACKUP_BYTES - bytes.size()) { "HAPI settings file is too large" }
+        bytes.write(buffer, 0, size)
+    }
+    return bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+}

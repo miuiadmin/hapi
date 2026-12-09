@@ -30,7 +30,7 @@ import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 
 /** Builds an unsigned JWT with hub-shaped claims — `JwtPeek` never verifies. */
-private fun fakeJwt(ns: String? = "default", uid: Long = 1): String {
+private fun fakeAuthValue(ns: String? = "default", uid: Long = 1): String {
     fun b64(text: String): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(text.toByteArray(Charsets.UTF_8))
     val nsPart = ns?.let { ""","ns":"$it"""" } ?: ""
@@ -51,9 +51,9 @@ class SettingsViewModelTest {
 
     @Test
     fun `only the default namespace is the owner`() {
-        assertTrue(isOwnerNamespace(fakeJwt(ns = "default")))
-        assertFalse(isOwnerNamespace(fakeJwt(ns = "family")))
-        assertFalse(isOwnerNamespace(fakeJwt(ns = "Default"))) // case-sensitive, like the hub
+        assertTrue(isOwnerNamespace(fakeAuthValue(ns = "default")))
+        assertFalse(isOwnerNamespace(fakeAuthValue(ns = "family")))
+        assertFalse(isOwnerNamespace(fakeAuthValue(ns = "Default"))) // case-sensitive, like the hub
     }
 
     @Test
@@ -61,7 +61,7 @@ class SettingsViewModelTest {
         assertFalse(isOwnerNamespace(null))
         assertFalse(isOwnerNamespace(""))
         assertFalse(isOwnerNamespace("not-a-jwt"))
-        assertFalse(isOwnerNamespace(fakeJwt(ns = null))) // claim absent
+        assertFalse(isOwnerNamespace(fakeAuthValue(ns = null))) // claim absent
     }
 
     // ---------------------------------------------------------- viewmodel --
@@ -72,7 +72,7 @@ class SettingsViewModelTest {
      * run under pure virtual time (same pattern as `NewSessionViewModelTest`).
      */
     private fun runWithViewModel(
-        jwt: String?,
+        authValue: String?,
         health: suspend () -> HubHealthResponse,
         hubSettings: suspend () -> HubSettings = {
             HubSettings(sessionSummaryContract = false, sessionSummaryInChat = false)
@@ -101,7 +101,7 @@ class SettingsViewModelTest {
                 themePrefs = ThemePrefs(dataStore),
                 languagePrefs = LanguagePrefs(dataStore),
                 hubUrl = "https://hub.example",
-                currentJwt = { jwt },
+                authValueProvider = { authValue },
                 fetchHealth = health,
                 fetchHubSettings = hubSettings,
                 putHubSettings = putHubSettings,
@@ -119,7 +119,7 @@ class SettingsViewModelTest {
     }
 
     @Test fun ownerRetryShowsOnlyConfirmedHubValuesAndReconcilesOnFailure() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchCursorRetry = { false }, updateCursorRetry = { throw IllegalStateException("runner unavailable") },
     ) { vm ->
         assertEquals(false, vm.cursorRetry.value.enabled)
@@ -131,7 +131,7 @@ class SettingsViewModelTest {
     }
 
     @Test fun olderHubDoesNotOfferOrWriteAnAbsentField() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchCursorRetry = { null }, updateCursorRetry = { error("unsupported write") },
     ) { vm ->
         vm.setCursorRetry(true)
@@ -140,7 +140,7 @@ class SettingsViewModelTest {
     }
 
     @Test fun guestCannotFetchOrEnableCursorRetry() = runWithViewModel(
-        jwt = fakeJwt(ns = "guest"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "guest"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchCursorRetry = { error("unexpected read") }, updateCursorRetry = { error("unexpected write") },
     ) { vm ->
         vm.setCursorRetry(true)
@@ -151,7 +151,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `owner flag and hub health resolve from the injected seams`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"),
+        authValue = fakeAuthValue(ns = "default"),
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
     ) { viewModel ->
         assertTrue(viewModel.isOwner.value)
@@ -163,7 +163,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `non-owner namespace hides the dashboards and health failures surface`() = runWithViewModel(
-        jwt = fakeJwt(ns = "guest"),
+        authValue = fakeAuthValue(ns = "guest"),
         health = { throw RuntimeException("connection refused") },
     ) { viewModel ->
         assertFalse(viewModel.isOwner.value)
@@ -174,7 +174,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `theme and language setters persist through the prefs`() = runWithViewModel(
-        jwt = null,
+        authValue = null,
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
     ) { viewModel ->
         viewModel.setThemeMode(ThemeMode.OLED)
@@ -191,7 +191,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `owner loads hub settings once the gate resolves`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"),
+        authValue = fakeAuthValue(ns = "default"),
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         hubSettings = {
             HubSettings(
@@ -212,7 +212,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `upstream hub without the fork extensions keeps them null`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"),
+        authValue = fakeAuthValue(ns = "default"),
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         hubSettings = { HubSettings(sessionSummaryContract = false, sessionSummaryInChat = true) },
     ) { viewModel ->
@@ -225,7 +225,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `non-owner never fetches hub settings`() = runWithViewModel(
-        jwt = fakeJwt(ns = "guest"),
+        authValue = fakeAuthValue(ns = "guest"),
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         hubSettings = { error("GET /api/hub-settings must not be called for non-owners") },
     ) { viewModel ->
@@ -236,7 +236,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `load failure surfaces as Failed and hides the sections`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"),
+        authValue = fakeAuthValue(ns = "default"),
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         hubSettings = { throw RuntimeException("403 forbidden") },
     ) { viewModel ->
@@ -247,7 +247,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `update success replaces the loaded state and clears the error`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"),
+        authValue = fakeAuthValue(ns = "default"),
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         putHubSettings = { patch ->
             HubSettings(
@@ -270,7 +270,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `update failure keeps the loaded values and surfaces the message`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"),
+        authValue = fakeAuthValue(ns = "default"),
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         putHubSettings = { throw RuntimeException("network down") },
     ) { viewModel ->
@@ -297,7 +297,7 @@ class SettingsViewModelTest {
                     themePrefs = ThemePrefs(dataStore),
                     languagePrefs = LanguagePrefs(dataStore),
                     hubUrl = "https://hub.example",
-                    currentJwt = { fakeJwt(ns = "default") },
+                    authValueProvider = { fakeAuthValue(ns = "default") },
                     fetchHealth = { HubHealthResponse(status = "ok", protocolVersion = 1) },
                     fetchHubSettings = { HubSettings(false, false) },
                     putHubSettings = { patch ->
@@ -334,7 +334,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `color theme preset setter persists through the prefs`() = runWithViewModel(
-        jwt = null,
+        authValue = null,
         health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
     ) { viewModel ->
         viewModel.setPreset(ColorThemePreset.NORD)
@@ -352,7 +352,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `the owner loads the hub's features and a change to the PR awareness replaces them`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchFeatures = { awareness(false) },
         patchFeatures = { request -> asked += request; awareness(request.githubPrAwareness, source = "file") },
     ) { vm ->
@@ -370,7 +370,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `a refused change keeps the PR awareness and says why`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchFeatures = { awareness(true) },
         patchFeatures = { throw IllegalStateException("database is locked") },
     ) { vm ->
@@ -386,7 +386,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `a second tap on the PR awareness while a change is out is dropped`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchFeatures = { awareness(false) },
         patchFeatures = { request -> asked += request; gate.await(); awareness(request.githubPrAwareness) },
     ) { vm ->
@@ -405,7 +405,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `features that cannot be read are Failed, and the switch waits`() = runWithViewModel(
-        jwt = fakeJwt(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "default"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchFeatures = { throw IllegalStateException("boom") },
         patchFeatures = { request -> awareness(request.githubPrAwareness) },
     ) { vm ->
@@ -416,7 +416,7 @@ class SettingsViewModelTest {
 
     @Test
     fun `non-owner never asks for the features`() = runWithViewModel(
-        jwt = fakeJwt(ns = "other"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
+        authValue = fakeAuthValue(ns = "other"), health = { HubHealthResponse(status = "ok", protocolVersion = 1) },
         fetchFeatures = { asked += UpdateFeaturesRequest(false); awareness(true) },
         patchFeatures = { request -> asked += request; awareness(request.githubPrAwareness) },
     ) { vm ->

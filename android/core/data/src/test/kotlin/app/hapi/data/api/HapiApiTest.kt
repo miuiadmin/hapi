@@ -509,27 +509,30 @@ class HapiApiTest {
 
     @Test
     fun `realtime transcription token posts provider and language and decodes the token`() {
-        server.enqueue(ok("""{"token":"dg-live-123"}"""))
+        for (provider in listOf("deepgram", "elevenlabs", "openai")) {
+            val token = "$provider-live-123"
+            server.enqueue(ok("""{"token":"$token"}"""))
 
-        val response = runBlocking { session.api.fetchRealtimeTranscriptionToken("deepgram", "zh-CN") }
+            val response = runBlocking { session.api.fetchRealtimeTranscriptionToken(provider, "zh-CN") }
 
-        val request = server.takeRequest()
-        assertEquals("POST", request.method)
-        assertEquals("/api/voice/transcription/realtime-token", request.path)
-        val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-        assertEquals("deepgram", body["provider"]!!.jsonPrimitive.content)
-        assertEquals("zh-CN", body["language"]!!.jsonPrimitive.content)
-        assertEquals("dg-live-123", response.token)
+            val request = server.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/api/voice/transcription/realtime-token", request.path)
+            val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+            assertEquals(provider, body.getValue("provider").jsonPrimitive.content)
+            assertEquals("zh-CN", body.getValue("language").jsonPrimitive.content)
+            assertEquals(token, response.token)
+        }
     }
 
     @Test
     fun `realtime transcription token omits a null language`() {
         server.enqueue(ok("""{"token":"t"}"""))
 
-        runBlocking { session.api.fetchRealtimeTranscriptionToken("deepgram") }
+        runBlocking { session.api.fetchRealtimeTranscriptionToken("elevenlabs") }
 
         val body = lastRequestBody()
-        assertEquals("deepgram", body["provider"]!!.jsonPrimitive.content)
+        assertEquals("elevenlabs", body.getValue("provider").jsonPrimitive.content)
         assertNull(body["language"])
     }
 

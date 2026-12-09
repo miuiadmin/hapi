@@ -26,6 +26,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.composer.PRODUCTION_REALTIME_PROVIDERS
+import app.hapi.companion.feature.chat.composer.availableDictationProviders
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
@@ -347,12 +348,12 @@ internal fun DictationSourceSettings(
         selected = activeProvider.id,
         onSelect = { providerId ->
             onSetProvider(providerId)
-            val nextMode = resolveCaptureMode(providers.first { it.id == providerId }.captureModes(), storedMode)
+            val nextMode = resolveCaptureMode(providers.first { it.id == providerId }.modes, storedMode)
             if (nextMode != storedMode) onSetMode(nextMode)
         },
     )
     SettingsDivider()
-    val modes = activeProvider.captureModes()
+    val modes = activeProvider.modes
     if (modes.size > 1) {
         SettingsChoiceGroup(
             label = stringResource(R.string.settings_voice_transcription_mode),
@@ -378,13 +379,7 @@ internal fun DictationSourceSettings(
 }
 
 internal fun nativeDictationProviders(providers: List<TranscriptionProviderInfo>): List<TranscriptionProviderInfo> =
-    providers.mapNotNull { provider ->
-        val modes = provider.captureModes().filter { it == "standard" || provider.id in PRODUCTION_REALTIME_PROVIDERS }
-        provider.copy(modes = modes).takeIf { it.id != "browser-local" && modes.isNotEmpty() }
-    }
-
-private fun TranscriptionProviderInfo.captureModes(): List<String> =
-    modes.filter { it == "standard" || it == "realtime" }.distinct()
+    availableDictationProviders(providers, PRODUCTION_REALTIME_PROVIDERS)
 
 private fun resolveCaptureMode(modes: List<String>, storedMode: String): String =
     storedMode.takeIf { it in modes } ?: modes.firstOrNull() ?: "standard"

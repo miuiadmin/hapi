@@ -1339,11 +1339,11 @@ class SessionListViewModel(
         }
     }
 
-    /** Toolbar action: stamp every session on this hub as seen. */
+    /** Toolbar action: clear the same sidebar-eligible unread sessions the badge counts. */
     fun markAllSessionsRead() {
         scope.launch {
             try {
-                lastSeenStore.markAllSeen(sessionStore.sessions.value)
+                lastSeenStore.markAllSeen(SessionBadgeCounter.eligibleSessions(sessionStore.sessions.value))
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (_: Exception) {
@@ -1410,6 +1410,11 @@ class SessionListViewModel(
 
     /** Reset the list's filter conditions without changing the search or the order. */
     fun clearFilters() {
+        clearFilterState()
+        scope.launch { runCatching { orderStore.replaceFilters(status = null, unreadOnly = false) } }
+    }
+
+    private fun clearFilterState() {
         machineFilter.value = null
         dateRange.value = null
         statusFilter.value = SessionListStatus.All
@@ -1425,12 +1430,11 @@ class SessionListViewModel(
      * `updateSessionListView` removes the localStorage keys).
      */
     fun resetView() {
-        clearFilters()
+        clearFilterState()
         scope.launch {
             orderStore.setSort(SessionListOrder.Default.sort)
             orderStore.setActiveFirst(SessionListOrder.Default.activeFirst)
-            runCatching { orderStore.setStatus(null) }
-            runCatching { orderStore.setUnreadOnly(false) }
+            runCatching { orderStore.replaceFilters(status = null, unreadOnly = false) }
         }
     }
 
@@ -2182,7 +2186,7 @@ class SessionListViewModel(
             pinInProgress = pinInProgressMode != PinInProgressMode.OFF,
             pinInProgressMode = pinInProgressMode,
             grouped = grouped,
-            unreadCount = sessions.count { LastSeenStore.isUnread(it, lastSeen) },
+            unreadCount = SessionBadgeCounter.count(sessions, lastSeen),
             titleSuggestionAvailable = titleSuggestionAvailable,
             isRefreshing = isRefreshing,
             hasLoaded = hasLoaded,

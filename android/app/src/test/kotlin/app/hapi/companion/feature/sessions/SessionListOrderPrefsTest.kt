@@ -2,6 +2,7 @@ package app.hapi.companion.feature.sessions
 
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
+import app.hapi.companion.feature.settings.DataStoreDisplayPrefs
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import java.io.File
@@ -56,8 +57,13 @@ class SessionListOrderPrefsTest {
         try {
             val dataStore = PreferenceDataStoreFactory.create(scope = firstScope) { file }
             val prefs = SessionListOrderPrefs(dataStore)
-            assertNull(prefs.status.first())
-            assertNull(prefs.unreadOnly.first())
+            assertEquals(SessionListStatus.All, prefs.status.first())
+            assertEquals(false, prefs.unreadOnly.first())
+
+            dataStore.edit { it[DataStoreDisplayPrefs.SHOW_ACTIVE_ONLY_KEY] = true }
+            assertEquals(SessionListStatus.Active, prefs.status.first())
+            dataStore.edit { it[SessionListOrderPrefs.STATUS_KEY] = "all" }
+            assertEquals(SessionListStatus.All, prefs.status.first(), "explicit modern All beats legacy active-only")
 
             prefs.setStatus(SessionListStatus.Archived)
             prefs.setUnreadOnly(true)
@@ -69,6 +75,9 @@ class SessionListOrderPrefsTest {
             prefs.setUnreadOnly(false)
             assertNull(dataStore.data.first()[SessionListOrderPrefs.STATUS_KEY], "All is the absent default")
             assertNull(dataStore.data.first()[SessionListOrderPrefs.UNREAD_ONLY_KEY], "off is the absent default")
+            assertNull(dataStore.data.first()[DataStoreDisplayPrefs.SHOW_ACTIVE_ONLY_KEY], "writing modern status removes legacy")
+            assertEquals(SessionListStatus.All, prefs.status.first())
+            assertEquals(false, prefs.unreadOnly.first())
 
             // Corrupt values degrade to the default, like the web's guard.
             dataStore.edit { it[SessionListOrderPrefs.STATUS_KEY] = "bogus" }

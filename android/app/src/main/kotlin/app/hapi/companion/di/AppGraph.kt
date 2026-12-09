@@ -2,6 +2,7 @@ package app.hapi.companion.di
 
 import android.content.Context
 import androidx.datastore.preferences.preferencesDataStore
+import app.hapi.companion.fcm.AppBadgeNotifier
 import app.hapi.companion.fcm.RegisterDeviceWorker
 import app.hapi.companion.feature.directorybrowser.DataStoreDirectoryBrowserPrefs
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPrefs
@@ -36,8 +37,13 @@ import app.hapi.companion.feature.settings.DisplayPrefs
 import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.LanguagePrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
+import app.hapi.companion.feature.settings.SettingsBackupGateway
+import app.hapi.companion.feature.settings.SettingsBackupPassthrough
 import app.hapi.companion.feature.settings.ThemePrefs
 import app.hapi.companion.feature.sessions.SessionListOrderPrefs
+import app.hapi.companion.feature.sessions.SessionBadgeCounter
+import app.hapi.companion.feature.sessions.SessionBadgeUpdate
+import app.hapi.companion.feature.terminal.SharedPrefsTerminalFontPrefs
 import app.hapi.companion.feature.share.ArmedShareSeed
 import app.hapi.companion.feature.share.ContentResolverShareReader
 import app.hapi.companion.feature.share.ShareHandoff
@@ -68,6 +74,7 @@ import app.hapi.protocol.wire.PasskeyLoginResponse
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -76,10 +83,14 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -202,6 +213,9 @@ class AppGraph(context: Context) {
      */
     val directorySortPrefs: DirectorySortPrefs = DirectorySortPrefs(appContext.hapiDataStore)
 
+    /** One store for the terminal view, Display settings, and backups. */
+    val terminalFontPrefs = SharedPrefsTerminalFontPrefs(appContext)
+
     /**
      * Browse-tree expanded directories, per hub+session (web sessionStorage
      * `hapi-dir-expanded` twin); own DataStore — expand toggles are bursty
@@ -276,6 +290,28 @@ class AppGraph(context: Context) {
      */
     val appLanguage: StateFlow<AppLanguage> = languagePrefs.language
         .stateIn(scope, SharingStarted.Eagerly, AppLanguage.SYSTEM)
+
+    private val backupPassthrough = SettingsBackupPassthrough(appContext.hapiDataStore)
+
+    internal fun settingsBackupGateway(hubUrl: String) = SettingsBackupGateway(
+        hubUrl = hubUrl,
+        themePrefs = themePrefs,
+        languagePrefs = languagePrefs,
+        displayPrefs = displayPrefs,
+        chatPrefs = chatPrefs,
+        codeWrapPrefs = codeWrapPrefs,
+        markdownPreviewPrefs = markdownPreviewPrefs,
+        sessionListOrderPrefs = sessionListOrderPrefs,
+        sessionExportFormatStore = sessionExportFormatStore,
+        dictationPrefs = dictationPrefs,
+        sessionGroupDisplayPrefs = sessionGroupDisplayPrefs,
+        voicePrefs = voicePrefs,
+        chatShortcutsPrefs = chatShortcutsPrefs,
+        directorySortPrefs = directorySortPrefs,
+        directoryBrowserPrefs = directoryBrowserPrefs,
+        terminalFontPrefs = terminalFontPrefs,
+        passthrough = backupPassthrough,
+    )
 
     private val mutableAuthTerminals = MutableSharedFlow<AuthTerminal>(extraBufferCapacity = 16)
 
@@ -504,6 +540,7 @@ class AppGraph(context: Context) {
                 shareIntakeFailed.value = true
             }
             hubRegistry.load()
+            startAppBadgeObserver()
             mutableReady.value = true
             // Roster is loaded: the registrar's first emission re-registers
             // every persisted hub (cheap upsert), then fresh pairings as added.
@@ -569,6 +606,48 @@ class AppGraph(context: Context) {
         }
     }
 
+    private val appBadgeNotifier = AppBadgeNotifier(appContext)
+    private val badgeEnvironmentEpoch = MutableStateFlow(0L)
+
+    /** Recheck OS permission/channel state when the user returns or answers the permission prompt. */
+    internal fun refreshBadgeEnvironment() { badgeEnvironmentEpoch.update { it + 1 } }
+
+    private data class BadgeSource(val enabled: Boolean, val url: String?, val hub: HubGraph?)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun startAppBadgeObserver() {
+        scope.launch {
+            val source = combine(
+                displayPrefs.settings.map { it.appBadgeEnabled }.distinctUntilChanged(),
+                hubRegistry.state.map { it.activeHubUrl }.distinctUntilChanged(),
+                activeHubGraph,
+            ) { enabled, url, hub -> BadgeSource(enabled, url, hub?.takeIf { it.hubUrl == url }) }.distinctUntilChanged()
+            val updates = source.flatMapLatest { active ->
+                val hub = active.hub
+                when {
+                    !active.enabled || active.url == null -> flowOf(active to SessionBadgeUpdate.Clear)
+                    hub == null -> flowOf(active to SessionBadgeUpdate.Hold)
+                    else -> combine(hub.sessionStore.sessions, hub.sessionStore.listRefreshState, hub.lastSeenStore.state) { sessions, refresh, lastSeen ->
+                        active to SessionBadgeCounter.update(true, true, refresh, sessions, lastSeen)
+                    }
+                }
+            }.distinctUntilChanged()
+            var previous: BadgeSource? = null
+            combine(updates, appLanguage, badgeEnvironmentEpoch) { decision, language, _ -> decision to language }
+                .collect { (decision, language) ->
+                    val (active, update) = decision
+                    val currentUrl = hubRegistry.activeHubUrl
+                    val currentHub = activeHubGraph.value?.takeIf { it.hubUrl == currentUrl }
+                    // Drop an emission queued just before switching hubs, including a same-URL re-pair.
+                    if (active.url != currentUrl || active.hub !== currentHub) return@collect
+                    val changedHub = previous?.let { old -> old.url != active.url || (old.hub != null && old.hub !== active.hub) } == true
+                    previous = active
+                    // Hold preserves the badge on a temporary list failure, not across identity changes.
+                    appBadgeNotifier.apply(if (changedHub && update == SessionBadgeUpdate.Hold) SessionBadgeUpdate.Clear else update, language)
+                }
+        }
+    }
+
     @Volatile private var isForeground = true
 
     /** Current process foreground state (FCM suppress-when-open check). */
@@ -582,6 +661,7 @@ class AppGraph(context: Context) {
     fun setForeground(foreground: Boolean) {
         isForeground = foreground
         mutableActiveHubGraph.value?.setLifecycleForeground(foreground)
+        if (foreground) refreshBadgeEnvironment()
     }
 
     private companion object {

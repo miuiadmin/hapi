@@ -145,7 +145,7 @@
     <!-- The web's `settings.hub.description`: the line a phone's settings index opens with. -->
     <string name="settings_hub_description">选择一个分类，按你的工作方式调整 HAPI。</string>
     <string name="settings_category_general">通用</string>
-    <string name="settings_category_general_summary">外观、语言与关于</string>
+    <string name="settings_category_general_summary">外观、语言与 Hub 设置</string>
     <string name="settings_category_display">显示</string>
     <string name="settings_category_display_summary">会话列表、会话元数据与字号</string>
     <string name="settings_section_display_sessions">会话列表</string>
@@ -192,6 +192,11 @@
     <string name="settings_display_meta_worktree">工作树分支</string>
     <string name="settings_section_display_typography">排版</string>
     <string name="settings_display_font_scale">字号缩放</string>
+    <string name="settings_display_terminal_font_size">终端字号</string>
+    <string name="settings_display_terminal_font_option">%1$d sp</string>
+    <string name="settings_display_app_badge">应用图标角标</string>
+    <string name="settings_display_app_badge_description">显示当前 Hub 的未读会话。支持的桌面启动器会显示圆点或数字。</string>
+    <string name="settings_display_app_badge_notifications">打开通知设置以启用角标</string>
     <string name="settings_category_chat">聊天</string>
     <string name="settings_category_chat_summary">消息输入、工具卡片和对话颜色</string>
     <string name="settings_section_chat_input">输入</string>
@@ -291,12 +296,14 @@
     <string name="settings_storage_summary">Hub 数据库磁盘占用</string>
 
     <string name="settings_section_about">关于</string>
+    <string name="settings_category_about_summary">官网、版本与设置备份</string>
     <string name="settings_about_website">官方网站</string>
-    <string name="settings_about_backup_title">设置</string>
-    <string name="settings_about_backup_description">仅保存在当前设备。</string>
+    <string name="settings_about_backup_title">设置备份</string>
+    <string name="settings_about_backup_description">在 Web 和 Android 之间迁移设备设置。导入会替换已支持的设置。</string>
     <string name="settings_about_backup_export">导出</string>
     <string name="settings_about_backup_import">导入</string>
     <string name="settings_about_backup_import_error">此文件不是 HAPI 设置导出文件。</string>
+    <string name="settings_about_backup_export_error">保存设置备份失败。</string>
     <string name="settings_about_backup_imported">已导入设置。</string>
     <string name="settings_app_version">应用版本</string>
     <string name="settings_protocol_version">协议版本</string>
@@ -532,6 +539,11 @@
     <string name="channel_ready_desc">智能体已完成并正在等待输入</string>
     <string name="channel_other">其他通知</string>
     <string name="channel_other_desc">来自 HAPI 的其他更新</string>
+    <string name="channel_app_badge">未读会话</string>
+    <string name="channel_app_badge_desc">用于应用图标角标的静默通知</string>
+    <plurals name="app_badge_unread_sessions">
+        <item quantity="other">%1$d 个未读会话</item>
+    </plurals>
     <string name="notif_action_allow">允许</string>
     <string name="notif_action_deny">拒绝</string>
     <string name="notif_action_reply">回复</string>

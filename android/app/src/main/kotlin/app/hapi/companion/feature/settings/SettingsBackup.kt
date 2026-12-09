@@ -1,28 +1,36 @@
 package app.hapi.companion.feature.settings
 
 import app.hapi.companion.feature.chat.composer.DictationPrefs
+import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPrefs
+import app.hapi.companion.feature.files.DirectorySortPrefs
 import app.hapi.companion.feature.files.MarkdownPreviewPrefs
-import app.hapi.companion.feature.sessions.GroupDisplaySettings
 import app.hapi.companion.feature.sessions.SessionExportFormatStore
 import app.hapi.companion.feature.sessions.SessionGroupDisplayPrefs
 import app.hapi.companion.feature.sessions.SessionListOrderStore
+import app.hapi.companion.feature.sessions.sessionListStatusFromSettings
+import app.hapi.companion.feature.settings.WebSettingsKey.*
+import app.hapi.companion.feature.terminal.TerminalFontPrefs
+import app.hapi.companion.feature.terminal.TerminalFontSizes
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.protocol.chat.SessionExportFormat
-import app.hapi.protocol.wire.HapiJson
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import java.time.Instant
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 
 const val SETTINGS_BACKUP_FORMAT = "hapi-web-settings"
 const val SETTINGS_BACKUP_VERSION = 1
+internal const val MAX_SETTINGS_BACKUP_BYTES = 1024 * 1024
 
 @Serializable
 data class SettingsBackupFile(
@@ -32,8 +40,8 @@ data class SettingsBackupFile(
     val settings: Map<String, String> = emptyMap(),
 )
 
-/** Gateway wrapping every local preference store for backup export and import. */
-class SettingsBackupGateway(
+/** Gateway wrapping the local preference stores; this never writes Hub settings or credentials. */
+internal class SettingsBackupGateway(
     private val hubUrl: String,
     private val themePrefs: ThemePrefs,
     private val languagePrefs: LanguagePrefs,
@@ -45,216 +53,198 @@ class SettingsBackupGateway(
     private val sessionExportFormatStore: SessionExportFormatStore,
     private val dictationPrefs: DictationPrefs,
     private val sessionGroupDisplayPrefs: SessionGroupDisplayPrefs,
+    private val voicePrefs: VoicePrefs,
+    private val chatShortcutsPrefs: ChatShortcutsPrefs,
+    private val directorySortPrefs: DirectorySortPrefs,
+    private val directoryBrowserPrefs: DirectoryBrowserPrefs,
+    private val terminalFontPrefs: TerminalFontPrefs,
+    private val passthrough: SettingsBackupPassthrough,
     private val nowIso: () -> String = { Instant.now().toString() },
-    private val voicePrefs: VoicePrefs = InMemoryVoicePrefs(),
-    private val chatShortcutsPrefs: ChatShortcutsPrefs = InMemoryChatShortcutsPrefs(),
 ) {
-    private val prettyJson = Json {
-        prettyPrint = true
-        encodeDefaults = true
-    }
-
     suspend fun exportJson(): String {
         val theme = themePrefs.settings.first()
         val language = languagePrefs.language.first()
         val display = displayPrefs.settings.first()
         val chat = chatPrefs.settings.first()
-        val codeWrap = codeWrapPrefs.wrap.first()
-        val markdownSource = markdownPreviewPrefs.source.first()
         val order = sessionListOrderPrefs.order.first()
-        val exportFormat = sessionExportFormatStore.read()
-        val dictationProvider = dictationPrefs.providerId.first()
-        val dictationLang = dictationPrefs.language.first()
+        val status = sessionListOrderPrefs.status.first() ?: sessionListStatusFromSettings(null, display.showActiveSessionsOnly)
+        val groupDisplay = sessionGroupDisplayPrefs.settings(hubUrl).first()
         val voice = voicePrefs.settings.first()
         val shortcuts = chatShortcutsPrefs.shortcuts.first()
-        val groupDisplay = sessionGroupDisplayPrefs.settings(hubUrl).first()
+        val residual = passthrough.read()
 
-        val map = linkedMapOf<String, String>()
-        map["hapi-appearance"] = theme.mode.storageKey
-        map["hapi-color-theme"] = theme.preset.storageKey
-        if (language != AppLanguage.SYSTEM) {
-            map["hapi-lang"] = language.storageKey
-        }
-        map["hapi-font-scale"] = formatFontScale(display.fontScale)
-        map["hapi-session-preview-limit"] = display.sessionPreviewLimit.toString()
-        map["hapi-show-active-sessions-only"] = display.showActiveSessionsOnly.toString()
-        map["hapi-pin-in-progress-sessions"] = display.pinInProgressMode.storageKey
-        map["hapi-keep-unread-sessions-visible"] = display.keepUnreadSessionsVisible.toString()
-        map["hapi-session-list-compact-rows"] = display.compactRows.toString()
-        map["hapi-session-list-show-presence-badge"] = display.showPresenceBadge.toString()
-        map["hapi-session-list-eager-loading"] = display.eagerLoading.toString()
-        map["hapi-session-list-baseline-mode"] = display.baselineMode.toString()
-        map["hapi-session-list-status-mode"] = display.sessionListStatusMode.storageKey
-        map["hapi-session-header-metadata"] = encodeHeaderMetadata(display.headerMetadata)
-        map["hapi-code-wrap"] = codeWrap.toString()
-        if (markdownSource) {
-            map["hapi.filePreview.markdownMode.v1"] = "source"
-        }
-        map["hapi-composer-enter-behavior"] = chat.enterBehavior.storageKey
-        map["hapi-reasoning-collapsed"] = chat.reasoningCollapsed.toString()
-        map["hapi-codex-exploration-collapsed"] = chat.toolCardsCollapsed.toString()
-        map["hapi-tool-card-display-mode"] = chat.toolCardDisplayMode.storageKey
-        map["hapi-tool-group-bg"] = exportSurfaceColor(chat.toolGroupBackground)
-        map["hapi-user-message-bg"] = exportSurfaceColor(chat.userMessageBackground)
-        map["hapi-concise-chat-mode"] = chat.conciseView.toString()
-        if (chat.composerToolbarLayout != ComposerToolbarLayout.DEFAULT) {
-            map["hapi-composer-toolbar-layout"] = chat.composerToolbarLayout.encodeJson()
-        }
-        map["hapi.sessionExportFormat"] = exportFormat.storageValue
-        dictationProvider?.let { map["hapi-transcription-provider"] = it }
-        dictationLang?.let { map["hapi-voice-lang"] = it }
-        map["hapi-voice-mode"] = voice.voiceMode.storageKey
-        voice.backend?.let { map["hapi-voice-backend"] = it }
-        if (voice.proactiveOpening) map["hapi-voice-proactive"] = "true"
-        voice.elevenLabsVoiceId?.let { map["hapi-voice-elevenlabs"] = it }
-        voice.geminiVoiceId?.let { map["hapi-voice-gemini"] = it }
-        voice.qwenVoiceId?.let { map["hapi-voice-qwen"] = it }
-        if (shortcuts != ChatShortcuts.DEFAULT) {
-            map["hapi-chat-shortcuts"] = ChatShortcuts.encodeJson(shortcuts)
-        }
-        map["hapi-session-list-sort"] = order.sort.storageKey
-        map["hapi-session-list-active-first"] = order.activeFirst.toString()
-        if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
-            map["hapi.groupSettings.v1"] = SessionGroupDisplayPrefs.encode(groupDisplay)
-        }
-
-        val file = SettingsBackupFile(
-            format = SETTINGS_BACKUP_FORMAT,
-            version = SETTINGS_BACKUP_VERSION,
-            exportedAt = nowIso(),
-            settings = map,
-        )
-        return prettyJson.encodeToString(SettingsBackupFile.serializer(), file)
-    }
-
-    /**
-     * Validates [rawJson] and replaces every supported setting (missing keys
-     * reset to defaults, matching web `importSettings`). Returns the resolved
-     * [AppLanguage] so the caller can apply per-app locales immediately.
-     */
-    suspend fun importJson(rawJson: String): AppLanguage {
-        val parsed = HapiJson.parseToJsonElement(rawJson) as? JsonObject
-            ?: throw IllegalArgumentException("Not a HAPI settings file")
-        val format = (parsed["format"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        val versionNum = (parsed["version"] as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull()
-        val settingsObj = parsed["settings"] as? JsonObject
-        if (format != SETTINGS_BACKUP_FORMAT || versionNum != SETTINGS_BACKUP_VERSION || settingsObj == null) {
-            throw IllegalArgumentException("Not a HAPI settings file")
-        }
-        val settings = buildMap {
-            for ((k, v) in settingsObj) {
-                val prim = v as? JsonPrimitive ?: continue
-                if (prim.isString) put(k, prim.content)
+        val map = buildMap {
+            for ((key, value) in residual) if (key.webOnly) put(key, value)
+            put(APPEARANCE, theme.mode.storageKey)
+            put(COLOR_THEME, theme.preset.storageKey)
+            val colors = themePrefs.themeColors.first()
+            if (colors.isNotEmpty()) put(THEME_COLORS, SettingsBackupValueCodecs.themeColors(colors))
+            if (language != AppLanguage.SYSTEM) put(LANGUAGE, language.storageKey)
+            put(FONT_SCALE, if (display.fontScale == AppFontScale.M) "1" else display.fontScale.factor.toString())
+            terminalFontPrefs.load()?.takeIf { it in TerminalFontSizes.values }?.let { put(TERMINAL_FONT_SIZE, it.toString()) }
+            put(SESSION_PREVIEW_LIMIT, display.sessionPreviewLimit.toString())
+            put(PIN_IN_PROGRESS, display.pinInProgressMode.storageKey)
+            put(KEEP_UNREAD, display.keepUnreadSessionsVisible.toString())
+            put(COMPACT_ROWS, display.compactRows.toString())
+            put(SHOW_PRESENCE_BADGE, display.showPresenceBadge.toString())
+            put(EAGER_LOADING, display.eagerLoading.toString())
+            put(BASELINE_LOADING, display.baselineMode.toString())
+            put(SESSION_STATUS_MODE, display.sessionListStatusMode.storageKey)
+            put(HEADER_METADATA, encodeHeaderMetadata(display.headerMetadata))
+            put(APP_BADGE, display.appBadgeEnabled.toString())
+            put(CODE_WRAP, codeWrapPrefs.wrap.first().toString())
+            if (markdownPreviewPrefs.source.first()) put(MARKDOWN_MODE, "source")
+            put(COMPOSER_ENTER, chat.enterBehavior.storageKey)
+            put(REASONING_COLLAPSED, chat.reasoningCollapsed.toString())
+            put(EXPLORATION_COLLAPSED, chat.toolCardsCollapsed.toString())
+            put(TOOL_CARD_MODE, chat.toolCardDisplayMode.storageKey)
+            put(TOOL_GROUP_BACKGROUND, exportSurfaceColor(chat.toolGroupBackground, residual[TOOL_GROUP_BACKGROUND]))
+            put(USER_MESSAGE_BACKGROUND, exportSurfaceColor(chat.userMessageBackground, residual[USER_MESSAGE_BACKGROUND]))
+            put(CONCISE_CHAT, chat.conciseView.toString())
+            SettingsBackupValueCodecs.encodeToolbar(chat.composerToolbarLayout, residual[COMPOSER_TOOLBAR])?.let { put(COMPOSER_TOOLBAR, it) }
+            put(SESSION_EXPORT_FORMAT, sessionExportFormatStore.read().storageValue)
+            dictationPrefs.providerId.first()?.let { put(TRANSCRIPTION_PROVIDER, it) }
+            dictationPrefs.language.first()?.let { put(VOICE_LANGUAGE, it) }
+            put(TRANSCRIPTION_MODE, normalizeVoiceTranscriptionMode(voice.transcriptionMode))
+            put(VOICE_MODE, voice.voiceMode.storageKey)
+            voice.backend?.let { put(VOICE_BACKEND, it) }
+            if (voice.proactiveOpening) put(VOICE_PROACTIVE, "true")
+            voice.elevenLabsVoiceId?.let { put(ELEVENLABS_VOICE, it) }
+            voice.geminiVoiceId?.let { put(GEMINI_VOICE, it) }
+            voice.qwenVoiceId?.let { put(QWEN_VOICE, it) }
+            SettingsBackupValueCodecs.encodeVoicePersonality(voice, residual[VOICE_PERSONALITY])?.let { put(VOICE_PERSONALITY, it) }
+            if (shortcuts != ChatShortcuts.DEFAULT) put(CHAT_SHORTCUTS, ChatShortcuts.encodeJson(shortcuts))
+            put(SESSION_SORT, order.sort.storageKey)
+            put(SESSION_ACTIVE_FIRST, order.activeFirst.toString())
+            put(SESSION_STATUS, status.storageKey)
+            put(SESSION_UNREAD_ONLY, (sessionListOrderPrefs.unreadOnly.first() ?: false).toString())
+            put(DIRECTORY_SORT, SettingsBackupValueCodecs.directorySort(directorySortPrefs.sort.first()))
+            put(SHOW_HIDDEN, if (directoryBrowserPrefs.readShowHidden()) "1" else "0")
+            if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
+                put(GROUP_SETTINGS, SessionGroupDisplayPrefs.encode(groupDisplay))
             }
         }
 
-        themePrefs.setMode(ThemeMode.fromStorageKey(settings["hapi-appearance"]))
-        themePrefs.setPreset(ColorThemePreset.fromStorageKey(settings["hapi-color-theme"]))
+        val file = SettingsBackupFile(exportedAt = nowIso(), settings = map.mapKeys { it.key.storageKey })
+        return prettyJson.encodeToString(SettingsBackupFile.serializer(), file)
+    }
 
-        val targetLang = AppLanguage.fromStorageKey(settings["hapi-lang"])
+    /** Validate the whole envelope before touching any store. Missing v1 keys act as removal, not merge. */
+    suspend fun importJson(rawJson: String): AppLanguage {
+        val settings = readSettings(rawJson)
+        fun bool(key: WebSettingsKey, default: Boolean = false) = settings[key]?.toBooleanStrictOrNull() ?: default
+        fun nonBlank(key: WebSettingsKey) = settings[key]?.takeIf { it.isNotBlank() }
+
+        themePrefs.setMode(ThemeMode.fromStorageKey(settings[APPEARANCE]))
+        themePrefs.setPreset(ColorThemePreset.fromStorageKey(settings[COLOR_THEME]))
+        themePrefs.replaceColors(SettingsBackupValueCodecs.themeColors(settings[THEME_COLORS]))
+        val targetLang = AppLanguage.fromStorageKey(settings[LANGUAGE])
         languagePrefs.setLanguage(targetLang)
 
         val defaultDisplay = DisplaySettings()
         displayPrefs.update {
             DisplaySettings(
-                sessionPreviewLimit = settings["hapi-session-preview-limit"]?.toIntOrNull()
-                    ?.let(SessionPreviewLimit::coerce)
-                    ?: defaultDisplay.sessionPreviewLimit,
-                showActiveSessionsOnly = settings["hapi-show-active-sessions-only"]?.toBooleanStrictOrNull()
-                    ?: defaultDisplay.showActiveSessionsOnly,
-                pinInProgressMode = settings["hapi-pin-in-progress-sessions"]
-                    ?.let(PinInProgressMode::fromStorageKey)
-                    ?: defaultDisplay.pinInProgressMode,
-                keepUnreadSessionsVisible = settings["hapi-keep-unread-sessions-visible"]?.toBooleanStrictOrNull()
-                    ?: defaultDisplay.keepUnreadSessionsVisible,
-                compactRows = settings["hapi-session-list-compact-rows"]?.toBooleanStrictOrNull()
-                    ?: defaultDisplay.compactRows,
-                showPresenceBadge = settings["hapi-session-list-show-presence-badge"]?.toBooleanStrictOrNull()
-                    ?: defaultDisplay.showPresenceBadge,
-                eagerLoading = settings["hapi-session-list-eager-loading"]?.toBooleanStrictOrNull()
-                    ?: defaultDisplay.eagerLoading,
-                baselineMode = settings["hapi-session-list-baseline-mode"]?.toBooleanStrictOrNull()
-                    ?: defaultDisplay.baselineMode,
-                sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings["hapi-session-list-status-mode"]),
-                headerMetadata = decodeHeaderMetadata(settings["hapi-session-header-metadata"]),
-                fontScale = settings["hapi-font-scale"]?.toFloatOrNull()
-                    ?.let(AppFontScale::fromFactor)
-                    ?: defaultDisplay.fontScale,
+                sessionPreviewLimit = settings[SESSION_PREVIEW_LIMIT]?.toIntOrNull()
+                    ?.let(SessionPreviewLimit::coerce) ?: defaultDisplay.sessionPreviewLimit,
+                pinInProgressMode = PinInProgressMode.fromStorageKey(settings[PIN_IN_PROGRESS]),
+                keepUnreadSessionsVisible = bool(KEEP_UNREAD, defaultDisplay.keepUnreadSessionsVisible),
+                compactRows = bool(COMPACT_ROWS),
+                showPresenceBadge = bool(SHOW_PRESENCE_BADGE, defaultDisplay.showPresenceBadge),
+                eagerLoading = bool(EAGER_LOADING),
+                baselineMode = bool(BASELINE_LOADING),
+                sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings[SESSION_STATUS_MODE]),
+                headerMetadata = decodeHeaderMetadata(settings[HEADER_METADATA]),
+                fontScale = AppFontScale.fromFactor(settings[FONT_SCALE]?.toFloatOrNull()),
+                appBadgeEnabled = bool(APP_BADGE),
             )
         }
+        sessionListOrderPrefs.replaceFilters(sessionListStatusFromSettings(settings[SESSION_STATUS], bool(LEGACY_ACTIVE_ONLY)), bool(SESSION_UNREAD_ONLY))
+        sessionListOrderPrefs.setSort(SessionListSort.fromStorageKey(settings[SESSION_SORT]))
+        sessionListOrderPrefs.setActiveFirst(bool(SESSION_ACTIVE_FIRST, SessionListOrder.Default.activeFirst))
 
         val defaultChat = ChatSettings()
         chatPrefs.update {
             ChatSettings(
-                enterBehavior = ComposerEnterBehavior.fromStorageKey(settings["hapi-composer-enter-behavior"]),
-                reasoningCollapsed = settings["hapi-reasoning-collapsed"]?.toBooleanStrictOrNull()
-                    ?: defaultChat.reasoningCollapsed,
-                toolCardsCollapsed = settings["hapi-codex-exploration-collapsed"]?.toBooleanStrictOrNull()
-                    ?: defaultChat.toolCardsCollapsed,
-                toolGroupBackground = parseSurfaceColor(settings["hapi-tool-group-bg"]),
-                userMessageBackground = parseSurfaceColor(settings["hapi-user-message-bg"]),
-                conciseView = settings["hapi-concise-chat-mode"]?.toBooleanStrictOrNull()
-                    ?: defaultChat.conciseView,
-                toolCardDisplayMode = ToolCardDisplayMode.fromStorageKey(settings["hapi-tool-card-display-mode"]),
-                composerToolbarLayout = ComposerToolbarLayout.decodeJson(settings["hapi-composer-toolbar-layout"]),
+                enterBehavior = ComposerEnterBehavior.fromStorageKey(settings[COMPOSER_ENTER]),
+                reasoningCollapsed = bool(REASONING_COLLAPSED, defaultChat.reasoningCollapsed),
+                toolCardsCollapsed = bool(EXPLORATION_COLLAPSED, defaultChat.toolCardsCollapsed),
+                toolGroupBackground = parseSurfaceColor(settings[TOOL_GROUP_BACKGROUND]),
+                userMessageBackground = parseSurfaceColor(settings[USER_MESSAGE_BACKGROUND]),
+                conciseView = bool(CONCISE_CHAT),
+                toolCardDisplayMode = SettingsBackupValueCodecs.toolCardMode(settings[TOOL_CARD_MODE], settings[LEGACY_TOOL_GROUPING], settings[LEGACY_TERMINAL_TOOL_MODE]),
+                composerToolbarLayout = SettingsBackupValueCodecs.decodeToolbar(settings[COMPOSER_TOOLBAR]),
             )
         }
-
-        codeWrapPrefs.setWrap(settings["hapi-code-wrap"]?.toBooleanStrictOrNull() ?: false)
-        markdownPreviewPrefs.setSource(settings["hapi.filePreview.markdownMode.v1"] == "source")
-        sessionListOrderPrefs.setSort(SessionListSort.fromStorageKey(settings["hapi-session-list-sort"]))
-        sessionListOrderPrefs.setActiveFirst(
-            settings["hapi-session-list-active-first"]?.toBooleanStrictOrNull()
-                ?: SessionListOrder.Default.activeFirst,
-        )
-        sessionExportFormatStore.write(SessionExportFormat.fromStorageValue(settings["hapi.sessionExportFormat"]))
-        dictationPrefs.setProviderId(settings["hapi-transcription-provider"]?.takeIf { it.isNotBlank() })
-        dictationPrefs.setLanguage(settings["hapi-voice-lang"]?.takeIf { it.isNotBlank() })
-        voicePrefs.update { cur ->
-            cur.copy(
-                voiceMode = VoiceInputMode.fromStorageKey(settings["hapi-voice-mode"]),
-                backend = settings["hapi-voice-backend"]?.takeIf { it.isNotBlank() },
-                proactiveOpening = settings["hapi-voice-proactive"] == "true",
-                elevenLabsVoiceId = settings["hapi-voice-elevenlabs"]?.takeIf { it.isNotBlank() },
-                geminiVoiceId = settings["hapi-voice-gemini"]?.takeIf { it.isNotBlank() },
-                qwenVoiceId = settings["hapi-voice-qwen"]?.takeIf { it.isNotBlank() },
+        codeWrapPrefs.setWrap(bool(CODE_WRAP))
+        markdownPreviewPrefs.setSource(settings[MARKDOWN_MODE] == "source")
+        directorySortPrefs.setSort(SettingsBackupValueCodecs.directorySort(settings[DIRECTORY_SORT]))
+        directoryBrowserPrefs.writeShowHidden(settings[SHOW_HIDDEN] == "1")
+        val font = TerminalFontSizes.parse(settings[TERMINAL_FONT_SIZE])
+        if (font == null) terminalFontPrefs.reset() else terminalFontPrefs.save(font)
+        sessionExportFormatStore.write(SessionExportFormat.fromStorageValue(settings[SESSION_EXPORT_FORMAT]))
+        dictationPrefs.setProviderId(nonBlank(TRANSCRIPTION_PROVIDER))
+        dictationPrefs.setLanguage(nonBlank(VOICE_LANGUAGE))
+        voicePrefs.update { current ->
+            SettingsBackupValueCodecs.applyVoicePersonality(current, settings[VOICE_PERSONALITY]).copy(
+                voiceMode = VoiceInputMode.fromStorageKey(settings[VOICE_MODE]),
+                backend = nonBlank(VOICE_BACKEND),
+                proactiveOpening = bool(VOICE_PROACTIVE),
+                transcriptionMode = normalizeVoiceTranscriptionMode(settings[TRANSCRIPTION_MODE]),
+                elevenLabsVoiceId = nonBlank(ELEVENLABS_VOICE) ?: nonBlank(LEGACY_ELEVENLABS_VOICE),
+                geminiVoiceId = nonBlank(GEMINI_VOICE),
+                qwenVoiceId = nonBlank(QWEN_VOICE),
             )
         }
-        chatShortcutsPrefs.setShortcuts(ChatShortcuts.decodeJson(settings["hapi-chat-shortcuts"]))
-
-        val nextGroups = settings["hapi.groupSettings.v1"]
-            ?.let(SessionGroupDisplayPrefs::decode)
-            ?: GroupDisplaySettings()
-        val currentGroups = sessionGroupDisplayPrefs.settings(hubUrl).first()
-        for (removedKey in currentGroups.names.keys - nextGroups.names.keys) {
-            sessionGroupDisplayPrefs.setName(hubUrl, removedKey, null)
-        }
-        for ((key, name) in nextGroups.names) {
-            sessionGroupDisplayPrefs.setName(hubUrl, key, name)
-        }
-        for (removedPin in currentGroups.pinned - nextGroups.pinned) {
-            sessionGroupDisplayPrefs.setPinned(hubUrl, removedPin, false)
-        }
-        for (key in nextGroups.pinned) {
-            sessionGroupDisplayPrefs.setPinned(hubUrl, key, true)
-        }
-
+        chatShortcutsPrefs.setShortcuts(ChatShortcuts.decodeJson(settings[CHAT_SHORTCUTS]))
+        sessionGroupDisplayPrefs.replace(hubUrl, SessionGroupDisplayPrefs.decode(settings[GROUP_SETTINGS]))
+        passthrough.replace(settings)
         return targetLang
     }
 
     private companion object {
-        fun formatFontScale(scale: AppFontScale): String = when (scale) {
-            AppFontScale.M -> "1"
-            else -> scale.factor.toString()
+        val prettyJson = Json {
+            prettyPrint = true
+            encodeDefaults = true
+        }
+        val jsonNumber = Regex("""-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+
+        fun readSettings(raw: String): Map<WebSettingsKey, String> {
+            require(raw.length <= MAX_SETTINGS_BACKUP_BYTES && raw.toByteArray().size <= MAX_SETTINGS_BACKUP_BYTES) {
+                "HAPI settings file is too large"
+            }
+            val obj = Json.parseToJsonElement(raw) as? JsonObject
+                ?: throw IllegalArgumentException("Not a HAPI settings file")
+            requireValidJsonLiterals(obj)
+            val version = (obj["version"] as? JsonPrimitive)?.takeUnless { it.isString }?.doubleOrNull
+            val settings = obj["settings"] as? JsonObject
+            require(obj.string("format") == SETTINGS_BACKUP_FORMAT && version == SETTINGS_BACKUP_VERSION.toDouble() && settings != null) {
+                "Not a HAPI settings file"
+            }
+            // Like Web, exportedAt is informational and non-string values are absent.
+            return buildMap { for (key in WebSettingsKey.entries) settings.string(key.storageKey)?.let { put(key, it) } }
         }
 
-        fun exportSurfaceColor(color: ChatSurfaceColor): String = when (color) {
-            ChatSurfaceColor.DEFAULT -> "default"
+        /** JsonElement decoding can represent a bare token as an unquoted JsonPrimitive. */
+        fun requireValidJsonLiterals(element: JsonElement) {
+            val pending = ArrayDeque<JsonElement>()
+            pending.add(element)
+            while (pending.isNotEmpty()) {
+                when (val next = pending.removeLast()) {
+                    is JsonObject -> pending.addAll(next.values)
+                    is JsonArray -> pending.addAll(next)
+                    is JsonPrimitive -> require(next.isString || next.content in setOf("true", "false", "null") || jsonNumber.matches(next.content)) {
+                        "Not a HAPI settings file"
+                    }
+                }
+            }
+        }
+
+        fun exportSurfaceColor(color: ChatSurfaceColor, residual: String?): String = when (color) {
+            ChatSurfaceColor.DEFAULT -> residual ?: "default"
             else -> "preset:${color.storageKey}"
         }
 
-        fun parseSurfaceColor(raw: String?): ChatSurfaceColor =
-            ChatSurfaceColor.fromStorageKey(raw?.removePrefix("preset:"))
+        fun parseSurfaceColor(raw: String?): ChatSurfaceColor = ChatSurfaceColor.fromStorageKey(raw?.removePrefix("preset:"))
 
         fun encodeHeaderMetadata(meta: SessionHeaderMetadata): String = buildJsonObject {
             put("showLabels", meta.showLabels)
@@ -272,10 +262,9 @@ class SettingsBackupGateway(
 
         fun decodeHeaderMetadata(raw: String?): SessionHeaderMetadata {
             val default = SessionHeaderMetadata()
-            if (raw.isNullOrBlank()) return default
-            val obj = runCatching { HapiJson.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return default
+            val obj = raw?.asSettingsObject() ?: return default
             fun bool(key: String, fallback: Boolean): Boolean =
-                (obj[key] as? JsonPrimitive)?.booleanOrNull ?: fallback
+                (obj[key] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull ?: fallback
             return SessionHeaderMetadata(
                 showLabels = bool("showLabels", default.showLabels),
                 agent = bool("agent", default.agent),

@@ -1,5 +1,7 @@
 package app.hapi.protocol.wire
 
+import kotlinx.serialization.Required
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -136,6 +138,24 @@ data class GeminiTokenResponse(
     val apiKey: String? = null,
     val wsUrl: String? = null,
     val baseUrl: String? = null,
+    val error: String? = null,
+)
+
+/** ElevenLabs Scribe WebSocket: PCM16 mono at 16 kHz, or an empty manual commit. */
+@Serializable
+data class ElevenLabsScribeAudioChunk(
+    @SerialName("audio_base_64") val audioBase64: String,
+    val commit: Boolean,
+) {
+    @Required @SerialName("message_type") val messageType: String = "input_audio_chunk"
+    @Required @SerialName("sample_rate") val sampleRate: Int = 16_000
+}
+
+/** Fields consumed from Scribe `session_started`, transcript and error messages. */
+@Serializable
+data class ElevenLabsScribeEvent(
+    @SerialName("message_type") val messageType: String,
+    val text: String? = null,
     val error: String? = null,
 )
 

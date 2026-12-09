@@ -1,5 +1,7 @@
 package app.hapi.companion.feature.chat
 
+import app.hapi.companion.feature.chat.composer.ComposerSegment
+import app.hapi.companion.feature.chat.composer.MentionSuggestion
 import app.hapi.data.send.OutboxSendInput
 import app.hapi.data.send.SEND_OUTBOX_CAPACITY
 import app.hapi.data.send.SendOutbox
@@ -78,6 +80,36 @@ class ChatViewModelOutboxTest {
             window.state.value.messages.any { it.localId == "local-1" && it.status == MessageStatus.Sent },
             "the hub has the message: it is no longer this device's to carry",
         )
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `outbox carries a session atom as wire markdown and failure edit rehydrates it`() = runTest {
+        val api = OutboxApi()
+        val outbox = outbox()
+        val h = harness(api, outbox)
+        val id = "12345678-full-peer"
+        val wire = "see [Peer \\[A\\]](/sessions/$id)"
+        api.sendGate = CompletableDeferred()
+        api.sendFailures += RuntimeException("line is down")
+        h.viewModel.start()
+        h.viewModel.setComposerText("see @peer")
+        val picked = h.viewModel.selectMentionSuggestion(MentionSuggestion.SessionMention(
+            id, "Peer [A]", "session:$id", "@Peer [A]", "Session · 12345678",
+        ))
+        assertEquals("see \uFFFC ", picked.mirror)
+        h.viewModel.sendMessage()
+        assertEquals(wire, api.sendCalls.first { it.isNotEmpty() }.single().second.text)
+        runCurrent()
+        assertEquals(wire, outbox.list(SESSION_ID).single().input.text)
+        api.sendGate!!.complete(Unit)
+        outbox.version.first { outbox.list(SESSION_ID).singleOrNull()?.failed != null }
+        assertEquals(wire, outbox.list(SESSION_ID).single().input.text)
+        h.viewModel.editFailedMessage("local-1")
+        val restored = assertNotNull(h.viewModel.composer.first { it.text == wire }.input)
+        assertEquals("see \uFFFC", restored.mirror)
+        assertEquals(id, restored.edit.segments.filterIsInstance<ComposerSegment.Session>().single().id)
+        assertTrue(outbox.list(SESSION_ID).isEmpty())
         h.viewModel.stop()
     }
 

@@ -102,6 +102,18 @@ class ThemePrefs(private val dataStore: DataStore<Preferences>) {
         dataStore.edit { prefs -> COLOR_KEYS.getValue(appearance).values.forEach { prefs.remove(it) } }
     }
 
+    /** Replace all three appearance groups in a single DataStore edit. */
+    internal suspend fun replaceColors(colors: Map<ThemeColorAppearance, Map<ThemeColorKey, ThemeColor>>) {
+        dataStore.edit { prefs ->
+            for ((appearance, keys) in COLOR_KEYS) {
+                for ((key, prefKey) in keys) {
+                    val color = colors[appearance]?.get(key)
+                    if (color == null) prefs.remove(prefKey) else prefs[prefKey] = color.hex
+                }
+            }
+        }
+    }
+
     suspend fun setMode(mode: ThemeMode) {
         dataStore.edit { it[MODE_KEY] = mode.storageKey }
     }

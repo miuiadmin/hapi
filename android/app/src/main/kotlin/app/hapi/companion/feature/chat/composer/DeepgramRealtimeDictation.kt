@@ -2,7 +2,6 @@
 
 package app.hapi.companion.feature.chat.composer
 
-import app.hapi.data.api.HapiApi
 import java.io.IOException
 import java.net.URLEncoder
 import kotlin.coroutines.cancellation.CancellationException
@@ -17,12 +16,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString.Companion.toByteString
 
 /**
  * Web `joinTranscriptParts`: trim each part, drop empties, join with single
@@ -50,10 +43,10 @@ internal class DeepgramRealtimeDictation(
         language: String?,
         callbacks: RealtimeTranscriptionCallbacks,
     ): RealtimeTranscriptionSession {
-        val token = getToken()
+        val authValue = getToken()
         return Session(
             url = buildListenUrl(language),
-            token = token,
+            authValue = authValue,
             socketFactory = socketFactory,
             audio = audio,
             callbacks = callbacks,
@@ -80,43 +73,26 @@ internal class DeepgramRealtimeDictation(
     }
 
     private class Session(
-        url: String,
-        token: String,
-        socketFactory: ProviderSocketFactory,
+        private val url: String,
+        private val authValue: String,
+        private val socketFactory: ProviderSocketFactory,
         private val audio: StreamingAudioSource,
         private val callbacks: RealtimeTranscriptionCallbacks,
     ) : RealtimeTranscriptionSession {
         private val listener = object : ProviderSocketListener {
-            override fun onOpen() {
-                openedSocket = true
-                audio.startCapture { chunk -> if (socket.isOpen) socket.send(chunk) }
-                callbacks.onConnected()
-                opened.complete(Unit)
-            }
+            override fun onOpen() { opened.complete(Unit) }
 
             override fun onMessage(text: String) = handle(text)
 
-            override fun onClosed() {
-                if (openedSocket) {
-                    if (!done && !stopping) {
-                        fail(IOException("Deepgram realtime transcription disconnected"))
-                    }
-                } else {
-                    connectFailure.complete(IOException("Deepgram realtime transcription disconnected"))
-                }
+            override fun onClosed() = synchronized(this@Session) {
+                if (!stopping) connectionLost(IOException("Deepgram realtime transcription disconnected"))
             }
 
-            override fun onFailure(error: Throwable) {
-                if (openedSocket) {
-                    if (!done) fail(error)
-                } else {
-                    connectFailure.complete(error)
-                }
-            }
+            override fun onFailure(error: Throwable) = connectionLost(error)
         }
 
-        private val socket: ProviderSocket = socketFactory.open(url, token, listener)
-
+        private var socket: ProviderSocket? = null
+        private val captureLock = Any()
         private val opened = CompletableDeferred<Unit>()
         private val connectFailure = CompletableDeferred<Throwable>()
         private val finishedSignal = CompletableDeferred<Unit>()
@@ -130,40 +106,64 @@ internal class DeepgramRealtimeDictation(
         /** Web connect await: open vs failure, 10 s cap; throws without callbacks. */
         suspend fun awaitConnected(): Session {
             try {
+                val transport = socketFactory.open(url, authValue, listener)
+                socket = transport
                 val failure = withTimeout(CONNECT_TIMEOUT_MS) {
                     select<Throwable?> {
-                        opened.onAwait { null }
                         connectFailure.onAwait { it }
+                        opened.onAwait { null }
                     }
                 }
-                if (failure != null) {
-                    abandon()
-                    throw failure
+                if (failure != null) throw failure
+                synchronized(this) {
+                    if (connectFailure.isCompleted) throw connectFailure.getCompleted()
+                    audio.startCapture { chunk -> if (!done && transport.isOpen) transport.send(chunk) }
+                    openedSocket = true
+                    callbacks.onConnected()
                 }
                 return this
             } catch (timeout: TimeoutCancellationException) {
                 abandon()
                 throw IOException("Deepgram realtime connection timed out", timeout)
-            } catch (cancellation: CancellationException) {
+            } catch (error: Exception) {
                 abandon()
-                throw cancellation
+                throw error
             }
         }
 
+        @Synchronized
+        private fun connectionLost(error: Throwable) {
+            if (openedSocket) fail(error) else connectFailure.complete(error)
+        }
+
         override suspend fun stop() {
-            if (done || stopping) return
-            stopping = true
+            synchronized(this) {
+                if (done || stopping) return
+                stopping = true
+            }
             // Ordering contract: stopCapture flushes the final chunk before
             // returning, so Finalize lands after every audio byte (web sends
             // it from recorder.onstop).
-            audio.stopCapture()
-            if (!socket.isOpen) {
-                finish(joinTranscriptParts(committed, interim))
-                return
+            try {
+                synchronized(captureLock) { if (!done) audio.stopCapture() }
+                val transport = checkNotNull(socket)
+                if (!transport.isOpen) {
+                    finish(joinTranscriptParts(committed, interim))
+                    return
+                }
+                if (done) {
+                    finishedSignal.await()
+                    return
+                }
+                transport.send("""{"type":"Finalize"}""")
+                withTimeoutOrNull(STOP_TIMEOUT_MS) { finishedSignal.await() }
+                    ?: finish(joinTranscriptParts(committed, interim))
+            } catch (cancellation: CancellationException) {
+                abandon()
+                throw cancellation
+            } catch (error: Exception) {
+                fail(error)
             }
-            socket.send("""{"type":"Finalize"}""")
-            withTimeoutOrNull(STOP_TIMEOUT_MS) { finishedSignal.await() }
-                ?: finish(joinTranscriptParts(committed, interim))
         }
 
         override fun cancel() = abandon()
@@ -171,7 +171,7 @@ internal class DeepgramRealtimeDictation(
         private fun handle(raw: String) {
             val event = runCatching { Json.parseToJsonElement(raw) }.getOrNull() as? JsonObject ?: return
             when (event.string("type")) {
-                "Error" -> fail(
+                "Error" -> connectionLost(
                     RuntimeException(
                         event.string("description")?.takeIf { it.isNotEmpty() }
                             ?: "Deepgram realtime transcription failed",
@@ -179,6 +179,7 @@ internal class DeepgramRealtimeDictation(
                 )
 
                 "Results" -> {
+                    if (!openedSocket || done) return
                     val alternative = ((event["channel"] as? JsonObject)
                         ?.get("alternatives") as? JsonArray)
                         ?.firstOrNull() as? JsonObject
@@ -203,8 +204,11 @@ internal class DeepgramRealtimeDictation(
             if (done) return
             done = true
             cleanup()
-            finishedSignal.complete(Unit)
-            callbacks.onFinal(text)
+            try {
+                callbacks.onFinal(text)
+            } finally {
+                finishedSignal.complete(Unit)
+            }
         }
 
         @Synchronized
@@ -212,8 +216,11 @@ internal class DeepgramRealtimeDictation(
             if (done) return
             done = true
             cleanup()
-            finishedSignal.complete(Unit)
-            callbacks.onError(error)
+            try {
+                callbacks.onError(error)
+            } finally {
+                finishedSignal.complete(Unit)
+            }
         }
 
         @Synchronized
@@ -224,11 +231,12 @@ internal class DeepgramRealtimeDictation(
             finishedSignal.complete(Unit)
         }
 
-        @Synchronized
         private fun cleanup() {
-            audio.release()
-            if (socket.isOpen) socket.send("""{"type":"CloseStream"}""")
-            socket.close()
+            synchronized(captureLock) { runCatching { audio.release() } }
+            socket?.let { transport ->
+                runCatching { if (transport.isOpen) transport.send("""{"type":"CloseStream"}""") }
+                runCatching { transport.close() }
+            }
         }
 
         private fun JsonObject.string(name: String): String? =
@@ -236,98 +244,5 @@ internal class DeepgramRealtimeDictation(
 
         private fun JsonObject.bool(name: String): Boolean? =
             (this[name] as? JsonPrimitive)?.booleanOrNull
-    }
-}
-
-/**
- * Production engine: hub realtime-token → deepgram websocket over OkHttp with
- * PCM16 mic capture. The only realtime provider on Android in this slice.
- */
-internal class DeepgramRealtimeDictationEngine(
-    private val api: HapiApi,
-    private val socketFactory: ProviderSocketFactory,
-    private val audioFactory: () -> StreamingAudioSource,
-) : RealtimeDictationEngine {
-    override val supportedProviders: Set<String> = PRODUCTION_REALTIME_PROVIDERS
-
-    override suspend fun start(
-        provider: String,
-        language: String?,
-        callbacks: RealtimeTranscriptionCallbacks,
-    ): RealtimeTranscriptionSession =
-        DeepgramRealtimeDictation(socketFactory, audioFactory()).start(
-            getToken = { api.fetchRealtimeTranscriptionToken(provider, language).token },
-            language = language,
-            callbacks = callbacks,
-        )
-}
-
-/** Production websocket seam over OkHttp. */
-internal class OkHttpProviderSocketFactory(private val client: OkHttpClient) : ProviderSocketFactory {
-    override fun open(
-        url: String,
-        bearerToken: String,
-        listener: ProviderSocketListener,
-    ): ProviderSocket {
-        val socket = OkHttpProviderSocket()
-        val request = Request.Builder()
-            .url(url)
-            // OkHttp exposes no subprotocol API; deepgram accepts the raw
-            // header form `bearer, <token>`.
-            .header("Sec-WebSocket-Protocol", "bearer, $bearerToken")
-            .build()
-        val webSocket = client.newWebSocket(
-            request,
-            object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    socket.markOpen()
-                    listener.onOpen()
-                }
-
-                override fun onMessage(webSocket: WebSocket, text: String) = listener.onMessage(text)
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    socket.markClosed()
-                    listener.onClosed()
-                }
-
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    socket.markClosed()
-                    listener.onFailure(t)
-                }
-            },
-        )
-        socket.attach(webSocket)
-        return socket
-    }
-}
-
-/**
- * OkHttp's [WebSocket] interface exposes no openness query, so the adapter
- * tracks it from the listener callbacks ([markOpen]/[markClosed]) — the same
- * contract the engine's fake socket implements.
- */
-private class OkHttpProviderSocket : ProviderSocket {
-    private var webSocket: WebSocket? = null
-
-    @Volatile private var open = false
-
-    fun attach(webSocket: WebSocket) {
-        this.webSocket = webSocket
-    }
-
-    fun markOpen() {
-        open = true
-    }
-
-    fun markClosed() {
-        open = false
-    }
-
-    override val isOpen: Boolean get() = open
-    override fun send(text: String) { webSocket?.send(text) }
-    override fun send(bytes: ByteArray) { webSocket?.send(bytes.toByteString()) }
-    override fun close() {
-        open = false
-        webSocket?.close(1000, null)
     }
 }

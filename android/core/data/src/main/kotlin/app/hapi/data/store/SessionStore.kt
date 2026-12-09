@@ -130,6 +130,9 @@ interface SessionDetailStore : SessionListStore {
     fun updateDetailLocal(sessionId: String, transform: (Session) -> Session)
 }
 
+/** Freshness of the session list's last REST snapshot (independent of cached rows). */
+enum class SessionListRefreshState { NOT_LOADED, REFRESHING, READY, FAILED }
+
 /**
  * Session list + detail cache for one hub, fed by the global SSE pipe through
  * [applySessionEvent] (see `SyncEventRouter`/`StoreSyncTargets`) and by REST
@@ -173,6 +176,9 @@ class SessionStore(
 
     private val _sessions = MutableStateFlow(snapshot?.load()?.let(::sortSessionSummaries) ?: emptyList())
     override val sessions: StateFlow<List<SessionSummary>> = _sessions.asStateFlow()
+
+    private val _listRefreshState = MutableStateFlow(SessionListRefreshState.NOT_LOADED)
+    val listRefreshState: StateFlow<SessionListRefreshState> = _listRefreshState.asStateFlow()
 
     private val _details = MutableStateFlow<Map<String, Session>>(emptyMap())
 
@@ -225,18 +231,29 @@ class SessionStore(
 
     override suspend fun refresh() {
         refreshMutex.withLock {
-            val response = api.getSessions()
-            updateSummaries { current ->
-                // A user-input SSE patch can overtake an in-flight REST snapshot.
-                val cachedRows = current.associateBy { it.id }
-                sortSessionSummaries(response.sessions.map { row ->
-                    val cached = cachedRows[row.id]
-                    row.copy(
-                        contentRevision = listOfNotNull(cached?.contentRevision, row.contentRevision).maxOrNull(),
-                        readState = SessionReadState.merge(cached?.readState, row.readState),
-                        lastUserMessageAt = maxOf(cached?.lastUserMessageAt ?: 0, row.lastUserMessageAt ?: 0).takeIf { it > 0 },
-                    )
-                })
+            val previous = _listRefreshState.value
+            _listRefreshState.value = SessionListRefreshState.REFRESHING
+            try {
+                val response = api.getSessions()
+                updateSummaries { current ->
+                    // A user-input SSE patch can overtake an in-flight REST snapshot.
+                    val cachedRows = current.associateBy { it.id }
+                    sortSessionSummaries(response.sessions.map { row ->
+                        val cached = cachedRows[row.id]
+                        row.copy(
+                            contentRevision = listOfNotNull(cached?.contentRevision, row.contentRevision).maxOrNull(),
+                            readState = SessionReadState.merge(cached?.readState, row.readState),
+                            lastUserMessageAt = maxOf(cached?.lastUserMessageAt ?: 0, row.lastUserMessageAt ?: 0).takeIf { it > 0 },
+                        )
+                    })
+                }
+                _listRefreshState.value = SessionListRefreshState.READY
+            } catch (cancelled: CancellationException) {
+                _listRefreshState.value = previous
+                throw cancelled
+            } catch (error: Exception) {
+                _listRefreshState.value = SessionListRefreshState.FAILED
+                throw error
             }
         }
     }

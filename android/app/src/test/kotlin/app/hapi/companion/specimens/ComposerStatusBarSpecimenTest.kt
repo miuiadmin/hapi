@@ -177,7 +177,7 @@ class ComposerStatusBarSpecimenTest {
     ) {
         ChatComposer(
             state = ComposerUiState(text = text, isSending = false, canSteer = canSteer),
-            onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+            onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
             connected = connected,
             status = status,
         )

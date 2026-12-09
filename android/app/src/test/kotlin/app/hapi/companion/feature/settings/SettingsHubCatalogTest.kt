@@ -3,6 +3,7 @@ package app.hapi.companion.feature.settings
 import app.hapi.companion.Routes
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -29,6 +30,7 @@ class SettingsHubCatalogTest {
                 Routes.SETTINGS_MODELS,
                 Routes.SETTINGS_USAGE,
                 Routes.SETTINGS_STORAGE,
+                Routes.SETTINGS_ABOUT,
             ),
             routes,
         )
@@ -47,6 +49,7 @@ class SettingsHubCatalogTest {
                 Routes.SETTINGS_CHAT,
                 Routes.SETTINGS_SHORTCUTS,
                 Routes.SETTINGS_VOICE,
+                Routes.SETTINGS_ABOUT,
             ),
             routes,
         )    }
@@ -64,6 +67,17 @@ class SettingsHubCatalogTest {
         val routes = SettingsHubCatalog.entries.map { it.route }
 
         assertEquals(routes.size, routes.toSet().size)
+    }
+
+    @Test
+    fun `wide layout starts at 1024 dp and nested pages select the owning category`() {
+        assertFalse(isWideSettings(1023))
+        assertTrue(isWideSettings(1024))
+        assertEquals(Routes.SETTINGS_DISPLAY, settingsCategoryRoute(Routes.SETTINGS))
+        assertEquals(Routes.SETTINGS_ABOUT, settingsCategoryRoute(Routes.SETTINGS_ABOUT))
+        assertEquals(Routes.SETTINGS_VOICE, settingsCategoryRoute(Routes.SETTINGS_VOICE_ADVANCED))
+        assertEquals(Routes.SETTINGS_GENERAL, settingsCategoryRoute(Routes.SETTINGS_MACHINES))
+        assertEquals(null, settingsCategoryRoute(Routes.HOME))
     }
 
     @Test

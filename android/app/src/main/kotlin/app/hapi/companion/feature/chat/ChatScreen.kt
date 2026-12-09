@@ -961,7 +961,8 @@ internal fun ChatScreen(
                             onCardHeightChanged = { composerCardHeight = it },
                             // The toolbar's gear opens the same sheet (web `composer.settings`).
                             onOpenSettings = { configSheetOpen = true },
-                            onTextChange = viewModel::onComposerChange,
+                            onTextChange = viewModel::onComposerInputChange,
+                            currentInput = viewModel::currentComposerInput,
                             onSend = { viewModel.sendMessage() },
                             onSendSteer = { viewModel.sendMessage(steer = true) },
                             onAbort = viewModel::abortSession,

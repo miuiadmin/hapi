@@ -145,7 +145,7 @@
     <!-- The web's `settings.hub.description`: the line a phone's settings index opens with. -->
     <string name="settings_hub_description">カテゴリを選んで、HAPI をワークフローに合わせて調整します。</string>
     <string name="settings_category_general">一般</string>
-    <string name="settings_category_general_summary">外観、言語、アプリ情報</string>
+    <string name="settings_category_general_summary">外観、言語、Hub の設定</string>
     <string name="settings_category_display">表示</string>
     <string name="settings_category_display_summary">セッション一覧、セッションの詳細、文字サイズ</string>
     <string name="settings_category_chat">チャット</string>
@@ -185,6 +185,11 @@
     <string name="settings_display_meta_worktree">Worktree ブランチ</string>
     <string name="settings_section_display_typography">文字表示</string>
     <string name="settings_display_font_scale">文字サイズ</string>
+    <string name="settings_display_terminal_font_size">ターミナルの文字サイズ</string>
+    <string name="settings_display_terminal_font_option">%1$d sp</string>
+    <string name="settings_display_app_badge">アプリアイコンのバッジ</string>
+    <string name="settings_display_app_badge_description">使用中の Hub の未読セッションを表示します。対応するランチャーではドットまたは件数が表示されます。</string>
+    <string name="settings_display_app_badge_notifications">通知設定を開いてバッジを有効にする</string>
     <string name="settings_display_pin_in_progress_off">オフ</string>
     <string name="settings_display_pin_in_progress_jobs">長時間ジョブ</string>
     <string name="settings_display_pin_in_progress_all">作業中と保留中</string>
@@ -265,12 +270,14 @@
     <string name="machines_rename_error">このマシンの名前を変更できませんでした。</string>
 
     <string name="settings_section_about">アプリについて</string>
+    <string name="settings_category_about_summary">公式サイト、バージョン、設定バックアップ</string>
     <string name="settings_about_website">Web サイト</string>
-    <string name="settings_about_backup_title">設定</string>
-    <string name="settings_about_backup_description">この端末にのみ保存されます。</string>
+    <string name="settings_about_backup_title">設定のバックアップ</string>
+    <string name="settings_about_backup_description">Web と Android の間で端末設定を移行します。インポートすると対応する設定が置き換わります。</string>
     <string name="settings_about_backup_export">エクスポート</string>
     <string name="settings_about_backup_import">インポート</string>
     <string name="settings_about_backup_import_error">このファイルは HAPI の設定のエクスポートではありません。</string>
+    <string name="settings_about_backup_export_error">設定のバックアップを保存できませんでした。</string>
     <string name="settings_about_backup_imported">設定をインポートしました。</string>
     <string name="settings_app_version">アプリのバージョン</string>
     <string name="settings_protocol_version">プロトコルのバージョン</string>
@@ -508,6 +515,11 @@
     <string name="channel_task_notifications_desc">タスクの完了や失敗などの更新</string>
     <string name="channel_other">その他の通知</string>
     <string name="channel_other_desc">HAPI からのその他のお知らせ</string>
+    <string name="channel_app_badge">未読セッション</string>
+    <string name="channel_app_badge_desc">アプリアイコンのバッジ用のサイレント通知</string>
+    <plurals name="app_badge_unread_sessions">
+        <item quantity="other">未読セッション %1$d 件</item>
+    </plurals>
     <string name="notif_action_allow">許可</string>
     <string name="notif_action_deny">拒否</string>
     <string name="notif_action_reply">返信</string>

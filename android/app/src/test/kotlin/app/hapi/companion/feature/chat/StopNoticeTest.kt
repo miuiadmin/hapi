@@ -136,7 +136,7 @@ class StopNoticeTest {
                     Box(Modifier.fillMaxSize()) {
                         ChatComposer(
                             state = ComposerUiState(text = "", isSending = false, canSteer = true, aborting = aborting),
-                            onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = { aborted += 1 },
+                            onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = { aborted += 1 },
                             status = ComposerStatus(thinking = true, effortLabel = "default"),
                         )
                     }

@@ -4,6 +4,10 @@ import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
 import app.hapi.companion.feature.chat.attachments.PreparedAttachment
 import app.hapi.companion.feature.chat.attachments.ScratchlistPromoter
 import app.hapi.companion.feature.chat.composer.ChatDrafts
+import app.hapi.companion.feature.chat.composer.ComposerSegment
+import app.hapi.companion.feature.chat.composer.ComposerSegments
+import app.hapi.companion.feature.chat.composer.ComposerSelection
+import app.hapi.companion.feature.chat.composer.MentionSuggestion
 import app.hapi.companion.feature.chat.composer.InMemoryRecentSkills
 import app.hapi.companion.feature.chat.composer.PendingSchedule
 import app.hapi.companion.feature.chat.composer.RecentSkills
@@ -4649,10 +4653,76 @@ class ChatViewModelInteractionTest {
 
         val expected = "a " + row.insertText + " b"
         val state = harness.viewModel.composer.first { it.text == expected }
-        // Caret rests right after the inserted prose — before the pre-existing
-        // space, not teleported to the draft tail.
-        assertEquals(expected.length - 2, state.caretPosition)
+        // The caret rests after the single mirror atom, before the pre-existing space.
+        assertEquals(3, state.caretPosition)
+        val edit = assertNotNull(state.input).edit
+        assertEquals("a \uFFFC b", edit.mirror)
+        assertEquals("sess-peer-01", edit.segments.filterIsInstance<ComposerSegment.Session>().single().id)
         harness.viewModel.mentionSuggestions.first { it.isEmpty() }
+    }
+
+    @Test
+    fun `session atoms survive draft load append send wire and failure restore`() = runTest {
+        val harness = InteractionHarness(this, detail(active = false))
+        val vm = harness.viewModel
+        val reference = "[Peer \\[notes\\]](/sessions/full%2Fpeer-id)"
+        harness.drafts.map[IX_SESSION] = "see $reference"
+        harness.api.sendFailures += ApiError(500, body = """{"error":"Not now"}""")
+        vm.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        val restored = vm.composer.first { it.text == "see $reference" }
+        assertEquals("see \uFFFC", assertNotNull(restored.input).mirror)
+
+        vm.appendDictatedText("now")
+        vm.appendComposerParagraph("terminal excerpt")
+        val wire = "see $reference now\n\nterminal excerpt"
+        val appended = vm.composer.first { it.text == wire }
+        assertEquals("see \uFFFC now\n\nterminal excerpt", assertNotNull(appended.input).mirror)
+        vm.persistComposerDraft()
+        assertEquals(wire, harness.drafts.map[IX_SESSION])
+
+        vm.sendMessage()
+        assertEquals(wire, harness.api.sendCalls.first { it.isNotEmpty() }.single().second.text)
+        vm.composerSendError.first { it != null }
+        val previousGeneration = assertNotNull(appended.input).generation
+        val afterFailure = assertNotNull(vm.composer.first { it.text == wire && (it.input?.generation ?: -1L) > previousGeneration }.input)
+        assertEquals("full/peer-id", afterFailure.edit.segments.filterIsInstance<ComposerSegment.Session>().single().id)
+        assertEquals(ComposerSelection(afterFailure.mirror.length), afterFailure.edit.selection)
+        // A late input echo from the pre-send Editable cannot overwrite the restored document.
+        vm.onComposerInputChange(assertNotNull(appended.input).copy(edit = ComposerSegments.fromSerialized("old mirror")))
+        testScheduler.runCurrent()
+        assertEquals(wire, vm.composer.value.text)
+    }
+
+    @Test
+    fun `native segments keep literal markdown and plain suggestions replace only their ranges`() = runTest {
+        val harness = InteractionHarness(this)
+        val vm = harness.viewModel
+        vm.start()
+        vm.setComposerText("[Peer](/sessions/full-id) /he rest")
+        var input = assertNotNull(vm.composer.first { it.text.endsWith("/he rest") }.input)
+        vm.onComposerInputChange(input.copy(edit = input.edit.copy(selection = ComposerSelection(5))))
+        input = vm.selectSlashCommand(SlashCommand(name = "help", source = "builtin"))
+        assertEquals("\uFFFC /help rest", input.mirror)
+        val literal = " [literal](/sessions/keep-as-text)"
+        val typed = ComposerSegments.replaceText(input.edit.segments, input.mirror.length, input.mirror.length, literal)
+        vm.onComposerInputChange(input.copy(edit = typed))
+        vm.appendDictatedText("spoken")
+        input = assertNotNull(vm.composer.first { it.text.endsWith("spoken") }.input)
+        assertEquals(listOf("full-id"), input.edit.segments.filterIsInstance<ComposerSegment.Session>().map { it.id })
+        assertTrue(input.mirror.contains(literal))
+        val withSkill = ComposerSegments.replaceText(input.edit.segments, 2, 7, "\$dep")
+        vm.onComposerInputChange(input.copy(edit = withSkill))
+        val picked = vm.selectSkill(SkillSummary(name = "deploy", description = null))
+        assertEquals(1, picked.edit.segments.count { it is ComposerSegment.Session })
+        assertTrue(picked.mirror.startsWith("\uFFFC \$deploy "))
+        val withFile = ComposerSegments.replaceText(picked.edit.segments, 2, 9, "@notes")
+        vm.onComposerInputChange(picked.copy(edit = withFile))
+        val filePick = vm.selectMentionSuggestion(MentionSuggestion.FileMention(
+            key = "notes", label = "@notes.md", description = "docs/notes.md", insertText = "@\"docs/notes.md\"",
+        ))
+        assertEquals(1, filePick.edit.segments.count { it is ComposerSegment.Session })
+        assertTrue(filePick.mirror.startsWith("\uFFFC @\"docs/notes.md\" "))
     }
 
     @Test

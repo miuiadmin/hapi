@@ -82,6 +82,13 @@ import app.hapi.companion.feature.settings.ModelCatalogViewModel
 import app.hapi.companion.feature.settings.DisplayViewModel
 import app.hapi.companion.feature.settings.SessionListStatusMode
 import app.hapi.companion.feature.settings.SettingsDisplayScreen
+import app.hapi.companion.feature.settings.LocalWideSettings
+import app.hapi.companion.feature.settings.SettingsAboutScreen
+import app.hapi.companion.feature.settings.SettingsHubCatalog
+import app.hapi.companion.feature.settings.SettingsHubState
+import app.hapi.companion.feature.settings.SettingsWideLayout
+import app.hapi.companion.feature.settings.isWideSettings
+import app.hapi.companion.feature.settings.settingsCategoryRoute
 import app.hapi.companion.feature.settings.RenameMachineGateway
 import app.hapi.companion.feature.settings.MachinesViewModel
 import app.hapi.companion.feature.settings.SettingsChatScreen
@@ -155,7 +162,7 @@ import app.hapi.companion.feature.settings.StorageScreen
 import app.hapi.companion.feature.settings.StorageViewModel
 import app.hapi.companion.feature.settings.UsageScreen
 import app.hapi.companion.feature.settings.UsageViewModel
-import app.hapi.companion.feature.terminal.SharedPrefsTerminalFontPrefs
+import app.hapi.companion.feature.terminal.TerminalFontPrefs
 import app.hapi.companion.feature.terminal.SocketIoTerminalGateway
 import app.hapi.companion.feature.terminal.TerminalScreen
 import app.hapi.companion.feature.terminal.TerminalViewModel
@@ -290,6 +297,7 @@ object Routes {
     const val SETTINGS_MODELS = "settings/models"
     const val SETTINGS_DISPLAY = "settings/display"
     const val SETTINGS_MACHINES = "settings/machines"
+    const val SETTINGS_ABOUT = "settings/about"
 }
 
 /**
@@ -482,6 +490,7 @@ fun HapiNavigation() {
     val isWideWorkspace = app.hapi.companion.feature.home.isWideWorkspace(screenWidthDp)
     val wideFilesAvailable = app.hapi.companion.feature.home.isWideFilesPanelAvailable(screenWidthDp)
     val currentRoute = currentEntry?.destination?.route
+    val wideSettingsCategory = settingsCategoryRoute(currentRoute).takeIf { isWideSettings(screenWidthDp) }
     val wideHubUrl = registryState.activeHubUrl
     val showWideSidebar = isWideWorkspace &&
         activeHubGraph != null &&
@@ -616,7 +625,11 @@ fun HapiNavigation() {
         }
 
         composable(Routes.SETTINGS) {
-            val hubGraph = activeHubGraph ?: return@composable
+            val hubGraph = activeHubGraph?.takeIf { it.hubUrl == registryState.activeHubUrl } ?: return@composable
+            if (LocalWideSettings.current) {
+                SettingsDisplayRoute(graph, hubGraph, onBack = { navController.popBackStack() })
+                return@composable
+            }
             val holder = viewModel<SettingsViewModelHolder>(
                 key = "settings:${hubGraph.hubUrl}",
                 factory = viewModelFactory { SettingsViewModelHolder(graph, hubGraph, probeHealth = false) },
@@ -699,16 +712,13 @@ fun HapiNavigation() {
 
         composable(Routes.SETTINGS_DISPLAY) {
             val hubGraph = activeHubGraph ?: return@composable
-            // Keyed per hub like the sibling subpages, though display prefs
-            // themselves are app-wide; a hub swap just rebuilds from DataStore.
-            val holder = viewModel<DisplayViewModelHolder>(
-                key = "settingsDisplay:${hubGraph.hubUrl}",
-                factory = viewModelFactory { DisplayViewModelHolder(graph) },
-            )
-            SettingsDisplayScreen(
-                viewModel = holder.viewModel,
-                onBack = { navController.popBackStack() },
-            )
+            SettingsDisplayRoute(graph, hubGraph, onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_ABOUT) {
+            val hubGraph = activeHubGraph?.takeIf { it.hubUrl == registryState.activeHubUrl } ?: return@composable
+            val backup = remember(hubGraph) { graph.settingsBackupGateway(hubGraph.hubUrl) }
+            key(hubGraph) { SettingsAboutScreen(backup, onBack = { navController.popBackStack() }) }
         }
 
         composable(Routes.SETTINGS_PASSKEYS) {
@@ -892,7 +902,7 @@ fun HapiNavigation() {
                                 hubGraph.generatedImageUrl(sessionId, imageId)
                             },
                             // Non-image generated media (video/audio/file): same
-                            // endpoint, same authed client (JWT + silent 401
+                            // endpoint, same authed client (auth header + silent 401
                             // re-auth + ETag disk cache) as the image loader.
                             fetchGeneratedMedia = { url, imageId, fileName ->
                                 fetchGeneratedMediaFile(
@@ -946,7 +956,7 @@ fun HapiNavigation() {
             val appContext = LocalContext.current.applicationContext
             val holder = viewModel<TerminalViewModelHolder>(
                 key = "terminal:${hubGraph.hubUrl}:$sessionId",
-                factory = viewModelFactory { TerminalViewModelHolder(hubGraph, sessionId, appContext) },
+                factory = viewModelFactory { TerminalViewModelHolder(hubGraph, sessionId, graph.terminalFontPrefs) },
             )
             // "Quote into the composer" (web `appendTerminalExcerptToComposerDraft`):
             // the excerpt lands in the live composer of the chat entry below this
@@ -997,7 +1007,7 @@ fun HapiNavigation() {
             val hubGraph = activeHubGraph ?: return@composable
             val filesContext = LocalContext.current
             val appContext = filesContext.applicationContext
-            val sortPrefs = remember(hubGraph) { DirectorySortPrefs(filesContext.hapiDataStore) }
+            val sortPrefs = graph.directorySortPrefs
             val tabPrefs = remember(hubGraph) { FilesTabPrefs(filesContext.hapiDataStore) }
             val expandPrefs = remember(hubGraph) { DirectoryExpandPrefs(filesContext.filesDirExpandDataStore) }
             val holder = viewModel<FilesViewModelHolder>(
@@ -1364,7 +1374,35 @@ fun HapiNavigation() {
     }
     }
     val wideHubGraph = activeHubGraph
-    if (showWideSidebar && wideHubGraph != null && wideHubUrl != null) {
+    if (wideSettingsCategory != null && wideHubGraph != null && wideHubGraph.hubUrl == wideHubUrl) {
+        var isOwner by remember(wideHubGraph) { mutableStateOf(false) }
+        LaunchedEffect(wideHubGraph) {
+            isOwner = isOwnerNamespace(settingsAuthValue(wideHubGraph))
+        }
+        val topLevel = currentRoute == Routes.SETTINGS || currentRoute == wideSettingsCategory
+        fun backFromWideSettings() {
+            if (!topLevel || !navController.popBackStack(Routes.SETTINGS, inclusive = true)) navController.popBackStack()
+        }
+        SettingsWideLayout(
+            entries = SettingsHubCatalog.visibleEntries(SettingsHubState(isOwner)),
+            selectedRoute = wideSettingsCategory,
+            onOpenCategory = { route ->
+                if (route != currentRoute) {
+                    if (route == Routes.SETTINGS_DISPLAY) {
+                        // The index itself hosts Display in wide mode; keep the narrow index in the stack.
+                        if (currentRoute != Routes.SETTINGS) navController.popBackStack(Routes.SETTINGS, inclusive = false)
+                    } else {
+                        navController.navigate(route) {
+                            popUpTo(Routes.SETTINGS)
+                            launchSingleTop = true
+                        }
+                    }
+                }
+            },
+            onBack = ::backFromWideSettings,
+        ) { renderNavHost(Modifier.fillMaxSize()) }
+        BackHandler(enabled = topLevel, onBack = ::backFromWideSettings)
+    } else if (showWideSidebar && wideHubGraph != null && wideHubUrl != null) {
         val sidebarScope = rememberCoroutineScope()
         val sidebarHolder = viewModel<SessionListViewModelHolder>(
             viewModelStoreOwner = rootStoreOwner,
@@ -1439,7 +1477,7 @@ fun HapiNavigation() {
                         .background(MaterialTheme.hapiTokens.divider),
                 )
                 val panelContext = LocalContext.current
-                val panelSortPrefs = remember(wideHubGraph) { DirectorySortPrefs(panelContext.hapiDataStore) }
+                val panelSortPrefs = graph.directorySortPrefs
                 val panelTabPrefs = remember(wideHubGraph) { FilesTabPrefs(panelContext.hapiDataStore) }
                 val panelExpandPrefs = remember(wideHubGraph) { DirectoryExpandPrefs(panelContext.filesDirExpandDataStore) }
                 val panelFilesHolder = viewModel<FilesViewModelHolder>(
@@ -1916,7 +1954,7 @@ private class ChatViewModelHolder(
 private class TerminalViewModelHolder(
     hubGraph: HubGraph,
     sessionId: String,
-    appContext: Context,
+    fontPrefs: TerminalFontPrefs,
 ) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -1941,7 +1979,7 @@ private class TerminalViewModelHolder(
                 }
             }
         },
-        fontPrefs = SharedPrefsTerminalFontPrefs(appContext),
+        fontPrefs = fontPrefs,
         scope = scope,
     )
 
@@ -2040,9 +2078,18 @@ private class FileViewerViewModelHolder(
  * Shells for the settings graph (B-M4e). Settings/usage/storage are hub-scoped
  * (keys include the hub origin): a hub switch swaps in fresh state.
  */
+@Composable
+private fun SettingsDisplayRoute(graph: AppGraph, hubGraph: HubGraph, onBack: () -> Unit) {
+    val holder = viewModel<DisplayViewModelHolder>(
+        key = "settingsDisplay:${hubGraph.hubUrl}",
+        factory = viewModelFactory { DisplayViewModelHolder(graph) },
+    )
+    SettingsDisplayScreen(viewModel = holder.viewModel, onBack = onBack)
+}
+
 private class DisplayViewModelHolder(graph: AppGraph) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val viewModel = DisplayViewModel(graph.displayPrefs, scope)
+    val viewModel = DisplayViewModel(graph.displayPrefs, scope, listOrder = graph.sessionListOrderPrefs)
 
     override fun onCleared() {
         scope.cancel()
@@ -2119,10 +2166,21 @@ private class MachinesViewModelHolder(hubGraph: HubGraph) : ViewModel() {
     }
 }
 
+/** Encrypted preference reads and the fallback exchange both run off the UI thread. */
+private suspend fun settingsAuthValue(hubGraph: HubGraph): String? = withContext(Dispatchers.IO) {
+    try {
+        hubGraph.session.ensureFreshToken()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private class SettingsViewModelHolder(
     graph: AppGraph,
     hubGraph: HubGraph,
-    /** The hub directory needs only the owner gate; skip its About `/health` probe. */
+    /** The hub directory skips General's `/health` probe. */
     probeHealth: Boolean = true,
 ) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -2131,13 +2189,7 @@ private class SettingsViewModelHolder(
         themePrefs = graph.themePrefs,
         languagePrefs = graph.languagePrefs,
         hubUrl = hubGraph.hubUrl,
-        currentJwt = {
-            // Store reads may block (EncryptedSharedPreferences) and the
-            // fallback exchange is network I/O.
-            withContext(Dispatchers.IO) {
-                hubGraph.session.authenticator.currentJwt() ?: hubGraph.session.ensureFreshToken()
-            }
-        },
+        authValueProvider = { settingsAuthValue(hubGraph) },
         fetchHealth = { hubGraph.session.api.health() },
         fetchHubSettings = { hubGraph.session.api.getHubSettings() },
         putHubSettings = { request -> hubGraph.session.api.updateHubSettings(request) },
@@ -2150,21 +2202,6 @@ private class SettingsViewModelHolder(
         fallbackUrlsFlow = graph.hubRegistry.state.map { it.fallbackUrlsFor(hubGraph.hubUrl) }.distinctUntilChanged(),
         activeBaseUrlFlow = hubGraph.endpointRouter.activeBaseUrl,
         saveFallbackUrls = { urls -> graph.hubRegistry.setFallbackUrls(hubGraph.hubUrl, urls) },
-        backupGateway = app.hapi.companion.feature.settings.SettingsBackupGateway(
-            hubUrl = hubGraph.hubUrl,
-            themePrefs = graph.themePrefs,
-            languagePrefs = graph.languagePrefs,
-            displayPrefs = graph.displayPrefs,
-            chatPrefs = graph.chatPrefs,
-            codeWrapPrefs = graph.codeWrapPrefs,
-            markdownPreviewPrefs = graph.markdownPreviewPrefs,
-            sessionListOrderPrefs = graph.sessionListOrderPrefs,
-            sessionExportFormatStore = graph.sessionExportFormatStore,
-            dictationPrefs = graph.dictationPrefs,
-            sessionGroupDisplayPrefs = graph.sessionGroupDisplayPrefs,
-            voicePrefs = graph.voicePrefs,
-            chatShortcutsPrefs = graph.chatShortcutsPrefs,
-        ),
     )
     /** Dictation provider/language rows: app-wide prefs + this hub's providers. */
     val dictation = DictationSettingsViewModel(

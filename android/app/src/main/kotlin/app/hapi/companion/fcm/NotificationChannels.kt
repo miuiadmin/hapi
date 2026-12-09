@@ -27,6 +27,20 @@ import app.hapi.data.push.PushPayload
  */
 object NotificationChannels {
 
+    internal const val APP_BADGE_CHANNEL = "app_unread_badge"
+
+    /** The launcher marker is local, opt-in, and independent of every FCM channel. */
+    internal fun ensureAppBadgeCreated(context: Context, manager: NotificationManager) {
+        manager.createNotificationChannel(
+            NotificationChannel(APP_BADGE_CHANNEL, context.getString(R.string.channel_app_badge), NotificationManager.IMPORTANCE_MIN).apply {
+                description = context.getString(R.string.channel_app_badge_desc)
+                setShowBadge(true)
+                setSound(null, null)
+                enableVibration(false)
+            },
+        )
+    }
+
     fun ensureCreated(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
         manager.createNotificationChannels(

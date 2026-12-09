@@ -127,6 +127,7 @@ class MentionsTest {
         assertNull(Mentions.mentionQueryOf("hi @jo bye", 7, 7))
         // A selected range suppresses detection.
         assertNull(Mentions.mentionQueryOf("hi @jo", 4, 6))
+        assertNull(Mentions.mentionQueryOf("hi @jo", 6, 4))
         // A mirror that briefly lags a programmatic text swap clamps to tail.
         assertEquals(Mentions.mentionQueryOf("hi @jo"), Mentions.mentionQueryOf("hi @jo", 99, 99))
     }
@@ -600,11 +601,7 @@ class MentionsTest {
         assertEquals("session:aaa-active", activeRow.key)
         assertEquals("@Peer #921: scratchlist", activeRow.label)
         assertEquals("Session · aaa-acti · active", activeRow.description)
-        assertEquals(
-            "See session \"Peer #921: scratchlist\" (/sessions/aaa-active) for context." +
-                Mentions.SESSION_REFERENCE_STEER_SUFFIX,
-            activeRow.insertText,
-        )
+        assertEquals("[Peer #921: scratchlist](/sessions/aaa-active)", activeRow.insertText)
 
         val idle = sessions.first { it.id == "bbb-recent" }
         assertEquals("Session · bbb-rece", Mentions.sessionSuggestion(idle).description)

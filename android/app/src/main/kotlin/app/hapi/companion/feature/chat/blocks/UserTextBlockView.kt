@@ -48,7 +48,14 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -64,6 +71,9 @@ import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.feature.chat.LocalChatInspection
 import app.hapi.companion.feature.chat.LocalChatSurfaceColors
 import app.hapi.companion.feature.chat.messagePreview
+import app.hapi.companion.feature.chat.composer.ComposerSegments
+import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
+import app.hapi.protocol.markdown.SessionPathLinks
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
@@ -295,6 +305,54 @@ private fun BranchReference(blockId: String, reference: String) {
     }
 }
 
+internal data class UserPromptPart(val text: String, val sessionId: String? = null)
+
+/**
+ * Session-only linkification. Do not feed user text to the general Markdown renderer: formatting,
+ * file paths, other links, etc. keep their original characters. Explicit non-session Markdown
+ * links are left whole, rather than treating a fragment of an invalid destination as a citation.
+ */
+internal fun userPromptParts(source: String): List<UserPromptPart> = buildList {
+    fun appendPlain(text: String) {
+        var cursor = 0
+        for (citation in SessionPathLinks.detectBareSessionCitations(text)) {
+            if (citation.range.first > cursor) add(UserPromptPart(text.substring(cursor, citation.range.first)))
+            add(UserPromptPart(citation.display, citation.sessionId))
+            cursor = citation.range.last + 1
+        }
+        if (cursor < text.length) add(UserPromptPart(text.substring(cursor)))
+    }
+    var cursor = 0
+    for (link in ComposerSegments.markdownLinks(source)) {
+        appendPlain(source.substring(cursor, link.range.first))
+        val id = link.sessionId
+        if (id != null) add(UserPromptPart(link.label.ifEmpty { id.take(8) }, id))
+        else add(UserPromptPart(source.substring(link.range.first, link.range.last + 1)))
+        cursor = link.range.last + 1
+    }
+    appendPlain(source.substring(cursor))
+}
+
+@Composable
+private fun SessionOnlyPromptText(text: String, style: TextStyle) {
+    val parts = remember(text) { userPromptParts(text) }
+    val handler = LocalMarkdownLinkHandler.current
+    val ink = MaterialTheme.hapi.link
+    val annotated = remember(parts, handler, ink) {
+        buildAnnotatedString {
+            for (part in parts) {
+                val id = part.sessionId
+                if (id == null) append(part.text) else {
+                    val linkStyle = TextLinkStyles(style = SpanStyle(color = ink, textDecoration = TextDecoration.Underline))
+                    withLink(LinkAnnotation.Clickable("hapi-session:$id", linkStyle,
+                        LinkInteractionListener { handler.onSessionReference(id) })) { append(part.text) }
+                }
+            }
+        }
+    }
+    Text(text = annotated, style = style)
+}
+
 @Composable
 private fun PromptText(block: UserTextBlock, text: String) {
     // A prompt that opens with `/command`s shows each as a chip before its
@@ -305,12 +363,12 @@ private fun PromptText(block: UserTextBlock, text: String) {
     SelectionContainer {
         val style = LocalHapiTypeStyles.current.body
         if (directives.isEmpty()) {
-            Text(text = preview.text, style = style)
+            SessionOnlyPromptText(text = preview.text, style = style)
         } else if (preview.text.isNotBlank() && !preview.text.contains('\n') && !preview.text.contains('\r')) {
             // On one line with its words: `inline-flex items-center gap-x-1`.
             FlexRow(gap = 4.dp) {
                 directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
-                Text(text = preview.text, style = style)
+                SessionOnlyPromptText(text = preview.text, style = style)
             }
         } else {
             // …or over them, 8px above: `flex-col gap-2`.
@@ -318,7 +376,7 @@ private fun PromptText(block: UserTextBlock, text: String) {
                 FlexRow(gap = 6.dp) {
                     directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
                 }
-                if (preview.text.isNotBlank()) Text(text = preview.text, style = style)
+                if (preview.text.isNotBlank()) SessionOnlyPromptText(text = preview.text, style = style)
             }
         }
     }

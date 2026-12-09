@@ -55,12 +55,12 @@ private class FakeSocketFactory : ProviderSocketFactory {
     val urls = mutableListOf<String>()
     val tokens = mutableListOf<String>()
 
-    override fun open(url: String, bearerToken: String, listener: ProviderSocketListener): ProviderSocket {
+    override fun open(url: String, authValue: String, listener: ProviderSocketListener): ProviderSocket {
         val socket = FakeSocket()
         socket.listener = listener
         sockets += socket
         urls += url
-        tokens += bearerToken
+        tokens += authValue
         return socket
     }
 }

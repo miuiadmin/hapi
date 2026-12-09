@@ -3,6 +3,15 @@ package app.hapi.companion.feature.chat
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.performFirstLinkClick
+import app.hapi.companion.feature.chat.blocks.userPromptParts
+import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
+import app.hapi.companion.ui.markdown.MarkdownLinkHandler
+import app.hapi.protocol.markdown.HrefDecision
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -84,6 +93,39 @@ class UserTextBubbleTest {
         compose.onNodeWithText("Translating…").assertExists()
         compose.runOnIdle { waiting.value = inFlight(prompt("/help", status = "sending")) }
         compose.onNodeWithText("Translating…").assertDoesNotExist()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun `user prompt only links session citations and retains the wire when copied`() {
+        val wire = "Keep **bold** [web](https://example.test) [Peer \\[title\\]](/sessions/full%2Fpeer-id) /sessions/other-id"
+        val shown = "Keep **bold** [web](https://example.test) Peer [title] /sessions/other-id"
+        val opened = mutableListOf<String>()
+        val handler = object : MarkdownLinkHandler {
+            override fun onFilePath(path: String, line: Int?) = error("user text must not open files")
+            override fun onUrl(url: String, decision: HrefDecision) = error("user text must not open other URLs")
+            override fun onSessionReference(sessionId: String) { opened += sessionId }
+        }
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                CompositionLocalProvider(LocalMarkdownLinkHandler provides handler) {
+                    TranscriptFixture(thread(prompt(wire)))
+                }
+            }
+        }
+        val node = compose.onNodeWithText(shown)
+        val text = node.fetchSemanticsNode().config[SemanticsProperties.Text].first { it.text == shown }
+        val links = text.getLinkAnnotations(0, text.length)
+        assertEquals(listOf("hapi-session:full/peer-id", "hapi-session:other-id"), links.map { (it.item as LinkAnnotation.Clickable).tag })
+        node.performFirstLinkClick { (it.item as? LinkAnnotation.Clickable)?.tag == "hapi-session:full/peer-id" }
+        compose.runOnIdle { assertEquals(listOf("full/peer-id"), opened) }
+        assertCopied(wire)
+    }
+
+    @Test fun `ordinary markdown and invalid session destinations remain literal`() {
+        val source = "**bold** [file](/sessions/chat.kt) [invalid](/sessions/id?query) [web](https://example.test)"
+        val parts = userPromptParts(source)
+        assertEquals(source, parts.joinToString("") { it.text })
+        assertEquals(emptyList(), parts.mapNotNull { it.sessionId })
     }
 
     private fun assertCopied(expected: String) {

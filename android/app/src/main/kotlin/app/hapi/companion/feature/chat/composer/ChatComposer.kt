@@ -32,10 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -62,22 +59,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.isMetaPressed
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -89,9 +75,6 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
@@ -154,8 +137,8 @@ import androidx.compose.ui.platform.LocalView
 @Composable
 internal fun ChatComposer(
     state: ComposerUiState,
-    /** User edit (text + live selection start/end) from the field's TextFieldValue, as one atomic report. */
-    onTextChange: (String, Int, Int) -> Unit,
+    /** One native edit report: segments, mirror selection, and the current external generation. */
+    onTextChange: (ComposerInputValue) -> Unit,
     onSend: () -> Unit,
     onSendSteer: () -> Unit,
     onAbort: () -> Unit,
@@ -169,13 +152,13 @@ internal fun ChatComposer(
     /** null ⇒ no clipboard paste interception (previews); true ⇒ chips added. */
     onPasteFromClipboard: (() -> Boolean)? = null,
     slashSuggestions: List<SlashCommand> = emptyList(),
-    onSlashCommandSelected: (SlashCommand) -> Unit = {},
+    onSlashCommandSelected: (SlashCommand) -> ComposerInputValue? = { null },
     /** `$` skills menu (web `getSkillSuggestions`); empty hides it. */
     skillSuggestions: List<SkillSummary> = emptyList(),
-    onSkillSelected: (SkillSummary) -> Unit = {},
+    onSkillSelected: (SkillSummary) -> ComposerInputValue? = { null },
     /** `@word` mention rows (B-M16a); rendered when the slash dropdown is empty. */
     mentionSuggestions: List<MentionSuggestion> = emptyList(),
-    onMentionSelected: (MentionSuggestion) -> Unit = {},
+    onMentionSelected: (MentionSuggestion) -> ComposerInputValue? = { null },
     /**
      * Pending scheduled-send pick (B-M16b); non-null tints the clock, shows the
      * "Scheduled · …" capsule (its × clears the pick), disables the attach
@@ -226,11 +209,14 @@ internal fun ChatComposer(
     onToggleScratchlist: (() -> Unit)? = null,
     /** null ⇒ no settings button in the toolbar (tests / previews). */
     onOpenSettings: (() -> Unit)? = null,
+    /** Read the authoritative document after Send; avoids waiting for a combined UI state echo. */
+    currentInput: (() -> ComposerInputValue)? = null,
 ) {
-    val focusRequester = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    // Do not replay an old focus intent when returning from an inspector.
-    var handledFocusRequest by remember { mutableLongStateOf(state.focusRequest) }
+    val inputHandle = remember { AtomicMentionInputHandle() }
+    val inputValue = state.input ?: ComposerInputValue(
+        ComposerSegments.fromSerialized(state.text, state.caretPosition.takeIf { it >= 0 }?.let { ComposerSelection(it) }),
+        generation = -1, // static specimens and previews have no VM generation
+    )
     // Schedule panel toggle (B-M16b); opens fresh in the Relative tab each
     // time because the picker composes only while open (web remounts too).
     var schedulePickerOpen by remember { mutableStateOf(false) }
@@ -243,29 +229,6 @@ internal fun ChatComposer(
     LaunchedEffect(attachments.isNotEmpty()) {
         if (attachments.isNotEmpty()) schedulePickerOpen = false
     }
-    LaunchedEffect(state.focusRequest) {
-        if (state.focusRequest != handledFocusRequest) {
-            handledFocusRequest = state.focusRequest
-            focusRequester.requestFocus()
-            keyboard?.show()
-        }
-    }
-    // The field owns the caret; the text stays VM-driven (draft prefill,
-    // send-clear, slash/mention inserts). External text edits adopt the VM's
-    // resting caret ([ComposerUiState.caretPosition] — a mention insert lands
-    // mid-draft, other programmatic sets rest at the tail); user edits and
-    // caret moves never adopt, so typing mid-draft keeps its position.
-    var field by remember { mutableStateOf(TextFieldValue(state.text)) }
-    LaunchedEffect(state.text) {
-        if (field.text != state.text) {
-            val caret = if (state.caretPosition >= 0) {
-                state.caretPosition.coerceIn(0, state.text.length)
-            } else {
-                state.text.length
-            }
-            field = TextFieldValue(state.text, TextRange(caret))
-        }
-    }
     // What the clock panel may take: the window less the status bar, the header (64), the status line and the
     // card with the strip's own margins (130), the keyboard, and 12 over it.
     // (The keyboard's height is the page's to give: it spends the keyboard's inset on its own padding.)
@@ -275,6 +238,11 @@ internal fun ChatComposer(
     val bars = WindowInsetsCompat.toWindowInsetsCompat(view.rootWindowInsets).getInsets(WindowInsetsCompat.Type.systemBars())
     val panelMaxHeight = windowHeight - with(density) { (bars.top + bars.bottom).toDp() } - keyboardHeight - 206.dp
     val gate = composerSendGate(state, attachments)
+    fun submit(steer: Boolean = false) {
+        inputHandle.flushForSend()
+        if (steer) onSendSteer() else onSend()
+        inputHandle.adopt(currentInput?.invoke())
+    }
     val recording = dictation as? DictationState.Recording
     val dictationBusy = dictation is DictationState.Starting || dictation is DictationState.Transcribing
     val composerSurface = MaterialTheme.hapi.composerSurface
@@ -287,13 +255,7 @@ internal fun ChatComposer(
             if (slashSuggestions.isNotEmpty()) {
                 SlashCommandDropdown(
                     suggestions = slashSuggestions,
-                    onSelect = onSlashCommandSelected,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-            } else if (mentionSuggestions.isNotEmpty()) {
-                MentionDropdown(
-                    suggestions = mentionSuggestions,
-                    onSelect = onMentionSelected,
+                    onSelect = { inputHandle.adopt(onSlashCommandSelected(it)) },
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
             }
@@ -314,16 +276,16 @@ internal fun ChatComposer(
                     drafts = taskDrafts,
                     onClose = { schedulePickerOpen = false },
                 )
-            } else if (skillSuggestions.isNotEmpty()) {
+            } else if (slashSuggestions.isEmpty() && skillSuggestions.isNotEmpty()) {
                 SkillSuggestionDropdown(
                     suggestions = skillSuggestions,
-                    onSelect = onSkillSelected,
+                    onSelect = { inputHandle.adopt(onSkillSelected(it)) },
                     modifier = Modifier.padding(bottom = 6.dp),
                 )
-            } else if (mentionSuggestions.isNotEmpty()) {
+            } else if (slashSuggestions.isEmpty() && mentionSuggestions.isNotEmpty()) {
                 MentionDropdown(
                     suggestions = mentionSuggestions,
-                    onSelect = onMentionSelected,
+                    onSelect = { inputHandle.adopt(onMentionSelected(it)) },
                     modifier = Modifier.padding(bottom = 6.dp),
                 )
             }
@@ -473,57 +435,33 @@ internal fun ChatComposer(
                             // default).
                             val enterBehavior = LocalChatSettings.current.enterBehavior
                             val sendOnEnter = enterBehavior == ComposerEnterBehavior.SEND
-                            BasicTextField(
-                                value = field,
+                            val placeholder = stringResource(R.string.chat_composer_placeholder)
+                            AtomicMentionInput(
+                                value = inputValue,
+                                onValueChange = onTextChange,
+                                handle = inputHandle,
                                 enabled = !state.isImportingShare,
-                                onValueChange = { value ->
-                                    field = value
-                                    onTextChange(value.text, value.selection.start, value.selection.end)
-                                },
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                maxLines = 6,
-                                keyboardOptions = if (sendOnEnter) {
-                                    KeyboardOptions(imeAction = ImeAction.Send)
-                                } else {
-                                    KeyboardOptions(imeAction = ImeAction.Default)
-                                },
-                                keyboardActions = KeyboardActions(onSend = {
-                                    if (gate.action == ComposerPrimaryAction.Send && gate.canSubmit) onSend()
-                                }),
+                                sendOnEnter = sendOnEnter,
+                                canSend = gate.action == ComposerPrimaryAction.Send && gate.canSubmit,
+                                onSend = { submit() },
+                                onPasteAttachment = onPasteFromClipboard,
+                                focusRequest = state.focusRequest,
+                                placeholder = placeholder,
                                 // web: `px-4 py-3`, the text at 16/24, a 48px minimum.
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .defaultMinSize(minHeight = 48.dp)
-                                    .focusRequester(focusRequester)
-                                    .onPreviewKeyEvent { event ->
-                                        val submit = event.key == Key.Enter && (event.isCtrlPressed || event.isMetaPressed)
-                                        if (!submit) return@onPreviewKeyEvent false
-                                        // Consume both edges so no newline lands; act on key-down only.
-                                        if (event.type == KeyEventType.KeyDown && gate.action == ComposerPrimaryAction.Send && gate.canSubmit) {
-                                            onSend()
-                                        }
-                                        true
-                                    }
                                     .testTag("chat-composer-input")
                                     .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
-                                decorationBox = { inner ->
-                                    Box {
-                                        if (state.text.isEmpty()) {
-                                            // The web placeholder is smaller than the
-                                            // typed text: about 9.6px on a 22px line.
-                                            Text(
-                                                text = stringResource(R.string.chat_composer_placeholder),
-                                                style = MaterialTheme.typography.bodyLarge.copy(fontSize = 9.6.sp, lineHeight = 22.sp),
-                                                color = MaterialTheme.hapi.hint,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                        inner()
-                                    }
+                                decoration = {
+                                    // The web placeholder is smaller than the typed text.
+                                    Text(
+                                        text = placeholder,
+                                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 9.6.sp, lineHeight = 22.sp),
+                                        color = MaterialTheme.hapi.hint,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 },
                             )
                             // web: the toolbar row is `h-10 px-2 pb-2` — 32px round
@@ -625,8 +563,8 @@ internal fun ChatComposer(
                         PrimaryActionButton(
                             state = state,
                             gate = gate,
-                            onSend = onSend,
-                            onSendSteer = onSendSteer,
+                            onSend = { submit() },
+                            onSendSteer = { submit(steer = true) },
                             onAbort = onAbort,
                         )
                     }
@@ -1381,12 +1319,12 @@ private fun ChatComposerPreview() {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 ChatComposer(
                     state = ComposerUiState(text = "", isSending = false, canSteer = false),
-                    onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                     dictation = DictationState.Idle,
                 )
                 ChatComposer(
                     state = ComposerUiState(text = "", isSending = false, canSteer = true),
-                    onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                     onAddAttachment = {},
                     dictation = DictationState.Idle,
                 )
@@ -1396,12 +1334,12 @@ private fun ChatComposerPreview() {
                         isSending = false,
                         canSteer = true,
                     ),
-                    onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                     dictation = DictationState.Idle,
                 )
                 ChatComposer(
                     state = ComposerUiState(text = "Sending…", isSending = true, canSteer = false),
-                    onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                     onAddAttachment = {},
                     attachments = listOf(
                         ComposerAttachmentUi(
@@ -1422,7 +1360,7 @@ private fun ChatComposerPreview() {
                         isSending = false,
                         canSteer = true,
                     ),
-                    onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                     onAddAttachment = {},
                     onOpenSettings = {},
                     dictation = DictationState.Idle,
@@ -1436,7 +1374,7 @@ private fun ChatComposerPreview() {
                         canSteer = false,
                         routesToScratchlist = true,
                     ),
-                    onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                    onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                     scratchlistCount = 120,
                     onToggleScratchlist = {},
                 )
@@ -1452,7 +1390,7 @@ private fun AttachmentChipsComposerPreview() {
         Surface {
             ChatComposer(
                 state = ComposerUiState(text = "", isSending = false, canSteer = true),
-                onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                 onAddAttachment = {},
                 attachments = listOf(
                     ComposerAttachmentUi(
@@ -1492,7 +1430,7 @@ private fun RecordingComposerPreview() {
         Surface {
             ChatComposer(
                 state = ComposerUiState(text = "", isSending = false, canSteer = false),
-                onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                 dictation = DictationState.Recording(startedAtMs = System.currentTimeMillis() - 42_000),
             )
         }
@@ -1506,7 +1444,7 @@ private fun SlashDropdownComposerPreview() {
         Surface {
             ChatComposer(
                 state = ComposerUiState(text = "/co", isSending = false, canSteer = false),
-                onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                 dictation = DictationState.Idle,
                 slashSuggestions = listOf(
                     SlashCommand(
@@ -1533,7 +1471,7 @@ private fun MentionDropdownComposerPreview() {
         Surface {
             ChatComposer(
                 state = ComposerUiState(text = "@ref", isSending = false, canSteer = false),
-                onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                 dictation = DictationState.Idle,
                 mentionSuggestions = listOf(
                     MentionSuggestion.SessionMention(
@@ -1542,7 +1480,6 @@ private fun MentionDropdownComposerPreview() {
                         key = "session:3f9d2c1b8e7a4d60",
                         label = "@Refactor auth flow",
                         description = "Session · 3f9d2c1b",
-                        insertText = "See session \"Refactor auth flow\" (/sessions/3f9d2c1b8e7a4d60) for context.",
                     ),
                     MentionSuggestion.FileMention(
                         key = "@docs/auth.md",
@@ -1567,7 +1504,7 @@ private fun ScheduledComposerPreview() {
                     isSending = false,
                     canSteer = false,
                 ),
-                onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+                onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
                 pendingSchedule = PendingSchedule.Preset("+30m"),
                 onScheduleSelected = {},
                 onClearSchedule = {},

@@ -7,6 +7,8 @@ import app.hapi.protocol.wire.TranscriptionResponse
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -135,34 +137,17 @@ fun resolveStandardProvider(
     return standard.firstOrNull { it.id == preferredId } ?: standard.firstOrNull()
 }
 
-/**
- * Web `resolveProvider` + `resolveMode` (`useVoiceInputPreferences.ts`) in one
- * pass: the stored provider wins while the hub still offers it (else the
- * hub's first); the stored mode wins when the chosen provider still offers
- * it, else the provider's own first mode. A provider only streams when the
- * resolved mode is `realtime` AND the [RealtimeDictationEngine] can drive it
- * — otherwise the same provider id runs the standard upload path.
- */
+/** Stored provider + mode win if usable by Android; otherwise use the hub's preference order. */
 fun resolveProviderChoice(
     preferredId: String?,
     preferredMode: String?,
     providers: List<TranscriptionProviderInfo>,
     engine: RealtimeDictationEngine?,
 ): Pair<String, Boolean>? {
-    val chosen = providers.firstOrNull { it.id == preferredId } ?: providers.firstOrNull() ?: return null
-    val storedMode = preferredMode?.takeIf { it == "standard" || it == "realtime" }
-    val mode = if (storedMode != null && storedMode in chosen.modes) storedMode
-    else chosen.modes.firstOrNull() ?: "standard"
-    val realtime = mode == "realtime" && engine != null &&
-        "realtime" in chosen.modes && chosen.id in engine.supportedProviders
-    // A realtime-only provider this platform cannot stream (web-only
-    // `browser-local`, or a provider the engine does not drive) has no
-    // standard upload — a stale stored id self-heals through the first
-    // standard-capable provider, like the web's provider fallback.
-    if (!realtime && "standard" !in chosen.modes) {
-        return resolveStandardProvider(preferredId, providers)?.let { it.id to false }
-    }
-    return chosen.id to realtime
+    val usable = availableDictationProviders(providers, engine?.supportedProviders.orEmpty())
+    val chosen = usable.firstOrNull { it.id == preferredId } ?: usable.firstOrNull() ?: return null
+    val mode = preferredMode?.takeIf { it in chosen.modes } ?: chosen.modes.first()
+    return chosen.id to (mode == "realtime")
 }
 
 /**
@@ -178,8 +163,8 @@ fun resolveProviderChoice(
  * otherwise. The second press stops the take; [cancel] abandons it.
  *
  * Web reference: `useDictation.ts` / `useRealtimeDictation.ts`. Android
- * drives deepgram only; the language preference (`hapi-voice-lang`) is passed
- * to both the standard upload and the realtime websocket.
+ * dispatches Deepgram and ElevenLabs realtime takes; the language preference
+ * (`hapi-voice-lang`) is passed to the standard upload or the provider adapter.
  *
  * Plain constructor over seams — JVM tests drive it with fakes.
  */
@@ -213,8 +198,9 @@ class DictationController(
     /** Reused across takes; refreshed when the composer appears. */
     private var cachedChoice: ProviderChoice? = null
 
-    /** Live streaming session while a realtime take runs. */
-    private var realtimeSession: RealtimeTranscriptionSession? = null
+    /** Socket callbacks, UI actions and recorder work can run on different threads. */
+    private val realtimeLock = Any()
+    private var realtimeTake: RealtimeTake? = null
 
     /**
      * The provider+mode preference the cache was resolved under. A settings
@@ -239,29 +225,34 @@ class DictationController(
     /** `id` + whether the realtime engine drives it (else standard upload). */
     private data class ProviderChoice(val id: String, val realtime: Boolean)
 
-    /** Web `RealtimeTranscriptionCallbacks` → state + events. */
-    private val realtimeCallbacks = object : RealtimeTranscriptionCallbacks {
-        override fun onConnected() {
-            if (_state.value == DictationState.Starting) {
-                _state.value = DictationState.Recording(now())
+    private inner class RealtimeTake : RealtimeTranscriptionCallbacks {
+        var session: RealtimeTranscriptionSession? = null
+        var partial = ""
+
+        // Publish Recording only after start() returns and the session can be stopped.
+        override fun onConnected() = Unit
+
+        override fun onPartial(text: String) {
+            synchronized(realtimeLock) {
+                if (realtimeTake !== this) return
+                partial = text
+                val current = _state.value as? DictationState.Recording ?: return
+                _state.value = current.copy(partial = text)
             }
         }
 
-        override fun onPartial(text: String) {
-            val current = _state.value as? DictationState.Recording ?: return
-            _state.value = current.copy(partial = text)
-        }
+        override fun onFinal(text: String) = complete(DictationEvent.Transcribed(text))
 
-        override fun onFinal(text: String) {
-            realtimeSession = null
-            _events.tryEmit(DictationEvent.Transcribed(text))
-            _state.value = DictationState.Idle
-        }
+        override fun onError(error: Throwable) =
+            complete(DictationEvent.Error(DictationErrorKind.TranscriptionFailed, error.message))
 
-        override fun onError(error: Throwable) {
-            realtimeSession = null
-            _events.tryEmit(DictationEvent.Error(DictationErrorKind.TranscriptionFailed, error.message))
-            _state.value = DictationState.Idle
+        fun complete(event: DictationEvent? = null) {
+            synchronized(realtimeLock) {
+                if (realtimeTake !== this) return
+                realtimeTake = null
+                if (event != null) _events.tryEmit(event)
+                _state.value = DictationState.Idle
+            }
         }
     }
 
@@ -289,13 +280,21 @@ class DictationController(
         }
     }
 
-    /** Recording chip ✕: discard the take (no upload, no final transcript). */
+    /** Discard a live take or in-flight realtime connection/commit. */
     fun cancel() {
-        if (_state.value !is DictationState.Recording) return
-        val session = realtimeSession
-        realtimeSession = null
-        if (session != null) runCatching { session.cancel() } else runCatching { recorder.cancel() }
-        _state.value = DictationState.Idle
+        val take = synchronized(realtimeLock) {
+            val current = realtimeTake
+            if (_state.value !is DictationState.Recording && current == null) return
+            realtimeTake = null
+            _state.value = DictationState.Idle
+            current
+        }
+        if (take == null) {
+            runCatching { recorder.cancel() }
+        } else {
+            val session = take.session
+            if (session != null) runCatching { session.cancel() } else job?.cancel()
+        }
     }
 
     private fun startRecording() {
@@ -331,18 +330,30 @@ class DictationController(
 
     private suspend fun startRealtime(providerId: String) {
         val engine = realtimeEngine ?: return startStandard()
+        val take = RealtimeTake()
+        synchronized(realtimeLock) { realtimeTake = take }
+        var session: RealtimeTranscriptionSession? = null
         try {
-            // Recording state lands via onConnected; connect failures throw
-            // here (engine contract) and surface as a start error. The
-            // language preference rides the listen URL like the web's.
-            realtimeSession = engine.start(providerId, languageCode(), realtimeCallbacks)
+            val connected = engine.start(providerId, languageCode(), take)
+            session = connected
+            currentCoroutineContext().ensureActive()
+            val installed = synchronized(realtimeLock) {
+                if (realtimeTake !== take) {
+                    false
+                } else {
+                    take.session = connected
+                    _state.value = DictationState.Recording(now(), take.partial)
+                    true
+                }
+            }
+            if (!installed) runCatching { connected.cancel() }
         } catch (cancellation: CancellationException) {
-            runCatching { realtimeSession?.cancel() }
-            realtimeSession = null
+            take.complete()
+            runCatching { session?.cancel() }
             throw cancellation
         } catch (error: Exception) {
-            _events.tryEmit(DictationEvent.Error(DictationErrorKind.StartFailed, error.message))
-            _state.value = DictationState.Idle
+            take.complete(DictationEvent.Error(DictationErrorKind.StartFailed, error.message))
+            runCatching { session?.cancel() }
         }
     }
 
@@ -358,11 +369,6 @@ class DictationController(
             }
             return null
         }
-        // Stored provider + stored mode resolve exactly like the web's
-        // `useVoiceInputPreferences` (resolveProvider + resolveMode): the
-        // preference wins while the hub still offers it, else the hub's own
-        // order; realtime requires BOTH the resolved mode and an engine that
-        // can drive the provider (`browser-local` never runs on Android).
         val resolved = resolveProviderChoice(
             preferredId = preferredProviderId(),
             preferredMode = preferredMode(),
@@ -376,9 +382,13 @@ class DictationController(
     }
 
     private fun stopAndTranscribe() {
-        val session = realtimeSession
-        if (session != null) {
+        val take = synchronized(realtimeLock) {
+            if (_state.value !is DictationState.Recording) return
             _state.value = DictationState.Transcribing
+            realtimeTake
+        }
+        if (take != null) {
+            val session = checkNotNull(take.session) // installed before Recording is published
             job = scope.launch {
                 try {
                     // onFinal / onError land via the callbacks inside stop().
@@ -386,16 +396,14 @@ class DictationController(
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (error: Exception) {
-                    _events.tryEmit(DictationEvent.Error(DictationErrorKind.TranscriptionFailed, error.message))
+                    take.complete(DictationEvent.Error(DictationErrorKind.TranscriptionFailed, error.message))
                 } finally {
-                    if (realtimeSession === session) realtimeSession = null
-                    if (_state.value == DictationState.Transcribing) _state.value = DictationState.Idle
+                    take.complete()
                 }
             }
             return
         }
-        val provider = cachedChoice?.id ?: return // unreachable: set before Recording
-        _state.value = DictationState.Transcribing
+        val provider = checkNotNull(cachedChoice).id // cached before Recording is published
         job = scope.launch {
             val audio = try {
                 recorder.stop()

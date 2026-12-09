@@ -32,7 +32,7 @@ const val OWNER_NAMESPACE: String = "default"
 fun isOwnerNamespace(jwt: String?): Boolean =
     jwt != null && JwtPeek.peek(jwt)?.ns == OWNER_NAMESPACE
 
-/** About-section hub probe (`GET /health`). */
+/** General settings hub probe (`GET /health`). */
 sealed interface HubInfoState {
     data object Loading : HubInfoState
     data class Loaded(val health: HubHealthResponse) : HubInfoState
@@ -59,7 +59,7 @@ sealed interface HubFeaturesState {
 
 /**
  * Settings-home state: appearance + language prefs (DataStore-backed), the
- * owner gate, and the About hub probe. Plain constructor for JVM tests;
+ * owner gate, and the Hub health probe. Plain constructor for JVM tests;
  * Navigation hosts it behind a per-hub lifecycle holder. The hub directory
  * passes [probeHealth] = false — it needs only the owner gate, so opening the
  * hub itself fires no `/health` request (the General subpage's holder does).
@@ -72,14 +72,14 @@ class SettingsViewModel(
     /** Active hub origin, shown in About. */
     val hubUrl: String,
     /** Current JWT for the active hub (blocking-safe: called on a worker). */
-    private val currentJwt: suspend () -> String?,
+    private val authValueProvider: suspend () -> String?,
     private val fetchHealth: suspend () -> HubHealthResponse,
     /** Owner-only `GET /api/hub-settings`; fetched once the owner check passes. */
     private val fetchHubSettings: suspend () -> HubSettings,
     /** Owner-only `PUT /api/hub-settings`. */
     private val putHubSettings: suspend (UpdateHubSettingsRequest) -> HubSettings,
     private val scope: CoroutineScope,
-    /** Kick off the About hub probe eagerly (default) or skip it. */
+    /** Kick off the Hub health probe eagerly (default) or skip it. */
     probeHealth: Boolean = true,
     private val fetchCursorRetry: (suspend () -> Boolean?)? = null,
     private val updateCursorRetry: (suspend (Boolean) -> Boolean?)? = null,
@@ -93,8 +93,6 @@ class SettingsViewModel(
     activeBaseUrlFlow: Flow<String> = flowOf(hubUrl),
     /** Persists updated fallback URLs for this hub; null hides the edit row. */
     private val saveFallbackUrls: (suspend (List<String>) -> Unit)? = null,
-    /** Settings backup export/import gateway; null in isolated tests hides the backup row. */
-    private val backupGateway: SettingsBackupGateway? = null,
 ) {
 
     val fallbackUrls: StateFlow<List<String>> = fallbackUrlsFlow
@@ -104,30 +102,6 @@ class SettingsViewModel(
         .stateIn(scope, SharingStarted.Eagerly, hubUrl)
 
     val canEditFallbackUrls: Boolean = saveFallbackUrls != null
-    val canTransferSettings: Boolean = backupGateway != null
-
-    private val mutableBackupImportError = MutableStateFlow(false)
-    val backupImportError: StateFlow<Boolean> = mutableBackupImportError.asStateFlow()
-
-    suspend fun exportBackupJson(): String? = backupGateway?.exportJson()
-
-    fun clearBackupImportError() {
-        mutableBackupImportError.value = false
-    }
-
-    suspend fun importBackupJson(rawJson: String): AppLanguage? {
-        val gateway = backupGateway ?: return null
-        return try {
-            val lang = gateway.importJson(rawJson)
-            mutableBackupImportError.value = false
-            lang
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
-            mutableBackupImportError.value = true
-            null
-        }
-    }
 
     val themeSettings: StateFlow<ThemeSettings> = themePrefs.settings
         .stateIn(scope, SharingStarted.Eagerly, ThemeSettings())
@@ -169,7 +143,7 @@ class SettingsViewModel(
 
     init {
         scope.launch {
-            mutableIsOwner.value = isOwnerNamespace(runCatching { currentJwt() }.getOrNull())
+            mutableIsOwner.value = isOwnerNamespace(runCatching { authValueProvider() }.getOrNull())
             if (probeHealth && mutableIsOwner.value) refreshCursorRetry()
         }
         if (probeHealth) {

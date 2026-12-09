@@ -43,6 +43,13 @@ internal class DataStoreSessionGroupDisplayPrefs(
         }
     }
 
+    override suspend fun replace(hubKey: String, settings: GroupDisplaySettings) {
+        dataStore.edit { prefs ->
+            if (settings.names.isEmpty() && settings.pinned.isEmpty()) prefs.remove(key(hubKey))
+            else prefs[key(hubKey)] = SessionGroupDisplayPrefs.encode(settings)
+        }
+    }
+
     private suspend fun update(hubKey: String, edit: (GroupDisplaySettings) -> GroupDisplaySettings) {
         dataStore.edit { prefs ->
             prefs[key(hubKey)] = SessionGroupDisplayPrefs.encode(edit(SessionGroupDisplayPrefs.decode(prefs[key(hubKey)])))

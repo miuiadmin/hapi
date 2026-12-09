@@ -73,7 +73,7 @@ enum class AppFontScale(val factor: Float) {
          * equidistant raws resolve toward the smaller factor. Null = absent.
          */
         fun fromFactor(raw: Float?): AppFontScale =
-            entries.minWithOrNull(compareBy({ abs(it.factor - (raw ?: M.factor)) }, { it.factor })) ?: M
+            entries.minWithOrNull(compareBy({ abs(it.factor - (raw?.takeIf(Float::isFinite) ?: M.factor)) }, { it.factor })) ?: M
     }
 }
 
@@ -117,7 +117,7 @@ data class SessionHeaderMetadata(
 data class DisplaySettings(
     /** Sessions kept in the list preview (web `hapi-session-preview-limit`, default 8). */
     val sessionPreviewLimit: Int = DEFAULT_SESSION_PREVIEW_LIMIT,
-    /** Hide finished sessions (web `hapi-show-active-sessions-only`, default false). */
+    /** Legacy local storage only. The real list and Display switch share the modern status preference. */
     val showActiveSessionsOnly: Boolean = false,
     /** Show a separate In progress section at the top (`off | jobs | all`, default `off`). */
     val pinInProgressMode: PinInProgressMode = PinInProgressMode.OFF,
@@ -137,6 +137,8 @@ data class DisplaySettings(
     val headerMetadata: SessionHeaderMetadata = SessionHeaderMetadata(),
     /** In-app text scale over the chat typography tiers (web `hapi-font-scale`, default 1). */
     val fontScale: AppFontScale = AppFontScale.M,
+    /** Show an app-icon badge for unread sessions (Web default: off). */
+    val appBadgeEnabled: Boolean = false,
 ) {
     val pinInProgressSessions: Boolean
         get() = pinInProgressMode != PinInProgressMode.OFF
@@ -224,6 +226,7 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
                 worktree = prefs[HEADER_WORKTREE_KEY] ?: true,
             ),
             fontScale = AppFontScale.fromFactor(prefs[FONT_SCALE_KEY]),
+            appBadgeEnabled = prefs[APP_BADGE_KEY] ?: false,
         )
     }
 
@@ -250,6 +253,7 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         prefs[HEADER_UPDATED_AT_KEY] = next.headerMetadata.updatedAt
         prefs[HEADER_WORKTREE_KEY] = next.headerMetadata.worktree
         prefs[FONT_SCALE_KEY] = next.fontScale.factor
+        if (next.appBadgeEnabled) prefs[APP_BADGE_KEY] = true else prefs.remove(APP_BADGE_KEY)
     }
 
     companion object {
@@ -263,6 +267,7 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         val EAGER_LOADING_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_eager_loading")
         val BASELINE_MODE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_baseline_mode")
         val STATUS_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("session_list_status_mode")
+        val APP_BADGE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("app_badge_enabled")
         val FONT_SCALE_KEY: Preferences.Key<Float> = floatPreferencesKey("font_scale")
         val HEADER_SHOW_LABELS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_show_labels")
         val HEADER_AGENT_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_header_metadata_agent")

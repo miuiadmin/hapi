@@ -40,14 +40,25 @@ data class TerminalUiState(
     val exitInfo: TerminalExitInfo? = null,
     val session: TerminalSessionUi = TerminalSessionUi(),
     val snapshot: TerminalSnapshot,
-    /** Persisted font size (sp) from [TerminalViewModel.TERMINAL_FONT_SIZES]. */
+    /** Persisted font size (sp) from [TerminalFontSizes]. */
     val fontSizeSp: Int,
 )
+
+/** The Web terminal size ladder, in px there and sp here. */
+internal object TerminalFontSizes {
+    val values = listOf(9, 11, 13, 15, 17)
+    const val DEFAULT = 13
+
+    fun parse(raw: String?): Int? = raw?.trim()?.toDoubleOrNull()?.let { number ->
+        values.firstOrNull { it.toDouble() == number }
+    }
+}
 
 /** Font-size persistence (SharedPreferences in production; in-memory in tests). */
 interface TerminalFontPrefs {
     fun load(): Int?
     fun save(sizeSp: Int)
+    fun reset() = save(TerminalFontSizes.DEFAULT)
 
     companion object {
         /** No-op persistence: default font size, nothing written back. */
@@ -316,8 +327,8 @@ class TerminalViewModel(
     }
 
     private fun handleFontStep(up: Boolean) {
-        val ladder = TERMINAL_FONT_SIZES
-        val index = ladder.indexOf(state.value.fontSizeSp).let { if (it < 0) ladder.indexOf(DEFAULT_FONT_SP) else it }
+        val ladder = TerminalFontSizes.values
+        val index = ladder.indexOf(state.value.fontSizeSp)
         val next = (index + if (up) 1 else -1)
         if (next !in ladder.indices) return
         val size = ladder[next]
@@ -345,13 +356,9 @@ class TerminalViewModel(
     }
 
     private fun sanitizeFontSize(stored: Int?): Int =
-        stored?.let { size -> TERMINAL_FONT_SIZES.firstOrNull { it == size } } ?: DEFAULT_FONT_SP
+        stored?.takeIf { it in TerminalFontSizes.values } ?: TerminalFontSizes.DEFAULT
 
     private companion object {
-        /** Web `useTerminalFontSize` ladder, in px there and sp here. */
-        val TERMINAL_FONT_SIZES = intArrayOf(9, 11, 13, 15, 17)
-        const val DEFAULT_FONT_SP = 13
-
         fun randomTerminalSuffix(): String =
             UUID.randomUUID().toString().replace("-", "").take(8)
     }

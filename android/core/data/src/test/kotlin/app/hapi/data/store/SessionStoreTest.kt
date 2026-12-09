@@ -9,6 +9,8 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
@@ -47,6 +49,27 @@ class SessionStoreTest {
         )
         store.refresh()
         assertEquals(listOf("pinned", "active", "old-inactive"), store.sessions.value.map { it.id })
+    }
+
+    @Test
+    fun `list exposes refresh state independently from the cached rows`() = runStoreTest { store, server ->
+        assertEquals(SessionListRefreshState.NOT_LOADED, store.listRefreshState.value)
+        server.enqueueJson(sessionsResponseJson(summary("s1")))
+        val request = async(start = CoroutineStart.UNDISPATCHED) { store.refresh() }
+        assertEquals(SessionListRefreshState.REFRESHING, store.listRefreshState.value)
+        request.await()
+        assertEquals(SessionListRefreshState.READY, store.listRefreshState.value)
+        assertEquals(listOf("s1"), store.sessions.value.map { it.id })
+
+        server.enqueueJson("""{"error":"temporarily offline"}""", code = 500)
+        assertFailsWith<Exception> { store.refresh() }
+        assertEquals(SessionListRefreshState.FAILED, store.listRefreshState.value)
+        assertEquals(listOf("s1"), store.sessions.value.map { it.id })
+
+        server.enqueueJson(sessionsResponseJson())
+        store.refresh()
+        assertEquals(SessionListRefreshState.READY, store.listRefreshState.value)
+        assertTrue(store.sessions.value.isEmpty())
     }
 
     @Test

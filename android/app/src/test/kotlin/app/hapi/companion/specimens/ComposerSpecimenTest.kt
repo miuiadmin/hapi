@@ -191,7 +191,6 @@ class ComposerSpecimenTest {
                 MentionSuggestion.SessionMention(
                     id = "3f9d2c1b8e7a4d60", title = "Refactor auth flow", key = "session:3f9d2c1b8e7a4d60",
                     label = "@Refactor auth flow", description = "Session · 3f9d2c1b · active",
-                    insertText = "See session \"Refactor auth flow\" (/sessions/3f9d2c1b8e7a4d60) for context.",
                 ),
                 MentionSuggestion.FileMention(
                     key = "@docs/auth.md", label = "@auth.md", description = "docs/guide/security/auth.md", insertText = "@docs/auth.md",
@@ -216,7 +215,7 @@ class ComposerSpecimenTest {
     ) {
         ChatComposer(
             state = state,
-            onTextChange = { _, _, _ -> }, onSend = {}, onSendSteer = {}, onAbort = {},
+            onTextChange = {}, onSend = {}, onSendSteer = {}, onAbort = {},
             attachments = attachments,
             onAddAttachment = {},
             // The screen always passes it: the gear is always in the row.

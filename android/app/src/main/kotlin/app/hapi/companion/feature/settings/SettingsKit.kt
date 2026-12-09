@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -78,6 +80,8 @@ import app.hapi.companion.ui.theme.hapiTokens
 
 // ------------------------------------------------------------------- frame --
 
+internal val LocalWideSettings = staticCompositionLocalOf { false }
+
 /**
  * One settings page: the [SettingsHeader] over the web's content column —
  * 12px in on the left, 10px on the right, 16px above and below, 20px between
@@ -92,16 +96,21 @@ internal fun SettingsPage(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val tokens = MaterialTheme.hapiTokens
-    Column(modifier.fillMaxSize().background(tokens.bg).navigationBarsPadding()) {
-        SettingsHeader(title, onBack)
+    val wide = LocalWideSettings.current
+    Column(modifier.fillMaxSize().background(tokens.bg).then(if (wide) Modifier else Modifier.navigationBarsPadding())) {
+        if (!wide) SettingsHeader(title, onBack)
         Column(
             modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .then(if (wide) Modifier.widthIn(max = 720.dp) else Modifier)
                 .fillMaxWidth()
                 .weight(1f)
+                .testTag("settings-page-scroll")
                 .verticalScroll(rememberScrollState())
                 .padding(start = 12.dp, end = 10.dp, top = 16.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            if (wide) Text(title, style = MaterialTheme.typography.titleLarge, color = tokens.fg, modifier = Modifier.semantics { heading() })
             if (description != null) SettingsDescription(description)
             content()
         }
@@ -146,13 +155,25 @@ internal fun SettingsIndex(
         SettingsDescription(description, Modifier.padding(start = 12.dp, end = 12.dp, top = 16.dp, bottom = 8.dp))
         entries.forEachIndexed { index, entry ->
             if (index > 0) SettingsIndexDivider()
-            SettingsIndexRow(label = entry.label, description = entry.description, onClick = entry.onClick)
+            SettingsIndexRow(
+                label = entry.label,
+                description = entry.description,
+                onClick = entry.onClick,
+                modifier = entry.route?.let { Modifier.testTag("settings-category:$it") } ?: Modifier,
+                selected = entry.selected,
+            )
         }
     }
 }
 
 /** One category of the index. */
-internal data class SettingsIndexEntry(val label: String, val description: String?, val onClick: () -> Unit)
+internal data class SettingsIndexEntry(
+    val label: String,
+    val description: String?,
+    val onClick: () -> Unit,
+    val route: String? = null,
+    val selected: Boolean? = null,
+)
 
 /**
  * One category of the index (`SettingsNav`): at least 64px tall, 12px of
@@ -165,11 +186,15 @@ internal fun SettingsIndexRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     description: String? = null,
+    selected: Boolean? = null,
 ) {
+    val tokens = MaterialTheme.hapiTokens
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(role = Role.Button, onClick = onClick)
+            .then(if (selected == true) Modifier.background(tokens.subtleBg) else Modifier)
+            .then(if (selected == null) Modifier.clickable(role = Role.Button, onClick = onClick)
+                else Modifier.selectable(selected = selected, role = Role.Tab, onClick = onClick))
             .heightIn(min = 64.dp)
             .padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,

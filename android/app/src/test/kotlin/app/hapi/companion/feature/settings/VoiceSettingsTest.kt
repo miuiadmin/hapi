@@ -169,6 +169,7 @@ class VoiceSettingsTest {
         val mode = mutableStateOf("old-mode")
         val providers = nativeDictationProviders(listOf(
             TranscriptionProviderInfo("deepgram", "Deepgram", listOf("realtime", "standard")),
+            TranscriptionProviderInfo("elevenlabs", "ElevenLabs", listOf("standard", "realtime")),
             TranscriptionProviderInfo("openai", "OpenAI", listOf("standard", "realtime")),
             TranscriptionProviderInfo("browser-local", "Browser on-device", listOf("realtime")),
         ))
@@ -184,8 +185,13 @@ class VoiceSettingsTest {
         composeRule.onNodeWithText("Realtime").assertIsSelected()
         composeRule.onNodeWithText("Record, then transcribe (default)").assertExists()
         composeRule.onNodeWithText("Show live text while speaking; insert the final result when stopped").assertExists()
+        composeRule.onNodeWithText("ElevenLabs").performClick().assertIsSelected()
+        composeRule.onNodeWithText("Standard").assertIsSelected()
+        composeRule.onNodeWithText("Realtime").performClick().assertIsSelected()
+        composeRule.runOnIdle { assertEquals("realtime", mode.value) }
         composeRule.onNodeWithText("OpenAI").performClick()
         composeRule.onNodeWithText("Transcription mode").assertDoesNotExist()
+        composeRule.onNodeWithText("Realtime").assertDoesNotExist()
         composeRule.runOnIdle { assertEquals("standard", mode.value) }
         composeRule.onNodeWithText("Deepgram").performClick()
         composeRule.onNodeWithText("Standard").assertIsSelected()

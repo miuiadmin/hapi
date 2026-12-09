@@ -138,7 +138,7 @@
     <!-- The web's `settings.hub.description`: the line a phone's settings index opens with. -->
     <string name="settings_hub_description">Выберите категорию, чтобы настроить HAPI под свой рабочий процесс.</string>
     <string name="settings_category_general">Основные</string>
-    <string name="settings_category_general_summary">Внешний вид, язык и о приложении</string>
+    <string name="settings_category_general_summary">Внешний вид, язык и настройки хаба</string>
     <string name="settings_category_display">Отображение</string>
     <string name="settings_category_display_summary">Список сессий, метаданные сессии и размер шрифта</string>
     <string name="settings_section_display_sessions">Список сессий</string>
@@ -185,6 +185,11 @@
     <string name="settings_display_meta_worktree">Ветка рабочего дерева</string>
     <string name="settings_section_display_typography">Типографика</string>
     <string name="settings_display_font_scale">Масштаб шрифта</string>
+    <string name="settings_display_terminal_font_size">Размер шрифта терминала</string>
+    <string name="settings_display_terminal_font_option">%1$d sp</string>
+    <string name="settings_display_app_badge">Значок на иконке приложения</string>
+    <string name="settings_display_app_badge_description">Показывать непрочитанные сессии активного хаба. Поддерживаемые лаунчеры отображают точку или число.</string>
+    <string name="settings_display_app_badge_notifications">Открыть настройки уведомлений для значка</string>
     <string name="settings_category_chat">Чат</string>
     <string name="settings_category_chat_summary">Ввод сообщений, карточки инструментов и цвета диалога</string>
     <string name="settings_section_chat_input">Ввод</string>
@@ -285,12 +290,14 @@
     <string name="settings_storage_summary">Размер базы данных хаба на диске</string>
 
     <string name="settings_section_about">О программе</string>
+    <string name="settings_category_about_summary">Сайт, версия и резервная копия настроек</string>
     <string name="settings_about_website">Сайт</string>
-    <string name="settings_about_backup_title">Настройки</string>
-    <string name="settings_about_backup_description">Хранятся только на этом устройстве.</string>
+    <string name="settings_about_backup_title">Резервная копия настроек</string>
+    <string name="settings_about_backup_description">Переносите настройки устройства между веб-версией и Android. При импорте поддерживаемые настройки будут заменены.</string>
     <string name="settings_about_backup_export">Экспорт</string>
     <string name="settings_about_backup_import">Импорт</string>
     <string name="settings_about_backup_import_error">Этот файл не является экспортом настроек HAPI.</string>
+    <string name="settings_about_backup_export_error">Не удалось сохранить резервную копию настроек.</string>
     <string name="settings_about_backup_imported">Настройки импортированы.</string>
     <string name="settings_app_version">Версия приложения</string>
     <string name="settings_protocol_version">Версия протокола</string>
@@ -526,6 +533,14 @@
     <string name="channel_ready_desc">Агент завершил работу и ждёт ввода</string>
     <string name="channel_other">Другие уведомления</string>
     <string name="channel_other_desc">Прочие обновления от HAPI</string>
+    <string name="channel_app_badge">Непрочитанные сессии</string>
+    <string name="channel_app_badge_desc">Беззвучное уведомление для значка на иконке приложения</string>
+    <plurals name="app_badge_unread_sessions">
+        <item quantity="one">%1$d непрочитанная сессия</item>
+        <item quantity="few">%1$d непрочитанные сессии</item>
+        <item quantity="many">%1$d непрочитанных сессий</item>
+        <item quantity="other">%1$d непрочитанных сессий</item>
+    </plurals>
     <string name="notif_action_allow">Разрешить</string>
     <string name="notif_action_deny">Отклонить</string>
     <string name="notif_action_reply">Ответить</string>

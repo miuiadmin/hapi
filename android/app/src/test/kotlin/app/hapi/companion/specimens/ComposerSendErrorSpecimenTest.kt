@@ -213,7 +213,7 @@ class ComposerSendErrorSpecimenTest {
                         CompositionLocalProvider(LocalComposerSendError provides true) {
                             ChatComposer(
                                 state = ComposerUiState(text = "wake up", isSending = false, canSteer = false),
-                                onTextChange = { _, _, _ -> },
+                                onTextChange = {},
                                 onSend = {},
                                 onSendSteer = {},
                                 onAbort = {},

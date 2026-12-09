@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
+import app.hapi.companion.feature.settings.DataStoreDisplayPrefs
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
 import java.io.IOException
@@ -30,28 +31,43 @@ interface SessionListOrderStore {
     suspend fun setActiveFirst(enabled: Boolean)
 
     /**
-     * Web `hapi-session-list-status` twin: the stored "Show" filter, or null
-     * for the default (All). Default implementation = not persisted
-     * (transient, the pre-parity behavior).
+     * Web `hapi-session-list-status` twin. Persistent stores emit All when
+     * reset; null is reserved for surfaces without a persisted value.
      */
     val status: Flow<SessionListStatus?>
         get() = flowOf(null)
 
-    /** Web `hapi-session-list-unread-only` twin: null = default (off). */
+    /** Web `hapi-session-list-unread-only` twin; persistent stores emit false on reset. */
     val unreadOnly: Flow<Boolean?>
         get() = flowOf(null)
 
     suspend fun setStatus(status: SessionListStatus?) {}
 
     suspend fun setUnreadOnly(enabled: Boolean) {}
+
+    suspend fun replaceFilters(status: SessionListStatus?, unreadOnly: Boolean) {
+        setStatus(status)
+        setUnreadOnly(unreadOnly)
+    }
 }
+
+/** The first valid modern status wins, including explicit All. */
+internal fun sessionListStatusFromSettings(modern: String?, legacyActiveOnly: Boolean): SessionListStatus =
+    SessionListStatus.entries.firstOrNull { it.storageKey == modern }
+        ?: if (legacyActiveOnly) SessionListStatus.Active else SessionListStatus.All
 
 /** Not persisted: tests, previews and surfaces that keep a fixed order (share picker passes the base order). */
 class InMemorySessionListOrderStore(initial: SessionListOrder = SessionListOrder.Default) : SessionListOrderStore {
     private val state = MutableStateFlow(initial)
+    private val statusState = MutableStateFlow<SessionListStatus?>(null)
+    private val unreadState = MutableStateFlow<Boolean?>(null)
     override val order: Flow<SessionListOrder> = state
+    override val status: Flow<SessionListStatus?> = statusState
+    override val unreadOnly: Flow<Boolean?> = unreadState
     override suspend fun setSort(sort: SessionListSort) = state.update { it.copy(sort = sort) }
     override suspend fun setActiveFirst(enabled: Boolean) = state.update { it.copy(activeFirst = enabled) }
+    override suspend fun setStatus(status: SessionListStatus?) { statusState.value = status ?: SessionListStatus.All }
+    override suspend fun setUnreadOnly(enabled: Boolean) { unreadState.value = enabled }
 }
 
 /**
@@ -75,12 +91,12 @@ class SessionListOrderPrefs(private val dataStore: DataStore<Preferences>) : Ses
 
     override val status: Flow<SessionListStatus?> = dataStore.data
         .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
-        .map { prefs -> prefs[STATUS_KEY]?.let(SessionListStatus::fromStorageKey) }
+        .map { prefs -> sessionListStatusFromSettings(prefs[STATUS_KEY], prefs[DataStoreDisplayPrefs.SHOW_ACTIVE_ONLY_KEY] == true) }
         .distinctUntilChanged()
 
     override val unreadOnly: Flow<Boolean?> = dataStore.data
         .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
-        .map { prefs -> prefs[UNREAD_ONLY_KEY] }
+        .map { prefs -> prefs[UNREAD_ONLY_KEY] ?: false }
         .distinctUntilChanged()
 
     override suspend fun setSort(sort: SessionListSort) {
@@ -96,15 +112,28 @@ class SessionListOrderPrefs(private val dataStore: DataStore<Preferences>) : Ses
     }
 
     override suspend fun setStatus(status: SessionListStatus?) {
-        dataStore.edit {
-            if (status == null || status == SessionListStatus.All) it.remove(STATUS_KEY) else it[STATUS_KEY] = status.storageKey
-        }
+        dataStore.edit { writeStatus(it, status) }
     }
 
     override suspend fun setUnreadOnly(enabled: Boolean) {
+        dataStore.edit { writeUnreadOnly(it, enabled) }
+    }
+
+    override suspend fun replaceFilters(status: SessionListStatus?, unreadOnly: Boolean) {
         dataStore.edit {
-            if (!enabled) it.remove(UNREAD_ONLY_KEY) else it[UNREAD_ONLY_KEY] = true
+            writeStatus(it, status)
+            writeUnreadOnly(it, unreadOnly)
         }
+    }
+
+    private fun writeStatus(prefs: androidx.datastore.preferences.core.MutablePreferences, status: SessionListStatus?) {
+        // Remove the old Android-only Display flag even on reset, as on Web.
+        prefs.remove(DataStoreDisplayPrefs.SHOW_ACTIVE_ONLY_KEY)
+        if (status == null || status == SessionListStatus.All) prefs.remove(STATUS_KEY) else prefs[STATUS_KEY] = status.storageKey
+    }
+
+    private fun writeUnreadOnly(prefs: androidx.datastore.preferences.core.MutablePreferences, enabled: Boolean) {
+        if (enabled) prefs[UNREAD_ONLY_KEY] = true else prefs.remove(UNREAD_ONLY_KEY)
     }
 
     companion object {

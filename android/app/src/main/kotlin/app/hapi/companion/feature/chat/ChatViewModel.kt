@@ -21,6 +21,10 @@ import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshots
 import app.hapi.companion.feature.chat.composer.composerQuotaBuckets
 import app.hapi.companion.feature.chat.composer.MentionSuggestion
 import app.hapi.companion.feature.chat.composer.Mentions
+import app.hapi.companion.feature.chat.composer.ComposerEdit
+import app.hapi.companion.feature.chat.composer.ComposerInputValue
+import app.hapi.companion.feature.chat.composer.ComposerSegments
+import app.hapi.companion.feature.chat.composer.ComposerSelection
 import app.hapi.companion.feature.chat.composer.PendingSchedule
 import app.hapi.companion.feature.chat.composer.ScheduleSend
 import app.hapi.companion.feature.chat.composer.SlashCommands
@@ -569,12 +573,10 @@ data class ComposerUiState(
      * is refused before it leaves the composer, so the Send button waits too.
      */
     val outboxFull: Boolean = false,
-    /**
-     * Where the caret rests after a VM-driven text change (mention insert,
-     * draft prefill, send-clear) — consumed by the composer when it adopts
-     * external text. `-1` ⇒ the text tail; tracks the live caret otherwise.
-     */
+    /** Caret in mirror space, not in the serialized Markdown. `-1` ⇒ tail for static previews. */
     val caretPosition: Int = -1,
+    /** The authoritative editor document. Static previews may just supply [text]. */
+    val input: ComposerInputValue? = null,
 )
 
 /**
@@ -1587,22 +1589,9 @@ class ChatViewModel(
 
     // ------------------------------------------------------------ M3 state --
 
-    /** Composer text + live caret, updated atomically (mirrors the composer's TextFieldValue). */
-    private data class ComposerDraft(
-        val text: String = "",
-        val selectionStart: Int = 0,
-        val selectionEnd: Int = 0,
-    )
-
-    private val composerDraft = MutableStateFlow(ComposerDraft())
-
-    /**
-     * Text-only projection of [composerDraft] (stack: skills/scratchlist
-     * lenses read the text without the caret).
-     */
-    private val composerText: StateFlow<String> = composerDraft
-        .map { it.text }
-        .stateIn(scope, SharingStarted.Eagerly, "")
+    /** The document and live mirror selection move together. [ComposerInputValue.text] is the wire projection. */
+    private val composerDraft = MutableStateFlow(ComposerInputValue(ComposerSegments.fromSerialized("")))
+    internal fun currentComposerInput(): ComposerInputValue = composerDraft.value
 
 
     /**
@@ -2197,7 +2186,7 @@ class ChatViewModel(
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         ComposerUiState(
-            text = (values[0] as ComposerDraft).text,
+            text = (values[0] as ComposerInputValue).text,
             isSending = (values[1] as SendAttempt?) != null && (values[2] as SessionLiveState?)?.active != true,
             canSteer = (values[2] as SessionLiveState?)?.let { it.thinking && it.active } == true,
             focusRequest = values[3] as Long,
@@ -2205,9 +2194,10 @@ class ChatViewModel(
             isImportingShare = values[5] as Boolean,
             aborting = (values[6] as StopProgress).busy,
             outboxFull = values[7] as Boolean,
-            caretPosition = (values[0] as ComposerDraft).selectionEnd,
+            caretPosition = (values[0] as ComposerInputValue).selectionEnd,
+            input = values[0] as ComposerInputValue,
         )
-    }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false))
+    }.stateIn(scope, SharingStarted.Eagerly, ComposerUiState(text = "", isSending = false, canSteer = false, input = composerDraft.value))
 
     /**
      * The messages waiting for the agent, and where each is drawn (web
@@ -2328,7 +2318,7 @@ class ChatViewModel(
         }
         scope.launch {
             val error = tasks.create(sessionId, request).exceptionOrNull()
-            if (error == null && madeFromComposer != null && composerText.value == madeFromComposer) setComposerText("")
+            if (error == null && madeFromComposer != null && composerDraft.value.text == madeFromComposer) setComposerText("")
             withContext(Dispatchers.Main.immediate) { onDone(error) }
         }
     }
@@ -2746,7 +2736,7 @@ class ChatViewModel(
 
     /**
      * Slash-command dropdown rows (B-M3ce): non-empty only while the composer
-     * text is a lone `/token`. Sources: the session's `metadata.slashCommands`
+     * detects a slash word at the collapsed mirror caret. Sources: the session's `metadata.slashCommands`
      * names merged with the `GET /slash-commands` RPC list (fetched lazily on
      * the first `/`), RPC entries winning dedupe.
      */
@@ -2755,23 +2745,22 @@ class ChatViewModel(
         slashFetch,
         sessionStore.sessionDetail(sessionId),
     ) { draft, fetch, detail ->
-        val query = SlashCommands.queryOf(draft.text) ?: return@combine emptyList()
+        val query = composerQuery(draft, '/') ?: return@combine emptyList()
         val fetched = (fetch as? SlashFetch.Loaded)?.commands
         SlashCommands.filter(SlashCommands.merge(detail?.metadata?.slashCommands, fetched), query)
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     /**
-     * Skills dropdown rows (web `getSkillSuggestions`): non-empty only while
-     * the composer text is a lone `$token`. Source: `GET /skills` (fetched
-     * lazily on the first `$`), ranked with the recency timestamps when a
-     * [RecentSkills] store is wired.
+     * Skills dropdown rows (web `getSkillSuggestions`): non-empty only at an active `$token`.
+     * Source: `GET /skills` (fetched lazily on the first `$`), ranked with the recency timestamps
+     * when a [RecentSkills] store is wired.
      */
     val skillSuggestions: StateFlow<List<SkillSummary>> = combine(
-        composerText,
+        composerDraft,
         skillFetch,
         recentSkills?.timestamps ?: flowOf(emptyMap()),
-    ) { text, fetch, recent ->
-        val query = SkillSuggestions.queryOf(text) ?: return@combine emptyList()
+    ) { draft, fetch, recent ->
+        val query = composerQuery(draft, '$') ?: return@combine emptyList()
         val skills = (fetch as? SkillFetch.Loaded)?.skills ?: return@combine emptyList()
         SkillSuggestions.filter(skills, query, recent)
     }.stateIn(scope, SharingStarted.Eagerly, emptyList())
@@ -2796,7 +2785,7 @@ class ChatViewModel(
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     val mentionSuggestions: StateFlow<List<MentionSuggestion>> = composerDraft
-        .map { Mentions.mentionQueryOf(it.text, it.selectionStart, it.selectionEnd) }
+        .map { composerQuery(it, '@') }
         .distinctUntilChanged()
         .flatMapLatest { query ->
             if (query == null) {
@@ -3599,7 +3588,7 @@ class ChatViewModel(
         if (!supersededHandoff) {
             draftSnapshots?.set(
                 sessionId,
-                ComposerDraftSnapshot(composerText.value, attachments.draftRefs()),
+                ComposerDraftSnapshot(composerDraft.value.text, attachments.draftRefs()),
             )
         }
         flushPendingDraft()
@@ -3898,34 +3887,72 @@ class ChatViewModel(
 
     // ------------------------------------------------------------- composer --
 
-    fun setComposerText(text: String) = setComposerText(text, text.length)
+    private fun composerQuery(value: ComposerInputValue, prefix: Char): String? {
+        if (value.composing) return null
+        val selection = value.edit.selection.clamp(value.mirror.length)
+        val word = Mentions.findActiveWord(value.mirror, selection.start, selection.end)?.activeWord ?: return null
+        if (!word.startsWith(prefix)) return null
+        return when (prefix) {
+            '/' -> SlashCommands.queryOf(word)
+            '$' -> SkillSuggestions.queryOf(word)
+            else -> Mentions.activeWordQuery(word)
+        }
+    }
+
+    fun setComposerText(text: String) {
+        // An external same-text write must not turn a literal typed Markdown link into a chip,
+        // or move an existing selection. Only real restores/replacements reparse wire text.
+        setComposerEdit { before -> if (text == before.text) before.edit else ComposerSegments.fromSerialized(text) }
+    }
+
+    /** A VM edit is adopted by the native field immediately on suggestion selection. */
+    private fun setComposerEdit(suggestion: Boolean = false, transform: (ComposerInputValue) -> ComposerEdit): ComposerInputValue {
+        while (true) {
+            val before = composerDraft.value
+            if (importingShare.value) return before
+            val edit = transform(before)
+            if (edit == before.edit) return before
+            val next = before.copy(
+                edit = edit,
+                generation = before.generation + 1,
+                historyGeneration = before.historyGeneration + if (suggestion) 0 else 1,
+                composing = false,
+            )
+            if (!composerDraft.compareAndSet(before, next)) continue
+            if (suggestion && edit.segments != before.edit.segments) composerTouches.incrementAndGet()
+            afterComposerChange(before, next)
+            return next
+        }
+    }
 
     /**
-     * [setComposerText] with an explicit resting caret (mention insert lands
-     * mid-draft); every other programmatic set rests at the tail. The caret
-     * only moves when the text actually changes, so a same-text call never
-     * teleports the user's caret.
+     * Native input reports the actual segment edit + mirror selection (and IME composing state).
+     * A generation guards against a late input event from an Editable that the VM has replaced.
      */
-    private fun setComposerText(text: String, caret: Int) {
+    fun onComposerInputChange(value: ComposerInputValue) {
         if (importingShare.value) return
-        // Fetch the RPC command list on the transition INTO slash mode (the
-        // web refetches when the menu opens) — not on every keystroke, so a
-        // wedged CLI cannot be hammered while the user types a command. The
-        // `$` skills menu mirrors the same once-per-screen fetch.
-        val previousText = composerText.value
-        val enteredSlashMode = SlashCommands.queryOf(text) != null &&
-            SlashCommands.queryOf(previousText) == null
-        val enteredSkillMode = SkillSuggestions.queryOf(text) != null &&
-            SkillSuggestions.queryOf(previousText) == null
-        if (text != composerDraft.value.text) {
-            composerDraft.value = ComposerDraft(text, caret, caret)
-        }
-        if (enteredSlashMode) loadSlashCommands()
-        if (enteredSkillMode) loadSkills()
+        val before = composerDraft.value
+        if (value.generation != before.generation || value == before) return
+        val next = before.copy(edit = value.edit, composing = value.composing)
+        if (!composerDraft.compareAndSet(before, next)) return
+        if (next.edit.segments != before.edit.segments) composerTouches.incrementAndGet()
+        afterComposerChange(before, next)
+    }
+
+    /** Plain-input seam for callers without a rich field, including the JVM tests. */
+    fun onComposerChange(text: String, selectionStart: Int, selectionEnd: Int) {
+        val before = composerDraft.value
+        val edit = ComposerEdit(listOf(ComposerSegments.plain(text)), ComposerSelection(selectionStart, selectionEnd).clamp(text.length))
+        onComposerInputChange(before.copy(edit = edit, composing = false))
+    }
+
+    private fun afterComposerChange(before: ComposerInputValue, next: ComposerInputValue) {
+        // Fetch once upon entering a prefix, including keyboard edits of `$` words.
+        if (composerQuery(before, '/') == null && composerQuery(next, '/') != null) loadSlashCommands()
+        if (composerQuery(before, '$') == null && composerQuery(next, '$') != null) loadSkills()
+        if (before.edit.segments == next.edit.segments) return // caret/selection/composition only
+        val text = next.text
         draftJob?.cancel()
-        // Live snapshot on every change (web `setComposerDraftSnapshot`):
-        // refreshes recency in the ring and re-opens a handed-off source
-        // when the user keeps typing before navigation completes.
         draftSnapshots?.set(sessionId, ComposerDraftSnapshot(text, attachments.draftRefs()))
         val store = drafts ?: return
         draftJob = scope.launch {
@@ -3934,38 +3961,18 @@ class ChatViewModel(
         }
     }
 
-    /**
-     * User edit from the composer's TextFieldValue — one atomic text+caret
-     * update, so detection never observes a transient text/selection mix.
-     */
-    fun onComposerChange(text: String, selectionStart: Int, selectionEnd: Int) {
-        if (importingShare.value) return
-        // Typed: a caret that only moved, or the same text once more, is not (web `recordUserEdit`).
-        if (text != composerDraft.value.text) composerTouches.incrementAndGet()
-        // Fetch the RPC command list on the transition INTO slash mode (the
-        // web refetches when the menu opens) — not on every keystroke, so a
-        // wedged CLI cannot be hammered while the user types a command.
-        val enteredSlashMode = SlashCommands.queryOf(text) != null &&
-            SlashCommands.queryOf(composerDraft.value.text) == null
-        composerDraft.value = ComposerDraft(text, selectionStart, selectionEnd)
-        if (enteredSlashMode) loadSlashCommands()
-        draftJob?.cancel()
-        val store = drafts ?: return
-        draftJob = scope.launch {
-            delay(draftSaveDebounceMs)
-            runCatching { store.save(sessionId, text) }
-        }
+    /** Raw replacement bypasses share guards and debounce (restore/send-clear). */
+    private fun replaceComposerTextRaw(text: String) {
+        val before = composerDraft.value
+        if (text == before.text) return
+        replaceComposerEditRaw(ComposerSegments.fromSerialized(text))
     }
 
-    /**
-     * Raw text swap for paths that must bypass [setComposerText]'s guards
-     * (share import) or skip its draft debounce (send-clear, prefill
-     * restore) — keeps the caret resting at the tail.
-     */
-    private fun replaceComposerTextRaw(text: String) {
-        if (text == composerDraft.value.text) return
-        val tail = text.length
-        composerDraft.value = ComposerDraft(text, tail, tail)
+    private fun replaceComposerEditRaw(edit: ComposerEdit) {
+        val before = composerDraft.value
+        if (edit == before.edit && !before.composing) return
+        composerDraft.value = before.copy(edit = edit, generation = before.generation + 1,
+            historyGeneration = before.historyGeneration + 1, composing = false)
     }
 
     /** Commit the latest keystrokes before a share picker can reopen this session under a new ID. */
@@ -3991,9 +3998,15 @@ class ChatViewModel(
             draftReady.await()
             draftJob?.cancelAndJoin()
             if (share.text.isNotBlank() && share.id !in importedShareTexts) {
-                val appended = drafts?.appendSharedText(sessionId, share.id, composerDraft.value.text, share.text)
-                    ?: appendSharedText(composerDraft.value.text, share.text)
-                replaceComposerTextRaw(appended)
+                val current = composerDraft.value
+                val expected = appendSharedText(current.text, share.text)
+                val appended = drafts?.appendSharedText(sessionId, share.id, current.text, share.text) ?: expected
+                if (appended != current.text) {
+                    // Preserve existing atoms and literal typed Markdown when this is an append (not a restored receipt).
+                    if (appended == expected) {
+                        replaceComposerEditRaw(ComposerSegments.appendParagraph(current.edit, share.text, "\n"))
+                    } else replaceComposerTextRaw(appended)
+                }
                 importedShareTexts += share.id
             }
             for (file in share.files) {
@@ -4018,7 +4031,14 @@ class ChatViewModel(
 
     /** Dictation transcript arrived: append with a space separator (web `appendTranscript`). */
     fun appendDictatedText(transcript: String) {
-        setComposerText(appendTranscript(composerDraft.value.text, transcript))
+        setComposerEdit { current ->
+            val edit = current.edit
+            val mirror = edit.mirror
+            val appended = appendTranscript(mirror, transcript)
+            if (appended == mirror) edit else ComposerSegments.replace(
+                edit.segments, ComposerSelection(mirror.length), listOf(ComposerSegments.plain(appended.substring(mirror.length))),
+            )
+        }
     }
 
     /**
@@ -4029,8 +4049,7 @@ class ChatViewModel(
      */
     fun insertComposerText(text: String) {
         if (text.isBlank()) return
-        val current = composerDraft.value.text
-        setComposerText(if (current.isBlank()) text else "${current.trimEnd()}\n$text")
+        setComposerEdit { current -> ComposerSegments.appendParagraph(current.edit, text, "\n") }
     }
 
     /**
@@ -4041,8 +4060,7 @@ class ChatViewModel(
      */
     fun appendComposerParagraph(text: String) {
         if (text.isBlank()) return
-        val current = composerText.value
-        setComposerText(if (current.isBlank()) text else "${current.trimEnd()}\n\n$text")
+        setComposerEdit { current -> ComposerSegments.appendParagraph(current.edit, text, "\n\n") }
     }
 
     /**
@@ -4150,7 +4168,7 @@ class ChatViewModel(
             parkPending.set(false)
             return
         }
-        val text = composerText.value
+        val text = composerDraft.value.text
         val chips = attachments.parkableChips()
         if (text.isBlank() && chips.isEmpty()) {
             parkPending.set(false)
@@ -4183,7 +4201,7 @@ class ChatViewModel(
                     is ScratchlistCreateResult.Created -> {
                         // Clear only when the draft is still what we parked
                         // (the operator may have kept typing while the POSTs ran).
-                        if (composerText.value == text) setComposerText("")
+                        if (composerDraft.value.text == text) setComposerText("")
                         attachments.removeParked(chips.map { it.id }.toSet())
                     }
                     ScratchlistCreateResult.AtCap -> {
@@ -4212,34 +4230,24 @@ class ChatViewModel(
         }
     }
 
-    /** Dropdown tap: replace the slash token with `/name ` ready for arguments. */
-    fun selectSlashCommand(command: SlashCommand) {
-        setComposerText("/${command.name} ")
+    /** Dropdown tap: replace the active slash word with `/name `, without touching existing atoms. */
+    fun selectSlashCommand(command: SlashCommand): ComposerInputValue =
+        setComposerEdit(suggestion = true) { current -> ComposerSegments.applySuggestion(current.edit, ComposerSegments.plain("/${command.name}")) }
+
+    /** Insert `$name ` as plain text and record the use for the recency ranking. */
+    fun selectSkill(skill: SkillSummary): ComposerInputValue {
+        val result = setComposerEdit(suggestion = true) { current -> ComposerSegments.applySuggestion(current.edit, ComposerSegments.plain("$${skill.name}")) }
+        recentSkills?.let { store -> scope.launch { runCatching { store.markUsed(skill.name, now()) } } }
+        return result
     }
 
-    /**
-     * Skills dropdown tap: insert `$name ` and record the use for the
-     * recency ranking (web `markSkillUsed`). Persistence failures are
-     * silent — ranking quality degrades, nothing user-visible breaks.
-     */
-    fun selectSkill(skill: SkillSummary) {
-        setComposerText("$${skill.name} ")
-        val store = recentSkills ?: return
-        scope.launch {
-            runCatching { store.markUsed(skill.name, now()) }
+    /** Session picks are one atom. File mentions still insert the flavor's literal text. */
+    fun selectMentionSuggestion(suggestion: MentionSuggestion): ComposerInputValue {
+        val segment = when (suggestion) {
+            is MentionSuggestion.SessionMention -> ComposerSegments.session(suggestion.id, suggestion.title)
+            is MentionSuggestion.FileMention -> ComposerSegments.plain(suggestion.insertText)
         }
-    }
-
-    /**
-     * Mention dropdown tap: replace the active `@word` at the composer caret
-     * with the suggestion's insert text (web `applySuggestion` — whole-word
-     * swap + trailing space, cursor landing after the insertion). Replacing
-     * the word closes the menu.
-     */
-    fun selectMentionSuggestion(suggestion: MentionSuggestion) {
-        val draft = composerDraft.value
-        val edit = Mentions.applySuggestion(draft.text, draft.selectionStart, draft.selectionEnd, suggestion.insertText)
-        setComposerText(edit.text, edit.cursorPosition)
+        return setComposerEdit(suggestion = true) { current -> ComposerSegments.applySuggestion(current.edit, segment) }
     }
 
     /**
@@ -8079,7 +8087,7 @@ class ChatViewModel(
      */
     private suspend fun carryComposerDraftsTo(targetSessionId: String) {
         if (targetSessionId == sessionId) return
-        val text = composerText.value
+        val text = composerDraft.value.text
         // The tray is the live truth when it holds chips; an unrestored tray
         // (inactive session) falls back to the stored references so the carry
         // moves what the draft actually holds, not just what is on screen.
@@ -8136,7 +8144,7 @@ class ChatViewModel(
             }
             if (supersededHandoff || !traySawReadyChip) return@collect
             val refs = attachments.draftRefs()
-            draftSnapshots?.set(sessionId, ComposerDraftSnapshot(composerText.value, refs))
+            draftSnapshots?.set(sessionId, ComposerDraftSnapshot(composerDraft.value.text, refs))
             runCatching { store.save(sessionId, refs) }
         }
     }

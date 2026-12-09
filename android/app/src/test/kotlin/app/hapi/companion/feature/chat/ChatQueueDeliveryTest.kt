@@ -58,6 +58,7 @@ class ChatQueueDeliveryTest {
 
         /** Holds the POST of a send while the test moves the session under it. */
         var sendGate: CompletableDeferred<Unit>? = null
+        val firstSendEntered = CompletableDeferred<Unit>()
 
         var featuresAnswer: FeaturesResponse = FeaturesResponse()
         var publicHubSettings: HubSettingsResponse = HubSettingsResponse()
@@ -84,6 +85,7 @@ class ChatQueueDeliveryTest {
         }
 
         override suspend fun sendMessage(sessionId: String, message: app.hapi.protocol.wire.SendMessageRequest) {
+            firstSendEntered.complete(Unit)
             sendGate?.await()
             super.sendMessage(sessionId, message)
         }
@@ -527,6 +529,7 @@ class ChatQueueDeliveryTest {
         h.viewModel.setComposerText("first while idle")
         h.viewModel.sendMessage()
         runCurrent() // the first request is out and gated
+        api.firstSendEntered.await()
 
         // Typed behind it while the session is still idle: its own request
         // has not left yet — the wire is busy with the first.
@@ -554,6 +557,7 @@ class ChatQueueDeliveryTest {
         val api = QueueApi()
         val h = sendHarness(this, api, codexDetail(thinking = true))
         h.viewModel.start()
+        h.viewModel.uiState.first { it.header.thinking }
         runCurrent()
 
         val gate = CompletableDeferred<Unit>()
@@ -561,6 +565,7 @@ class ChatQueueDeliveryTest {
         h.viewModel.setComposerText("after the idle")
         h.viewModel.sendMessage()
         runCurrent()
+        api.firstSendEntered.await()
         // The agent was seen idle since the request left: the epoch moved.
         h.sessionStore.updateDetailLocal(SESSION_ID) { it.copy(thinking = false) }
         runCurrent()

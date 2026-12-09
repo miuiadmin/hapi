@@ -1,5 +1,12 @@
 package app.hapi.companion.feature.settings
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings as AndroidSettings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -22,10 +29,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -33,8 +42,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.hapi.companion.R
 import app.hapi.companion.di.LocalAppGraph
+import app.hapi.companion.feature.terminal.TerminalFontSizes
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
@@ -62,6 +74,15 @@ fun SettingsDisplayScreen(
     val settings by viewModel.settings.collectAsState()
     val graph = LocalAppGraph.current
     val colors = LocalThemeColors.current
+    val terminalSize by graph.terminalFontPrefs.sizeSp.collectAsState(initial = TerminalFontSizes.DEFAULT)
+    val context = LocalContext.current
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    var permissionGeneration by remember { mutableStateOf(0) }
+    val notificationsEnabled = remember(context, lifecycle, permissionGeneration) { NotificationManagerCompat.from(context).areNotificationsEnabled() }
+    val requestPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        permissionGeneration++
+        graph.refreshBadgeEnvironment()
+    }
 
     SettingsDisplayContent(
         settings = settings,
@@ -74,6 +95,18 @@ fun SettingsDisplayScreen(
         onSetShowPresenceBadge = viewModel::setShowPresenceBadge,
         onSetEagerLoading = viewModel::setEagerLoading,
         onSetBaselineMode = viewModel::setBaselineMode,
+        onSetAppBadgeEnabled = { enabled ->
+            viewModel.setAppBadgeEnabled(enabled)
+            if (enabled && Build.VERSION.SDK_INT >= 33 &&
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) requestPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        },
+        onOpenBadgeNotificationSettings = if (!notificationsEnabled) ({
+            val intent = Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
+            runCatching { context.startActivity(intent) }
+        }) else null,
+        terminalFontSize = terminalSize,
+        onSetTerminalFontSize = graph.terminalFontPrefs::save,
         onSetSessionListStatusMode = viewModel::setSessionListStatusMode,
         onSetFontScale = viewModel::setFontScale,
         onSetHeaderMetadata = viewModel::setHeaderMetadata,
@@ -113,6 +146,10 @@ internal fun SettingsDisplayContent(
     onSetShowPresenceBadge: (Boolean) -> Unit = {},
     onSetEagerLoading: (Boolean) -> Unit = {},
     onSetBaselineMode: (Boolean) -> Unit = {},
+    onSetAppBadgeEnabled: (Boolean) -> Unit = {},
+    onOpenBadgeNotificationSettings: (() -> Unit)? = null,
+    terminalFontSize: Int? = null,
+    onSetTerminalFontSize: (Int) -> Unit = {},
     appearanceColors: (@Composable () -> Unit)? = null,
 ) {
     SettingsPage(
@@ -136,6 +173,21 @@ internal fun SettingsDisplayContent(
                 checked = settings.showActiveSessionsOnly,
                 onCheckedChange = onSetShowActiveSessionsOnly,
             )
+            SettingsDivider()
+            SettingsSwitchRow(
+                label = stringResource(R.string.settings_display_app_badge),
+                description = stringResource(R.string.settings_display_app_badge_description),
+                modifier = Modifier.testTag("settings-app-badge"),
+                checked = settings.appBadgeEnabled,
+                onCheckedChange = onSetAppBadgeEnabled,
+            )
+            if (settings.appBadgeEnabled && onOpenBadgeNotificationSettings != null) {
+                SettingsDivider()
+                SettingsLinkRow(
+                    label = stringResource(R.string.settings_display_app_badge_notifications),
+                    onClick = onOpenBadgeNotificationSettings,
+                )
+            }
             SettingsDivider()
             SettingsChoiceGroup(
                 label = stringResource(R.string.settings_display_pin_in_progress),
@@ -276,6 +328,16 @@ internal fun SettingsDisplayContent(
                 onSelect = onSetFontScale,
                 columns = 6,
             )
+            if (terminalFontSize != null) {
+                SettingsDivider()
+                ChoiceRow(
+                    label = stringResource(R.string.settings_display_terminal_font_size),
+                    options = TerminalFontSizes.values.map { ChoiceOption(label = stringResource(R.string.settings_display_terminal_font_option, it), value = it) },
+                    selected = terminalFontSize,
+                    onSelect = onSetTerminalFontSize,
+                    columns = TerminalFontSizes.values.size,
+                )
+            }
         }
     }
 }

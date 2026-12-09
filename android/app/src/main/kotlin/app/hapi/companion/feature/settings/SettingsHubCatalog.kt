@@ -33,7 +33,7 @@ class SettingsHubEntry(
 /**
  * Declarative category list behind the settings hub. Mirrors the web's
  * `web/src/routes/settings/categories.ts` where the branch has content:
- * general (appearance/language/about), passkeys, display (P2: session-list
+ * general (appearance/language/Hub), passkeys, display (P2: session-list
  * prefs, header metadata, font scale), chat (P2: Enter behavior, collapse
  * defaults, surface colors), plus the owner-only usage and storage dashboards.
  * Voice/Machines join here in later slices. */
@@ -89,6 +89,11 @@ object SettingsHubCatalog {
             titleRes = R.string.settings_storage,
             descriptionRes = R.string.settings_storage_summary,
             isVisible = { state -> state.isOwner },
+        ),
+        SettingsHubEntry(
+            route = Routes.SETTINGS_ABOUT,
+            titleRes = R.string.settings_section_about,
+            descriptionRes = R.string.settings_category_about_summary,
         ),
     )
 

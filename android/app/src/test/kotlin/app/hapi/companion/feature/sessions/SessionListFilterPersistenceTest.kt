@@ -135,11 +135,30 @@ class SessionListFilterPersistenceTest {
     }
 
     @Test
-    fun `a bare order store keeps the filters transient`() = runTest {
+    fun `replacement with default filters updates an already open view model`() = runTest {
+        val store = RecordingOrderStore().apply {
+            statusFlow.value = SessionListStatus.Archived
+            unreadFlow.value = true
+        }
+        val viewModel = buildViewModel(store)
+        runCurrent()
+        assertEquals(SessionListStatus.Archived, viewModel.uiState.value.statusFilter)
+        assertEquals(true, viewModel.uiState.value.unreadOnly)
+
+        // Real DataStore emits these values when a backup removes the stored keys.
+        store.statusFlow.value = SessionListStatus.All
+        store.unreadFlow.value = false
+        runCurrent()
+        assertEquals(SessionListStatus.All, viewModel.uiState.value.statusFilter)
+        assertEquals(false, viewModel.uiState.value.unreadOnly)
+    }
+
+    @Test
+    fun `an in-memory order store keeps filters available without DataStore`() = runTest {
         val viewModel = buildViewModel(InMemorySessionListOrderStore())
         runCurrent()
 
-        // In-memory default, no persistence writes anywhere.
+        // In-memory default; no persistent writes.
         assertEquals(SessionListStatus.All, viewModel.uiState.value.statusFilter)
         assertEquals(false, viewModel.uiState.value.unreadOnly)
 

@@ -43,7 +43,7 @@ class ScheduleSpecificFieldsTest {
                 Surface {
                     ChatComposer(
                         state = ComposerUiState(text = "", isSending = false, canSteer = false),
-                        onTextChange = { _, _, _ -> },
+                        onTextChange = {},
                         onSend = {},
                         onSendSteer = {},
                         onAbort = {},

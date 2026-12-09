@@ -139,7 +139,7 @@
     <!-- The web's `settings.hub.description`: the line a phone's settings index opens with. -->
     <string name="settings_hub_description">Choose a category to adjust HAPI to your workflow.</string>
     <string name="settings_category_general">General</string>
-    <string name="settings_category_general_summary">Appearance, language, and about</string>
+    <string name="settings_category_general_summary">Appearance, language, and hub settings</string>
     <string name="settings_category_display">Display</string>
     <string name="settings_category_display_summary">Session list, session metadata, and font size</string>
     <string name="settings_section_display_sessions">Session list</string>
@@ -186,6 +186,11 @@
     <string name="settings_display_meta_worktree">Worktree branch</string>
     <string name="settings_section_display_typography">Typography</string>
     <string name="settings_display_font_scale">Font scale</string>
+    <string name="settings_display_terminal_font_size">Terminal font size</string>
+    <string name="settings_display_terminal_font_option">%1$d sp</string>
+    <string name="settings_display_app_badge">App icon badge</string>
+    <string name="settings_display_app_badge_description">Show unread sessions for the active hub. Supported launchers show a dot or a count.</string>
+    <string name="settings_display_app_badge_notifications">Open notification settings to enable the badge</string>
     <string name="settings_category_chat">Chat</string>
     <string name="settings_category_chat_summary">Message input, tool cards, and conversation colors</string>
     <string name="settings_section_chat_input">Input</string>
@@ -285,12 +290,14 @@
     <string name="settings_storage_summary">Hub database size on disk</string>
 
     <string name="settings_section_about">About</string>
+    <string name="settings_category_about_summary">Website, version, and settings backup</string>
     <string name="settings_about_website">Website</string>
-    <string name="settings_about_backup_title">Settings</string>
-    <string name="settings_about_backup_description">Stored on this device only.</string>
+    <string name="settings_about_backup_title">Settings backup</string>
+    <string name="settings_about_backup_description">Transfer device settings between Web and Android. Import replaces the supported settings.</string>
     <string name="settings_about_backup_export">Export</string>
     <string name="settings_about_backup_import">Import</string>
     <string name="settings_about_backup_import_error">This file is not a HAPI settings export.</string>
+    <string name="settings_about_backup_export_error">The settings backup could not be saved.</string>
     <string name="settings_about_backup_imported">Settings imported.</string>
     <string name="settings_app_version">App version</string>
     <string name="settings_protocol_version">Protocol version</string>
@@ -530,6 +537,12 @@
     <string name="channel_ready_desc">An agent finished and is waiting for input</string>
     <string name="channel_other">Other notifications</string>
     <string name="channel_other_desc">Other updates from HAPI</string>
+    <string name="channel_app_badge">Unread sessions</string>
+    <string name="channel_app_badge_desc">Silent notification for the app icon badge</string>
+    <plurals name="app_badge_unread_sessions">
+        <item quantity="one">%1$d unread session</item>
+        <item quantity="other">%1$d unread sessions</item>
+    </plurals>
     <string name="notif_action_allow">Allow</string>
     <string name="notif_action_deny">Deny</string>
     <string name="notif_action_reply">Reply</string>
