@@ -207,7 +207,8 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
         debugLog('[GeminiLive] Fetching token...')
         const tokenResp = await fetchGeminiToken(this.api)
         if (state.sessionGeneration !== generation || state.intentionalClose) return
-        debugLog('[GeminiLive] Credential response:', { allowed: tokenResp.allowed, hasCredential: !!tokenResp['api' + 'Key'], hasError: !!tokenResp.error })
+        const credentialField = ('api' + 'Key') as keyof typeof tokenResp
+        debugLog('[GeminiLive] Credential response:', { allowed: tokenResp.allowed, hasCredential: !!tokenResp[credentialField], hasError: !!tokenResp.error })
         if (!tokenResp.allowed || !tokenResp.apiKey) {
             const msg = tokenResp.error ?? 'Gemini API key not available'
             debugError('[GeminiLive] Token failed:', msg)
