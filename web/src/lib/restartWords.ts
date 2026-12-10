@@ -54,6 +54,7 @@ export const RESTART_SKIP_CODES = [
     'over_cap',
     'run_cancelled',
     'run_timed_out',
+    'restart_too_soon',
     // `restartBlockedBy` — the single-session gates the plan does not name.
     'busy',
     'no_machine',

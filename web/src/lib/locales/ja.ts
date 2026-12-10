@@ -1959,6 +1959,7 @@ export default {
   'settings.machines.restartAll.skip.session_job_running': 'バックグラウンドジョブが動作中です',
   'settings.machines.restartAll.skip.archived': 'アーカイブ済みです',
   'settings.machines.restartAll.skip.stop_in_flight': '停止処理中です',
+  'settings.machines.restartAll.skip.restart_too_soon': '直前に再起動されたばかりなので、今回は見送ります',
   'settings.machines.restartAll.skip.end_in_flight': 'プロセスの終了処理中です',
   'settings.machines.restartAll.skip.runner_not_on_installed_build': 'runner がまだインストール済みビルドではありません',
   'settings.machines.restartAll.skip.permission_needed': 'まず {machine} で新しい dsh セッションを開き、「書類」を許可してください',

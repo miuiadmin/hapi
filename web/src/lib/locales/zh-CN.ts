@@ -2075,6 +2075,7 @@ export default {
   'settings.machines.restartAll.skip.session_job_running': '它有后台任务在跑',
   'settings.machines.restartAll.skip.archived': '它已归档',
   'settings.machines.restartAll.skip.stop_in_flight': '正在停止它',
+  'settings.machines.restartAll.skip.restart_too_soon': '它刚刚重启过，这次先跳过',
   'settings.machines.restartAll.skip.end_in_flight': '它的进程正在被断开',
   'settings.machines.restartAll.skip.runner_not_on_installed_build': '它的 runner 还没在已安装的构建上',
   'settings.machines.restartAll.skip.permission_needed': '先在 {machine} 新开一个 dsh 会话并允许「文稿」',

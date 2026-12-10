@@ -43,6 +43,8 @@ export type RestartSkipReason =
      */
     | 'run_cancelled'
     | 'run_timed_out'
+    /** Refused because the same session was restarted a moment ago: a run says so as a skip, not as a failure. */
+    | 'restart_too_soon'
 
 /**
  * A session as the plan reads it: the fields the gates look at, nothing else.

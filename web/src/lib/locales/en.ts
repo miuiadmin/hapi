@@ -2071,6 +2071,7 @@ export default {
   'settings.machines.restartAll.skip.session_job_running': 'A background job is running in it',
   'settings.machines.restartAll.skip.archived': 'It is archived',
   'settings.machines.restartAll.skip.stop_in_flight': 'It is being stopped',
+  'settings.machines.restartAll.skip.restart_too_soon': 'it was restarted a moment ago; this one is left for later',
   'settings.machines.restartAll.skip.end_in_flight': 'Its process is already being ended',
   'settings.machines.restartAll.skip.runner_not_on_installed_build': 'Its runner is not on the installed build yet',
   'settings.machines.restartAll.skip.permission_needed': 'Open a new dsh session on {machine} and allow "Documents" first',

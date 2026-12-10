@@ -2077,6 +2077,7 @@ export default {
   'settings.machines.restartAll.skip.session_job_running': 'В ней работает фоновая задача',
   'settings.machines.restartAll.skip.archived': 'Она в архиве',
   'settings.machines.restartAll.skip.stop_in_flight': 'Её останавливают',
+  'settings.machines.restartAll.skip.restart_too_soon': 'его перезапускали мгновение назад; этот раз пропущен',
   'settings.machines.restartAll.skip.end_in_flight': 'Её процесс уже завершают',
   'settings.machines.restartAll.skip.runner_not_on_installed_build': 'Её runner ещё не на установленной сборке',
   'settings.machines.restartAll.skip.permission_needed': 'Сначала откройте новую сессию dsh на машине {machine} и разрешите «Документы»',
