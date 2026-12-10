@@ -60,7 +60,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -428,8 +431,13 @@ private fun ModeToggleRow(state: FileViewerUiState, viewModel: FileViewerViewMod
     }
 }
 
+/**
+ * One of the viewer's modes (diff / file, unstaged / staged, source / preview). Web `terminal.tsx`'s segmented
+ * buttons carry `aria-pressed`; here the chip is a tab of its toggle group, so it says both what it is
+ * ([Role.Tab]) and whether it is the one showing ([selected]) — a colour alone says neither to a reader.
+ */
 @Composable
-private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+internal fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = MaterialTheme.hapi
     Text(
         text = label,
@@ -442,6 +450,10 @@ private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
                 shape = RoundedCornerShape(50),
             )
             .clickable(onClick = onClick)
+            .semantics {
+                role = Role.Tab
+                this.selected = selected
+            }
             .padding(horizontal = 10.dp, vertical = 4.dp),
     )
 }
@@ -831,11 +843,17 @@ private fun ImageContent(
     }
 }
 
+/**
+ * The content skeleton (`FileContentSkeleton` in the web): `role="status" aria-live="polite"` with its label in
+ * an `sr-only` span, so the reader is told what is being read rather than finding a bare spinner.
+ */
 @Composable
-private fun LoadingBlock() {
+internal fun LoadingBlock(label: String = stringResource(R.string.files_viewer_loading_file)) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .testTag("file-loading")
+            .semantics { contentDescription = label; liveRegion = LiveRegionMode.Polite }
             .padding(top = 48.dp),
         contentAlignment = Alignment.Center,
     ) {

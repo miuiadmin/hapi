@@ -53,7 +53,10 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -799,10 +802,17 @@ private fun SegmentedRow(
     ) {
         options.forEach { (value, label) ->
             val active = value == selected
+            // Web `terminal.tsx` (`inputMode`, `directKeyPage`): the two branches of one segmented control are
+            // `aria-pressed` buttons of a `role="group"`. Here each is a tab of that group, so a reader is told
+            // both what it is and which one is showing — the filled look says neither on its own.
+            val tabSemantics = Modifier.semantics {
+                role = Role.Tab
+                this.selected = active
+            }
             if (active) {
                 Button(
                     onClick = { onSelect(value) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).then(tabSemantics),
                     contentPadding = PaddingValues(horizontal = 4.dp),
                 ) {
                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -810,7 +820,7 @@ private fun SegmentedRow(
             } else {
                 OutlinedButton(
                     onClick = { onSelect(value) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).then(tabSemantics),
                     contentPadding = PaddingValues(horizontal = 4.dp),
                 ) {
                     Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)

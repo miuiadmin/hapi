@@ -52,7 +52,7 @@ internal enum class WebSettingsKey(val storageKey: String, val webOnly: Boolean 
     SESSION_UNREAD_ONLY("hapi-session-list-unread-only"),
     LEGACY_ACTIVE_ONLY("hapi-show-active-sessions-only"),
     SESSION_PREVIEW_LIMIT("hapi-session-preview-limit"),
-    MACHINE_LABELS("hapi-machine-labels", webOnly = true),
+    MACHINE_LABELS("hapi-machine-labels"),
     DIRECTORY_SORT("hapi-directory-sort"),
     SHOW_HIDDEN("hapi:workspaceBrowserShowHidden"),
     VOICE_MODE("hapi-voice-mode"),

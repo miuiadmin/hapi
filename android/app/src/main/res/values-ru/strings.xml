@@ -581,6 +581,7 @@
     <string name="sessions_filter_unknown_machine">Неизвестная машина</string>
     <string name="sessions_machine_health_load">Нагрузка (1м) %1$s</string>
     <string name="sessions_machine_health_disk">Диск %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_disk_inline">Диск</string>
     <string name="sessions_machine_health_uptime">работает %1$s</string>
     <string name="sessions_machine_health_status_healthy">В норме — есть место для новых агентов</string>
     <string name="sessions_machine_health_status_elevated">Повышенная — новые агенты могут работать медленнее</string>
@@ -606,6 +607,7 @@
     <string name="sessions_view_status_active">Только активные</string>
     <string name="sessions_view_status_archived">Только архивные</string>
     <string name="sessions_view_unread_only">Только непрочитанные</string>
+    <string name="sessions_view_active_only">Активные сейчас</string>
     <string name="sessions_view_date">Дата обновления</string>
     <string name="sessions_machine_filter_label">Фильтр сессий по машине</string>
     <string name="sessions_view_reset">Сбросить</string>
@@ -851,7 +853,7 @@
     <string name="sessions_empty_title">Сессий пока нет</string>
     <string name="sessions_empty_loading_hint">Получение списка сессий с хаба.</string>
     <string name="sessions_empty_offline_hint">Потяните, чтобы повторить, когда вернётесь онлайн.</string>
-    <string name="sessions_empty_hint">Запустите агента через CLI hapi, и он появится здесь.</string>
+    <string name="sessions_empty_hint">Начните сессию в любой папке рабочего пространства или сначала просмотрите каталоги.</string>
     <!-- Web `sessions.empty.startSession` / `sessions.empty.browse`: две кнопки пустого состояния. -->
     <string name="sessions_empty_start">Запустить сессию</string>
     <string name="sessions_empty_browse">Просмотр рабочего пространства</string>
@@ -972,6 +974,7 @@
     <string name="chat_loading_older">Загрузка старых сообщений…</string>
     <string name="chat_load_failed_title">Не удалось загрузить эту сессию</string>
     <string name="chat_load_failed_hint">Проверьте подключение к хабу и попробуйте снова.</string>
+    <string name="chat_load_latest_failed">Не удалось загрузить последние сообщения</string>
     <string name="chat_empty_title">Сообщений пока нет</string>
     <string name="chat_empty_hint">Сообщения появятся здесь по мере работы агента.</string>
 
@@ -1485,6 +1488,8 @@
     <string name="files_viewer_unknown_path">Неизвестный путь</string>
     <string name="files_viewer_missing_path">Путь к файлу не указан.</string>
     <string name="files_viewer_loading_file">Загрузка файла…</string>
+    <string name="files_loading_git">Загрузка статуса Git…</string>
+    <string name="files_loading_directory">Загрузка файлов…</string>
     <string name="files_viewer_expand_error">Показать сообщение об ошибке целиком</string>
     <string name="files_viewer_collapse_error">Свернуть сообщение об ошибке</string>
     <!-- Web `files.changes.expandError` / `files.changes.collapseError`: the 変更 tab's git error line, folded to one line. -->

@@ -1356,6 +1356,12 @@ internal fun ChatScreen(
                         windowWarning != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
                             DegradedBanner(localizedWindowWarningRes(windowWarning), viewModel::retry)
                         }
+                        // Web `messages-load-failed`: rows are on screen, so the failure is said over them —
+                        // and it stays said while its own retry is out (`state.warning` is cleared for the
+                        // attempt, the card is not), instead of trading places with the syncing pill.
+                        state.tailLoadFailed -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
+                            DegradedBanner(R.string.chat_load_latest_failed, viewModel::retry)
+                        }
                         !state.isInitialLoading && !loadFailed && state.isSyncingTail &&
                             state.blocks.isNotEmpty() && state.warning == null ->
                             Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) { SyncingTailPill() }

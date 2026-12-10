@@ -22,6 +22,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -42,6 +43,7 @@ import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.theme.hapi
+import kotlinx.coroutines.launch
 
 /**
  * General settings: appearance, language, notifications, and settings for
@@ -89,7 +91,10 @@ fun SettingsGeneralScreen(
     val pushSupported = remember { PushBinding.isAvailable(context) }
     // Re-read with the permission: the system Settings page is where channels change too.
     val channels = remember(permission.value) { pushChannelStates(context) }
-    var permissionRequested by rememberSaveable { mutableStateOf(false) }
+    val pushScope = rememberCoroutineScope()
+    // Persisted, not per composition: a denied request is a fact about this
+    // device, so re-entering the page still points at the system settings.
+    val permissionRequested by graph.pushNotificationPrefs.permissionRequested.collectAsState(initial = false)
 
     SettingsGeneralContent(
         theme = theme,
@@ -121,7 +126,7 @@ fun SettingsGeneralScreen(
             // The OS prompt goes out from the tap itself; a decline is read
             // as denied once the screen resumes (the permission stays ungranted).
             if (enabled && permission.value == PushNotificationPermission.NOT_GRANTED) {
-                permissionRequested = true
+                pushScope.launch { graph.pushNotificationPrefs.markPermissionRequested() }
                 notificationAccess.requestPermission()
             }
             pushToggle.setEnabled(enabled)

@@ -19,6 +19,7 @@ import app.hapi.companion.feature.settings.WebSettingsKey.*
 import app.hapi.companion.feature.terminal.DataStoreTerminalFontPrefs
 import app.hapi.companion.feature.terminal.TerminalFontSizes
 import app.hapi.companion.ui.theme.ColorThemePreset
+import app.hapi.data.store.MachineLabelStore
 import app.hapi.protocol.chat.SessionExportFormat
 import app.hapi.protocol.wire.SessionListOrder
 import app.hapi.protocol.wire.SessionListSort
@@ -68,6 +69,10 @@ internal class SettingsBackupGateway(
 
         val map = buildMap {
             for ((key, value) in residual) if (key.webOnly) put(key, value)
+            // Machine names are a native setting now (P6n): the cache is
+            // transferred as it stands, so a reinstall keeps the labels a
+            // machine that is offline would otherwise lose.
+            prefs[MachineLabelStore.LABELS_KEY]?.let { put(MACHINE_LABELS, it) }
             put(APPEARANCE, theme.mode.storageKey)
             put(COLOR_THEME, theme.preset.storageKey)
             val colors = ThemePrefs.readColors(prefs)
@@ -197,6 +202,9 @@ internal class SettingsBackupGateway(
         val shortcuts = ChatShortcuts.decodeJson(settings[CHAT_SHORTCUTS])
         val shortcutsJson = shortcuts.takeUnless { it == ChatShortcuts.DEFAULT }?.let { ChatShortcuts.encodeJson(it) }
         val groups = SessionGroupDisplayPrefs.decode(settings[GROUP_SETTINGS])
+        // Only a readable string map is a label cache; anything else imports as
+        // no cache at all (the export then writes nothing for it).
+        val machineLabels = MachineLabelStore.sanitize(settings[MACHINE_LABELS])
         val residual = SettingsBackupPassthrough.prepare(settings)
 
         return { prefs ->
@@ -223,6 +231,7 @@ internal class SettingsBackupGateway(
                 },
             )
             DataStoreSessionGroupDisplayPrefs.write(prefs, hubUrl, groups)
+            prefs.setOrRemove(MachineLabelStore.LABELS_KEY, machineLabels)
             SettingsBackupPassthrough.write(prefs, residual)
         }
     }

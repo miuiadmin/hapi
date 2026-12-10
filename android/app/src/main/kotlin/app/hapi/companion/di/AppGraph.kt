@@ -54,6 +54,7 @@ import app.hapi.companion.feature.share.ShareInbox
 import app.hapi.companion.feature.share.SharedInput
 import java.io.File
 import app.hapi.data.push.EncryptedPrefsPushIdentityStore
+import app.hapi.data.store.MachineLabelStore
 import app.hapi.data.push.PushIdentityManager
 import app.hapi.data.push.PushMessageDecoder
 import app.hapi.companion.push.PushBinding
@@ -192,6 +193,14 @@ class AppGraph(context: Context) {
      * a build without Firebase would.
      */
     val pushNotificationPrefs: PushNotificationPrefs = DataStorePushNotificationPrefs(appContext.hapiDataStore)
+
+    /**
+     * Machine id → name cache (web `useMachineLabels`' `hapi-machine-labels`
+     * localStorage twin): the app-wide store, so a machine that goes offline
+     * keeps its name across hub switches, and a settings import refreshes
+     * every reader. Also the key the settings backup transfers.
+     */
+    val machineLabelStore: MachineLabelStore = MachineLabelStore(appContext.hapiDataStore, scope)
 
     val chatShortcutsPrefs: ChatShortcutsPrefs = DataStoreChatShortcutsPrefs(appContext.hapiDataStore)
 
@@ -599,6 +608,9 @@ class AppGraph(context: Context) {
                 authEvents = authEvents,
                 context = appContext,
                 fallbackUrls = fallbackUrls,
+                // Machine names are per install, not per hub (web reads one
+                // localStorage map): the same store survives a hub switch.
+                machineLabelStore = machineLabelStore,
                 // The export dialog's format choice is one app-wide
                 // preference (web localStorage twin), shared by every hub;
                 // only the fetcher is per-hub.

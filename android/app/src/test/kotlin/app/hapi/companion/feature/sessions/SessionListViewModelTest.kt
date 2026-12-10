@@ -160,6 +160,9 @@ private class FakeSessionStore : SessionListStore {
 private class FakeMachineStore : MachineListStore {
     val backing = MutableStateFlow<List<Machine>>(emptyList())
     override val machines: StateFlow<List<Machine>> = backing
+    /** What the machine-name cache holds (web `hapi-machine-labels`); empty = no cache. */
+    val labelCache = MutableStateFlow<Map<String, String>>(emptyMap())
+    override val machineLabels: StateFlow<Map<String, String>> = labelCache
     var refreshes = 0
 
     override suspend fun refresh() {
@@ -501,6 +504,31 @@ class SessionListViewModelTest {
     }
 
     @Test
+    fun `a machine that went offline keeps its cached name instead of its id prefix`() = runTest {
+        val (viewModel, sessions, machines) = buildViewModel()
+        // The cache remembers the name the machine had while it was online; the
+        // live list only carries the machines that still run (web
+        // `useMachineLabels`: live wins, the cache fills in for a gone row).
+        machines.labelCache.value = mapOf("retired" to "Laptop", "m1" to "old name")
+        machines.backing.value = listOf(machine("m1", "m1-host", "Devbox"))
+        sessions.set(summary("s1", machineId = "retired"), summary("s2", machineId = "m1"))
+
+        val filters = viewModel.uiState.first { it.rows.size == 2 }.machineFilters.associateBy { it.id }
+        assertEquals("Laptop", filters.getValue("retired").label)
+        // A known name is a name: the fallback wording ("Machine <id>") is not used.
+        assertFalse(filters.getValue("retired").unnamed)
+        // …and the live row still wins over its stale cached name.
+        assertEquals("Devbox", filters.getValue("m1").label)
+
+        // A machine with neither a row nor a cached name is the unnamed one.
+        sessions.set(summary("s1", machineId = "retired"), summary("s3", machineId = "nobody"))
+        val after = viewModel.uiState.first { state -> state.machineFilters.any { it.id == "nobody" } }
+            .machineFilters.associateBy { it.id }
+        assertEquals("nobody", after.getValue("nobody").label)
+        assertTrue(after.getValue("nobody").unnamed)
+    }
+
+    @Test
     fun `machine filters surface machine health with worst tone`() = runTest {
         val (viewModel, sessions, machines) = buildViewModel()
         machines.backing.value = listOf(
@@ -593,6 +621,121 @@ class SessionListViewModelTest {
         assertNull(state.activeMachineFilter)
         // A single machine is not worth naming on every row.
         assertEquals(listOf("repo/app", "repo/app"), state.rows.map { it.projectLabel })
+    }
+
+    @Test
+    fun `a lone machine keeps a summary row with its count and health even with no sessions`() = runTest {
+        val (viewModel, sessions, machines) = buildViewModel()
+        machines.backing.value = listOf(
+            machine(
+                "solo", "solo.local", "Solo",
+                health = MachineHealth(
+                    collectedAt = 1,
+                    cpuPercent = 12.0,
+                    memoryPercent = 45.0,
+                    diskTotalBytes = 512 * GIB,
+                    diskUsedBytes = 162 * GIB,
+                    diskAvailableBytes = 350 * GIB,
+                ),
+            ),
+        )
+        // A fresh pair: the hub lists its machine and has no sessions yet. The
+        // row still shows, counted 0, so its health is not hidden (#1259).
+        val empty = viewModel.uiState.first { it.machineSummary != null }
+        val summary = empty.machineSummary!!
+        assertEquals("solo", summary.id)
+        assertEquals("Solo", summary.label)
+        assertEquals(0, summary.sessionCount)
+        assertEquals("CPU 12% · Mem 45%", summary.health?.label)
+        assertEquals(MachineHealthUi.Tone.OK, summary.health?.tone)
+        assertEquals(32, summary.health?.disk?.percent)
+        assertFalse(empty.hasMachineFilters, "one machine is nothing to filter")
+
+        sessions.set(summary("s1", machineId = "solo"), summary("s2", machineId = "solo"))
+        val listed = viewModel.uiState.first { it.rows.size == 2 }.machineSummary!!
+        assertEquals(2, listed.sessionCount)
+        assertEquals("Solo", listed.label)
+
+        // Two machines: the chips filter instead, and the summary row goes.
+        sessions.set(summary("s1", machineId = "solo"), summary("s2", machineId = "other"))
+        val several = viewModel.uiState.first { it.machineFilters.size == 2 }
+        assertNull(several.machineSummary)
+        assertEquals(2, several.machineFilterTotal, "the All chip counts every session")
+    }
+
+    @Test
+    fun `active now filters rows counts as a filter and clears with reset`() = runTest {
+        val (viewModel, sessions) = buildViewModel()
+        sessions.set(summary("live", active = true), summary("gone"))
+        val all = viewModel.uiState.first { it.rows.size == 2 }
+        assertFalse(all.hasActiveFilters)
+        assertFalse(all.isCustomized, "the default view leaves the toolbar unmarked")
+
+        viewModel.setActiveOnly(true)
+        val lensed = viewModel.uiState.first { it.showActiveOnly }
+        assertEquals(listOf("live"), lensed.rows.map { it.id })
+        // Web counts the lens in `customized`: the toolbar carries its dot.
+        assertTrue(lensed.hasActiveFilters)
+        assertTrue(lensed.isCustomized)
+
+        // Clear drops it with the rest of the filters.
+        viewModel.clearFilters()
+        val cleared = viewModel.uiState.first { !it.showActiveOnly }
+        assertEquals(setOf("live", "gone"), cleared.rows.map { it.id }.toSet())
+        assertFalse(cleared.hasActiveFilters)
+
+        // So does Reset.
+        viewModel.setActiveOnly(true)
+        viewModel.uiState.first { it.showActiveOnly }
+        viewModel.resetView()
+        assertFalse(viewModel.uiState.first { !it.showActiveOnly }.showActiveOnly)
+        // …and nothing of it is persisted: a new list on the same stores starts clear.
+        val (otherHome) = buildViewModel(sessions)
+        assertFalse(otherHome.uiState.first { it.rows.size == 2 }.showActiveOnly)
+    }
+
+    @Test
+    fun `a directory whose sessions all float keeps an action-only header`() = runTest {
+        val (viewModel, sessions) = buildViewModel(nowMs = { 1_000_000L })
+        sessions.set(
+            summary("a1", active = true, thinking = true, path = "/repo/alpha", machineId = "m1", updatedAt = 300),
+            summary("a2", active = true, thinking = true, path = "/repo/alpha", machineId = "m1", updatedAt = 290),
+            summary("b1", active = true, path = "/repo/beta", machineId = "m1", updatedAt = 200),
+        )
+        val plain = viewModel.uiState.first { it.rows.size == 3 }
+        assertTrue(plain.sections.none { it.kind == SessionSectionKind.ACTION_ONLY }, "nothing floats, nothing is left over")
+
+        viewModel.setPinInProgress(true)
+        val floating = viewModel.uiState.first { it.pinInProgress && it.sections.any { it.kind == SessionSectionKind.IN_PROGRESS } }
+        val leftovers = floating.sections.filter { it.kind == SessionSectionKind.ACTION_ONLY }
+        // Alpha floated away entirely; its header stays, rowless, with its key.
+        assertEquals(listOf("m1::/repo/alpha"), leftovers.map { it.key })
+        assertEquals("repo/alpha", leftovers.single().displayName)
+        assertTrue(leftovers.single().rows.isEmpty())
+        assertEquals(setOf("a1", "a2"), floating.sections.first { it.kind == SessionSectionKind.IN_PROGRESS }.rows.map { it.id }.toSet())
+
+        // A search shows only what it matched: the leftover header is not there.
+        viewModel.setSearchQuery("beta")
+        val searching = viewModel.uiState.first { it.isSearching && it.rows.size == 1 }
+        assertTrue(searching.sections.none { it.kind == SessionSectionKind.ACTION_ONLY })
+        viewModel.setSearchQuery("")
+
+        // Archiving the whole directory: its rows stop floating, so the
+        // leftover header goes and a real group takes its place (Show = All).
+        sessions.set(
+            summary("a1", path = "/repo/alpha", machineId = "m1", updatedAt = 300, lifecycleState = "archived"),
+            summary("a2", path = "/repo/alpha", machineId = "m1", updatedAt = 290, lifecycleState = "archived"),
+            summary("b1", active = true, path = "/repo/beta", machineId = "m1", updatedAt = 200),
+        )
+        val archived = viewModel.uiState.first { it.pinInProgress && it.rows.size == 3 && it.sections.none { s -> s.kind == SessionSectionKind.IN_PROGRESS } }
+        assertTrue(archived.sections.none { it.kind == SessionSectionKind.ACTION_ONLY })
+        assertTrue(archived.sections.any { it.kind == SessionSectionKind.DIRECTORY && it.key == "m1::/repo/alpha" })
+
+        // …and with the archived rows out of view, nothing of the directory is left at all.
+        viewModel.setStatusFilter(SessionListStatus.Active)
+        val activeOnly = viewModel.uiState.first { it.statusFilter == SessionListStatus.Active }
+        assertEquals(listOf("b1"), activeOnly.rows.map { it.id })
+        assertTrue(activeOnly.sections.none { it.key?.contains("/repo/alpha") == true })
     }
 
     @Test
@@ -1525,14 +1668,17 @@ class SessionListViewModelTest {
         viewModel.setPinInProgress(true)
         val state = viewModel.uiState.first { it.pinInProgress && it.rows.size == 3 }
         assertEquals(
-            listOf(SessionSectionKind.IN_PROGRESS, SessionSectionKind.DIRECTORY),
+            listOf(SessionSectionKind.IN_PROGRESS, SessionSectionKind.DIRECTORY, SessionSectionKind.ACTION_ONLY),
             state.sections.map { it.kind },
         )
         assertEquals(listOf("think"), state.sections[0].rows.map { it.id })
-        // The floated row leaves its group (which had nothing else); lib keeps
-        // both its rows — the connected, quiet one is not in progress.
+        // The floated row leaves its group (which had nothing else) — and that
+        // directory keeps a rowless header of its own (web `actionOnlyGroups`).
+        // Lib keeps both its rows: the connected, quiet one is not in progress.
         assertEquals(listOf("quiet", "gone"), state.sections[1].rows.map { it.id })
         assertEquals("repo/lib", state.sections[1].title)
+        assertTrue(state.sections[2].rows.isEmpty())
+        assertEquals("repo/app", state.sections[2].displayName)
         assertEquals(state.rows.size, state.sections.sumOf { it.rows.size })
     }
 

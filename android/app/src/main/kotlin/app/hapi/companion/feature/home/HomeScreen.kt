@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.home
 
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -22,11 +23,14 @@ import app.hapi.companion.feature.sessions.CreateBotDialog
 import app.hapi.companion.feature.sessions.FueFeature
 import app.hapi.companion.feature.sessions.FuePrefs
 import app.hapi.companion.feature.sessions.FueStatus
+import app.hapi.companion.feature.sessions.MachineStrip
 import app.hapi.companion.feature.sessions.MarkAllReadDialog
 import app.hapi.companion.feature.sessions.SessionExportSupport
 import app.hapi.companion.feature.sessions.SessionListScreen
+import app.hapi.companion.feature.sessions.SessionListUiState
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.SessionViewMenu
+import app.hapi.companion.feature.sessions.machineStripFor
 import app.hapi.companion.feature.sessions.status
 import app.hapi.data.store.BotListState
 import app.hapi.companion.ui.components.FueCalloutTexts
@@ -36,6 +40,22 @@ import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 import kotlinx.coroutines.launch
 
+
+/**
+ * The header's machine line (web `MachineSummaryRow`'s name and count): the
+ * machine a filter selects, or the hub's only one — null when several machines
+ * are listed unfiltered (naming one would be a guess), and null while the list
+ * itself names it, which its chips and summary row do from 768dp of pane width
+ * ([machineStripFor]). The phone keeps the line; the wide layout does not say
+ * the same thing twice.
+ */
+internal fun headerMachineLine(widthDp: Int, state: SessionListUiState): Pair<String, Int>? {
+    if (machineStripFor(widthDp, state) != MachineStrip.NONE) return null
+    val named = state.activeMachineFilter?.let { id -> state.machineFilters.firstOrNull { it.id == id } }
+        ?: state.machineFilters.singleOrNull()
+        ?: state.machineSummary
+    return named?.let { it.label to it.sessionCount }
+}
 
 /** Session list with a full-width search mode and the sort and filter menu under the header's button. */
 @Composable
@@ -71,13 +91,6 @@ fun HomeScreen(
     val botListState by viewModel.botListState.collectAsState()
     val machines by viewModel.machinesList.collectAsState()
     val botsSupported = botListState is BotListState.Loaded
-    // The web header's summary line (`MachineSummaryRow`): the machine's name
-    // and session count — the one a filter selects, or the hub's only machine.
-    val machineLine = remember(state.machineFilters, state.activeMachineFilter) {
-        val filters = state.machineFilters
-        (state.activeMachineFilter?.let { id -> filters.firstOrNull { it.id == id } } ?: filters.singleOrNull())
-            ?.let { it.label to it.sessionCount }
-    }
     var searchExpanded by rememberSaveable(activeHubUrl) { mutableStateOf(state.searchQuery.isNotEmpty()) }
     var viewMenuOpen by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
     var showSignOutConfirm by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
@@ -114,89 +127,100 @@ fun HomeScreen(
         null
     }
 
-    Scaffold(
-        topBar = {
-            HomeTopBar(
-                activeHubUrl = activeHubUrl,
-                pairedHubs = pairedHubs,
-                // Web's dot: any filter or a non-default order.
-                hasActiveFilters = state.isCustomized,
-                connectionStatus = state.connectionStatus,
-                searchExpanded = searchExpanded,
-                searchQuery = state.searchQuery,
-                onOpenSearch = { searchExpanded = true },
-                onSearchQueryChange = viewModel::setSearchQuery,
-                // The search's scope toggle (web's metadata/content switch):
-                // the mode rides in uiState, switching keeps the query text.
-                searchMode = state.searchMode,
-                onSearchModeChange = viewModel::setSearchMode,
-                // Include/exclude for the metadata search (web `searchMatchMode`):
-                // the leading menu beside the scope endcap.
-                searchMatchMode = state.searchMatchMode,
-                onSearchMatchModeChange = viewModel::setSearchMatchMode,
-                contentSearchAvailable = viewModel.contentSearchAvailable,
-                onCloseSearch = {
-                    viewModel.setSearchQuery("")
-                    searchExpanded = false
-                },
-                onOpenFilters = { viewMenuOpen = true },
-                onSwitchHub = onSwitchHub,
-                onPairAnotherHub = onPairAnotherHub,
-                onOpenSettings = onOpenSettings,
-                onSignOut = { showSignOutConfirm = true },
-                onNewSession = onNewSession,
-                onBrowse = onBrowse,
-                onNewBot = if (botsSupported) { { createBotOpen = true } } else null,
-                machine = machineLine,
-                // First-sighting badges on the sort & filter button and, inside the
-                // search field, on the scope endcap (web `useFue`).
-                fueAcknowledged = fueAcknowledged,
-                fueEngaging = fueEngaged,
-                onFueEngage = { feature -> fueEngaging = feature.storageKey },
-                onFueAcknowledge = acknowledgeFue,
-                viewMenuOpen = viewMenuOpen,
-                // A touch outside the menu, or outside the date picker it opens, closes it.
-                onViewMenuDismiss = { viewMenuOpen = false },
-                // Only while something is unread, as on the web.
-                markAllRead = if (state.unreadCount > 0) {
-                    state.unreadCount to { showMarkAllReadConfirm = true }
-                } else {
-                    null
-                },
-                viewMenu = {
-                    SessionViewMenu(
-                        state = state,
-                        onSelectSort = viewModel::setSort,
-                        onSetActiveFirst = viewModel::setActiveFirst,
-                        onSelectStatus = viewModel::setStatusFilter,
-                        onSetUnreadOnly = viewModel::setUnreadOnly,
-                        onSelectMachine = viewModel::setMachineFilter,
-                        onDateRangeChange = viewModel::setDateRange,
-                        onClearDates = viewModel::clearDateRange,
-                        onDismissRequest = { viewMenuOpen = false },
-                        onReset = viewModel::resetView,
-                        onSetWorkingOnly = viewModel::setWorkingOnly,
-                        onSetScratchlistOnly = viewModel::setScratchlistOnly,
-                        fueCallout = viewMenuFue,
-                    )
-                },
-            )
-        },
-    ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            connectionChrome?.let { GlobalConnectionBanner(it) }
-            runnerSkewChrome?.let { RunnerSkewBanner(it) }
-            SessionListScreen(
-                viewModel = viewModel,
-                onOpenSession = onOpenSession,
-                modifier = Modifier.fillMaxSize(),
-                sessionExport = sessionExport,
-                onNewSessionInGroup = onNewSessionInGroup,
-                // The web's empty state has the same two buttons its header does.
-                onNewSession = onNewSession,
-                onBrowse = onBrowse,
-                onForkSession = if (viewModel.sessionForkAvailable) viewModel::requestSessionFork else null,
-            )
+    // The list names the machine itself from 768dp (its chips, or the single
+    // machine's summary row); below it the header carries the name and count
+    // instead. The box is measured as this pane is, which is what the list gets.
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val machineLine = headerMachineLine(maxWidth.value.toInt(), state)
+        Scaffold(
+            topBar = {
+                HomeTopBar(
+                    activeHubUrl = activeHubUrl,
+                    pairedHubs = pairedHubs,
+                    // Web's dot: any filter or a non-default order.
+                    hasActiveFilters = state.isCustomized,
+                    connectionStatus = state.connectionStatus,
+                    searchExpanded = searchExpanded,
+                    searchQuery = state.searchQuery,
+                    onOpenSearch = { searchExpanded = true },
+                    onSearchQueryChange = viewModel::setSearchQuery,
+                    // The search's scope toggle (web's metadata/content switch):
+                    // the mode rides in uiState, switching keeps the query text.
+                    searchMode = state.searchMode,
+                    onSearchModeChange = viewModel::setSearchMode,
+                    // Include/exclude for the metadata search (web `searchMatchMode`):
+                    // the leading menu beside the scope endcap.
+                    searchMatchMode = state.searchMatchMode,
+                    onSearchMatchModeChange = viewModel::setSearchMatchMode,
+                    contentSearchAvailable = viewModel.contentSearchAvailable,
+                    onCloseSearch = {
+                        viewModel.setSearchQuery("")
+                        searchExpanded = false
+                    },
+                    onOpenFilters = { viewMenuOpen = true },
+                    onSwitchHub = onSwitchHub,
+                    onPairAnotherHub = onPairAnotherHub,
+                    onOpenSettings = onOpenSettings,
+                    onSignOut = { showSignOutConfirm = true },
+                    onNewSession = onNewSession,
+                    onBrowse = onBrowse,
+                    onNewBot = if (botsSupported) { { createBotOpen = true } } else null,
+                    machine = machineLine,
+                    // First-sighting badges on the sort & filter button and, inside the
+                    // search field, on the scope endcap (web `useFue`).
+                    fueAcknowledged = fueAcknowledged,
+                    fueEngaging = fueEngaged,
+                    onFueEngage = { feature -> fueEngaging = feature.storageKey },
+                    onFueAcknowledge = acknowledgeFue,
+                    viewMenuOpen = viewMenuOpen,
+                    // A touch outside the menu, or outside the date picker it opens, closes it.
+                    onViewMenuDismiss = { viewMenuOpen = false },
+                    // Only while something is unread, as on the web.
+                    markAllRead = if (state.unreadCount > 0) {
+                        state.unreadCount to { showMarkAllReadConfirm = true }
+                    } else {
+                        null
+                    },
+                    viewMenu = {
+                        SessionViewMenu(
+                            state = state,
+                            onSelectSort = viewModel::setSort,
+                            onSetActiveFirst = viewModel::setActiveFirst,
+                            onSelectStatus = viewModel::setStatusFilter,
+                            onSetUnreadOnly = viewModel::setUnreadOnly,
+                            // Web `sessions.view.activeOnly`: the transient "Active
+                            // now" lens, right under "Unread only". Reset clears it
+                            // with the other filters (`hasActiveFilters` counts it,
+                            // so the toolbar carries its dot).
+                            onSetActiveOnly = viewModel::setActiveOnly,
+                            onSelectMachine = viewModel::setMachineFilter,
+                            onDateRangeChange = viewModel::setDateRange,
+                            onClearDates = viewModel::clearDateRange,
+                            onDismissRequest = { viewMenuOpen = false },
+                            onReset = viewModel::resetView,
+                            onSetWorkingOnly = viewModel::setWorkingOnly,
+                            onSetScratchlistOnly = viewModel::setScratchlistOnly,
+                            fueCallout = viewMenuFue,
+                        )
+                    },
+                )
+            },
+        ) { padding ->
+            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                connectionChrome?.let { GlobalConnectionBanner(it) }
+                runnerSkewChrome?.let { RunnerSkewBanner(it) }
+                SessionListScreen(
+                    viewModel = viewModel,
+                    onOpenSession = onOpenSession,
+                    modifier = Modifier.fillMaxSize(),
+                    sessionExport = sessionExport,
+                    onNewSessionInGroup = onNewSessionInGroup,
+                    // The web's empty state has the same two buttons its header does.
+                    onNewSession = onNewSession,
+                    onBrowse = onBrowse,
+                    onForkSession = if (viewModel.sessionForkAvailable) viewModel::requestSessionFork else null,
+                )
+            }
         }
     }
 

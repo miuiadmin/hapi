@@ -35,6 +35,7 @@ import app.hapi.data.sse.VisibilityReporter
 import app.hapi.data.store.AgyCatalogAnnouncements
 import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenStore
+import app.hapi.data.store.MachineLabelStore
 import app.hapi.data.store.MachineStore
 import app.hapi.data.send.AbortedSendStore
 import app.hapi.data.send.AbortedSends
@@ -99,6 +100,12 @@ class HubGraph(
     /** Application context: Coil loader + cache/files roots derive from it. */
     context: Context,
     fallbackUrls: List<String> = emptyList(),
+    /**
+     * Machine id → name cache (web `useMachineLabels`' localStorage twin); the
+     * app-wide store, so a name survives hub switches. Null in tests that do
+     * not read labels.
+     */
+    machineLabelStore: MachineLabelStore? = null,
     /** Export-dialog format choice; the app-wide [AppGraph] store, shared by every hub (web localStorage twin). */
     sessionExportFormatStore: SessionExportFormatStore? = null,
     /** Telemetry device identity (once-per-install UUID); defaults to a fixed non-persisted id (tests). */
@@ -234,7 +241,7 @@ class HubGraph(
         invalidations = sessionStore.scratchlistInvalidations,
     )
 
-    val machineStore: MachineStore = MachineStore(session.api, scope, snapshotDir)
+    val machineStore: MachineStore = MachineStore(session.api, scope, snapshotDir, machineLabelStore)
 
     /** Web Machines badge source. Use the refreshed session token, not global settings or the pairing value. */
     suspend fun machineModelConfigStates(): Map<String, String> {

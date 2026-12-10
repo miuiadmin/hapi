@@ -46,6 +46,9 @@ dependencies {
     api(libs.okhttp)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
+    // MachineLabelStore: the machine id → name cache is one `hapi_prefs` entry
+    // (the key the settings backup transfers), so it shares the app-wide store.
+    api(libs.androidx.datastore.preferences)
     implementation(libs.androidx.security.crypto)
     implementation(libs.okhttp.sse)
 

@@ -584,6 +584,7 @@
     <string name="sessions_filter_unknown_machine">未知机器</string>
     <string name="sessions_machine_health_load">负载 (1 分钟) %1$s</string>
     <string name="sessions_machine_health_disk">存储占用 %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_disk_inline">存储</string>
     <string name="sessions_machine_health_uptime">已运行 %1$s</string>
     <string name="sessions_machine_health_status_healthy">健康 — 还可运行更多代理</string>
     <string name="sessions_machine_health_status_elevated">偏高 — 新代理可能变慢</string>
@@ -609,6 +610,7 @@
     <string name="sessions_view_status_active">仅活跃</string>
     <string name="sessions_view_status_archived">仅已归档</string>
     <string name="sessions_view_unread_only">仅未读</string>
+    <string name="sessions_view_active_only">当前活跃</string>
     <string name="sessions_view_date">日期</string>
     <string name="sessions_machine_filter_label">按机器筛选会话</string>
     <string name="sessions_view_reset">恢复默认</string>
@@ -854,7 +856,7 @@
     <string name="sessions_empty_title">还没有会话</string>
     <string name="sessions_empty_loading_hint">正在从 hub 获取会话列表。</string>
     <string name="sessions_empty_offline_hint">恢复网络后下拉重试。</string>
-    <string name="sessions_empty_hint">用 hapi CLI 启动一个智能体，会话就会出现在这里。</string>
+    <string name="sessions_empty_hint">在工作区任意目录开始一个会话，或先浏览目录。</string>
     <!-- Web `sessions.empty.startSession` / `sessions.empty.browse`：空态的两个按钮。 -->
     <string name="sessions_empty_start">启动会话</string>
     <string name="sessions_empty_browse">浏览 workspace</string>
@@ -975,6 +977,7 @@
     <string name="chat_loading_older">正在加载更早的消息…</string>
     <string name="chat_load_failed_title">无法加载此会话</string>
     <string name="chat_load_failed_hint">请检查与 hub 的连接后重试。</string>
+    <string name="chat_load_latest_failed">没能加载最新消息</string>
     <string name="chat_empty_title">还没有消息</string>
     <string name="chat_empty_hint">智能体工作时，消息会显示在这里。</string>
 
@@ -1470,6 +1473,8 @@
     <string name="files_viewer_unknown_path">未知路径</string>
     <string name="files_viewer_missing_path">未提供文件路径。</string>
     <string name="files_viewer_loading_file">加载文件…</string>
+    <string name="files_loading_git">加载 Git 状态…</string>
+    <string name="files_loading_directory">加载文件…</string>
     <string name="files_viewer_expand_error">展开完整错误</string>
     <string name="files_viewer_collapse_error">收起错误</string>
     <!-- Web `files.changes.expandError` / `files.changes.collapseError`: the 变更 tab's git error line, folded to one line. -->

@@ -147,7 +147,7 @@ class PushNotificationsSettingTest {
     }
 
     @Test
-    fun `a failed registration marks failed and keeps the switch on so a retry re-registers`() = runTest {
+    fun `a failed registration leaves the switch off, and one tap retries it`() = runTest {
         var attempts = 0
         val prefs = InMemoryPushNotificationPrefs(initial = false)
         val toggle = PushNotificationsToggle(
@@ -161,13 +161,38 @@ class PushNotificationsSettingTest {
         toggle.setEnabled(true)
         toggle.busy.first { !it }
         assertTrue(toggle.failed.value)
-        // The flag — the source of truth — was set before the request: the user's choice stands.
-        assertTrue(prefs.isEnabled())
+        // Web persists "on" only after the hub registration succeeded: a failed
+        // move is rolled back, so the switch does not claim push works.
+        assertFalse(prefs.isEnabled())
 
         toggle.setEnabled(true)
         toggle.busy.first { !it }
         assertFalse(toggle.failed.value)
+        assertTrue(prefs.isEnabled())
         assertEquals(2, attempts)
+    }
+
+    @Test
+    fun `a registration that fails halfway rolls back for every hub`() = runTest {
+        val registered = mutableListOf<String>()
+        val prefs = InMemoryPushNotificationPrefs(initial = false)
+        val toggle = PushNotificationsToggle(
+            scope = backgroundScope,
+            prefs = prefs,
+            pairedHubs = { listOf("https://a.example", "https://b.example") },
+            registerHub = { hub ->
+                registered += hub
+                if (hub == "https://b.example") throw IllegalStateException("hub down")
+            },
+            unregisterHub = {},
+        )
+
+        toggle.setEnabled(true)
+        toggle.busy.first { !it }
+
+        assertEquals(listOf("https://a.example", "https://b.example"), registered)
+        assertTrue(toggle.failed.value)
+        assertFalse(prefs.isEnabled())
     }
 
     @Test
@@ -192,6 +217,39 @@ class PushNotificationsSettingTest {
 
         assertEquals(1, registrations)
         assertTrue(prefs.isEnabled())
+    }
+
+    @Test
+    fun `a declined request persists, so re-entering the page still points at the system settings`() = runTest {
+        val file = storeFile("push-permission")
+        val firstScope = newScope()
+        try {
+            val first = DataStorePushNotificationPrefs(PreferenceDataStoreFactory.create(scope = firstScope) { file })
+            assertFalse(first.isPermissionRequested())
+            // The tap asked the OS; the prompt was declined and the permission stayed ungranted.
+            first.markPermissionRequested()
+            assertTrue(first.isPermissionRequested())
+        } finally {
+            firstScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+
+        // "Second process": the page is opened again — the standing is a fact, not a composition.
+        val secondScope = newScope()
+        try {
+            val second = DataStorePushNotificationPrefs(PreferenceDataStoreFactory.create(scope = secondScope) { file })
+            val state = PushNotificationsUiState(
+                supported = true,
+                permission = PushNotificationPermission.NOT_GRANTED,
+                registered = false,
+                permissionRequested = second.isPermissionRequested(),
+            )
+            assertEquals(PushNotificationNotice.DENIED, state.notice)
+            assertFalse(state.toggle.checked)
+            // Denied disables the switch: the fix is the system Settings page, not another prompt.
+            assertFalse(state.toggle.enabled)
+        } finally {
+            secondScope.coroutineContext[Job]?.cancelAndJoin()
+        }
     }
 
     @Test

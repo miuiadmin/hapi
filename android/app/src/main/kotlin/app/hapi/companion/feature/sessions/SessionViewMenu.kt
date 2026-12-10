@@ -60,7 +60,8 @@ internal fun machineFilterLabel(filter: MachineFilterUi): String = when {
  * anything differs from the default and puts everything back, the order too.
  *
  * The rows are the ones the list has: the web's "Active now", "Working only"
- * and drafts rows are not features of this client.
+ * and drafts rows — the first two when their callbacks are wired, as the web
+ * gates them on `onActiveChange` / `onWorkingChange`.
  *
  * The date row opens the web's date range picker, which floats over this
  * menu from the row and leaves the menu under it; picking is reported through
@@ -83,6 +84,12 @@ internal fun SessionViewMenu(
     onDismissRequest: () -> Unit,
     onReset: () -> Unit,
     todayEpochDay: Long = LocalDate.now(java.time.ZoneId.systemDefault()).toEpochDay(),
+    /**
+     * "Active now" (web `sessions.view.activeOnly`, checked against the
+     * transient `showActiveOnly` lens). Null leaves the row out — a host that
+     * has no lens of its own to drive.
+     */
+    onSetActiveOnly: ((Boolean) -> Unit)? = null,
     onSetWorkingOnly: ((Boolean) -> Unit)? = null,
     onSetScratchlistOnly: ((Boolean) -> Unit)? = null,
     /**
@@ -139,6 +146,16 @@ internal fun SessionViewMenu(
         onClick = { onSetUnreadOnly(!state.unreadOnly) },
         modifier = Modifier.testTag("session-unread-only"),
     )
+    // The web's "Active now" sits right under "Unread only" (`SessionListViewMenu`
+    // renders it after the unread row), and the date row follows it.
+    if (onSetActiveOnly != null) {
+        HapiMenuItem(
+            text = { Text(stringResource(R.string.sessions_view_active_only)) },
+            checked = state.showActiveOnly,
+            onClick = { onSetActiveOnly(!state.showActiveOnly) },
+            modifier = Modifier.testTag("session-active-only"),
+        )
+    }
     DateRow(state, onDateRangeChange, onClearDates, onDismissRequest, todayEpochDay)
     if (onSetWorkingOnly != null) {
         HapiMenuItem(

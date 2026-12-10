@@ -127,4 +127,19 @@ class SessionBucketsTest {
         assertEquals(listOf("work"), buckets.working.map { it.id })
         assertEquals(listOf("off"), buckets.rest.map { it.id })
     }
+
+    // ----------------------------------------------------- action-only --
+
+    @Test
+    fun `actionOnlyGroups keeps the groups the list no longer draws`() {
+        val alpha = SessionDirectoryGroups.GroupUi("m1::/repo/alpha", "repo/alpha", listOf(row(summary("a1"))))
+        val beta = SessionDirectoryGroups.GroupUi("m1::/repo/beta", "repo/beta", listOf(row(summary("b1"))))
+        val gamma = SessionDirectoryGroups.GroupUi("m1::/repo/gamma", "repo/gamma", listOf(row(summary("g1"))))
+
+        // Beta still has a row of its own; alpha and gamma lost theirs to the pinned sections.
+        val leftovers = SessionBuckets.actionOnlyGroups(listOf(alpha, beta, gamma), setOf(beta.key))
+        assertEquals(listOf(alpha.key, gamma.key), leftovers.map { it.key })
+        // Nothing floated: nothing is left over.
+        assertTrue(SessionBuckets.actionOnlyGroups(listOf(alpha, beta), setOf(alpha.key, beta.key)).isEmpty())
+    }
 }

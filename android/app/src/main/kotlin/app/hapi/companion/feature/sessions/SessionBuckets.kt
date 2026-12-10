@@ -112,4 +112,17 @@ object SessionBuckets {
         }
         return SessionBucketsUi(pinned = pinned, jobs = jobs, working = working, pending = pending, rest = rest)
     }
+
+    /**
+     * Web `actionOnlyGroups` (`SessionList.tsx:2754-2760`): the directory
+     * groups of the same corpus the list groups, minus the ones still drawn —
+     * a project whose every session floated to the pinned sections keeps a
+     * header of its own, so "copy path" and "new session here" stay reachable.
+     * Order follows [allGroups], and a group that is back in [visibleKeys]
+     * (one session stopped floating, or never floated) is not repeated.
+     */
+    fun actionOnlyGroups(
+        allGroups: List<SessionDirectoryGroups.GroupUi>,
+        visibleKeys: Set<String>,
+    ): List<SessionDirectoryGroups.GroupUi> = allGroups.filter { it.key !in visibleKeys }
 }

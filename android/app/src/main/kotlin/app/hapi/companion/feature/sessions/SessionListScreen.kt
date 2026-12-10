@@ -20,7 +20,10 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.RowScope
@@ -34,6 +37,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
@@ -372,6 +377,11 @@ fun SessionListScreen(
             if (state.isOffline) {
                 OfflineNotice(lastRefreshedAt = state.lastRefreshedAt, onRetry = viewModel::refresh)
             }
+            // Machines above the rows, as the web sidebar has them (web
+            // `SessionList.tsx:3769-3777`): chips to filter by, or the one
+            // machine's name, count and health. A phone shows neither — its
+            // sort & filter menu carries the pick.
+            MachineStrip(state = state, onSelectMachine = viewModel::setMachineFilter)
             // The web's list has nothing between its header and its rows: the
             // filters live in the header's menu, and it marks the button while
             // any differs from its default.
@@ -534,6 +544,12 @@ fun SessionListScreen(
                                 groupMenuAt = at.takeIf { it != Offset.Unspecified }
                                 groupMenu = GroupMenuTarget(key = key, title = title, directory = directory)
                             },
+                            // A directory whose sessions all floated away keeps its
+                            // header: its path and a new session here stay one tap off.
+                            // The clipboard holds the directory itself (web
+                            // `handleCopyPath`); the button marks the copy with a check.
+                            onCopyGroupPath = { directory -> clipboard.setText(AnnotatedString(directory)) },
+                            onNewSessionInGroup = onNewSessionInGroup,
                         )
                     }
                 }
@@ -955,6 +971,176 @@ private val SessionsEmptyGlyph: ImageVector by lazy {
     )
 }
 
+// --------------------------------------------------------- machine strip --
+
+/**
+ * The width the machine strip appears at (web `max-md:hidden` on
+ * `MachineFilterBar`, 768px of sidebar). Narrower than that — a phone — the
+ * machine pick stays where it already is: the header's sort & filter menu.
+ */
+internal const val MACHINE_STRIP_MIN_WIDTH_DP: Int = 768
+
+/** What the list draws for machines at a given width: nothing, the filter chips, or the single machine's row. */
+internal enum class MachineStrip { NONE, CHIPS, SUMMARY }
+
+/**
+ * Web `SessionList.tsx:3769-3777`: several machines get the chip bar, a single
+ * one gets its summary row instead (there is nothing to filter), and none gets
+ * neither. Both live at the top of the list, and only from
+ * [MACHINE_STRIP_MIN_WIDTH_DP] — a phone opens the menu for this.
+ */
+internal fun machineStripFor(widthDp: Int, state: SessionListUiState): MachineStrip = when {
+    widthDp < MACHINE_STRIP_MIN_WIDTH_DP -> MachineStrip.NONE
+    state.hasMachineFilters -> MachineStrip.CHIPS
+    state.machineSummary != null -> MachineStrip.SUMMARY
+    else -> MachineStrip.NONE
+}
+
+/**
+ * Web `MachineFilterBar` (≥ 768dp): "All" and every machine, each with the
+ * sessions it holds, the chosen one marked. "All" counts the whole list, so a
+ * filtered view still says how much it is hiding.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun MachineFilterChips(state: SessionListUiState, onSelect: (String?) -> Unit) {
+    FlowRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
+            .testTag("machine-filter-bar"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        MachineChip(
+            label = stringResource(R.string.sessions_filter_all),
+            count = state.machineFilterTotal,
+            selected = state.activeMachineFilter == null,
+            tag = "machine-chip-all",
+            onClick = { onSelect(null) },
+        )
+        state.machineFilters.forEach { filter ->
+            MachineChip(
+                label = machineFilterLabel(filter),
+                count = filter.sessionCount,
+                selected = filter.id == state.activeMachineFilter,
+                tag = "machine-chip-${filter.id}",
+                onClick = { onSelect(filter.id) },
+            )
+        }
+    }
+}
+
+/** One chip (web `chipBaseClass`): a 28px pill, its name then `(n)` — chosen: link text on the subtle fill. */
+@Composable
+private fun MachineChip(label: String, count: Int, selected: Boolean, tag: String, onClick: () -> Unit) {
+    val tokens = MaterialTheme.hapiTokens
+    Row(
+        modifier = Modifier
+            .height(28.dp)
+            .clip(CircleShape)
+            .background(if (selected) tokens.subtleBg else Color.Transparent)
+            .border(1.dp, if (selected) tokens.link else tokens.border, CircleShape)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .testTag(tag)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            color = if (selected) tokens.link else tokens.hint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 128.dp),
+        )
+        Text(
+            text = "($count)",
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            color = if (selected) tokens.link else tokens.hint,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Web `formatMachineHealthInline` (`lib/machineHealth.ts`): the CPU/RAM
+ * percents, then the home filesystem — `CPU 12% · Mem 45% · Disk 162 GB / 512 GB`.
+ * Empty when the runner reports nothing to say.
+ */
+internal fun machineHealthInline(presentation: MachineHealthUi.Presentation, diskLabel: String): String = buildList {
+    if (presentation.label.isNotEmpty()) add(presentation.label)
+    presentation.disk?.let { disk ->
+        add("$diskLabel ${MachineHealthUi.formatStorageBytes(disk.usedBytes)} / ${MachineHealthUi.formatStorageBytes(disk.totalBytes)}")
+    }
+}.joinToString(" · ")
+
+/**
+ * Web `MachineSummaryRow` (≥ 768dp): one machine is nothing to filter, but its
+ * name, its session count and the health it reports still belong on the list.
+ * Not interactive — there is no other machine to choose; its metrics are inline
+ * so a touch layout needs no hover.
+ */
+@Composable
+internal fun MachineSummaryRow(summary: MachineFilterUi) {
+    val tokens = MaterialTheme.hapiTokens
+    val inline = summary.health
+        ?.takeIf { it.hasDetail }
+        ?.let { machineHealthInline(it, stringResource(R.string.sessions_machine_health_disk_inline)) }
+        .orEmpty()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
+            .testTag("machine-summary"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = summary.label,
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 128.dp),
+        )
+        Text(
+            text = "(${summary.sessionCount})",
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            color = tokens.hint,
+            maxLines = 1,
+        )
+        if (inline.isNotEmpty()) {
+            Text(
+                text = inline,
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = tokens.hint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+    }
+}
+
+/**
+ * The strip itself, told the width it is drawn at: the chips with several
+ * machines, the summary with one, nothing with none — and nothing at all below
+ * [MACHINE_STRIP_MIN_WIDTH_DP], where the menu carries the pick.
+ */
+@Composable
+internal fun MachineStrip(state: SessionListUiState, onSelectMachine: (String?) -> Unit) {
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        when (machineStripFor(maxWidth.value.toInt(), state)) {
+            MachineStrip.CHIPS -> MachineFilterChips(state, onSelectMachine)
+            MachineStrip.SUMMARY -> state.machineSummary?.let { MachineSummaryRow(it) }
+            MachineStrip.NONE -> Unit
+        }
+    }
+}
+
 // ------------------------------------------------------------------ list --
 
 /** The list's clock, ticked once a minute: every row's time and job line read it (web `useMinuteTick`). */
@@ -1140,6 +1326,10 @@ internal fun SessionRows(
     onToggleGroup: (String) -> Unit,
     /** A group header long-pressed: its key, the name it shows, the directory it stands for, and where. */
     onGroupLongPress: (key: String, title: String, directory: String, at: Offset) -> Unit = { _, _, _, _ -> },
+    /** A rowless directory's copy-path button: the directory that goes to the clipboard; null hides it. */
+    onCopyGroupPath: ((directory: String) -> Unit)? = null,
+    /** A rowless directory's "new session" button (web `onNewSessionInDirectory`); null hides it. */
+    onNewSessionInGroup: ((machineId: String?, directory: String) -> Unit)? = null,
     /** Rows a directory shows before it folds (web `sessionPreviewLimit`). */
     previewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
     /** The open session; no fold hides it. */
@@ -1438,9 +1628,163 @@ internal fun SessionRows(
                         item(key = "tail-$key", contentType = { SPACER }) { Spacer(Modifier.height(2.dp)) }
                     }
                 }
+
+                // A directory whose sessions all floated to the pinned sections:
+                // the header stays, with what still acts on the project and no
+                // rows under it (web `renderActionOnlyGroupHeader`).
+                SessionSectionKind.ACTION_ONLY -> {
+                    val key = section.key.orEmpty()
+                    gap(key)
+                    item(key = "action-only-$key", contentType = { HEADER }) {
+                        ActionOnlyGroupHeader(
+                            title = section.title.orEmpty(),
+                            tag = "action-only-$key",
+                            onMore = { at ->
+                                onGroupLongPress(
+                                    key,
+                                    section.displayName ?: section.title.orEmpty(),
+                                    key.substringAfter("::"),
+                                    at,
+                                )
+                            },
+                            onCopyPath = onCopyGroupPath?.let { copy -> { copy(key.substringAfter("::")) } },
+                            onNewSession = actionOnlyNewSession(key, onNewSessionInGroup),
+                        )
+                    }
+                }
             }
         }
     }
+    }
+}
+
+/**
+ * "New session here" for a rowless directory — the web's
+ * `getNewSessionInGroup` gate: a host that can open one, and a real directory
+ * ("Other" is not one). Null hides the button.
+ */
+private fun actionOnlyNewSession(
+    key: String,
+    onNewSessionInGroup: ((machineId: String?, directory: String) -> Unit)?,
+): (() -> Unit)? {
+    val open = onNewSessionInGroup ?: return null
+    val directory = key.substringAfter("::")
+    if (directory == "Other") return null
+    val machineId = key.substringBefore("::").takeIf { it != UNKNOWN_MACHINE_ID && it.isNotBlank() }
+    return { open(machineId, directory) }
+}
+
+/**
+ * The header a directory keeps once every one of its sessions floated away
+ * (web `renderActionOnlyGroupHeader`, `SessionList.tsx:3011-3055`): its name and
+ * the three things a project with no visible rows still offers — its actions
+ * menu (⋮), its path on the clipboard, a new session in it. No chevron and no
+ * count: there is nothing under it to fold, and a tap does nothing.
+ */
+@Composable
+private fun ActionOnlyGroupHeader(
+    title: String,
+    tag: String,
+    onMore: (Offset) -> Unit,
+    onCopyPath: (() -> Unit)?,
+    onNewSession: (() -> Unit)?,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    var position by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { position = it }
+            .heightIn(min = 36.dp)
+            .padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        HeaderIconButton(
+            icon = HapiIcons.GroupMore,
+            contentDescription = stringResource(R.string.sessions_group_more),
+            tag = "$tag-more",
+            onClick = { onMore(position?.localToWindow(Offset.Zero) ?: Offset.Unspecified) },
+        )
+        onCopyPath?.let { copy ->
+            CopyPathButton(tag = "$tag-copy", onClick = copy)
+        }
+        onNewSession?.let { start ->
+            HeaderIconButton(
+                icon = HapiIcons.Plus,
+                contentDescription = stringResource(R.string.sessions_group_new),
+                tag = "$tag-new",
+                onClick = start,
+            )
+        }
+    }
+}
+
+/** A 24px touch target in the hint colour, as the web's group header buttons are (`h-6 w-6`). */
+@Composable
+private fun HeaderIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = MaterialTheme.hapi.hint,
+            modifier = Modifier.size(14.dp),
+        )
+    }
+}
+
+/**
+ * The web's `CopyPathButton`: the path goes to the clipboard and the mark
+ * becomes a check for a moment — copying is a convenience, so a failure says
+ * nothing.
+ */
+@Composable
+private fun CopyPathButton(tag: String, onClick: () -> Unit) {
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (!copied) return@LaunchedEffect
+        delay(1_500)
+        copied = false
+    }
+    Box(
+        modifier = Modifier
+            .size(24.dp)
+            .clip(CircleShape)
+            .clickable {
+                onClick()
+                copied = true
+            }
+            .testTag(tag),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (copied) HapiIcons.Check else HapiIcons.Copy,
+            contentDescription = stringResource(R.string.sessions_group_copy_path),
+            tint = if (copied) MaterialTheme.hapiTokens.badgeSuccessText else MaterialTheme.hapi.hint,
+            modifier = Modifier.size(14.dp),
+        )
     }
 }
 

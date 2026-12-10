@@ -90,6 +90,7 @@ import app.hapi.data.send.OutboxedSend
 import app.hapi.data.send.SendOutbox
 import app.hapi.data.sse.SyncTargets
 import app.hapi.data.store.LastSeenStore
+import app.hapi.data.store.mergeMachineLabels
 import app.hapi.data.store.MachineListStore
 import app.hapi.data.store.MessageWindowStore
 import app.hapi.data.store.MessageWindowStores
@@ -611,6 +612,12 @@ data class ChatUiState(
      * first-page skeleton and back. Never true together with [isInitialLoading].
      */
     val loadRetrying: Boolean = false,
+    /**
+     * The window has rows on screen and its last tail sync failed (web `loadStatus === 'failed'` with
+     * `rawMessagesCount > 0`): the failure is said over the rows rather than as an empty thread, and it
+     * stays said while the automatic retry is out — the syncing pill does not take its place.
+     */
+    val tailLoadFailed: Boolean = false,
     /** Tail sync warning — the connection/staleness banner. */
     val warning: String?,
     /** Bumps on tail-side content changes. */
@@ -1381,6 +1388,11 @@ class ChatViewModel(
     val globalConnectionNotice: StateFlow<GlobalConnectionNotice?> = MutableStateFlow(null),
     /** Exponential backoff ladder for cold-open load failure retries (OPT-27). */
     private val coldOpenRetryDelaysMs: List<Long> = DEFAULT_COLD_OPEN_RETRY_DELAYS_MS,
+    /**
+     * Exponential backoff ladder for a tail sync that failed while the session was open and has rows to
+     * keep (web `TAIL_SYNC_RETRY_BASE_MS` / `TAIL_SYNC_RETRY_MAX_MS`): 2 s / 4 s / 8 s / 16 s / 30 s.
+     */
+    private val tailSyncRetryDelaysMs: List<Long> = DEFAULT_TAIL_SYNC_RETRY_DELAYS_MS,
     /** Shared hub `/api/features` flow (`githubPrAwareness`, `prChipDisplay`). */
     sharedFeatures: StateFlow<FeaturesResponse?>? = null,
     private val refreshFeatures: (suspend () -> FeaturesResponse)? = null,
@@ -1559,6 +1571,10 @@ class ChatViewModel(
     private var coldRetryObserver: Job? = null
     private var coldRetryJob: Job? = null
     private var coldRetryAttempt: Int = 0
+    private var tailRetryObserver: Job? = null
+    /** The waiting timer of the failed-tail retry; null once its attempt is out (`isSyncingTail` then says so). */
+    private var tailRetryJob: Job? = null
+    private var tailRetryAttempt: Int = 0
     private val mutableHistoryPaging = MutableStateFlow(ChatHistoryPagingState())
     val historyPaging: StateFlow<ChatHistoryPagingState> = mutableHistoryPaging.asStateFlow()
     private val mutableJumpToken = MutableStateFlow(0L)
@@ -2270,6 +2286,12 @@ class ChatViewModel(
         /** Web `codexExplorationCollapsed`: the collapse switch, aimed at exploration groups. */
         val codexExplorationCollapsed: Boolean,
         val locateTarget: LocateTarget?,
+        /**
+         * Persisted machine id → name ([app.hapi.data.store.MachineLabelStore]):
+         * the header still names a machine that is offline (web
+         * `useMachineLabels`), instead of showing its id prefix.
+         */
+        val machineLabels: Map<String, String> = emptyMap(),
     )
 
     /** What [chatPrefs] holds; the defaults while there is no store. */
@@ -2301,6 +2323,7 @@ class ChatViewModel(
                 translateInputByDefault,
                 chatSettings,
                 locateTarget,
+                machineStore.machineLabels,
             ) { values: Array<Any?> -> pipelineInputs(values) }
         }
         // The web samples pipeline runs through React batching; here: emit the
@@ -3683,6 +3706,13 @@ class ChatViewModel(
                         updateColdOpenAutoRetry(store, window, detailFailed, notFound)
                     }
             }
+            // A tail sync that failed with rows on screen is tried again on its own, and only while the reader
+            // is looking: the ladder is armed and disarmed as the window and the process' foreground change.
+            tailRetryObserver?.cancel()
+            tailRetryObserver = uiScope.launch {
+                combine(store.state, lifecycleForeground) { window, foreground -> window to foreground }
+                    .collect { (window, foreground) -> updateTailSyncAutoRetry(store, window, foreground) }
+            }
 
             // Subscribe only after the window exists: every routed message
             // event / gap resync then finds a peekable window, and the
@@ -3861,6 +3891,9 @@ class ChatViewModel(
         coldRetryJob?.cancel()
         coldRetryJob = null
         coldRetryAttempt = 0
+        tailRetryObserver?.cancel()
+        tailRetryObserver = null
+        clearTailSyncRetry()
         // The Copilot / Kimi effort polls go with the chat's pipe (web unmounts its queries with the page).
         reasoningOptionsJob?.cancel()
         reasoningOptionsJob = null
@@ -3965,6 +3998,8 @@ class ChatViewModel(
         coldRetryJob?.cancel()
         coldRetryJob = null
         coldRetryAttempt = 0
+        // An explicit retry starts the failed-tail ladder over, whether or not its own attempt fails.
+        clearTailSyncRetry()
         sseEngine.requestReconnect(subscriptionKey)
         scope.launch {
             loadDetail()
@@ -4019,6 +4054,69 @@ class ChatViewModel(
             // If the retry settled back into cold-open failure, arm the next step.
             val current = store.state.value
             updateColdOpenAutoRetry(store, current, detailLoadFailed.value)
+        }
+    }
+
+    private fun clearTailSyncRetry() {
+        tailRetryJob?.cancel()
+        tailRetryJob = null
+        tailRetryAttempt = 0
+    }
+
+    /**
+     * A tail sync that failed while the session was open is tried again on its own (web
+     * `scheduleTailSyncRetry`, `message-window-store.ts:1791`): this long after, doubling with each failure in
+     * a row, up to the maximum. There used to be nothing to do but tap Retry on the failure card, though the
+     * reader had asked for nothing and the connection had usually come back on its own.
+     *
+     * Only a window with rows keeps the ladder: an empty one is the cold open's, whose ladder is
+     * [updateColdOpenAutoRetry]'s. It runs only while the reader is looking — the process in the foreground,
+     * no search target being located (that sync is the one that matters, and it holds its own anchor), and no
+     * epoch reset pending (the window must fetch a fresh first page, not fail a cursor tail again).
+     *
+     * The count the ladder climbs outlives one timer: the attempt it starts may fail too, and that failure is
+     * the next in a row. Success, leaving the screen and a reset clear it, so the next failure starts at 2 s.
+     */
+    private fun updateTailSyncAutoRetry(
+        store: MessageWindowStore,
+        window: MessageWindowState,
+        foreground: Boolean,
+    ) {
+        if (!started || tailSyncRetryDelaysMs.isEmpty() || !window.loadFailed) {
+            // Off the screen, or the load came back: nothing is waiting for it.
+            clearTailSyncRetry()
+            return
+        }
+        if (window.requiresLatestReset) {
+            // The next sync must fetch a fresh page rather than catch the cursor up; the ladder starts over
+            // with the failure that follows it.
+            clearTailSyncRetry()
+            return
+        }
+        if (!foreground || locateTarget.value.messageAnchorId != null || window.isSyncingTail || window.messages.isEmpty()) {
+            // A retry is already out, or the reader is elsewhere: the timer stops where it is (the count is
+            // kept), and a state that qualifies again arms the same step over.
+            tailRetryJob?.cancel()
+            tailRetryJob = null
+            return
+        }
+        if (tailRetryJob?.isActive == true) return
+        val delayMs = tailSyncRetryDelaysMs[tailRetryAttempt.coerceAtMost(tailSyncRetryDelaysMs.lastIndex)]
+        tailRetryJob = uiScope.launch {
+            lifecycleForeground.first { it }
+            delay(delayMs)
+            lifecycleForeground.first { it }
+            if (!started) {
+                tailRetryJob = null
+                return@launch
+            }
+            // From here the job is the attempt itself, not a waiting timer: the `isSyncingTail` it sets must
+            // not cancel the request it just made. `isSyncingTail` is what says an attempt is out.
+            tailRetryJob = null
+            tailRetryAttempt += 1
+            withContext(workerContext) { runCatching { store.syncTail(ensureAfterCurrent = true) } }
+            // A retry that settled back into failure arms the next step; one that worked cleared the ladder.
+            updateTailSyncAutoRetry(store, store.state.value, lifecycleForeground.value)
         }
     }
 
@@ -9163,6 +9261,7 @@ class ChatViewModel(
             toolCardDisplayMode = (values[11] as ChatSettings).toolCardDisplayMode,
             codexExplorationCollapsed = (values[11] as ChatSettings).toolCardsCollapsed,
             locateTarget = values[12] as LocateTarget?,
+            machineLabels = values[13] as Map<String, String>,
         )
     }
 
@@ -9426,6 +9525,10 @@ class ChatViewModel(
             isInitialLoading = isEmpty && !syncSettled && !coldLoadFailed,
             loadFailed = isEmpty && syncSettled && coldLoadFailed,
             loadRetrying = isEmpty && window.isSyncingTail && coldLoadFailed,
+            // With rows on screen the failure is a card over them (web `messages-load-failed`), and it stands
+            // while the retry that follows it is out: `loadFailed` is what survives the attempt clearing the
+            // warning.
+            tailLoadFailed = !isEmpty && window.loadFailed,
             warning = window.warning,
             tailRevision = window.tailRevision,
             historyVersion = window.historyVersion,
@@ -9708,10 +9811,10 @@ class ChatViewModel(
         val detail = inputs.detail
         val summary = inputs.summary
         val machineId = detail?.metadata?.machineId ?: summary?.metadata?.machineId
-        return machineId?.let { id ->
-            val metadata = inputs.machines.firstOrNull { it.id == id }?.metadata
-            metadata?.displayName?.takeIf { it.isNotBlank() } ?: metadata?.host ?: id.take(8)
-        }
+        // The live row wins; a machine that went offline keeps its cached name
+        // (web `useMachineLabels`) rather than the 8-character id prefix.
+        val names = mergeMachineLabels(inputs.machines, inputs.machineLabels)
+        return machineId?.let { id -> names[id] ?: id.take(8) }
     }
 
     /**
@@ -9797,6 +9900,18 @@ class ChatViewModel(
 
         /** Cold-open auto-retry exponential backoff ladder: 2s / 4s / 8s / 16s / 30s (OPT-27). */
         val DEFAULT_COLD_OPEN_RETRY_DELAYS_MS: List<Long> = listOf(
+            2_000L,
+            4_000L,
+            8_000L,
+            16_000L,
+            30_000L,
+        )
+
+        /**
+         * A failed tail sync's own backoff (web `TAIL_SYNC_RETRY_BASE_MS` doubling to `TAIL_SYNC_RETRY_MAX_MS`):
+         * 2 s / 4 s / 8 s / 16 s / 30 s, the last step repeating.
+         */
+        val DEFAULT_TAIL_SYNC_RETRY_DELAYS_MS: List<Long> = listOf(
             2_000L,
             4_000L,
             8_000L,

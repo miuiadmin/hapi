@@ -11,6 +11,7 @@ import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenState
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineListStore
+import app.hapi.data.store.mergeMachineLabels
 import app.hapi.data.store.SessionListStore
 import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.companion.feature.settings.PinInProgressMode
@@ -239,24 +240,25 @@ sealed interface ScratchlistStatus {
 /**
  * One rendered list section, in the web's order: sessions pinned everywhere,
  * the "in progress" section when the pin-in-progress view is on, then the
- * directory groups (or, ungrouped, the plain body).
+ * directory groups (or, ungrouped, the plain body) — and, last, the
+ * [ACTION_ONLY] headers of directories whose every session floated away.
  */
-enum class SessionSectionKind { PINNED, IN_PROGRESS, RECENT, DIRECTORY }
+enum class SessionSectionKind { PINNED, IN_PROGRESS, RECENT, DIRECTORY, ACTION_ONLY }
 
 /** One bucket of the in-progress section: its rows, in list order. */
 data class SessionBucketUi(val kind: RunningBucket, val rows: List<SessionRowUi>)
 
 data class SessionSectionUi(
     val kind: SessionSectionKind,
-    /** The section's rows, in the order it draws them. */
+    /** The section's rows, in the order it draws them ([SessionSectionKind.ACTION_ONLY] has none). */
     val rows: List<SessionRowUi>,
-    /** [SessionSectionKind.DIRECTORY] header — the group display name (suffixed with machine label in multi-machine view). */
+    /** [SessionSectionKind.DIRECTORY] / [SessionSectionKind.ACTION_ONLY] header — the group display name (suffixed with machine label in multi-machine view). */
     val title: String? = null,
-    /** [SessionSectionKind.DIRECTORY] group's own name without the machine-label suffix, for pre-filling rename. */
+    /** The group's own name without the machine-label suffix, for pre-filling rename. */
     val displayName: String? = null,
-    /** [SessionSectionKind.DIRECTORY] group key (`machineId::directory`); drives toggling. */
+    /** The group key (`machineId::directory`); drives toggling, and the action-only header's copy path / new session. */
     val key: String? = null,
-    /** [SessionSectionKind.DIRECTORY] collapse state (web `isGroupCollapsed`). */
+    /** [SessionSectionKind.DIRECTORY] collapse state (web `isGroupCollapsed`; an action-only header never folds). */
     val collapsed: Boolean = false,
     /** [SessionSectionKind.IN_PROGRESS]: its buckets — jobs, working, pending — each only when it has rows. */
     val buckets: List<SessionBucketUi> = emptyList(),
@@ -270,6 +272,14 @@ data class SessionListUiState(
     val machineFilters: List<MachineFilterUi>,
     /** `null` = All. Always one of [machineFilters] ids (stale picks fall back). */
     val activeMachineFilter: String?,
+    /**
+     * The single machine's own row (web `singleMachineItem`): with one machine
+     * there is nothing to filter, but its name, session count and health still
+     * belong on the list. Null with several machines (the chips filter
+     * instead) and with none. A machine that has no sessions yet still shows,
+     * counted 0, so a fresh pair says its health rather than nothing (#1259).
+     */
+    val machineSummary: MachineFilterUi? = null,
     val isRefreshing: Boolean,
     /** True once either the snapshot or a refresh produced a list. */
     val hasLoaded: Boolean,
@@ -356,11 +366,16 @@ data class SessionListUiState(
     val smoothIndicators: Boolean = true,
 ) {
     val hasMachineFilters: Boolean get() = machineFilters.size >= 2
+    /** The "All" chip's count: every session the machine choices were derived from. */
+    val machineFilterTotal: Int get() = machineFilters.sumOf { it.sessionCount }
     val hasActiveFilters: Boolean
         get() = activeMachineFilter != null ||
             dateRange != null ||
             statusFilter != SessionListStatus.All ||
             unreadOnly ||
+            // "Active now" is a lens like the others: the toolbar says it is on
+            // and Reset clears it (web counts it in `customized`).
+            showActiveOnly ||
             workingOnly ||
             scratchlistOnly
 
@@ -1145,8 +1160,11 @@ class SessionListViewModel(
     }
 
     val uiState: StateFlow<SessionListUiState> = combine(
-        combine(sessionStore.sessions, machineStore.machines, lastSeenStore.state) { sessions, machines, lastSeen ->
-            Triple(sessions, machines, lastSeen)
+        // Web `useMachineLabels`: the live rows win, the cache covers a machine
+        // that is gone (the hub lists online runners only) — a session on a
+        // machine that went offline keeps its name instead of an id prefix.
+        combine(sessionStore.sessions, machineStore.machines, machineStore.machineLabels, lastSeenStore.state) { sessions, machines, labels, lastSeen ->
+            SessionListSources(sessions, machines, labels, lastSeen)
         },
         // Selection inputs (typed arity): machine filter + search + open row
         // + the content-search scope and its settled state, the display
@@ -1235,7 +1253,7 @@ class SessionListViewModel(
         // snapshotted, and a refresh alone re-derives the counts without
         // waiting for a session to move.
         combine(orderStore.order, botListState) { order, bots -> order to bots },
-    ) { (sessions, machines, lastSeen), selection, chrome, (lenses, sheet), (order, bots) ->
+    ) { (sessions, machines, labels, lastSeen), selection, chrome, (lenses, sheet), (order, bots) ->
         val workingOnlyFlag = sheet.workingOnly
         val scratchOnlyFlag = sheet.scratchlistOnly
         val scratchStates = sheet.scratchlistStatus
@@ -1244,6 +1262,7 @@ class SessionListViewModel(
         buildUiState(
             sessions = sessions,
             machines = machines,
+            labelCache = labels,
             lastSeen = lastSeen,
             filter = selection.machineFilter,
             searchQuery = selection.searchQuery,
@@ -1650,6 +1669,9 @@ class SessionListViewModel(
         dateRange.value = null
         statusFilter.value = SessionListStatus.All
         unreadOnly.value = false
+        // "Active now" is a lens of the same menu: clearing the filters clears
+        // it too (web `onReset` drops its `activeOnly` state with the rest).
+        showActiveOnly.value = false
         workingOnly.value = false
         scratchlistOnly.value = false
         scratchlistJob?.cancel()
@@ -2232,6 +2254,14 @@ class SessionListViewModel(
 
     // ------------------------------------------------------------ mapping --
 
+    /** The four high-traffic sources: sessions, the live machine rows, the machine-name cache, read state. */
+    private data class SessionListSources(
+        val sessions: List<SessionSummary>,
+        val machines: List<Machine>,
+        val labels: Map<String, String>,
+        val lastSeen: LastSeenState,
+    )
+
     private fun buildUiState(
         sessions: List<SessionSummary>,
         machines: List<Machine>,
@@ -2239,6 +2269,8 @@ class SessionListViewModel(
         filter: String?,
         searchQuery: String,
         selectedSessionId: String?,
+        /** Persisted machine id → name ([app.hapi.data.store.MachineLabelStore]); live rows still win. */
+        labelCache: Map<String, String> = emptyMap(),
         collapseOverrides: Map<String, Boolean> = emptyMap(),
         groupDisplay: GroupDisplaySettings = GroupDisplaySettings(),
         showActiveSessionsOnly: Boolean = false,
@@ -2267,12 +2299,11 @@ class SessionListViewModel(
         filterOverrides: Map<String, Boolean> = emptyMap(),
         reopeningIds: Set<String> = emptySet(),
     ): SessionListUiState {
-        val names = machines.mapNotNull { machine ->
-            val metadata = machine.metadata ?: return@mapNotNull null
-            val name = metadata.displayName?.trim()?.takeIf { it.isNotEmpty() }
-                ?: metadata.host.trim().takeIf { it.isNotEmpty() }
-            name?.let { machine.id to it }
-        }.toMap()
+        // Live names win over the cache (web `useMachineLabels`), so a rename
+        // lands the moment the refreshed row does; the cache is what a machine
+        // that is gone keeps, and what stops the label from falling back to an
+        // id prefix.
+        val names = mergeMachineLabels(machines, labelCache)
         val sessionMachineIds = sessions.map { it.metadata?.machineId ?: UNKNOWN_MACHINE_ID }.toSet()
         val nameCounts = names.filterKeys { it in sessionMachineIds }.values.groupingBy { it.lowercase(java.util.Locale.ROOT) }.eachCount()
         val shortIds = sessionMachineIds.associateWith { id ->
@@ -2283,14 +2314,20 @@ class SessionListViewModel(
 
         // Derive choices before filtering so the selection cannot hide alternatives.
         val machinesById = machines.associateBy { it.id }
+        // A machine's name, disambiguated by a short id when two machines are
+        // called the same; an unlisted machine goes by its id (web
+        // `resolveMachineLabel`).
+        fun machineLabel(id: String): String {
+            val name = names[id] ?: return shortIds[id] ?: id.take(8)
+            val counted = nameCounts[name.lowercase(java.util.Locale.ROOT)] ?: 0
+            return if (counted > 1) "$name · ${shortIds[id] ?: id.take(8)}" else name
+        }
         val filters = sessions
             .groupBy { it.metadata?.machineId ?: UNKNOWN_MACHINE_ID }
             .map { (id, group) ->
                 MachineFilterUi(
                     id = id,
-                    label = names[id]?.let { name ->
-                        if (nameCounts[name.lowercase(java.util.Locale.ROOT)]!! > 1) "$name · ${shortIds.getValue(id)}" else name
-                    } ?: shortIds.getValue(id),
+                    label = machineLabel(id),
                     sessionCount = group.size,
                     unnamed = id !in names,
                     health = machinesById[id]?.let { machine ->
@@ -2301,6 +2338,25 @@ class SessionListViewModel(
             .sortedWith(compareBy<MachineFilterUi> {
                 when { it.id == UNKNOWN_MACHINE_ID -> 2; it.unnamed -> 1; else -> 0 }
             }.thenBy { it.label.lowercase(java.util.Locale.ROOT) }.thenBy { it.id })
+
+        // The single machine's summary row (web `singleMachineItem`): one
+        // machine means nothing to filter, but its name, count and health still
+        // belong on the list. A machine whose sessions are all gone — a fresh
+        // pair, or a lens that hid them — is read off the machines list and
+        // counted 0, so its health stays visible (#1259).
+        val machineSummary = when {
+            filters.size == 1 -> filters[0]
+            filters.isEmpty() && machines.size == 1 -> machines[0].let { machine ->
+                MachineFilterUi(
+                    id = machine.id,
+                    label = machineLabel(machine.id),
+                    sessionCount = 0,
+                    unnamed = machine.id !in names,
+                    health = MachineHealthUi.present(machine.health, machine.metadata?.platform),
+                )
+            }
+            else -> null
+        }
 
         // Match the selection invalidator while its collector catches up.
         val activeFilter = filter
@@ -2493,6 +2549,7 @@ class SessionListViewModel(
             groupPinnedKeys = groupDisplay.pinned,
             machineFilters = filters,
             activeMachineFilter = activeFilter,
+            machineSummary = machineSummary,
             searchQuery = searchQuery,
             searchMode = searchMode,
             searchMatchMode = searchMatchMode,
@@ -2657,21 +2714,40 @@ class SessionListViewModel(
             titled.sortedBy { if (it.key in groupDisplay.pinned) 0 else 1 }
         }
 
+        // Directories whose every session floated into the pinned sections
+        // still keep a header (web `actionOnlyGroups`), so copying the path and
+        // starting a session in that directory stay one tap away. Nothing
+        // appears while the pin-in-progress view is off — nothing floated — and
+        // a search shows only what it matched.
+        val actionOnly = if (pinInProgressMode == PinInProgressMode.OFF || isSearching) {
+            emptyList()
+        } else {
+            val allGroups = if (searchOrdered) {
+                SessionDirectoryGroups.groupRowsInEncounterOrder(rows - globalPinned.toSet())
+            } else {
+                SessionDirectoryGroups.groupRows(rows - globalPinned.toSet(), order)
+            }
+            SessionBuckets.actionOnlyGroups(allGroups, ordered.map { it.key }.toSet())
+        }
+
+        fun groupTitle(group: SessionDirectoryGroups.GroupUi): String {
+            // Multi-machine unfiltered view: disambiguate same-named
+            // directories across machines by suffixing the machine label
+            // (web `groupTitle`); single-machine, unknown, or blank labels
+            // stay bare.
+            val machineLabel = machineLabels[group.key.substringBefore("::")]
+            return if (!machineLabel.isNullOrBlank()) "${group.title} · $machineLabel" else group.title
+        }
+
         return buildList {
             if (globalPinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, globalPinned))
             buckets?.let { inProgressSection(it, pinInProgressMode)?.let { add(it) } }
             ordered.forEach { group ->
-                // Multi-machine unfiltered view: disambiguate same-named
-                // directories across machines by suffixing the machine label
-                // (web `groupTitle`); single-machine, unknown, or blank labels
-                // stay bare.
-                val machineLabel = machineLabels[group.key.substringBefore("::")]
-                val title = if (!machineLabel.isNullOrBlank()) "${group.title} · $machineLabel" else group.title
                 add(
                     SessionSectionUi(
                         kind = SessionSectionKind.DIRECTORY,
                         rows = group.rows,
-                        title = title,
+                        title = groupTitle(group),
                         displayName = group.title,
                         key = group.key,
                         collapsed = isGroupCollapsed(
@@ -2684,6 +2760,22 @@ class SessionListViewModel(
                             filterOverrides = filterOverrides,
                             openingSessionIds = openingSessionIds,
                         ),
+                    ),
+                )
+            }
+            // The action-only headers come last, as on web: they had rows
+            // before those floated, so they are not above the groups that still
+            // have some. Their name keeps the renamed display name.
+            actionOnly.forEach { group ->
+                val custom = groupDisplay.names[group.key]?.takeIf { it.isNotBlank() }
+                val named = if (custom == null) group else group.copy(title = custom)
+                add(
+                    SessionSectionUi(
+                        kind = SessionSectionKind.ACTION_ONLY,
+                        rows = emptyList(),
+                        title = groupTitle(named),
+                        displayName = named.title,
+                        key = named.key,
                     ),
                 )
             }

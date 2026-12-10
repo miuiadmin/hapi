@@ -15,6 +15,7 @@ import app.hapi.data.push.PushPayload
 import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The local push switch (web `hapi.push.disabled` in localStorage, read as
@@ -42,14 +44,34 @@ interface PushNotificationPrefs {
     suspend fun isEnabled(): Boolean = enabled.first()
 
     suspend fun setEnabled(enabled: Boolean)
+
+    /**
+     * The user asked the OS for notifications from the Settings screen and the
+     * permission is still ungranted — the web's `denied` (the fix is the
+     * system Settings page, not another request). Persisted, so re-entering the
+     * page still says so; a device-local fact like [enabled], so it stays out
+     * of the settings backup.
+     */
+    val permissionRequested: Flow<Boolean>
+
+    suspend fun isPermissionRequested(): Boolean = permissionRequested.first()
+
+    /** Records that request; one-way — the standing only changes with the OS. */
+    suspend fun markPermissionRequested()
 }
 
 /** Pure-state fake for JVM tests and previews. */
-class InMemoryPushNotificationPrefs(initial: Boolean = true) : PushNotificationPrefs {
+class InMemoryPushNotificationPrefs(initial: Boolean = true, permissionRequested: Boolean = false) : PushNotificationPrefs {
     private val state = MutableStateFlow(initial)
+    private val requested = MutableStateFlow(permissionRequested)
     override val enabled: StateFlow<Boolean> = state.asStateFlow()
+    override val permissionRequested: StateFlow<Boolean> = requested.asStateFlow()
     override suspend fun setEnabled(enabled: Boolean) {
         state.update { enabled }
+    }
+
+    override suspend fun markPermissionRequested() {
+        requested.update { true }
     }
 }
 
@@ -67,8 +89,21 @@ class DataStorePushNotificationPrefs(private val dataStore: DataStore<Preference
         }
     }
 
+    override val permissionRequested: Flow<Boolean> = dataStore.data
+        .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
+        .map { it[PERMISSION_REQUESTED_KEY] ?: false }
+        .distinctUntilChanged()
+
+    override suspend fun markPermissionRequested() {
+        dataStore.edit { prefs -> prefs[PERMISSION_REQUESTED_KEY] = true }
+    }
+
     companion object {
         val ENABLED_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("push_notifications_enabled")
+
+        /** Device-local, like [ENABLED_KEY]: not a `WebSettingsKey`, so the backup never carries it. */
+        val PERMISSION_REQUESTED_KEY: Preferences.Key<Boolean> =
+            booleanPreferencesKey("push_notification_permission_requested")
     }
 }
 
@@ -195,9 +230,20 @@ class PushNotificationsToggle(
         scope.launch {
             try {
                 if (enabled) {
-                    // The gate first: the registrar's token source reads the flag.
+                    // The gate opens first because the registrar's token source
+                    // reads it — but the stored truth is only "on" once the
+                    // registration went through (web: `setPushNotificationsDisabled(false)`
+                    // after `subscribePushNotifications`). A failure rolls it back,
+                    // so the switch stays off and one tap retries.
                     prefs.setEnabled(true)
-                    pairedHubs().forEach { registerHub(it) }
+                    try {
+                        pairedHubs().forEach { registerHub(it) }
+                    } catch (error: Throwable) {
+                        // Rolled back even when the move is being cancelled: the
+                        // registration never completed, so "on" would be a lie.
+                        withContext(NonCancellable) { runCatching { prefs.setEnabled(false) } }
+                        throw error
+                    }
                 } else {
                     // Still gated open, so the unregister can authenticate the DELETE.
                     // A failure is surfaced as `failed` and leaves the switch on:

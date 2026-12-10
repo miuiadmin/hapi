@@ -561,6 +561,7 @@
     <string name="sessions_filter_unknown_machine">不明なマシン</string>
     <string name="sessions_machine_health_load">負荷（1 分） %1$s</string>
     <string name="sessions_machine_health_disk">ストレージ %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_disk_inline">ディスク</string>
     <string name="sessions_machine_health_uptime">稼働 %1$s</string>
     <string name="sessions_machine_health_status_healthy">良好 — さらにエージェントを実行する余裕があります</string>
     <string name="sessions_machine_health_status_elevated">高め — 新しいエージェントの動作が遅くなる可能性があります</string>
@@ -586,6 +587,7 @@
     <string name="sessions_view_status_active">アクティブのみ</string>
     <string name="sessions_view_status_archived">アーカイブ済みのみ</string>
     <string name="sessions_view_unread_only">未読のみ</string>
+    <string name="sessions_view_active_only">現在アクティブ</string>
     <string name="sessions_view_date">更新日</string>
     <string name="sessions_machine_filter_label">マシンでセッションを絞り込む</string>
     <string name="sessions_view_reset">デフォルトに戻す</string>
@@ -832,7 +834,7 @@
     <string name="sessions_empty_title">セッションはまだありません</string>
     <string name="sessions_empty_loading_hint">Hub からセッション一覧を取得しています。</string>
     <string name="sessions_empty_offline_hint">オンラインに戻ったら、引っ張って再試行してください。</string>
-    <string name="sessions_empty_hint">hapi CLI でエージェントを起動すると、ここに表示されます。</string>
+    <string name="sessions_empty_hint">ワークスペース内の任意のフォルダでセッションを開始するか、まずディレクトリを参照してください。</string>
     <!-- Web `sessions.empty.startSession` / `sessions.empty.browse`: 空の状態の 2 つのボタン。 -->
     <string name="sessions_empty_start">セッションを開始</string>
     <string name="sessions_empty_browse">ワークスペースを参照</string>
@@ -1003,6 +1005,7 @@
     <string name="chat_loading_older">以前のメッセージを読み込み中…</string>
     <string name="chat_load_failed_title">このセッションを読み込めませんでした</string>
     <string name="chat_load_failed_hint">Hub との接続を確認して、もう一度お試しください。</string>
+    <string name="chat_load_latest_failed">最新のメッセージを読み込めませんでした</string>
     <string name="chat_empty_title">メッセージはまだありません</string>
     <string name="chat_empty_hint">エージェントが作業を進めると、ここにメッセージが表示されます。</string>
 
@@ -1466,6 +1469,8 @@
     <string name="files_viewer_unknown_path">不明なパス</string>
     <string name="files_viewer_missing_path">ファイルパスが指定されていません。</string>
     <string name="files_viewer_loading_file">ファイルを読み込み中…</string>
+    <string name="files_loading_git">Git のステータスを読み込み中…</string>
+    <string name="files_loading_directory">ファイルを読み込み中…</string>
     <string name="files_viewer_expand_error">エラー全文を表示</string>
     <string name="files_viewer_collapse_error">エラーを折りたたむ</string>
     <!-- Web `files.changes.expandError` / `files.changes.collapseError`: the 変更 tab's git error line, folded to one line. -->

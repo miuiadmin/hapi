@@ -72,9 +72,11 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
@@ -988,7 +990,7 @@ private fun ChangesList(
             // over the sections as over the sentence that says git cannot be had.
             state.error?.let { item(key = "error") { ErrorLine(it) } }
             when {
-                state.loading && status == null -> item(key = "skeleton") { ListSkeleton() }
+                state.loading && status == null -> item(key = "skeleton") { ListSkeleton(stringResource(R.string.files_loading_git)) }
                 status == null -> item(key = "unavailable") { Notice(stringResource(R.string.files_git_unavailable)) }
                 else -> {
                     val staged = status.stagedFiles
@@ -1217,13 +1219,24 @@ private fun pulseAlpha(): Float {
     return alpha
 }
 
-/** The list's skeleton (`p-3 animate-pulse space-y-3`): six rows 28 tall, 12 apart — a 24px square and two bars. */
+/**
+ * The list's skeleton (`p-3 animate-pulse space-y-3`): six rows 28 tall, 12 apart — a 24px square and two bars.
+ *
+ * Web `FileListSkeleton` sits in `role="status" aria-live="polite"` with its label in an `sr-only` span: the
+ * skeleton is all a screen reader would otherwise find, so it says what is being read (git status, the
+ * directory, the search) and announces itself politely when it appears.
+ */
 @Composable
-private fun ListSkeleton() {
+private fun ListSkeleton(label: String) {
     val subtle = MaterialTheme.hapiTokens.subtleBg
     val round = RoundedCornerShape(4.dp)
     Column(
-        Modifier.fillMaxWidth().testTag("files-skeleton").padding(12.dp).alpha(pulseAlpha()),
+        Modifier
+            .fillMaxWidth()
+            .testTag("files-skeleton")
+            .semantics { contentDescription = label; liveRegion = LiveRegionMode.Polite }
+            .padding(12.dp)
+            .alpha(pulseAlpha()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         repeat(6) { index ->
@@ -1264,7 +1277,7 @@ private fun DirectoryTree(
                 when (val row = state.rows[index]) {
                     is BrowseRow.Dir -> DirectoryRow(row, onToggle)
                     is BrowseRow.File -> TreeFileRow(row, downloads, menuActions, onOpenFile, onDownload)
-                    is BrowseRow.Loading -> DirectorySkeleton(row.depth)
+                    is BrowseRow.Loading -> DirectorySkeleton(row.depth, stringResource(R.string.files_loading_directory))
                     is BrowseRow.Error -> DirectoryErrorRow(row.depth, row.message)
                     is BrowseRow.Empty -> DirectoryEmptyRow(row.depth)
                 }
@@ -1383,12 +1396,22 @@ private fun TreeFileRow(
     }
 }
 
-/** A folder just opened, its listing on its way (`DirectorySkeleton`): four rows 36 tall at the children's indent. */
+/**
+ * A folder just opened, its listing on its way (`DirectorySkeleton`): four rows 36 tall at the children's indent.
+ * It says what it is reading (`aria-live="polite"` with a label, as the list skeleton does): a screen reader
+ * would otherwise find four bare boxes under a folder.
+ */
 @Composable
-private fun DirectorySkeleton(depth: Int) {
+private fun DirectorySkeleton(depth: Int, label: String) {
     val subtle = MaterialTheme.hapiTokens.subtleBg
     val round = RoundedCornerShape(4.dp)
-    Column(Modifier.fillMaxWidth().testTag("files-tree-skeleton").alpha(pulseAlpha())) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .testTag("files-tree-skeleton")
+            .semantics { contentDescription = label; liveRegion = LiveRegionMode.Polite }
+            .alpha(pulseAlpha()),
+    ) {
         repeat(4) {
             Row(
                 Modifier.testTag("files-tree-skeleton-row").fillMaxWidth().padding(start = indent(depth), end = 12.dp, top = 8.dp, bottom = 8.dp),
@@ -1441,7 +1464,7 @@ private fun SearchResults(
     val tokens = MaterialTheme.hapiTokens
     LazyColumn(state = listState, modifier = Modifier.fillMaxSize().testTag("files-search-results")) {
         when {
-            state.loading -> item(key = "skeleton") { ListSkeleton() }
+            state.loading -> item(key = "skeleton") { ListSkeleton(stringResource(R.string.files_loading_directory)) }
             state.error != null -> item(key = "error") { Notice(state.error) }
             state.results.isEmpty() -> item(key = "empty") {
                 Notice(stringResource(if (state.pathSearch) R.string.files_search_no_match_path else R.string.files_search_no_match))

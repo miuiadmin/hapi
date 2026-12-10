@@ -223,6 +223,9 @@ internal class FakeSessionStore : SessionDetailStore {
 internal class FakeMachineStore : MachineListStore {
     val backing = MutableStateFlow<List<Machine>>(emptyList())
     override val machines: StateFlow<List<Machine>> = backing
+    /** The machine-name cache the store would keep (web `hapi-machine-labels`). */
+    val labelCache = MutableStateFlow<Map<String, String>>(emptyMap())
+    override val machineLabels: StateFlow<Map<String, String>> = labelCache
     override suspend fun refresh() {}
     override fun scheduleRefresh() {}
     override fun applyMachineEvent(event: SyncEvent.MachineUpdated) {}
@@ -713,6 +716,44 @@ class ChatViewModelTest {
         h.viewModel.uiState.first { it.historyVersion == 1L }
         assertEquals(2, api.queries.value.filterIsInstance<MessagesQuery.Before>().size)
         assertEquals(1, transport.connects)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `an offline machine keeps its cached name in the chat header`() = runTest {
+        val gates = MutableStateFlow(SessionHeaderMetadata(project = false))
+        val h = Harness(this, ScriptedTransport(listOf("ok")), headerMetadata = gates)
+        h.sessionStore.detailToLoad = detailSession().copy(
+            metadata = SessionMetadata(path = "/data/github/hapi", host = "box", flavor = "claude", machineId = "machine-1"),
+        )
+        // The hub lists online runners only, so the row is gone — the cache is
+        // what still names it (web `useMachineLabels`), not an id prefix.
+        h.machineStore.backing.value = emptyList()
+        h.machineStore.labelCache.value = mapOf("machine-1" to "Beef box")
+        h.viewModel.start()
+
+        val machine = h.viewModel.uiState.first { it.header.secondary?.kind == HeaderSecondary.Kind.MACHINE }
+        assertEquals("Beef box", machine.header.secondary?.value)
+
+        // A live row still wins over its stale cached name.
+        h.machineStore.backing.value = listOf(
+            Machine(
+                id = "machine-1",
+                namespace = "default",
+                seq = 1,
+                createdAt = 1,
+                updatedAt = 1,
+                active = true,
+                activeAt = 1,
+                metadata = MachineMetadata(host = "box", platform = "linux", happyCliVersion = "1.0.0", displayName = "Renamed box"),
+                metadataVersion = 1,
+                runnerState = null,
+                runnerStateVersion = 1,
+            ),
+        )
+        val renamed = h.viewModel.uiState.first { it.header.secondary?.value == "Renamed box" }
+        assertEquals(HeaderSecondary.Kind.MACHINE, renamed.header.secondary?.kind)
+
         h.viewModel.stop()
     }
 

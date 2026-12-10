@@ -25,6 +25,7 @@ import app.hapi.companion.feature.sessions.GroupDisplaySettings
 import app.hapi.companion.feature.sessions.SessionListOrderPrefs
 import app.hapi.companion.feature.sessions.SessionListStatus
 import app.hapi.companion.feature.terminal.DataStoreTerminalFontPrefs
+import app.hapi.data.store.MachineLabelStore
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.companion.ui.theme.ThemeColorAppearance
 import app.hapi.companion.ui.theme.ThemeColorKey
@@ -226,6 +227,48 @@ class SettingsBackupTest {
             val out = decode(s.gateway().exportJson()).settings
 
             assertEquals("default", out["hapi-user-message-bg"])
+        }
+    }
+
+    @Test
+    fun `machine names ride the backup, and an import refreshes the cache every reader reads`() = runTest {
+        withStores { s ->
+            // The cache the session list, the chat header and the filter menu read.
+            val labels = MachineLabelStore(s.data, backgroundScope)
+            s.data.edit { prefs ->
+                prefs[MachineLabelStore.LABELS_KEY] = MachineLabelStore.encode(mapOf("m1" to "Laptop"))
+            }
+            // A name the machine carried while online is in the file…
+            assertEquals("""{"m1":"Laptop"}""", decode(s.gateway().exportJson()).settings["hapi-machine-labels"])
+            assertEquals(mapOf("m1" to "Laptop"), labels.labels.first { it.isNotEmpty() })
+
+            // …and an import replaces it, which is what refreshes an offline
+            // machine's name on screen.
+            s.gateway().importJson(
+                encode(SettingsBackupFile(settings = mapOf("hapi-machine-labels" to """{"m2":"Desk"}"""))),
+            )
+            assertEquals(mapOf("m2" to "Desk"), labels.labels.first { it["m2"] == "Desk" })
+
+            // A value that is not a string map imports as no cache at all.
+            s.gateway().importJson(
+                encode(SettingsBackupFile(settings = mapOf("hapi-machine-labels" to """{"m2":12}"""))),
+            )
+            assertNull(s.data.data.first()[MachineLabelStore.LABELS_KEY])
+            assertNull(decode(s.gateway().exportJson()).settings["hapi-machine-labels"])
+        }
+    }
+
+    @Test
+    fun `the push switch's device-local facts stay out of the backup`() = runTest {
+        withStores { s ->
+            s.data.edit { prefs ->
+                prefs[DataStorePushNotificationPrefs.ENABLED_KEY] = false
+                prefs[DataStorePushNotificationPrefs.PERMISSION_REQUESTED_KEY] = true
+            }
+            val out = decode(s.gateway().exportJson()).settings
+            // Per-device truths (web keeps them in localStorage too): neither the
+            // switch nor the declined request travels to another install.
+            assertTrue(out.keys.none { it.contains("push") }, "device-local push facts leaked into the backup: $out")
         }
     }
 

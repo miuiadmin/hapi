@@ -583,6 +583,7 @@
     <string name="sessions_filter_unknown_machine">Unknown machine</string>
     <string name="sessions_machine_health_load">Load (1m) %1$s</string>
     <string name="sessions_machine_health_disk">Disk %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_disk_inline">Disk</string>
     <string name="sessions_machine_health_uptime">up %1$s</string>
     <string name="sessions_machine_health_status_healthy">Healthy — room for more agents</string>
     <string name="sessions_machine_health_status_elevated">Elevated — new agents may run slower</string>
@@ -608,6 +609,7 @@
     <string name="sessions_view_status_active">Active only</string>
     <string name="sessions_view_status_archived">Archived only</string>
     <string name="sessions_view_unread_only">Unread only</string>
+    <string name="sessions_view_active_only">Active now</string>
     <string name="sessions_view_date">Updated date</string>
     <string name="sessions_machine_filter_label">Filter sessions by machine</string>
     <string name="sessions_view_reset">Reset to default</string>
@@ -857,7 +859,7 @@
     <string name="sessions_empty_title">No sessions yet</string>
     <string name="sessions_empty_loading_hint">Fetching the session list from the hub.</string>
     <string name="sessions_empty_offline_hint">Pull to retry once you are back online.</string>
-    <string name="sessions_empty_hint">Start an agent with the hapi CLI and it will appear here.</string>
+    <string name="sessions_empty_hint">Start a session in any folder under your workspace, or browse the directories first.</string>
     <!-- Web `sessions.empty.startSession` / `sessions.empty.browse`: the empty state's two buttons. -->
     <string name="sessions_empty_start">Start a session</string>
     <string name="sessions_empty_browse">Browse workspace</string>
@@ -980,6 +982,7 @@
     <string name="chat_loading_older">Loading older messages…</string>
     <string name="chat_load_failed_title">Couldn’t load this session</string>
     <string name="chat_load_failed_hint">Check the connection to your hub and try again.</string>
+    <string name="chat_load_latest_failed">Latest messages could not be loaded</string>
     <string name="chat_empty_title">No messages yet</string>
     <string name="chat_empty_hint">Messages will appear here as the agent works.</string>
 
@@ -1486,6 +1489,8 @@
     <string name="files_viewer_unknown_path">Unknown path</string>
     <string name="files_viewer_missing_path">No file path provided.</string>
     <string name="files_viewer_loading_file">Loading file…</string>
+    <string name="files_loading_git">Loading Git status…</string>
+    <string name="files_loading_directory">Loading files…</string>
     <string name="files_viewer_expand_error">Show full error</string>
     <string name="files_viewer_collapse_error">Collapse error</string>
     <!-- Web `files.changes.expandError` / `files.changes.collapseError`: the 变更 tab's git error line, folded to one line. -->
