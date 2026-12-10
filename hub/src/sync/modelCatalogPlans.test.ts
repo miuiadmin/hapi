@@ -1149,4 +1149,38 @@ describe('model catalog plans', () => {
         // An address of another protocol keeps its end, and so does a gateway's own record (it is what gateways are told apart by).
         expect(c.sources.find((candidate) => candidate.id === AN)?.baseUrl).toBe('https://an.example.com/v1/')
     })
+
+    it('for a process that takes the machine\'s own routes back beside the catalog\'s, mounts each catalog gateway under the names it had before as well — dsh opens a session on the name it last ran on, which the hub\'s record of its model may have left — after the session\'s own name and the gateway\'s name of now; a process of an earlier build is given no such name', () => {
+        const c = catalog()
+        const OWN = 'src_61616161'
+        const GX = 'src_51515151'
+        c.sources.push(source(OWN, 'Own', 'https://own.example.com', { dsh: {} }))
+        c.sources.push(source(GX, 'GX', 'https://gx.example.com/v1', { dsh: {}, dshFormerIds: ['src_52525252', 'src_53535353'] }))
+        c.models.push(
+            row('m_00000040', OWN, 'own-1', ['dsh'], true),
+            row('m_00000041', GX, 'gpt-x', ['dsh'], true),
+        )
+        c.machines['m-gx'] = {
+            name: 'GX box', collectedAt: 12,
+            dsh: {
+                status: 'routes', defaultModelId: null,
+                ownRoutes: [{ routeId: 'an', displayName: 'Own', sourceId: OWN, models: [{ id: 'own-1' }], config: { displayName: 'Own', apiKeyEnv: 'OWN_KEY', baseURL: 'https://own.example.com', models: [{ id: 'own-1' }] } }],
+            },
+        }
+        c.machines['m-holder'] = { name: 'Holder', collectedAt: 12, dsh: { status: 'managed', ownSourceId: GX, defaultModelId: null } }
+        type Built = ReturnType<typeof buildModelLaunchPlan>
+        const ofGx = (built: Built) => (built.launch?.dsh?.routes ?? []).filter((route) => route.sourceId === GX)
+        const forSession = (model: string, canMountBeside: boolean): Built => buildModelLaunchPlan({ catalog: c, machineId: 'm-gx', agent: 'dsh', model, online: allOnline, purpose: 'spawn', canMountBeside })!
+
+        // The hub says the gateway's name of now; the session may still be opened by dsh on either of the ones it had.
+        const beside = forSession('["hapi-51515151","gpt-x"]', true)
+        expect(ofGx(beside).map((route) => route.route)).toEqual(['hapi-51515151', 'hapi-52525252', 'hapi-53535353'])
+        // Each name says of the gateway what its route of now does.
+        expect(ofGx(beside).map((route) => [route.displayName, route.models.map((model) => model.id)])).toEqual([['GX', ['gpt-x']], ['GX', ['gpt-x']], ['GX', ['gpt-x']]])
+        expect(ModelLaunchPlanSchema.safeParse(beside.launch).success).toBe(true)
+        // A session that names the gateway by a name it had keeps that name, as before, with the other one after it.
+        expect(ofGx(forSession('["hapi-52525252","gpt-x"]', true)).map((route) => route.route)).toEqual(['hapi-52525252', 'hapi-53535353'])
+        // A process of an earlier build takes no such plan: the name the session gives, only.
+        expect(ofGx(forSession('["hapi-51515151","gpt-x"]', false)).map((route) => route.route)).toEqual(['hapi-51515151'])
+    })
 })

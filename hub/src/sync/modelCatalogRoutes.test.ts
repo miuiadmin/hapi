@@ -1311,6 +1311,21 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect(stopped).toEqual([idle.id, writing.id, unsigned.id])
         expect(own(unsigned.id)[2]).toBe('active')
         expect(dsId).not.toBe(homeId)
+
+        // The other gateway under a name it had before (2026-12-10, live: a session opened again on a pick answered "no adapter
+        // registered for provider" and its process went): dsh opens a session on the name it last ran on, and the hub's record of
+        // the session's model has left that name with the pick. The process that comes is started with that name mounted too.
+        ;(engine.getModelCatalog() as unknown as { catalog: { sources: Array<{ id: string; dshFormerIds?: string[] }> } }).catalog.sources.find((source) => source.id === gxId)!.dshFormerIds = ['src_0ldgx001']
+        const renamed = await earlier('routes-earlier-renamed')
+        await engine.applySessionConfig(renamed.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        expect(stopped).toEqual([idle.id, writing.id, unsigned.id, renamed.id])
+        const started = given.filter((call) => call.method === 'm-work:spawn-happy-session').at(-1)!
+        expect(started.params.resumeSessionId).toBe('dsh-native-routes-earlier-renamed')
+        expect(started.params.launch?.dsh?.routes).toEqual([
+            expect.objectContaining({ route: gxRoute, sourceId: gxId }),
+            expect.objectContaining({ route: 'hapi-0ldgx001', sourceId: gxId }),
+        ])
+        expect(own(renamed.id)).toEqual([dshModelValue(gxRoute, 'gpt-x'), gxId, 'active', '-'])
     }, SLOW)
 
     it('does not offer a gateway through a machine whose runner is connected but of a build that cannot make the call for it, and says that machine needs an update', async () => {
