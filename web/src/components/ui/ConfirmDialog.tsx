@@ -21,6 +21,19 @@ type ConfirmDialogProps = {
     isPending: boolean
     isConfirmDisabled?: boolean
     allowDismissWhilePending?: boolean
+    /**
+     * Nothing closes the dialog while the confirm is on its way — not the
+     * Cancel button (as `isPending` already does), and not Esc, the backdrop or
+     * the X either.
+     *
+     * For a confirm whose work outlives it: a page that closed here left the
+     * run it had just asked for going with no way back to it, and the click
+     * then read as "cancelled" a restart nobody had cancelled (2026-12-11
+     * audit). A dialog that merely waits for an answer the caller reports
+     * elsewhere (a delete that fails into the page's own alert) is left
+     * dismissable: getting out of the way is exactly what its reader wants.
+     */
+    blockDismissWhilePending?: boolean
     /** Error-dialog mode: a single Retry action, dismissed via Esc/backdrop/X. */
     hideCancel?: boolean
     /** Stay open after a successful confirm (the caller unmounts or swaps the
@@ -46,6 +59,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         isPending,
         isConfirmDisabled = false,
         allowDismissWhilePending = false,
+        blockDismissWhilePending = false,
         hideCancel = false,
         keepOpenAfterConfirm = false,
         onBackgroundError,
@@ -95,8 +109,22 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     }
 
     return (
-        <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-            <DialogContent className="max-w-sm">
+        <Dialog
+            open={isOpen}
+            onOpenChange={(open) => {
+                if (!open && blockDismissWhilePending && isPending) return
+                if (!open) onClose()
+            }}
+        >
+            <DialogContent
+                className="max-w-sm"
+                onEscapeKeyDown={(event) => {
+                    if (blockDismissWhilePending && isPending) event.preventDefault()
+                }}
+                onPointerDownOutside={(event) => {
+                    if (blockDismissWhilePending && isPending) event.preventDefault()
+                }}
+            >
                 <DialogHeader className={centerTitle ? 'pr-0' : undefined}>
                     <DialogTitle
                         className={centerTitle

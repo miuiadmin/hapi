@@ -268,6 +268,41 @@ describe('SessionActionMenu - Reopen action', () => {
     })
 })
 
+describe('SessionActionMenu - Restart action', () => {
+    it('offers Restart on a running session, next to Archive', () => {
+        const onRestartSession = vi.fn()
+        const onClose = vi.fn()
+        renderMenu({ sessionActive: true, onRestartSession, onClose })
+
+        fireEvent.click(screen.getByRole('menuitem', { name: /Restart session/ }))
+
+        expect(onRestartSession).toHaveBeenCalledTimes(1)
+        expect(onClose).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not offer Restart on a session that is not running', () => {
+        // A stopped session has `Reopen` instead: there is no process to end.
+        renderMenu({ sessionActive: false, onRestartSession: vi.fn() })
+
+        expect(screen.queryByRole('menuitem', { name: /Restart session/ })).toBeNull()
+    })
+
+    it('says why a restart cannot be asked for right now', () => {
+        const onRestartSession = vi.fn()
+        renderMenu({
+            sessionActive: true,
+            onRestartSession,
+            restartDisabledReason: 'Restarting…'
+        })
+
+        const item = screen.getByRole('menuitem', { name: /Restart session/ })
+        expect(item).toHaveAttribute('aria-disabled', 'true')
+        expect(item).toHaveAccessibleDescription('Restarting…')
+        fireEvent.click(item)
+        expect(onRestartSession).not.toHaveBeenCalled()
+    })
+})
+
 describe('SessionActionMenu - Codex sync action', () => {
     it('renders Sync Codex only when a handler is provided', () => {
         const { rerender } = renderMenu({ onSyncCodex: undefined })

@@ -1,7 +1,12 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, type ApiClient, type SessionRestartRun, type SessionRestartRunResult } from '@/api/client'
-import { SESSION_RESTART_POLL_MS, useSessionRestartAll } from './useSessionRestartAll'
+import {
+    SESSION_RESTART_POLL_MAX_MS,
+    SESSION_RESTART_POLL_MS,
+    SESSION_RESTART_POLL_RETRIES,
+    useSessionRestartAll
+} from './useSessionRestartAll'
 
 function result(sessionId: string, status: SessionRestartRunResult['status']): SessionRestartRunResult {
     return { sessionId, machineId: 'machine-a', flavor: 'dsh', status }
@@ -28,6 +33,16 @@ function createApi(over: Partial<ApiClient>): ApiClient {
 
 const refuse = (status: number, code: string, body: Record<string, unknown>) =>
     new ApiError(`HTTP ${status}`, status, code, JSON.stringify({ code, ...body }))
+
+type Callable = { mock: { calls: ReadonlyArray<ReadonlyArray<unknown>> } }
+
+/** One argument of one call, so a test can say what the hook passed down. */
+const callArg = (mock: Callable, call = 0, arg = 0): unknown =>
+    (mock.mock.calls[call] as ReadonlyArray<unknown> | undefined)?.[arg]
+
+/** The signal the hook passed down, so a test can say what it aborted. */
+const signalOf = (mock: Callable, call = 0): AbortSignal | undefined =>
+    (callArg(mock, call, 1) as { signal?: AbortSignal } | undefined)?.signal
 
 beforeEach(() => {
     vi.useFakeTimers()
@@ -61,6 +76,7 @@ describe('useSessionRestartAll', () => {
         await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS) })
         expect(hook.current.stage).toBe('done')
         expect(hook.current.run?.done).toBe(2)
+        expect(hook.current.watching).toBe(false)
 
         // A finished run is not asked about again: the page stops as soon as it can say how the run came out.
         await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS * 5) })
@@ -81,7 +97,9 @@ describe('useSessionRestartAll', () => {
 
         expect(hook.current.stage).toBe('running')
         expect(hook.current.error).toBeNull()
-        expect(getSessionRestartRun).toHaveBeenCalledWith('restart-running')
+        expect(callArg(getSessionRestartRun)).toBe('restart-running')
+        // The read is abortable: a page that closes stops it rather than leaving it to run out its 25 s wait.
+        expect(signalOf(getSessionRestartRun)).toBeInstanceOf(AbortSignal)
     })
 
     it('asks again for the failed sessions only', async () => {
@@ -115,6 +133,39 @@ describe('useSessionRestartAll', () => {
         expect(hook.current.run?.runId).toBe('restart-2')
     })
 
+    it('keeps the progress dialog on a retry, not the batch confirm', async () => {
+        let resolveRetry: (value: { runId: string; status: 'queued' }) => void = () => {}
+        const runSessionRestartAll = vi.fn()
+            .mockResolvedValueOnce({ runId: 'restart-1', status: 'queued' as const })
+            .mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve }))
+        const getSessionRestartRun = vi.fn(async () => run({
+            state: 'done',
+            done: 1,
+            total: 1,
+            results: [result('session-a', 'failed')]
+        }))
+        const api = createApi({ runSessionRestartAll, getSessionRestartRun })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS) })
+        expect(hook.current.stage).toBe('done')
+
+        let retried: Promise<void> = Promise.resolve()
+        act(() => { retried = hook.current.retryFailed() })
+        // The ask is on its way, and the page is still the run it names — not "restart all sessions?" with the whole
+        // online count and every button disabled (2026-12-11 audit).
+        expect(hook.current.stage).toBe('retrying')
+
+        await act(async () => {
+            resolveRetry({ runId: 'restart-2', status: 'queued' })
+            await retried
+        })
+        // Whatever the new snapshot says, the page never went back to the batch confirm.
+        expect(hook.current.stage).not.toBe('confirm')
+        expect(hook.current.stage).not.toBe('retrying')
+    })
+
     it('takes sessions with a turn under way only when the confirm asked for it', async () => {
         const runSessionRestartAll = vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const }))
         const api = createApi({ runSessionRestartAll, getSessionRestartRun: vi.fn(async () => run({ done: 1 })) })
@@ -143,21 +194,110 @@ describe('useSessionRestartAll', () => {
         expect(cancelSessionRestartRun).toHaveBeenCalledWith('restart-1')
         expect(hook.current.stage).toBe('cancelled')
         await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS * 5) })
-        expect(getSessionRestartRun).toHaveBeenCalledTimes(pollsBeforeCancel)
+        // One reading after the cancel (no more), so the rows say what the hub says.
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(pollsBeforeCancel + 1)
     })
 
-    it('picks up a run another page left going when the dialog opens', async () => {
-        const getCurrentSessionRestartRun = vi.fn(async () => run({ runId: 'restart-elsewhere', done: 1 }))
-        const getSessionRestartRun = vi.fn(async () => run({ runId: 'restart-elsewhere', done: 1 }))
-        const api = createApi({ getCurrentSessionRestartRun, getSessionRestartRun })
+    it('answers for the sessions a cancelled run never started', async () => {
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            // The snapshot is taken before the run ends: two rows still say they are waiting, one says it is being
+            // ended.
+            getSessionRestartRun: vi.fn(async () => run({
+                done: 1,
+                total: 3,
+                results: [result('session-a', 'restarted'), result('session-b', 'ending'), result('session-c', 'queued')]
+            })),
+            cancelSessionRestartRun: vi.fn(async () => ({ cancelling: true as const }))
+        })
         const { result: hook } = renderHook(() => useSessionRestartAll(api))
 
-        act(() => { hook.current.ask() })
-        expect(hook.current.stage).toBe('confirm')
+        await act(async () => { await hook.current.start() })
+        await act(async () => { await hook.current.cancel() })
 
-        await act(async () => { await Promise.resolve() })
+        expect(hook.current.stage).toBe('cancelled')
+        const rows = hook.current.run?.results ?? []
+        // Nothing is "waiting" in a run that has ended: the hub answers for these before it stops, and a page that
+        // keeps saying "queued" says the opposite (2026-12-11 audit).
+        expect(rows.map((row) => row.status)).toEqual(['restarted', 'skipped', 'skipped'])
+        expect(rows.slice(1).map((row) => row.code)).toEqual(['run_cancelled', 'run_cancelled'])
+        expect(hook.current.run?.done).toBe(3)
+    })
+
+    it('says the run is still going when the cancel does not land', async () => {
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            getSessionRestartRun: vi.fn(async () => run({ done: 1 })),
+            // A dropped connection, a 503, a request that timed out: the hub may still be ending processes, so the
+            // page must not say "cancelled — what was in flight was not interrupted" (2026-12-11 audit).
+            cancelSessionRestartRun: vi.fn(async () => {
+                throw new ApiError('HTTP 500', 500, 'server_error', '')
+            })
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        await act(async () => { await hook.current.cancel() })
+
         expect(hook.current.stage).toBe('running')
-        expect(getSessionRestartRun).toHaveBeenCalledWith('restart-elsewhere')
+        expect(hook.current.error).toBeInstanceOf(ApiError)
+        expect(hook.current.watching).toBe(false)
+    })
+
+    it('reads where a run came to when it ended before the cancel got there', async () => {
+        const getSessionRestartRun = vi.fn()
+            .mockResolvedValueOnce(run({ done: 1 }))
+            .mockResolvedValueOnce(run({ state: 'done', done: 2 }))
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            getSessionRestartRun,
+            cancelSessionRestartRun: vi.fn(async () => {
+                throw refuse(409, 'run_not_running', {})
+            })
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        await act(async () => { await hook.current.cancel() })
+
+        expect(hook.current.stage).toBe('done')
+        expect(hook.current.error).toBeNull()
+        expect(hook.current.run?.done).toBe(2)
+    })
+
+    it('keeps asking, further apart each time, and never gives up without saying so', async () => {
+        const getSessionRestartRun = vi.fn(async (_runId: string, _options?: { signal?: AbortSignal }): Promise<SessionRestartRun> => {
+            throw new ApiError('HTTP 502', 502, 'bad_gateway', '')
+        })
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            getSessionRestartRun
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        // 1 s → 2 s → 4 s → 8 s → 16 s: a tunnel that drops for a few seconds is waited out.
+        await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS - 1) })
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(1)
+        await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(2)
+        await act(async () => { await vi.advanceTimersByTimeAsync(2 * SESSION_RESTART_POLL_MS - 1) })
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(2)
+        await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(3)
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MAX_MS * 4) })
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(SESSION_RESTART_POLL_RETRIES)
+        // The page gave up asking but the run is still the hub's: it says so, rather than pretending nothing happened.
+        expect(hook.current.error).toBeInstanceOf(ApiError)
+        expect(hook.current.stage).toBe('running')
+        expect(hook.current.watching).toBe(false)
+
+        // ...and it can be asked again from there.
+        getSessionRestartRun.mockResolvedValueOnce(run({ state: 'done', done: 2 }))
+        await act(async () => { hook.current.resumeWatching() })
+        await vi.waitFor(() => expect(hook.current.stage).toBe('done'))
+        expect(hook.current.error).toBeNull()
     })
 
     it('stops asking when a poll is refused as unauthorized', async () => {
@@ -175,5 +315,127 @@ describe('useSessionRestartAll', () => {
 
         expect(getSessionRestartRun).toHaveBeenCalledTimes(1)
         expect(hook.current.error).toBeInstanceOf(ApiError)
+    })
+
+    it('says a run that ran out of time as one', async () => {
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            getSessionRestartRun: vi.fn(async () => run({
+                state: 'timed_out',
+                done: 1,
+                results: [result('session-a', 'restarted'), result('session-b', 'queued')]
+            }))
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        await act(async () => { await Promise.resolve() })
+
+        // A run cut short is not a run that finished: the page says so, and the sessions it never reached are named.
+        expect(hook.current.stage).toBe('timed_out')
+        expect(hook.current.run?.results[1]).toMatchObject({ status: 'skipped', code: 'run_timed_out' })
+    })
+
+    it('picks up a run another page left going when the dialog opens', async () => {
+        const getCurrentSessionRestartRun = vi.fn(async (_options?: { signal?: AbortSignal }) =>
+            run({ runId: 'restart-elsewhere', done: 1 }))
+        const getSessionRestartRun = vi.fn(async () => run({ runId: 'restart-elsewhere', done: 1 }))
+        const api = createApi({ getCurrentSessionRestartRun, getSessionRestartRun })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        act(() => { hook.current.ask() })
+        expect(hook.current.stage).toBe('confirm')
+
+        await act(async () => { await Promise.resolve() })
+        expect(hook.current.stage).toBe('running')
+        expect(callArg(getSessionRestartRun)).toBe('restart-elsewhere')
+        // The current-run probe is abortable too: closing the dialog does not leave it to run out its read wait.
+        expect((callArg(getCurrentSessionRestartRun) as { signal?: AbortSignal } | undefined)?.signal)
+            .toBeInstanceOf(AbortSignal)
+    })
+
+    it('does not begin a watcher when the answer lands after the page is gone', async () => {
+        let resolveStart: (value: { runId: string; status: 'queued' }) => void = () => {}
+        const runSessionRestartAll = vi.fn(() => new Promise<{ runId: string; status: 'queued' }>((resolve) => {
+            resolveStart = resolve
+        }))
+        const getSessionRestartRun = vi.fn(async () => run())
+        const api = createApi({ runSessionRestartAll, getSessionRestartRun })
+        const { result: hook, unmount } = renderHook(() => useSessionRestartAll(api))
+
+        let started: Promise<void> = Promise.resolve()
+        act(() => { started = hook.current.start() })
+        expect(hook.current.stage).toBe('starting')
+
+        unmount()
+        await act(async () => {
+            resolveStart({ runId: 'restart-1', status: 'queued' })
+            await started
+        })
+        await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS * 5) })
+
+        // The cleanup on unmount only stops the watcher that exists; a watcher begun by a late answer is one nobody
+        // would ever stop, and it polled once a second until the run ended (2026-12-11 audit).
+        expect(getSessionRestartRun).not.toHaveBeenCalled()
+    })
+
+    it('does not take up a run when the dialog was closed before the probe answered', async () => {
+        let resolveCurrent: (value: SessionRestartRun | null) => void = () => {}
+        const getCurrentSessionRestartRun = vi.fn(() => new Promise<SessionRestartRun | null>((resolve) => {
+            resolveCurrent = resolve
+        }))
+        const getSessionRestartRun = vi.fn(async () => run())
+        const api = createApi({ getCurrentSessionRestartRun, getSessionRestartRun })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        act(() => { hook.current.ask() })
+        // Esc, the backdrop, or "Cancel": the dialog is closed while the probe is on its way.
+        act(() => { hook.current.dismiss() })
+        expect(hook.current.stage).toBe('idle')
+
+        await act(async () => { resolveCurrent(run({ runId: 'restart-elsewhere' })) })
+        await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS * 5) })
+
+        expect(hook.current.stage).toBe('idle')
+        expect(getSessionRestartRun).not.toHaveBeenCalled()
+    })
+
+    it('aborts the request in flight when the page is closed', async () => {
+        let seen: AbortSignal | undefined
+        const getSessionRestartRun = vi.fn((_runId: string, options?: { signal?: AbortSignal }) => {
+            seen = options?.signal
+            return new Promise<SessionRestartRun>(() => {})
+        })
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            getSessionRestartRun
+        })
+        const { result: hook, unmount } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        expect(seen?.aborted).toBe(false)
+
+        unmount()
+        // Left in flight, the request holds a connection and keeps the hub walking every session for the full read
+        // wait with nobody listening (2026-12-11 audit).
+        expect(seen?.aborted).toBe(true)
+    })
+
+    it('says nothing of its own when the ask is refused', async () => {
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => {
+                throw refuse(403, 'namespace_forbidden', {})
+            })
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => {
+            await expect(hook.current.start()).rejects.toBeInstanceOf(ApiError)
+        })
+
+        // The confirm dialog is what asked, and it says why. Two sources for one sentence showed it twice (2026-12-11
+        // audit): once in the confirm, and again the next time the stage moved.
+        expect(hook.current.stage).toBe('confirm')
+        expect(hook.current.error).toBeNull()
     })
 })

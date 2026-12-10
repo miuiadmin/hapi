@@ -131,6 +131,29 @@ export function getPrimaryRunningJobsBySessionIds(
     return result
 }
 
+/**
+ * The primary `running` job of each session that is still alive: its heartbeat
+ * is inside `ATTACHED_JOB_STALE_MS`. A row whose supervisor died, whose
+ * container was restarted or whose machine slept keeps `status='running'`
+ * forever — its heartbeat stops — and such a row must not hold a session
+ * against a restart or the idle sweep for the rest of the hub's run
+ * (2026-12-11 audit: three paths read the raw status, the UI reads staleness).
+ */
+export function getPrimaryLiveRunningBySessionIds(
+    db: Database,
+    sessionIds: string[],
+    now: number = Date.now()
+): Map<string, AttachedJob> {
+    const primary = getPrimaryRunningJobsBySessionIds(db, sessionIds)
+    for (const [sessionId, job] of [...primary]) {
+        if (!isAttachedJobStale({ heartbeatAt: job.latestRunningHeartbeatAt ?? job.heartbeatAt }, now)) continue
+        // Keep the row visible, but not as a reason to leave the session alone:
+        // the caller decides what to say about a job that is not there any more.
+        primary.delete(sessionId)
+    }
+    return primary
+}
+
 export type UpsertSessionJobResult =
     | { outcome: 'upserted'; job: StoredSessionJob }
     | { outcome: 'session-not-found' }

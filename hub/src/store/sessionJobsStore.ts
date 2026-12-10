@@ -4,6 +4,7 @@ import type { AttachedJob, AttachedJobPatch, AttachedJobUpsert } from '@hapi/pro
 import type { StoredSessionJob } from './types'
 import {
     deleteSessionJob,
+    getPrimaryLiveRunningBySessionIds,
     getPrimaryRunningJobsBySessionIds,
     getSessionJob,
     listSessionJobs,
@@ -42,6 +43,19 @@ export class SessionJobsStore {
 
     getPrimaryRunningBySessionIds(sessionIds: string[]): Map<string, AttachedJob> {
         return getPrimaryRunningJobsBySessionIds(this.db, sessionIds)
+    }
+
+    /**
+     * The primary job of each session that is *still* running: a `running` row
+     * whose heartbeat stopped is a zombie (see `getPrimaryLiveRunningBySessionIds`)
+     * and is not a reason to leave the session's process alone.
+     */
+    getPrimaryLiveRunning(sessionId: string, now?: number): AttachedJob | null {
+        return this.getPrimaryLiveRunningBySessionIds([sessionId], now).get(sessionId) ?? null
+    }
+
+    getPrimaryLiveRunningBySessionIds(sessionIds: string[], now?: number): Map<string, AttachedJob> {
+        return getPrimaryLiveRunningBySessionIds(this.db, sessionIds, now)
     }
 
     upsert(

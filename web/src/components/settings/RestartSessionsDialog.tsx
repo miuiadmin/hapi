@@ -1,76 +1,13 @@
-import { useState } from 'react'
-import { apiErrorMessage, type SessionRestartRunResult } from '@/api/client'
+import { useEffect, useRef, useState } from 'react'
+import type { SessionRestartRunResult } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import type { SessionRestartAll } from '@/hooks/useSessionRestartAll'
+import { SESSION_RESTART_RETRY_COOLDOWN_MS, type SessionRestartAll } from '@/hooks/useSessionRestartAll'
 import { useTranslation } from '@/lib/use-translation'
+import { gateOf, restartErrorText, restartResultWords } from '@/lib/restartWords'
 
-type Translate = (key: string, params?: Record<string, string | number>) => string
-
-/**
- * The hub's codes for a session left alone, in the page's language. A code the
- * page has no words for is said in the hub's own words (or as the code), which
- * is still the reason, where a made-up one would not be.
- */
-const SKIP_WORDS: Record<string, string> = {
-    archived: 'settings.machines.restartAll.skip.archived',
-    busy_turn: 'settings.machines.restartAll.skip.busy_turn',
-    machine_offline: 'settings.machines.restartAll.skip.machine_offline',
-    not_dsh: 'settings.machines.restartAll.skip.not_dsh',
-    not_runner_started: 'settings.machines.restartAll.skip.not_runner_started',
-    not_running: 'settings.machines.restartAll.skip.not_running',
-    runner_not_on_installed_build: 'settings.machines.restartAll.skip.runner_not_on_installed_build',
-    session_job_running: 'settings.machines.restartAll.skip.session_job_running',
-    stop_in_flight: 'settings.machines.restartAll.skip.stop_in_flight',
-    pty: 'settings.machines.restartAll.skip.pty',
-    shared_process: 'settings.machines.restartAll.skip.shared_process',
-    no_resume_target: 'settings.machines.restartAll.skip.no_resume_target',
-    agent_request_pending: 'settings.machines.restartAll.skip.agent_request_pending',
-    derived_tool_work: 'settings.machines.restartAll.skip.derived_tool_work',
-    history_action_in_flight: 'settings.machines.restartAll.skip.history_action_in_flight',
-    archived_fork_pending: 'settings.machines.restartAll.skip.archived_fork_pending',
-    opencode_rewind_pending: 'settings.machines.restartAll.skip.opencode_rewind_pending',
-    runner_build_changed: 'settings.machines.restartAll.skip.runner_build_changed',
-    over_cap: 'settings.machines.restartAll.skip.over_cap',
-    not_idle: 'settings.machines.restartAll.skip.not_idle'
-}
-
-/**
- * The hub's code of a session left alone: the code it gave when it ran the
- * restart, or — for a session the plan left alone before the run started — the
- * gate it named as the reason, which is the same word.
- */
-function gateOf(result: SessionRestartRunResult): string | undefined {
-    return result.code ?? result.reason
-}
-
-/**
- * What a row of the run says under its session's name: why it was left alone,
- * or what went wrong. `permission_needed` is not a failure and is not said as
- * one — nothing is broken; this machine has not been told yet that the hub may
- * touch the session's files, and one allowed window on it settles that for all
- * of them.
- */
-export function restartResultWords(
-    t: Translate,
-    result: SessionRestartRunResult,
-    machineName: (machineId: string) => string | undefined
-): string | null {
-    const gate = gateOf(result)
-    if (gate === 'permission_needed') {
-        return t('settings.machines.restartAll.skip.permission_needed', {
-            machine: machineName(result.machineId) ?? result.machineId
-        })
-    }
-    if (result.status === 'skipped') {
-        const key = gate ? SKIP_WORDS[gate] : undefined
-        if (key) return t(key)
-        return result.reason ?? result.code ?? t('settings.machines.restartAll.skip.other')
-    }
-    if (result.status === 'failed') return result.reason ?? result.code ?? null
-    return null
-}
+export { restartResultWords, gateOf } from '@/lib/restartWords'
 
 function statusClass(result: SessionRestartRunResult): string {
     if (gateOf(result) === 'permission_needed') return 'text-[var(--app-hint)]'
@@ -79,9 +16,33 @@ function statusClass(result: SessionRestartRunResult): string {
     return 'text-[var(--app-hint)]'
 }
 
-/** The session the run is on now: the one whose process is being ended or opened again. */
+/**
+ * The session the run is on now: the one whose process is being ended or opened
+ * again. Only while the run is `running` — a run that has ended is not ending
+ * anything, however its last snapshot read, and a row stuck on `ending` made the
+ * page say "current: <session>" for ever in a run that was over (2026-12-11
+ * audit).
+ */
 function currentResult(run: SessionRestartAll['run']): SessionRestartRunResult | null {
-    return run?.results.find((result) => result.status === 'ending' || result.status === 'resuming') ?? null
+    if (!run || run.state !== 'running') return null
+    return run.results.find((result) => result.status === 'ending' || result.status === 'resuming') ?? null
+}
+
+/** Seconds left until `until`, ticking; 0 once it is past. */
+function useSecondsLeft(until: number | null): number {
+    const [now, setNow] = useState(() => Date.now())
+    useEffect(() => {
+        if (until === null) return
+        setNow(Date.now())
+        const timer = setInterval(() => {
+            const left = until - Date.now()
+            setNow(Date.now())
+            if (left <= 0) clearInterval(timer)
+        }, 1000)
+        return () => clearInterval(timer)
+    }, [until])
+    if (until === null) return 0
+    return Math.max(0, Math.ceil((until - now) / 1000))
 }
 
 /**
@@ -90,6 +51,17 @@ function currentResult(run: SessionRestartAll['run']): SessionRestartRunResult |
  * session, until it ends. The hub does the restarting; this only asks how it
  * goes and offers the two things a page can do about it — cancel the rest, or
  * ask again for what failed.
+ *
+ * Screen readers get the run twice over, on purpose (2026-12-11 audit):
+ *
+ * - The **description** is one static sentence. It used to be the progress line
+ *   itself, and Radix binds the description as `aria-describedby`, so every poll
+ *   re-read the whole dialog — and read "12/82 · current: …" out loud once a
+ *   second, which no one can follow for an 82-session run.
+ * - The **progress** is announced from one `sr-only` live region that changes
+ *   only when the session being worked on changes, when the stage changes, or
+ *   every ten sessions. Everything visible is `aria-hidden`, so the visual count
+ *   and the spoken one do not both fire.
  */
 export function RestartSessionsDialog(props: {
     restart: SessionRestartAll
@@ -98,26 +70,93 @@ export function RestartSessionsDialog(props: {
     machineName?: (machineId: string) => string | undefined
     sessionName?: (sessionId: string) => string | undefined
 }) {
-    const { t } = useTranslation()
+    const { t, locale } = useTranslation()
     const { restart } = props
     const [cancelling, setCancelling] = useState(false)
     const [interruptBusy, setInterruptBusy] = useState(false)
+    const contentRef = useRef<HTMLDivElement | null>(null)
+    // Counts are read in the page's numerals, not in whatever the browser defaults to for a bare number.
+    const count = (value: number) => new Intl.NumberFormat(locale).format(value)
     const machineName = props.machineName ?? (() => undefined)
-    const sessionName = (sessionId: string) => props.sessionName?.(sessionId) ?? sessionId.slice(0, 8)
+    // A session the page's list does not hold (archived, another namespace's run): say the tail of its id, which reads
+    // as an identifier rather than as a name cut off mid-word.
+    const sessionName = (sessionId: string) => props.sessionName?.(sessionId) ?? `…${sessionId.slice(-6)}`
 
     const confirming = restart.stage === 'confirm' || restart.stage === 'starting'
+    const run = restart.run
+    const current = currentResult(run)
 
-    const progressLine = (() => {
-        const run = restart.run
-        if (!run) return t('settings.machines.restartAll.starting')
-        const current = currentResult(run)
-        if (!current) return t('settings.machines.restartAll.progressCount', { done: run.done, total: run.total })
-        return t('settings.machines.restartAll.progress', {
-            done: run.done,
-            total: run.total,
+    // A destructive default that is remembered is one click away from interrupting every turn on the hub: the box goes
+    // back to "off" whenever the confirm is closed, however it was closed (2026-12-11 audit).
+    useEffect(() => {
+        if (!confirming) setInterruptBusy(false)
+    }, [confirming])
+
+    // The two dialogs swap in one render and neither has a `DialogTrigger`, so Radix hands focus back to the page body
+    // when the confirm closes: a keyboard user starts outside the modal they are now looking at. Put focus back on the
+    // dialog whenever the stage moves and nothing inside it has it (2026-12-11 audit).
+    useEffect(() => {
+        if (confirming || restart.stage === 'idle') return
+        const active = document.activeElement
+        if (active === null || active === document.body) contentRef.current?.focus()
+    }, [confirming, restart.stage])
+
+    const progressLine = run
+        ? current
+            ? t('settings.machines.restartAll.progress', {
+                done: count(run.done),
+                total: count(run.total),
+                name: sessionName(current.sessionId)
+            })
+            : t('settings.machines.restartAll.progressCount', { done: count(run.done), total: count(run.total) })
+        : t('settings.machines.restartAll.starting')
+
+    // The count in the live region is coarsened to about ten steps: a spoken "1/82, 2/82, 3/82…" is a queue of
+    // utterances no one can keep up with, and it interrupts everything else the reader is saying. A run of ten or
+    // fewer sessions is spoken exactly — there is nothing to coarsen.
+    const bucket = Math.max(1, Math.floor((run?.total ?? 0) / 10))
+    const spokenDone = Math.floor((run?.done ?? 0) / bucket) * bucket
+    let announcement = t('settings.machines.restartAll.starting')
+    if (run && restart.stage === 'cancelled') announcement = t('settings.machines.restartAll.cancelledNote')
+    else if (run && restart.stage === 'timed_out') announcement = t('settings.machines.restartAll.timedOutNote')
+    else if (run && restart.stage === 'done') {
+        announcement = t('settings.machines.restartAll.live.done', { done: count(run.done), total: count(run.total) })
+    } else if (run && current !== null) {
+        announcement = t('settings.machines.restartAll.progress', {
+            done: count(spokenDone),
+            total: count(run.total),
             name: sessionName(current.sessionId)
         })
-    })()
+    } else if (run) {
+        announcement = t('settings.machines.restartAll.progressCount', { done: count(spokenDone), total: count(run.total) })
+    }
+
+    // The hub restarts one session at most every 30 s (`minIntervalMs`). A run that just finished is inside that window
+    // for every session it touched, so a retry pressed now is refused for all of them — the button says how long is
+    // left instead of failing (2026-12-11 audit).
+    const terminalStage = restart.stage === 'done' || restart.stage === 'cancelled' || restart.stage === 'timed_out'
+    const cooldownUntil = terminalStage && run?.finishedAt !== undefined
+        ? run.finishedAt + SESSION_RESTART_RETRY_COOLDOWN_MS
+        : null
+    const secondsLeft = useSecondsLeft(cooldownUntil !== null && cooldownUntil > Date.now() ? cooldownUntil : null)
+    const retryBusy = restart.stage === 'retrying'
+
+    // One button, always mounted, whatever the stage: Cancel, then "ask again", then Close. A footer that is unmounted
+    // between stages is a footer that drops the focus it held.
+    let secondaryLabel = t('button.close')
+    let secondaryOnClick: () => void = restart.dismiss
+    let secondaryDisabled = false
+    if (restart.stage === 'running' && restart.error) {
+        secondaryLabel = t('settings.machines.restartAll.keepWatching')
+        secondaryOnClick = restart.resumeWatching
+    } else if (restart.stage === 'running') {
+        secondaryLabel = t(cancelling ? 'settings.machines.restartAll.cancelling' : 'settings.machines.restartAll.cancel')
+        secondaryDisabled = cancelling
+        secondaryOnClick = () => {
+            setCancelling(true)
+            void restart.cancel().finally(() => setCancelling(false))
+        }
+    }
 
     return (
         <>
@@ -125,10 +164,17 @@ export function RestartSessionsDialog(props: {
                 isOpen={confirming}
                 onClose={restart.dismiss}
                 title={t('settings.machines.restartAll.title')}
-                description={t('settings.machines.restartAll.description', { count: props.onlineCount })}
+                description={t(
+                    props.onlineCount === 1
+                        ? 'settings.machines.restartAll.description.one'
+                        : 'settings.machines.restartAll.description.other',
+                    { count: count(props.onlineCount) }
+                )}
                 confirmLabel={t('settings.machines.restartAll.confirm')}
                 confirmingLabel={t('settings.machines.restartAll.confirming')}
                 isPending={restart.stage === 'starting'}
+                // The run outlives this dialog: closing it here would leave a restart going with nothing to show it.
+                blockDismissWhilePending
                 keepOpenAfterConfirm
                 destructive
                 onConfirm={() => restart.start({ includeBusy: interruptBusy })}
@@ -150,71 +196,116 @@ export function RestartSessionsDialog(props: {
                     if (!open) restart.dismiss()
                 }}
             >
-                <DialogContent className="max-w-md">
-                    <DialogHeader>
+                <DialogContent
+                    ref={contentRef}
+                    tabIndex={-1}
+                    className="flex max-h-[min(85vh,calc(var(--app-viewport-height,100dvh)-24px))] max-w-md flex-col gap-3"
+                >
+                    <DialogHeader className="shrink-0">
                         <DialogTitle>{t('settings.machines.restartAll.progressTitle')}</DialogTitle>
                         <DialogDescription className="mt-1">
-                            <span role="status" aria-live="polite">{progressLine}</span>
+                            {t('settings.machines.restartAll.progressDescription')}
                         </DialogDescription>
                     </DialogHeader>
 
-                    <div className="mt-3 max-h-64 overflow-y-auto">
-                        {(restart.run?.results ?? []).map((result) => {
-                            const detail = restartResultWords(t, result, machineName)
-                            return (
-                                <div
-                                    key={result.sessionId}
-                                    data-testid="restart-session-row"
-                                    className="flex items-start justify-between gap-3 px-2 py-1.5"
-                                >
-                                    <div className="min-w-0">
-                                        <div className="truncate text-sm text-[var(--app-fg)]">{sessionName(result.sessionId)}</div>
-                                        {detail ? (
-                                            <div className={`mt-0.5 text-xs leading-snug ${statusClass(result)}`}>{detail}</div>
-                                        ) : null}
-                                    </div>
-                                    <span className={`shrink-0 text-xs ${statusClass(result)}`}>
-                                        {t(`settings.machines.restartAll.status.${result.status}`)}
-                                    </span>
-                                </div>
-                            )
-                        })}
+                    {/* The one live region. Outside the description on purpose: a live region inside it is read as part
+                        of `aria-describedby`, so every update re-reads the dialog. */}
+                    <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                        {announcement}
+                    </span>
+
+                    <div
+                        role="region"
+                        aria-label={t('settings.machines.restartAll.progressList')}
+                        tabIndex={0}
+                        className="min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]"
+                    >
+                        {/* For the eye only; the live region above is what is spoken. */}
+                        <div aria-hidden="true" className="px-2 pb-1 text-xs text-[var(--app-hint)]">
+                            {progressLine}
+                        </div>
+                        <ul role="list" className="flex flex-col">
+                            {(run?.results ?? []).map((result) => {
+                                const detail = restartResultWords(t, result, machineName)
+                                const status = t(`settings.machines.restartAll.status.${result.status}`)
+                                const name = sessionName(result.sessionId)
+                                return (
+                                    <li
+                                        key={result.sessionId}
+                                        data-testid="restart-session-row"
+                                        // The status sits at the far end of the row from the name, and the same word
+                                        // repeats down the list: without this a reader says "Left alone, left alone"
+                                        // and never says which session.
+                                        aria-label={`${name} · ${status}`}
+                                        title={result.sessionId}
+                                        className="flex items-start justify-between gap-3 px-2 py-1.5"
+                                    >
+                                        <div className="min-w-0">
+                                            <div className="truncate text-sm text-[var(--app-fg)]">{name}</div>
+                                            {detail ? (
+                                                <div
+                                                    className={`mt-0.5 text-xs leading-snug ${statusClass(result)}`}
+                                                    // The hub's own sentence stays reachable (hover) while the words
+                                                    // on the line are the page's: it names the internal id and the
+                                                    // millisecond count, which is detail, not a sentence to read first
+                                                    // (2026-12-11 audit).
+                                                    title={result.reason !== undefined && result.reason !== detail ? result.reason : undefined}
+                                                >
+                                                    {detail}
+                                                </div>
+                                            ) : null}
+                                        </div>
+                                        <span aria-hidden="true" className={`shrink-0 text-xs ${statusClass(result)}`}>
+                                            {status}
+                                        </span>
+                                    </li>
+                                )
+                            })}
+                        </ul>
                     </div>
 
                     {restart.stage === 'cancelled' ? (
-                        <div role="status" className="mt-2 text-xs leading-snug text-[var(--app-hint)]">
+                        <div className="shrink-0 text-xs leading-snug text-[var(--app-hint)]">
                             {t('settings.machines.restartAll.cancelledNote')}
                         </div>
                     ) : null}
 
-                    {restart.error ? (
-                        <div role="alert" className="mt-2 text-sm leading-snug text-red-600 dark:text-red-400">
-                            {apiErrorMessage(restart.error, t('settings.machines.restartAll.error'))}
+                    {restart.stage === 'timed_out' ? (
+                        <div className="shrink-0 text-xs leading-snug text-[var(--app-hint)]">
+                            {t('settings.machines.restartAll.timedOutNote')}
                         </div>
                     ) : null}
 
-                    <div className="mt-4 flex justify-end gap-2">
-                        {restart.stage === 'running' ? (
+                    {restart.error ? (
+                        <div role="alert" className="shrink-0 text-sm leading-snug text-red-600 dark:text-red-400">
+                            {restartErrorText(t, restart.error)}
+                        </div>
+                    ) : null}
+
+                    <div className="flex shrink-0 flex-wrap justify-end gap-2">
+                        <Button type="button" variant="secondary" disabled={secondaryDisabled} onClick={secondaryOnClick}>
+                            {secondaryLabel}
+                        </Button>
+                        {restart.failed.length > 0 ? (
                             <Button
                                 type="button"
-                                variant="secondary"
-                                disabled={cancelling}
-                                onClick={() => {
-                                    setCancelling(true)
-                                    void restart.cancel().finally(() => setCancelling(false))
-                                }}
+                                variant="outline"
+                                disabled={retryBusy || secondsLeft > 0}
+                                title={secondsLeft > 0
+                                    ? t('settings.machines.restartAll.retryWaiting', { seconds: secondsLeft })
+                                    : undefined}
+                                onClick={() => void restart.retryFailed()}
                             >
-                                {t(cancelling ? 'settings.machines.restartAll.cancelling' : 'settings.machines.restartAll.cancel')}
-                            </Button>
-                        ) : null}
-                        {restart.stage !== 'running' && restart.failed.length > 0 ? (
-                            <Button type="button" variant="outline" onClick={() => void restart.retryFailed()}>
-                                {t('settings.machines.restartAll.retryFailed', { count: restart.failed.length })}
-                            </Button>
-                        ) : null}
-                        {restart.stage !== 'running' ? (
-                            <Button type="button" variant="secondary" onClick={restart.dismiss}>
-                                {t('button.close')}
+                                {retryBusy
+                                    ? t('settings.machines.restartAll.retrying')
+                                    : secondsLeft > 0
+                                        ? t('settings.machines.restartAll.retryWaiting', { seconds: secondsLeft })
+                                        : t(
+                                            restart.failed.length === 1
+                                                ? 'settings.machines.restartAll.retryFailed.one'
+                                                : 'settings.machines.restartAll.retryFailed.other',
+                                            { count: count(restart.failed.length) }
+                                        )}
                             </Button>
                         ) : null}
                     </div>

@@ -198,6 +198,29 @@ describe('POST /sessions/:id/restart', () => {
         expect(response.headers.get('Cache-Control')).toBe('no-store')
     })
 
+    it('answers 400 for a permission mode the session\'s flavor does not have', async () => {
+        // The body's shape alone let a restart open a session in a mode its flavor does not have, while `POST /resume`
+        // refuses the same thing (2026-12-11 audit).
+        const { app, calls } = createApp({ session: createSession({ metadata: { path: '/tmp/project', host: 'localhost', flavor: 'claude', machineId: 'machine-1' } }) })
+        const response = await restart(app, 'session-1', { permissionMode: 'yolo' })
+        expect(response.status).toBe(400)
+        expect(await response.json()).toMatchObject({ code: 'invalid_permission_mode' })
+        expect(calls).toEqual([])
+    })
+
+    it('answers the reason a restart was left alone with a status the caller can act on', async () => {
+        // A skipped restart used to read as 200 `ok: true` for every reason the map did not know — including the one
+        // that says the hub may not end this process at all (2026-12-11 audit).
+        for (const reason of ['permission_needed', 'not_dsh', 'not_runner_started', 'shared_process', 'pty', 'no_resume_target']) {
+            const { app } = createApp({
+                restartSessionNow: async () => ({ outcome: 'skipped', reason, ms: 1 })
+            })
+            const response = await restart(app, 'session-1')
+            expect(response.status).toBe(409)
+            expect(await response.json()).toMatchObject({ ok: false, outcome: 'skipped', reason })
+        }
+    })
+
     it('keeps the namespace of the caller and not of the path', async () => {
         const { app, calls } = createApp({ namespace: 'team-a' })
         const response = await restart(app, 'session-1')

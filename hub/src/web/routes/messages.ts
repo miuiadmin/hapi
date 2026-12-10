@@ -3,7 +3,7 @@ import { Hono } from 'hono'
 import { AGENT_MESSAGE_PAYLOAD_TYPE, isObject, MessagesQuerySchema, QueuedStateRequestSchema, SendMessageRequestSchema } from '@hapi/protocol'
 import type { MessagesQuery } from '@hapi/protocol/apiTypes'
 import type { MessagePageRowHashes } from '../../sync/messageService'
-import type { SyncEngine } from '../../sync/syncEngine'
+import { isTranscriptHeldError, type SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
 import { stripLargeInlineImagePreviews } from '../../sync/attachmentPreviews'
@@ -593,14 +593,24 @@ export function createMessagesRoutes(getSyncEngine: () => SyncEngine | null): Ho
             return c.json({ error: 'Message requires text or attachments' }, 400)
         }
 
-        const taken = await engine.sendMessage(sessionId, {
-            text: parsed.data.text,
-            localId: parsed.data.localId,
-            attachments: parsed.data.attachments,
-            sentFrom: 'webapp',
-            scheduledAt: parsed.data.scheduledAt,
-            deliveryMode: parsed.data.deliveryMode
-        })
+        let taken: Awaited<ReturnType<SyncEngine['sendMessage']>>
+        try {
+            taken = await engine.sendMessage(sessionId, {
+                text: parsed.data.text,
+                localId: parsed.data.localId,
+                attachments: parsed.data.attachments,
+                sentFrom: 'webapp',
+                scheduledAt: parsed.data.scheduledAt,
+                deliveryMode: parsed.data.deliveryMode
+            })
+        } catch (error) {
+            // A fork, a rewind or a resume holds the session's transcript for a moment. That is "come back in a
+            // second", not a server fault — and the client can say which one it is (2026-12-11 audit: it read as a 500).
+            if (isTranscriptHeldError(error)) {
+                return c.json({ error: 'The session is busy with a history action; retry in a moment', code: 'transcript_busy' }, 409)
+            }
+            throw error
+        }
         // `cancelledBeforeArrival`: nothing was taken in. The hub had been told of a cancel for a
         // message of this local id before this request arrived, and the message is the user's to drop.
         return c.json(taken?.cancelledBeforeArrival === true ? { ok: true, cancelledBeforeArrival: true } : { ok: true })

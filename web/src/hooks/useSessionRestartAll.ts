@@ -1,18 +1,48 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, type ApiClient, type SessionRestartRun, type SessionRestartRunResult } from '@/api/client'
 
-/** How often the run is asked about. One request a second while a page has the dialog open, and no more. */
+/** How long the page waits before the first question, and the base of the backoff after a failed one. */
 export const SESSION_RESTART_POLL_MS = 1000
 
-/** How many times in a row a failed poll is tried again before the page stops asking. */
-export const SESSION_RESTART_POLL_RETRIES = 3
+/** The longest the page waits between two questions about a run that will not answer. */
+export const SESSION_RESTART_POLL_MAX_MS = 30_000
+
+/**
+ * How many times in a row a failed poll is tried again before the page stops
+ * asking. Five, at 1 s → 2 s → 4 s → 8 s → 16 s: a runner restart or a tunnel
+ * that drops for a few seconds is waited out, and a hub that is really gone is
+ * given up on after about half a minute rather than after three seconds
+ * (2026-12-11 audit: one second apart and three tries meant a mobile network
+ * twitching for three seconds froze the page for good).
+ */
+export const SESSION_RESTART_POLL_RETRIES = 5
+
+/**
+ * How long after a run ends before its failed rows may be asked again. The hub
+ * restarts one session at most every 30 s (`restartConfig.minIntervalMs`,
+ * `hub/src/sync/syncEngine.ts`) and takes the mark before it ends the process,
+ * so every session a run touched is inside that window when the run finishes:
+ * a retry pressed at once is refused for all of them
+ * (`restart_too_soon`). Mirrored here so the button can say how long is left
+ * instead of failing — change the two together.
+ */
+export const SESSION_RESTART_RETRY_COOLDOWN_MS = 30_000
 
 /**
  * Where the page is: nothing open (`idle`), asking (`confirm`), the ask is on
- * its way (`starting`), a run is being watched (`running`), or it came to an
- * end (`done`, `cancelled`).
+ * its way (`starting`), the failed rows are being asked again (`retrying`), a
+ * run is being watched (`running`), or it came to an end (`done`, `cancelled`,
+ * `timed_out`).
  */
-export type SessionRestartStage = 'idle' | 'confirm' | 'starting' | 'running' | 'done' | 'cancelled'
+export type SessionRestartStage =
+    | 'idle'
+    | 'confirm'
+    | 'starting'
+    | 'retrying'
+    | 'running'
+    | 'done'
+    | 'cancelled'
+    | 'timed_out'
 
 /** What the page asked to be restarted: everything the hub would restart, or only these machines. */
 export type SessionRestartTarget = {
@@ -29,6 +59,8 @@ export type SessionRestartAll = {
     error: unknown
     /** The sessions of the run that failed: the only ones a retry names. */
     failed: SessionRestartRunResult[]
+    /** Whether a question about the run is still being asked; false once it has ended or the page gave up. */
+    watching: boolean
     /** Opens the confirm, and picks up a run another page left going in this namespace. */
     ask: (target?: SessionRestartTarget) => void
     /** Starts the run; a refusal is thrown for the caller's dialog to say, except "one is already running". */
@@ -37,12 +69,41 @@ export type SessionRestartAll = {
     retryFailed: () => Promise<void>
     /** Stops the run: what is in flight finishes, nothing further is started. */
     cancel: () => Promise<void>
+    /** Asks about the run again after the page stopped being able to. */
+    resumeWatching: () => void
     dismiss: () => void
 }
 
-function stageOf(run: SessionRestartRun | null): SessionRestartStage {
-    if (!run || run.state === 'running') return 'running'
-    return run.state === 'cancelled' ? 'cancelled' : 'done'
+function stageOf(run: SessionRestartRun): SessionRestartStage {
+    if (run.state === 'running') return 'running'
+    if (run.state === 'cancelled') return 'cancelled'
+    if (run.state === 'timed_out') return 'timed_out'
+    return 'done'
+}
+
+/**
+ * A run that has ended, as the page shows it. The hub answers for every session
+ * it never started before it stops (`settleUnstartedRows`: a row is `skipped`
+ * with `run_cancelled` / `run_timed_out`, never left `queued`), so a snapshot
+ * that still says `queued`, `ending` or `resuming` is the one taken before the
+ * end: `queued` becomes the skip it is, and the two that name what was under way
+ * stop reading as "waiting" in a run nothing is waiting on any more
+ * (2026-12-11 audit).
+ */
+function settledRun(run: SessionRestartRun): SessionRestartRun {
+    if (run.state === 'running') return run
+    const reason = run.state === 'cancelled' ? 'run_cancelled' : 'run_timed_out'
+    let started = 0
+    const results = run.results.map((result) => {
+        if (result.status !== 'queued' && result.status !== 'ending' && result.status !== 'resuming') return result
+        started += 1
+        return { ...result, status: 'skipped' as const, code: reason, reason: undefined }
+    })
+    if (started === 0) return run
+    // A row that was being worked on when the page stopped asking is answered for here: the run counts it as done
+    // because nothing of the run is left to do it (the hub settles it the moment it ends, and this page reads it as
+    // `skipped` either way).
+    return { ...run, results, done: Math.min(run.total, run.done + started) }
 }
 
 /**
@@ -68,34 +129,81 @@ function failedOf(run: SessionRestartRun | null): SessionRestartRunResult[] {
  * "Restart all sessions", from the click to the last session of the run. The
  * hub carries the restarts out in its own process and this only asks how it
  * goes; a page that is closed mid-run stops asking, and the run goes on.
+ *
+ * Two things are load-bearing here, and both were wrong in the first cut of
+ * this hook (2026-12-11 audit):
+ *
+ * - **Nothing outlives the page.** A watcher is a chain of `setTimeout`s and a
+ *   request; the cleanup on unmount only stopped the watcher that existed when
+ *   it was registered, so a `start()` whose answer landed after the dialog was
+ *   closed began a new one nobody would ever stop — one request a second until
+ *   the run ended, each one `setState` on a component that is gone. `generation`
+ *   is bumped by every `dismiss` and by unmount, and each continuation checks it
+ *   before it touches the page.
+ * - **A stage is only ever the hub's word.** `cancelled` used to be entered for
+ *   any error out of `cancelSessionRestartRun` — a dropped connection, a 503, a
+ *   request that timed out — and the page then said "cancelled — what was in
+ *   flight was not interrupted" while the hub was still ending processes, with
+ *   the progress dialog closed and no way back to it.
  */
 export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
     const [stage, setStage] = useState<SessionRestartStage>('idle')
     const [run, setRun] = useState<SessionRestartRun | null>(null)
     const [error, setError] = useState<unknown>(null)
+    const [watching, setWatching] = useState(false)
     const targetRef = useRef<SessionRestartTarget>({})
     const watchRef = useRef<{ stop: () => void } | null>(null)
+    const askAbortRef = useRef<AbortController | null>(null)
+    /** The stage the run last came to: where a refused retry goes back to, so the progress dialog keeps its rows. */
+    const settledStageRef = useRef<SessionRestartStage>('done')
+    /**
+     * The run being watched. Not `run.runId`: the very first question can fail, and a page that only knows the run
+     * from an answer it never got has nothing to ask about again — "keep watching" would do nothing at all.
+     */
+    const watchedRunIdRef = useRef<string | null>(null)
+    /** Whether this hook's component is still mounted: a continuation that outlived it must not touch it. */
+    const mountedRef = useRef(true)
+    /** Bumped by every `dismiss` and by unmount: a request answered for an older generation is not the page's. */
+    const generationRef = useRef(0)
 
     const stopWatching = useCallback(() => {
         watchRef.current?.stop()
         watchRef.current = null
+        // The current-run probe is the one request that is not part of a watcher: it is aborted here so that closing
+        // the dialog does not leave it to run out its 25 s read wait with nobody listening.
+        askAbortRef.current?.abort()
+        askAbortRef.current = null
+        setWatching(false)
     }, [])
 
-    // Closing the page (or the dialog) ends the watching here; the hub's run is its own and goes on.
-    useEffect(() => stopWatching, [stopWatching])
+    // Closing the page (or the dialog) ends the watching here; the hub's run is its own and goes on. The generation is
+    // bumped first, so a `start` / `ask` answer that lands after this does not begin a watcher of its own.
+    useEffect(() => {
+        mountedRef.current = true
+        return () => {
+            mountedRef.current = false
+            generationRef.current += 1
+            stopWatching()
+        }
+    }, [stopWatching])
 
     const watch = useCallback((runId: string) => {
+        watchedRunIdRef.current = runId
         stopWatching()
-        if (!api) return
+        if (!api || !mountedRef.current) return
+        const generation = generationRef.current
+        const controller = new AbortController()
         let stopped = false
         let timer: ReturnType<typeof setTimeout> | null = null
         let failures = 0
+        // A page that was closed (or dismissed) is not the page this answer is for: nothing here may `setState` after.
+        const stale = () => stopped || !mountedRef.current || generationRef.current !== generation
         const poll = async (): Promise<void> => {
             timer = null
-            if (stopped) return
+            if (stale()) return
             try {
-                const next = await api.getSessionRestartRun(runId)
-                if (stopped) return
+                const next = settledRun(await api.getSessionRestartRun(runId, { signal: controller.signal }))
+                if (stale()) return
                 failures = 0
                 setRun(next)
                 if (next.state === 'running') {
@@ -105,44 +213,63 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
                 stopWatching()
                 setStage(stageOf(next))
             } catch (thrown) {
-                if (stopped) return
+                if (stale()) return
                 // Signed out (401) or the hub cannot say what it is running (503): asking again asks the same.
                 if (thrown instanceof ApiError && (thrown.status === 401 || thrown.status === 503)) {
                     setError(thrown)
                     stopWatching()
+                    // The run is still the hub's: the stage stays `running` so the page says "I cannot see it any
+                    // more" next to a run it is no longer watching, and offers to ask again or to close.
+                    setStage('running')
                     return
                 }
                 failures += 1
                 if (failures >= SESSION_RESTART_POLL_RETRIES) {
                     setError(thrown)
                     stopWatching()
+                    setStage('running')
                     return
                 }
-                timer = setTimeout(() => void poll(), SESSION_RESTART_POLL_MS)
+                // 1 s → 2 s → 4 s → 8 s → 16 s, never more than the cap: a hub that is coming back is asked again,
+                // a network that is only slow is not hammered.
+                const wait = Math.min(SESSION_RESTART_POLL_MS * 2 ** (failures - 1), SESSION_RESTART_POLL_MAX_MS)
+                timer = setTimeout(() => void poll(), wait)
             }
         }
         watchRef.current = {
             stop: () => {
                 stopped = true
+                controller.abort()
                 if (timer) clearTimeout(timer)
                 timer = null
             }
         }
+        setWatching(true)
         void poll()
     }, [api, stopWatching])
 
-    const begin = useCallback(async (request: { sessionIds?: string[]; includeBusy?: boolean }): Promise<void> => {
+    const begin = useCallback(async (
+        request: { sessionIds?: string[]; includeBusy?: boolean },
+        /** The stage the page shows while the ask is on its way: `starting` from the confirm, `retrying` from a retry. */
+        startingStage: 'starting' | 'retrying' = 'starting'
+    ): Promise<void> => {
         if (!api) return
-        setStage('starting')
+        const generation = generationRef.current
+        setStage(startingStage)
         setError(null)
         try {
             // A session with a turn under way is left alone unless the operator asked for it in the confirm: ending a
             // turn is not something a "restart everything" should decide on its own.
             const includeBusy = request.includeBusy ?? targetRef.current.includeBusy === true
             const started = await api.runSessionRestartAll({ ...targetRef.current, includeBusy, ...request })
+            // The dialog was closed (or the page left) while the ask was on its way: the run is the hub's and goes on,
+            // but this page is not the one that shows it — and asking again (`ask`) picks it up through
+            // `getCurrentSessionRestartRun`, which is the path that exists for it.
+            if (!mountedRef.current || generationRef.current !== generation) return
             setStage('running')
             watch(started.runId)
         } catch (thrown) {
+            if (!mountedRef.current || generationRef.current !== generation) return
             // A run of this namespace is already going: take it up, it is what the click would have done.
             const runningId = runInProgressId(thrown)
             if (runningId) {
@@ -150,7 +277,16 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
                 watch(runningId)
                 return
             }
-            setError(thrown)
+            // A retry was refused: the page goes back to the run whose rows it names, and says why under them. The
+            // batch confirm is not what asked, so opening it would show "restart all sessions?" — the whole online
+            // count and the "also restart the ones with a turn in flight" box — for a request about two sessions.
+            if (startingStage === 'retrying') {
+                setStage(settledStageRef.current)
+                throw thrown
+            }
+            // The confirm dialog owns the message for this failure (it is the thing that asked), so `error` is left
+            // alone here: two sources for one sentence showed it twice — in the confirm, and again in the progress
+            // dialog the next time the stage moved (2026-12-11 audit).
             setStage('confirm')
             throw thrown
         }
@@ -162,16 +298,22 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         setRun(null)
         setStage('confirm')
         if (!api) return
+        const generation = generationRef.current
+        const controller = new AbortController()
+        askAbortRef.current = controller
         // A run another page left going is what this click would start: show its progress rather than a second confirm.
         void (async () => {
             try {
-                const current = await api.getCurrentSessionRestartRun()
+                const current = await api.getCurrentSessionRestartRun({ signal: controller.signal })
+                if (!mountedRef.current || generationRef.current !== generation) return
                 if (current && current.state === 'running') {
                     setStage('running')
                     watch(current.runId)
                 }
             } catch {
                 // The confirm stands on its own; a hub that cannot say falls back to the ask.
+            } finally {
+                if (askAbortRef.current === controller) askAbortRef.current = null
             }
         })()
     }, [api, watch])
@@ -183,16 +325,19 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
     const retryFailed = useCallback(async () => {
         const sessionIds = failedOf(run).map((result) => result.sessionId)
         if (sessionIds.length === 0) return
+        // Where the page goes back to when the retry is refused: the run whose failed rows it just named.
+        settledStageRef.current = run === null ? 'done' : stageOf(run)
         try {
-            await begin({ sessionIds })
-        } catch {
+            await begin({ sessionIds }, 'retrying')
+        } catch (thrown) {
             // Said under the list the failures are still in, not in a confirm that asks about all of them again.
-            setStage(stageOf(run))
+            setError(thrown)
         }
     }, [begin, run])
 
     const cancel = useCallback(async () => {
         const runId = run?.runId ?? null
+        const generation = generationRef.current
         // The watching ends with the click: what is left is one answer from the hub, not another second of polls.
         stopWatching()
         if (!api || !runId) {
@@ -201,27 +346,57 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         }
         try {
             await api.cancelSessionRestartRun(runId)
+            if (!mountedRef.current || generationRef.current !== generation) return
+            // 200 `{cancelling: true}`: the hub has stopped starting sessions. Read the run once so the rows say what
+            // the hub says (every session it never started is `skipped` with `run_cancelled`), rather than leaving the
+            // snapshot that still has them `queued`.
             setStage('cancelled')
+            try {
+                const next = await api.getSessionRestartRun(runId)
+                if (!mountedRef.current || generationRef.current !== generation) return
+                // The hub answered 200 `{cancelling: true}`: the run starts nothing more, so a row the snapshot still
+                // has as `queued` (or as being worked on) is one this page is not going to see settle.
+                setRun(settledRun({ ...next, state: next.state === 'running' ? 'cancelled' : next.state }))
+            } catch {
+                // The page still has the snapshot; `settledRun` on the way in keeps it from claiming a session is
+                // being worked on in a run that has stopped.
+                setRun((current) => (current === null ? null : settledRun({ ...current, state: 'cancelled' })))
+            }
         } catch (thrown) {
+            if (!mountedRef.current || generationRef.current !== generation) return
             // It came to an end between the click and the ask: read once where it came to, and say that instead.
             if (thrown instanceof ApiError && thrown.code === 'run_not_running') {
                 try {
                     const next = await api.getSessionRestartRun(runId)
-                    setRun(next)
+                    if (!mountedRef.current || generationRef.current !== generation) return
+                    setRun(settledRun(next))
                     setStage(stageOf(next))
                     return
                 } catch {
-                    // Fall through: the page says it cancelled, which is what it was asked to do.
+                    // Fall through: the page says it could not stop the run, which is what it just found out.
                 }
             }
+            // The cancel did not land, so the run may still be ending processes. Saying "cancelled" here was the worst
+            // of the audit's findings: the page is the only place the run is visible, and it said the run had stopped
+            // while the hub was still restarting sessions. The stage stays `running` and the page says what happened.
             setError(thrown)
-            setStage('cancelled')
+            setStage('running')
         }
     }, [api, run?.runId, stopWatching])
 
+    const resumeWatching = useCallback(() => {
+        const runId = run?.runId ?? watchedRunIdRef.current
+        if (runId === null) return
+        setError(null)
+        watch(runId)
+    }, [run?.runId, watch])
+
     const dismiss = useCallback(() => {
+        // The generation goes first: an answer that is already on its way belongs to the dialog being closed.
+        generationRef.current += 1
         stopWatching()
         targetRef.current = {}
+        watchedRunIdRef.current = null
         setStage('idle')
         setRun(null)
         setError(null)
@@ -232,10 +407,12 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         run,
         error,
         failed: failedOf(run),
+        watching,
         ask,
         start,
         retryFailed,
         cancel,
+        resumeWatching,
         dismiss
     }
 }

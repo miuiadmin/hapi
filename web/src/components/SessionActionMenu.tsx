@@ -4,7 +4,7 @@ import { safeCopyToClipboard } from '@/lib/clipboard'
 import { buildSessionReferenceText } from '@/lib/sessionReference'
 import { usePlatform } from '@/hooks/usePlatform'
 import { useAnchoredMenu } from '@/hooks/useAnchoredMenu'
-import { ArchiveIcon, CheckIcon, CopyIcon, ForkIcon } from '@/components/icons'
+import { ArchiveIcon, CheckIcon, CopyIcon, ForkIcon, RefreshIcon } from '@/components/icons'
 import { buildSessionWindowPath } from '@/lib/sessionNavigation'
 import { getSessionManualUnreadAt, sessionNeedsReadAction, markListedSessionSeen, markSessionUnread, useSessionLastSeenVersion } from '@/lib/sessionLastSeen'
 import type { SessionSummary } from '@/types/api'
@@ -91,6 +91,13 @@ type SessionActionMenuProps = {
     reopenDisabledReason?: string
     /** Soft-fail tip when reopen is allowed but chat-store probe could not verify. */
     reopenHint?: string
+    /**
+     * Ends this session's process and opens it again in a process of the build
+     * its machine's runner starts now. Only a running session has one: a
+     * session that is stopped has `Reopen` instead.
+     */
+    onRestartSession?: () => void
+    restartDisabledReason?: string
     onDelete: () => void
     anchorPoint: { x: number; y: number }
     menuId?: string
@@ -313,6 +320,8 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
         onReopen,
         reopenDisabledReason,
         reopenHint,
+        onRestartSession,
+        restartDisabledReason,
         onDelete,
         anchorPoint,
         menuId
@@ -350,6 +359,11 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
     const handleArchive = () => {
         onClose()
         onArchive()
+    }
+
+    const handleRestartSession = () => {
+        onClose()
+        onRestartSession?.()
     }
 
     const handleReopen = () => {
@@ -592,6 +606,25 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
                         <GaugeIcon className="text-[var(--app-hint)]" />
                         {t('session.action.openTrace')}
                     </button>
+                ) : null}
+
+                {sessionActive && (onRestartSession || restartDisabledReason) ? (
+                    <>
+                        <button
+                            type="button"
+                            role="menuitem"
+                            aria-disabled={restartDisabledReason ? true : undefined}
+                            aria-describedby={restartDisabledReason ? `${resolvedMenuId}-restart-hint` : undefined}
+                            className={`${baseItemClassName} ${restartDisabledReason
+                                ? 'cursor-not-allowed opacity-50'
+                                : 'hover:bg-[var(--app-subtle-bg)]'}`}
+                            onClick={restartDisabledReason ? undefined : handleRestartSession}
+                        >
+                            <RefreshIcon className="text-[var(--app-hint)]" />
+                            {t('session.action.restart')}
+                        </button>
+                        <MenuHint id={`${resolvedMenuId}-restart-hint`} text={restartDisabledReason} />
+                    </>
                 ) : null}
 
                 {canArchive ? (

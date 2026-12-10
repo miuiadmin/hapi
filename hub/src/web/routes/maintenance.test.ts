@@ -4,7 +4,7 @@ import { SignJWT } from 'jose'
 import type { RestartRun, SyncEngine } from '../../sync/syncEngine'
 import { createAuthMiddleware } from '../middleware/auth'
 import { SessionRestartRefused } from '../../sync/syncEngine'
-import type { RestartPlan } from '../../sync/restartPlan'
+import { DEFAULT_RESTART_MAX, type RestartPlan } from '../../sync/restartPlan'
 import type { WebAppEnv } from '../middleware/auth'
 import { createMaintenanceRoutes } from './maintenance'
 
@@ -202,6 +202,29 @@ describe('maintenance routes', () => {
             const response = await startAll(app, {})
             expect(response.status).toBe(403)
             expect(await response.json()).toMatchObject({ code: 'namespace_forbidden' })
+            expect(startCalls).toEqual([])
+        })
+
+        it('answers 413 for a body too large to be a list of sessions', async () => {
+            // The parse and the schema run on the hub's one thread while every session's stream waits behind them: the
+            // array was unbounded up to nginx's 100 MB (2026-12-11 audit).
+            const { app, startCalls } = createApp()
+            const huge = JSON.stringify({ sessionIds: ['a'.repeat(200)] })
+            const response = await app.request('/api/maintenance/sessions/restart-all', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'content-length': String(huge.length + 10_000_000) },
+                body: huge
+            })
+            expect(response.status).toBe(413)
+            expect(await response.json()).toMatchObject({ code: 'body_too_large' })
+            expect(startCalls).toEqual([])
+        })
+
+        it('answers 400 for more sessions than one run may queue', async () => {
+            const { app, startCalls } = createApp()
+            const sessionIds = Array.from({ length: DEFAULT_RESTART_MAX + 1 }, (_, index) => `session-${index}`)
+            const response = await startAll(app, { sessionIds })
+            expect(response.status).toBe(400)
             expect(startCalls).toEqual([])
         })
     })

@@ -14,6 +14,7 @@ import { RenameSessionDialog } from '@/components/RenameSessionDialog'
 import { LinkPrDialog } from '@/components/LinkPrDialog'
 import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
 import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
+import { RestartSessionDialog } from '@/components/RestartSessionDialog'
 import { useScratchlistCount } from '@/lib/use-scratchlist-count'
 import { formatDeleteSessionError } from '@/lib/deleteSessionError'
 import { useSessionListAttachedJob } from '@/hooks/queries/useSessionListAttachedJob'
@@ -31,6 +32,7 @@ import { queryKeys } from '@/lib/query-keys'
 import { markCodexSessionsImported } from '@/lib/codexImportedSessions'
 import { useFeatures } from '@/hooks/queries/useFeatures'
 import { useSessionInputTranslation } from '@/hooks/useSessionInputTranslation'
+import { useSessionRestart } from '@/hooks/useSessionRestart'
 import {
     DEFAULT_PR_CHIP_DISPLAY,
     getPrimaryGithubPrRef,
@@ -335,6 +337,10 @@ export function SessionHeader(props: {
     // Keyed like the archive: a reopen started anywhere shows as in flight here.
     const isReopening = useIsMutating({ mutationKey: sessionReopenMutationKey(session.id), exact: true }) > 0
     const isPending = isActionPending || isArchiving
+    // One session onto the build its machine's runner starts now — the entry the endpoint has always had and the page
+    // never reached (2026-12-11 audit). It sits in the session's own menu, next to Archive, because that is where the
+    // things that happen to this session are.
+    const restart = useSessionRestart(api, session.id)
 
     const handleSetPinMode = async (mode: 'none' | 'project' | 'global') => {
         try {
@@ -737,6 +743,8 @@ export function SessionHeader(props: {
                 onSyncPi={api && piSessionId && !session.active ? handleSyncPi : undefined}
                 onShowOpenTrace={showOpenTrace ? () => setOpenTraceOpen(true) : undefined}
                 onArchive={() => setArchiveOpen(true)}
+                onRestartSession={session.active ? restart.ask : undefined}
+                restartDisabledReason={restart.stage === 'starting' ? t('dialog.sessionRestart.confirming') : undefined}
                 onReopen={props.canReopen === false ? undefined : handleReopen}
                 reopenDisabledReason={isReopening ? t('session.restoring') : props.reopenDisabledReason}
                 reopenHint={props.reopenHint}
@@ -749,6 +757,14 @@ export function SessionHeader(props: {
                 isOpen={openTraceOpen}
                 onClose={() => setOpenTraceOpen(false)}
                 sessionId={session.id}
+            />
+
+            <RestartSessionDialog
+                restart={restart}
+                sessionId={session.id}
+                sessionName={title}
+                machineId={session.metadata?.machineId}
+                machineName={machineLabel ?? undefined}
             />
 
             <RenameSessionDialog

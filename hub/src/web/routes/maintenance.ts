@@ -16,15 +16,24 @@ import { Hono, type Context } from 'hono'
 import { z } from 'zod'
 import type { SyncEngine } from '../../sync/syncEngine'
 import { SessionRestartRefused } from '../../sync/syncEngine'
+import { DEFAULT_RESTART_MAX } from '../../sync/restartPlan'
 import type { WebAppEnv } from '../middleware/auth'
 import { requireSyncEngine } from './guards'
 
 const OWNER_ONLY_ERROR = 'Restarting every session is only available to the hub owner'
 
-/** The body of a restart of many: strict, so a misspelt key is a 400 rather than a quiet default. */
+/** A body past this is not a list of sessions to restart: it is a request to hold the hub's event loop. */
+const MAX_RESTART_REQUEST_BYTES = 64 * 1024
+
+/**
+ * The body of a restart of many: strict, so a misspelt key is a 400 rather than
+ * a quiet default — and bounded, because the parse and the schema both run on the
+ * hub's one thread while every session's stream waits behind them (2026-12-11
+ * audit: an unbounded array was accepted up to nginx's 100 MB).
+ */
 const SessionRestartRunRequestSchema = z.object({
-    machineIds: z.array(z.string().trim().min(1)).optional(),
-    sessionIds: z.array(z.string().trim().min(1)).optional(),
+    machineIds: z.array(z.string().trim().min(1)).max(64).optional(),
+    sessionIds: z.array(z.string().trim().min(1)).max(DEFAULT_RESTART_MAX).optional(),
     includeBusy: z.boolean().optional(),
     dryRun: z.boolean().optional()
 }).strict()
@@ -51,8 +60,18 @@ export function createMaintenanceRoutes(getSyncEngine: () => SyncEngine | null):
         if (engine instanceof Response) return engine
         c.header('Cache-Control', 'no-store')
 
+        // Read the announced size before the body is: a list of sessions is a few kilobytes, and this is a synchronous
+        // parse on the hub's own thread.
+        const announced = Number(c.req.header('content-length') ?? '0')
+        if (Number.isFinite(announced) && announced > MAX_RESTART_REQUEST_BYTES) {
+            return c.json({ error: 'The list of machines or sessions is too long', code: 'body_too_large' }, 413)
+        }
+        const raw = await c.req.text().catch(() => '')
+        if (raw.length > MAX_RESTART_REQUEST_BYTES) {
+            return c.json({ error: 'The list of machines or sessions is too long', code: 'body_too_large' }, 413)
+        }
         // No body at all is a restart of everything the plan would queue: only a body that says something wrong is a 400.
-        const parsed = SessionRestartRunRequestSchema.safeParse(await c.req.json().catch(() => null) ?? {})
+        const parsed = SessionRestartRunRequestSchema.safeParse(raw.trim() === '' ? {} : (() => { try { return JSON.parse(raw) as unknown } catch { return null } })())
         if (!parsed.success) {
             return c.json({
                 error: 'Invalid restart options',

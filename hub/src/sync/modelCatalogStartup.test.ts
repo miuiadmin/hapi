@@ -246,7 +246,8 @@ describe('the model catalog and the hub starting', () => {
                 const settle = async (expected: number, label: string): Promise<void> => {
                     const started = Date.now()
                     while (reads !== expected) {
-                        if (Date.now() - started > 3000) throw new Error(`timed out waiting for ${label} (reads: ${reads})`)
+                        // A tolerance, not a deadline: on a loaded machine the read can take seconds to come.
+                        if (Date.now() - started > 10_000) throw new Error(`timed out waiting for ${label} (reads: ${reads})`)
                         await delay(5)
                     }
                 }

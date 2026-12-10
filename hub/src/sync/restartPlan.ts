@@ -36,6 +36,13 @@ export type RestartSkipReason =
     | 'runner_build_changed'
     | 'permission_needed'
     | 'over_cap'
+    /**
+     * A row of a run that was never started: the run was cancelled or ran out
+     * of time while the session was still queued. Carried on a run's result,
+     * never on a plan's decision — a plan is made before anything is waited for.
+     */
+    | 'run_cancelled'
+    | 'run_timed_out'
 
 /**
  * A session as the plan reads it: the fields the gates look at, nothing else.
@@ -75,7 +82,11 @@ export interface MachineView {
     runnerState?: { status: string } | null
     /** Build the machine's runner itself started from (`startedCliMtimeMs`) — the build a restart opens now. */
     startedCliMtimeMs?: number | null
-    /** The build the runner had when a run planned: a machine that changes under a run opens something else. */
+    /**
+     * The build the runner had when a plan was made. Not a gate here: nothing in
+     * a single plan can be newer than itself. A run re-reads the machine before
+     * each session and skips one that changed (see `RestartCandidate.buildAtStart`).
+     */
     buildAtStart?: number | null
     /** Build installed on the machine now (`installedCliMtimeMs`). */
     installedCliMtimeMs?: number | null
@@ -87,6 +98,8 @@ export interface RestartCandidate {
     flavor: string
     startedCliMtimeMs?: number
     activeAt?: number
+    /** The build the machine's runner was of when this was planned: a run re-reads it and skips a machine that changed. */
+    buildAtStart?: number
 }
 
 /** What a queued session was in the middle of, for a caller that ends it itself first. */
@@ -130,9 +143,11 @@ export interface RestartPlanOptions {
     /** Queue cap; sessions past it are still decided, as `over_cap`. Defaults to 200. */
     max?: number
     /**
-     * Let the busy group through. For the single-session endpoint, which ends
-     * the turn itself before asking; the `busyBy` stays on the decision so the
-     * caller can check what it had to end.
+     * Let the group a turn's end releases through — `thinking` and `requests`,
+     * which one Abort ends. For the single-session endpoint and the confirmation
+     * box, which end the turn themselves before asking. Work that outlives the
+     * Abort (`derived_tool_work`, a background `session_job`) is not released:
+     * `busyBy` stays on the decision so the caller can say what it had to end.
      */
     includeBusy?: boolean
     /** Only these machines. A session elsewhere yields no decision at all. */
@@ -142,7 +157,11 @@ export interface RestartPlanOptions {
 export interface RestartPlanInput {
     sessions: ReadonlyArray<SessionView>
     machines: ReadonlyArray<MachineView>
-    /** Sessions with a `session_jobs` row running: a restart would kill it. */
+    /**
+     * Sessions with a *live* `session_jobs` row running (heartbeat inside
+     * `ATTACHED_JOB_STALE_MS`): a restart would kill it. A zombie `running` row
+     * is not one — see `getPrimaryLiveRunningBySessionIds`.
+     */
     runningJobs: ReadonlySet<string>
     /** Sessions a runner can open again from their transcript. */
     resumeTargets: ReadonlySet<string>
@@ -197,6 +216,18 @@ function historyBusyReason(
     return null
 }
 
+/**
+ * The busy group a restart releases when the caller takes the interruption. It
+ * is the group the endpoint can actually end: one Abort ends a turn, and a
+ * request is answered by the turn's end. A background job of the session's own
+ * and work its tools left running outlive the Abort — the case a restart would
+ * cut in half — so `includeBusy` does not release those, and the plan says so
+ * instead of queueing a session the run then skips (2026-12-11 audit).
+ */
+function releasedByIncludeBusy(busyBy: RestartBusyBy): boolean {
+    return busyBy === 'thinking' || busyBy === 'requests'
+}
+
 function busyByOf(session: SessionView, runningJobs: ReadonlySet<string>): RestartBusyBy | null {
     if (session.thinking === true) return 'thinking'
     if ((session.pendingRequestCount ?? 0) > 0) return 'requests'
@@ -223,7 +254,9 @@ function verdictOf(session: SessionView, ctx: PlanContext): { reason?: RestartSk
     if (ctx.stopping.has(session.id)) return { reason: 'stop_in_flight' }
 
     const busyBy = busyByOf(session, ctx.runningJobs)
-    if (busyBy !== null && ctx.opts.includeBusy !== true) return { reason: BUSY_REASON[busyBy], busyBy }
+    if (busyBy !== null && !(ctx.opts.includeBusy === true && releasedByIncludeBusy(busyBy))) {
+        return { reason: BUSY_REASON[busyBy], busyBy }
+    }
 
     // History work is not the endpoint's to abort the way a turn is: a fork or a
     // rewind interrupted here leaves a transcript that does not match its intent.
@@ -235,7 +268,6 @@ function verdictOf(session: SessionView, ctx: PlanContext): { reason?: RestartSk
     if (!machine || machine.active !== true || machine.runnerState?.status !== 'running') {
         return { reason: 'machine_offline' }
     }
-    const buildAtStart = numberOrNull(machine.buildAtStart)
     const installed = numberOrNull(machine.installedCliMtimeMs)
     const runnerBuild = numberOrNull(machine.startedCliMtimeMs)
     // A batch opens what the runner runs now. A runner that has not taken the
@@ -243,13 +275,6 @@ function verdictOf(session: SessionView, ctx: PlanContext): { reason?: RestartSk
     // those sessions to the sweep once the supervisor has restarted that runner.
     if (ctx.opts.mode === 'batch' && installed !== null && runnerBuild !== null && installed !== runnerBuild) {
         return { reason: 'runner_not_on_installed_build' }
-    }
-    // A run planned on one runner build, and the machine is on another now (the
-    // runner was restarted under it): what it opens is not what the run planned.
-    // A session of an earlier build than the runner's is the case a restart is
-    // for — it is not a reason to skip it.
-    if (buildAtStart !== null && numberOrNull(session.startedCliMtimeMs) !== buildAtStart) {
-        return { reason: 'runner_build_changed' }
     }
     // macOS asks of each code identity, once, before its first process touches
     // one of the user's folders: a process started on such a machine can hang on
@@ -345,6 +370,11 @@ export function planRestartSessions(input: RestartPlanInput): RestartPlan {
         if (startedCliMtimeMs !== null) candidate.startedCliMtimeMs = startedCliMtimeMs
         const activeAt = numberOrNull(session.activeAt)
         if (activeAt !== null) candidate.activeAt = activeAt
+        // The build the machine's runner was of when this was planned: a run
+        // re-reads it before each session, and a machine that changed under the
+        // run opens what the run did not plan for (`runner_build_changed`).
+        const plannedOn = numberOrNull(ctx.machines.get(machineId)?.startedCliMtimeMs)
+        if (plannedOn !== null) candidate.buildAtStart = plannedOn
         candidates.push(candidate)
     }
 

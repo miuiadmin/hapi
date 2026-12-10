@@ -103,11 +103,29 @@ const RESTART_REFUSED_STATUS: Record<string, 409 | 429 | 503> = {
     restart_too_soon: 429,
     restart_disabled: 503,
     machine_offline: 503,
+    // The runner has not taken the build on disk yet: the session would come back on the same one.
+    runner_not_on_installed_build: 409,
     opencode_rewind_pending: 409,
-    busy_turn: 409,
+    history_action_in_flight: 409,
+    archived_fork_pending: 409,
+    // Nothing this endpoint may end: a session of another flavor, a terminal's own process, a pty, a wrapper that
+    // serves several sessions, one whose process may wait for a permission given by hand, one with nothing to resume.
+    not_dsh: 409,
+    not_runner_started: 409,
+    pty: 409,
+    shared_process: 409,
+    permission_needed: 409,
+    no_resume_target: 409,
     // A turn, a request or a job of the session's own: `restartBlockedBy` calls it `busy`.
     busy: 409,
-    session_job_running: 409
+    not_idle: 409,
+    busy_turn: 409,
+    agent_request_pending: 409,
+    derived_tool_work: 409,
+    session_job_running: 409,
+    // A session that is gone answers 404 through `requireSessionFromParam`, not through a reason.
+    stop_in_flight: 409,
+    end_in_flight: 409
 }
 
 // Leave room for the query, limit, and JSON envelope; the serialized session
@@ -1198,6 +1216,14 @@ export function createSessionsRoutes(
         // No body at all is a restart with everything at its default: only a body that says something wrong is a 400.
         const parsed = SessionRestartRequestSchema.safeParse(await c.req.json().catch(() => null) ?? {})
         if (!parsed.success) return c.json({ error: 'Invalid restart options' }, 400)
+        // The mode the process would come back with is checked against its flavor, exactly as `POST /resume` does:
+        // the body's shape alone let a restart open a session in a mode its flavor does not have (2026-12-11 audit).
+        if (parsed.data.permissionMode !== undefined) {
+            const flavor = sessionResult.session.metadata?.flavor ?? 'claude'
+            if (!isPermissionModeAllowedForFlavor(parsed.data.permissionMode, flavor)) {
+                return c.json({ error: 'Invalid permission mode for session flavor', code: 'invalid_permission_mode' }, 400)
+            }
+        }
 
         c.header('Cache-Control', 'no-store')
         try {

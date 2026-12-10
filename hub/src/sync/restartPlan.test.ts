@@ -77,8 +77,9 @@ describe('planRestartSessions — the gates, in order', () => {
     it('queues a session that passes every gate', () => {
         const result = plan()
         expect(only(result)).toEqual({ sessionId: 's1', machineId: 'm1', status: 'queued' })
+        // `buildAtStart` is the machine's build when this was planned: a run re-reads it before each session.
         expect(result.candidates).toEqual([
-            { sessionId: 's1', machineId: 'm1', flavor: 'dsh', startedCliMtimeMs: BUILD, activeAt: NOW - 60_000 },
+            { sessionId: 's1', machineId: 'm1', flavor: 'dsh', startedCliMtimeMs: BUILD, activeAt: NOW - 60_000, buildAtStart: BUILD },
         ])
         expect(result.truncated).toBe(false)
     })
@@ -171,6 +172,27 @@ describe('planRestartSessions — the busy group', () => {
         expect(only(result).busyBy).toBe('thinking')
     })
 
+    it('includeBusy releases the turn and a waiting request, and nothing that outlives the Abort', () => {
+        // One Abort ends a turn; it does not end a background job of the session's own, nor the work an agent's tools
+        // left running. Queueing those for the run and skipping them there (which is what the endpoint did) cut the
+        // work and restarted nothing (2026-12-11 audit).
+        const result = plan({
+            sessions: [
+                session({ id: 'turn', thinking: true, activeAt: NOW - 3000 }),
+                session({ id: 'job', activeAt: NOW - 2000, derivedToolWork: false }),
+                session({ id: 'work', activeAt: NOW - 1000, derivedToolWork: true }),
+            ],
+            runningJobs: new Set(['job']),
+            opts: { includeBusy: true },
+        })
+        expect(result.decisions.map((d) => [d.sessionId, d.status, d.reason])).toEqual([
+            ['turn', 'queued', undefined],
+            ['job', 'skipped', 'session_job_running'],
+            ['work', 'skipped', 'derived_tool_work'],
+        ])
+        expect(result.candidates.map((c) => c.sessionId)).toEqual(['turn'])
+    })
+
     it('includeBusy lets the busy group through and nothing else', () => {
         const result = plan({
             sessions: [
@@ -247,12 +269,17 @@ describe('planRestartSessions — builds', () => {
         expect(only(plan({ sessions: [session({ startedCliMtimeMs: undefined })] })).status).toBe('queued')
     })
 
-    it('runner_build_changed: the machine changed under a run that planned on another build', () => {
-        // A run re-reads its plan with the build it planned on: a machine that now runs something else is skipped.
-        expect(skipReason(plan({ machines: [machine({ buildAtStart: BUILD + 1 })], sessions: [session({ startedCliMtimeMs: BUILD })] })))
-            .toBe('runner_build_changed')
-        // The same session and the same machine, as the plan was first made: nothing to complain about.
-        expect(only(plan({ machines: [machine({ buildAtStart: null })], sessions: [session({ startedCliMtimeMs: BUILD })] })).status).toBe('queued')
+    it('carries the build it planned on, so that a run can tell a machine that changed under it', () => {
+        // The gate is not in the table: nothing in one plan can be newer than itself, and comparing a *session's* build
+        // with the machine's made the plan skip exactly the sessions a restart is for (2026-12-11 audit). What the plan
+        // does carry is the machine's build at this moment; `executeRestartRun` reads it again before each session and
+        // answers `runner_build_changed` for one that moved.
+        const result = plan({ sessions: [session({ startedCliMtimeMs: BUILD - 1 })] })
+        expect(only(result).status).toBe('queued')
+        expect(result.candidates[0]?.buildAtStart).toBe(BUILD)
+        // A machine that says nothing of its build leaves the run nothing to compare: no field, no skip.
+        const silent = plan({ machines: [machine({ startedCliMtimeMs: null, installedCliMtimeMs: null })] })
+        expect(silent.candidates[0]?.buildAtStart).toBeUndefined()
     })
 })
 

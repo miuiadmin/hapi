@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
+import { ApiError } from '@/api/client'
 import type { SessionRestartAll } from '@/hooks/useSessionRestartAll'
 import { RestartSessionsDialog, restartResultWords } from './RestartSessionsDialog'
 import { en } from '@/lib/locales'
@@ -11,10 +12,12 @@ function restartState(over: Partial<SessionRestartAll>): SessionRestartAll {
         run: null,
         error: null,
         failed: [],
+        watching: false,
         ask: vi.fn(),
         start: vi.fn(async () => {}),
         retryFailed: vi.fn(async () => {}),
         cancel: vi.fn(async () => {}),
+        resumeWatching: vi.fn(),
         dismiss: vi.fn(),
         ...over
     }
@@ -55,9 +58,56 @@ describe('RestartSessionsDialog', () => {
         expect(restart.start).toHaveBeenLastCalledWith({ includeBusy: true })
     })
 
+    it('will not close while the ask is on its way', () => {
+        const restart = restartState({ stage: 'starting' })
+        renderDialog(restart, 4)
+
+        // Both buttons are disabled and the label says why.
+        expect(screen.getByRole('button', { name: 'Starting…' })).toBeDisabled()
+        expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+
+        // Esc and the backdrop are the only other ways out, and closing here left a run going with nothing showing it
+        // — the click then read as "cancelled" a restart nobody had cancelled (2026-12-11 audit).
+        fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' })
+        expect(restart.dismiss).not.toHaveBeenCalled()
+    })
+
+    it('says one online session in the singular', () => {
+        renderDialog(restartState({ stage: 'confirm' }), 1)
+
+        expect(screen.getByText(/1 online session will be disconnected and opened again/)).toBeInTheDocument()
+    })
+
+    it('forgets the "also restart the ones with a turn in flight" box when it is closed', () => {
+        const restart = restartState({ stage: 'confirm' })
+        const { rerender } = renderDialog(restart)
+
+        fireEvent.click(screen.getByRole('checkbox'))
+        expect(screen.getByRole('checkbox')).toBeChecked()
+
+        // Closed and opened again for another ask.
+        rerender(
+            <I18nProvider>
+                <RestartSessionsDialog restart={restartState({ stage: 'idle' })} onlineCount={3} />
+            </I18nProvider>
+        )
+        rerender(
+            <I18nProvider>
+                <RestartSessionsDialog
+                    restart={restartState({ stage: 'confirm' })}
+                    onlineCount={3}
+                />
+            </I18nProvider>
+        )
+
+        // A destructive default that is remembered is one click away from interrupting every turn on the hub.
+        expect(screen.getByRole('checkbox')).not.toBeChecked()
+    })
+
     it('shows the run as it goes: how far, on which session, and what became of each', () => {
         const restart = restartState({
             stage: 'running',
+            watching: true,
             run: {
                 runId: 'restart-1',
                 state: 'running',
@@ -73,10 +123,39 @@ describe('RestartSessionsDialog', () => {
         })
         renderDialog(restart)
 
+        // One live region, and it says a whole sentence rather than the count on its own: the count changes every
+        // second and is not worth announcing.
+        expect(screen.getAllByRole('status')).toHaveLength(1)
         expect(screen.getByRole('status')).toHaveTextContent('1/3 · Current: Session session-b')
+        // The visible copy is not read twice: it is the same sentence, hidden from the reader.
+        expect(screen.getAllByText('1/3 · Current: Session session-b')).toHaveLength(2)
         expect(screen.getByText('Session session-a')).toBeInTheDocument()
         expect(screen.getAllByTestId('restart-session-row')).toHaveLength(3)
         expect(screen.getByText('Ending')).toBeInTheDocument()
+    })
+
+    it('names the session of each row to a screen reader', () => {
+        renderDialog(restartState({
+            stage: 'running',
+            watching: true,
+            run: {
+                runId: 'restart-1',
+                state: 'running',
+                total: 2,
+                done: 0,
+                startedAt: 1,
+                results: [
+                    { sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'queued' },
+                    { sessionId: 'session-b', machineId: 'machine-a', flavor: 'dsh', status: 'queued' }
+                ]
+            }
+        }))
+
+        const rows = screen.getAllByTestId('restart-session-row')
+        // Two rows with the same status word: without the name, a reader lists "Queued, Queued".
+        expect(rows[0]).toHaveAttribute('aria-label', 'Session session-a · Queued')
+        expect(rows[1]).toHaveAttribute('aria-label', 'Session session-b · Queued')
+        expect(screen.getByRole('list')).toBeInTheDocument()
     })
 
     it('says a session that needs the machine to allow Documents is left alone, not failed', () => {
@@ -107,12 +186,23 @@ describe('RestartSessionsDialog', () => {
         expect(screen.queryByRole('button', { name: /Retry the/ })).toBeNull()
     })
 
+    it('shows a run that ran out of time as one, not as one that finished', () => {
+        renderDialog(restartState({
+            stage: 'timed_out',
+            run: { runId: 'restart-1', state: 'timed_out', total: 2, done: 2, startedAt: 1, results: [] }
+        }))
+
+        expect(screen.getByRole('status')).toHaveTextContent(/The run ran out of time/)
+        // ...and it is not also read as part of the description.
+        expect(screen.getAllByText(/The run ran out of time/)).toHaveLength(2)
+    })
+
     it('offers a retry that names the sessions that failed', () => {
         const restart = restartState({
             stage: 'done',
             failed: [
-                { sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'failed', reason: 'resume timed out' },
-                { sessionId: 'session-c', machineId: 'machine-a', flavor: 'dsh', status: 'failed', reason: 'runner went away' }
+                { sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'failed', code: 'session_not_resumed' },
+                { sessionId: 'session-c', machineId: 'machine-a', flavor: 'dsh', status: 'failed', code: 'process_not_ended' }
             ],
             run: {
                 runId: 'restart-1',
@@ -120,22 +210,48 @@ describe('RestartSessionsDialog', () => {
                 total: 2,
                 done: 2,
                 startedAt: 1,
+                // Long finished: the hub's 30 s window for these sessions is long past.
+                finishedAt: 1,
                 results: [
-                    { sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'failed', reason: 'resume timed out' },
-                    { sessionId: 'session-c', machineId: 'machine-a', flavor: 'dsh', status: 'failed', reason: 'runner went away' }
+                    { sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'failed', code: 'session_not_resumed' },
+                    { sessionId: 'session-c', machineId: 'machine-a', flavor: 'dsh', status: 'failed', code: 'process_not_ended' }
                 ]
             }
         })
         renderDialog(restart)
 
-        expect(screen.getByText('resume timed out')).toBeInTheDocument()
+        // The failure is said in the page's words, not in the hub's English prose with an id and a millisecond count.
+        expect(screen.getByText('The session did not come back in a process of the installed build')).toBeInTheDocument()
         fireEvent.click(screen.getByRole('button', { name: 'Retry the 2 that failed' }))
         expect(restart.retryFailed).toHaveBeenCalledOnce()
+    })
+
+    it('will not offer a retry inside the hub’s 30 s window, and says how long is left', () => {
+        const restart = restartState({
+            stage: 'done',
+            failed: [{ sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'failed', code: 'restart_failed' }],
+            run: {
+                runId: 'restart-1',
+                state: 'done',
+                total: 1,
+                done: 1,
+                startedAt: 1,
+                finishedAt: Date.now(),
+                results: [{ sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'failed', code: 'restart_failed' }]
+            }
+        })
+        renderDialog(restart)
+
+        // Pressing it here is refused for every row (`restart_too_soon`): the button says how long, rather than failing.
+        const retry = screen.getByRole('button', { name: /Again in \d+s/ })
+        expect(retry).toBeDisabled()
+        expect(restart.retryFailed).not.toHaveBeenCalled()
     })
 
     it('cancels the run that is still going', () => {
         const restart = restartState({
             stage: 'running',
+            watching: true,
             run: {
                 runId: 'restart-1',
                 state: 'running',
@@ -149,6 +265,54 @@ describe('RestartSessionsDialog', () => {
 
         fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
         expect(restart.cancel).toHaveBeenCalledOnce()
+    })
+
+    it('keeps a way out when the run can no longer be read', () => {
+        // The page gave up asking: the run is still the hub's, so the stage stays `running` — but the footer offers
+        // "ask again" and "close" instead of only "cancel" (2026-12-11 audit: that was a page with no way out).
+        const restart = restartState({
+            stage: 'running',
+            watching: false,
+            error: new ApiError('HTTP 500', 500, 'server_error', ''),
+            run: {
+                runId: 'restart-1',
+                state: 'running',
+                total: 2,
+                done: 0,
+                startedAt: 1,
+                results: [{ sessionId: 'session-a', machineId: 'machine-a', flavor: 'dsh', status: 'ending' }]
+            }
+        })
+        renderDialog(restart)
+
+        expect(screen.getByRole('alert')).toHaveTextContent('Could not restart the sessions.')
+        fireEvent.click(screen.getByRole('button', { name: 'Keep watching' }))
+        expect(restart.resumeWatching).toHaveBeenCalledOnce()
+        fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+        expect(restart.dismiss).toHaveBeenCalledOnce()
+    })
+
+    it('says a refused cancel in the page’s words', () => {
+        renderDialog(restartState({
+            stage: 'running',
+            run: { runId: 'restart-1', state: 'running', total: 1, done: 0, startedAt: 1, results: [] },
+            // 503 `restart_disabled`: the run is still going, and the page must not claim it stopped.
+            error: new ApiError('HTTP 503', 503, 'restart_disabled', '{"code":"restart_disabled"}')
+        }))
+
+        expect(screen.getByRole('alert')).toHaveTextContent('Restarting sessions is switched off on this hub (HAPI_SESSION_RESTART=off).')
+    })
+
+    it('makes the list of sessions a keyboard-reachable, named region', () => {
+        renderDialog(restartState({
+            stage: 'running',
+            watching: true,
+            run: { runId: 'restart-1', state: 'running', total: 1, done: 0, startedAt: 1, results: [] }
+        }))
+
+        const region = screen.getByRole('region', { name: 'Sessions of this run' })
+        expect(region).toHaveAttribute('tabindex', '0')
+        expect(region.className).toContain('overscroll-contain')
     })
 })
 
@@ -178,5 +342,17 @@ describe('restartResultWords', () => {
             status: 'skipped',
             reason: 'permission_needed'
         }, () => 'Home')).toBe('Open a new dsh session on Home and allow "Documents" first')
+    })
+
+    it('says the codes only the single-session path produces', () => {
+        for (const code of ['busy', 'no_machine', 'session_not_found', 'run_cancelled', 'run_timed_out']) {
+            expect(restartResultWords(t, {
+                sessionId: 'session-a',
+                machineId: 'machine-a',
+                flavor: 'dsh',
+                status: 'skipped',
+                code
+            }, () => 'Home')).not.toBe(code)
+        }
     })
 })

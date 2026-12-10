@@ -26,6 +26,24 @@ vi.mock('@/hooks/queries/useMachines', () => ({
     useMachines: () => ({ machines: machinesMock(), isLoading: false, error: null, refetch: vi.fn() }),
 }))
 
+const sessionsMock = vi.fn()
+
+vi.mock('@/hooks/queries/useSessions', () => ({
+    useSessions: () => ({ sessions: sessionsMock(), isLoading: false, error: null, refetch: vi.fn() }),
+}))
+
+function makeSession(id: string, machineId: string, name?: string) {
+    return {
+        id,
+        seq: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        active: true,
+        activeAt: 1,
+        metadata: { machineId, ...(name === undefined ? {} : { name }) },
+    }
+}
+
 function makeMachine(overrides?: Partial<Machine>): Machine {
     return {
         id: 'machine-1',
@@ -66,6 +84,7 @@ describe('SettingsMachinesPage', () => {
         extraContext.getAgentModelConfig = undefined
         renameMachineMock.mockResolvedValue(undefined)
         machinesMock.mockReturnValue([makeMachine()])
+        sessionsMock.mockReturnValue([])
     })
 
     afterEach(() => {
@@ -207,6 +226,32 @@ describe('SettingsMachinesPage', () => {
         fireEvent.click(await screen.findByRole('button', { name: 'Model config: Not configured' }))
 
         expect(navigateMock).toHaveBeenCalledWith({ to: '/settings/models' })
+    })
+
+    it('names the machine on each row’s restart button, and only disables it while a run is going', () => {
+        extraContext.token = `header.${btoa('{"ns":"default"}')}.signature`
+        machinesMock.mockReturnValue([
+            makeMachine({ id: 'machine-1', metadata: { host: 'workstation.local', platform: 'linux' } as Machine['metadata'] }),
+            makeMachine({ id: 'machine-2', metadata: { host: 'laptop.local', platform: 'darwin' } as Machine['metadata'] }),
+        ])
+        sessionsMock.mockReturnValue([makeSession('session-a', 'machine-1'), makeSession('session-b', 'machine-2')])
+        renderPage()
+
+        // "Restart this machine's sessions" on every row is one label for two different actions: a screen reader
+        // listing them has nothing to tell one from another (WCAG 2.4.6 / 2.5.3).
+        expect(screen.getByRole('button', { name: "Restart this machine's sessions: workstation.local" })).toBeEnabled()
+        expect(screen.getByRole('button', { name: "Restart this machine's sessions: laptop.local" })).toBeEnabled()
+    })
+
+    it('says one online session in the singular, and does not announce the count', () => {
+        extraContext.token = `header.${btoa('{"ns":"default"}')}.signature`
+        sessionsMock.mockReturnValue([makeSession('session-a', 'machine-1')])
+        renderPage()
+
+        expect(screen.getByText('1 online session')).toBeTruthy()
+        // A count that changes with every session patch is not a status to announce: it interrupted the page once
+        // per refresh (2026-12-11 audit).
+        expect(screen.queryByRole('status')).toBeNull()
     })
 
     it('asks nothing about the model configuration for someone who is not the hub owner', async () => {

@@ -332,6 +332,15 @@ export class ApiTimeoutError extends Error {
 }
 
 /**
+ * How long the page waits for one session's restart (`POST /api/sessions/:id/restart`): the hub ends the
+ * process and opens the session again before it answers, which is the RPC it waits 30 s for
+ * (`DEFAULT_RPC_TIMEOUT_MS`, `shared/src/rpcMethods.ts`) plus the 15 s it gives the new process to say it came
+ * (`restartConfig.processCameMs`, `hub/src/sync/syncEngine.ts`). A hub that never answers is then an error the
+ * dialog can say, rather than a confirm stuck on "Starting…" with both of its buttons disabled (2026-12-11 audit).
+ */
+export const SESSION_RESTART_REQUEST_TIMEOUT_MS = 45_000
+
+/**
  * How long the page waits for the hub's answer to a request that changes something. An answer lost
  * on the way would otherwise leave the request hanging until the browser gave up on the connection,
  * with the row it took away gone and nothing said. Most of what the hub asks of a CLI it waits 30s
@@ -2016,12 +2025,18 @@ export class ApiClient {
     /**
      * Open one session again in place: the hub ends its process and starts
      * another, which is the hub's own 90s budget per session and more than an
-     * ordinary write waits.
+     * ordinary write waits. Bounded all the same (see
+     * `SESSION_RESTART_REQUEST_TIMEOUT_MS`): a hub that never answers is an
+     * error the dialog says, not a button that stays disabled for ever.
      */
-    async restartSession(sessionId: string, body: SessionRestartRequest = {}): Promise<SessionRestartResponse> {
+    async restartSession(
+        sessionId: string,
+        body: SessionRestartRequest = {},
+        options?: { signal?: AbortSignal }
+    ): Promise<SessionRestartResponse> {
         return await this.request<SessionRestartResponse>(
             `/api/sessions/${encodeURIComponent(sessionId)}/restart`,
-            { method: 'POST', body: JSON.stringify(body), timeoutMs: null }
+            { method: 'POST', body: JSON.stringify(body), timeoutMs: SESSION_RESTART_REQUEST_TIMEOUT_MS, signal: options?.signal }
         )
     }
 
@@ -2029,11 +2044,17 @@ export class ApiClient {
      * Restart many sessions in one run the hub carries out itself. The answer
      * says the run was started, not that it is done: it is watched through
      * `getSessionRestartRun`, which is the only way to see how it goes.
+     *
+     * The hub plans the run before it answers (`maintenance.ts`: the plan is
+     * built, then the 202) and does the restarts behind the answer, so the
+     * ordinary write timeout is the whole of the wait. A hub that never answers
+     * is then an error the page can show, not a confirm dialog stuck on
+     * "Starting…" with both of its buttons disabled (2026-12-11 audit).
      */
     async runSessionRestartAll(body: SessionRestartAllRequest = {}): Promise<SessionRestartRunStarted> {
         return await this.request<SessionRestartRunStarted>(
             '/api/maintenance/sessions/restart-all',
-            { method: 'POST', body: JSON.stringify(body), timeoutMs: null }
+            { method: 'POST', body: JSON.stringify(body) }
         )
     }
 
@@ -2058,11 +2079,16 @@ export class ApiClient {
         )
     }
 
-    /** Stops a run: what is in flight finishes, nothing further is started. */
+    /**
+     * Stops a run: what is in flight finishes, nothing further is started. The
+     * hub answers as soon as it has marked the run, so an ordinary write wait is
+     * enough — and a cancel that never lands is an answer the page has to show
+     * (the run is still going), not a request left hanging (2026-12-11 audit).
+     */
     async cancelSessionRestartRun(runId: string): Promise<{ cancelling: true }> {
         return await this.request<{ cancelling: true }>(
             `/api/maintenance/sessions/restart-all/${encodeURIComponent(runId)}/cancel`,
-            { method: 'POST', body: '{}', timeoutMs: null }
+            { method: 'POST', body: '{}' }
         )
     }
 

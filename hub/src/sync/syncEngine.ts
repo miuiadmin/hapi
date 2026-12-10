@@ -129,6 +129,12 @@ type WatchedState = { thinking: boolean; active: boolean; requestIds: string[] |
 /** The process a session's row named at a moment: what tells the one that was ended from the one that came after it. */
 type ProcessOfRecord = { hostPid?: number; hostStartMarker?: string }
 
+/** How far asking the runner to end a process got (see `endSessionProcess`). */
+type EndAttempt = 'stopped' | 'already_gone' | 'refused' | 'unknown' | 'error'
+
+/** What ending a session's process for a reopen came to (see `endProcessForReopen`). */
+type EndForReopenResult = { ended: boolean; reason?: string }
+
 /** What one session's restart came to ("restart all sessions"). */
 export type RestartSessionOutcome = {
     outcome: 'restarted' | 'skipped' | 'failed'
@@ -393,6 +399,17 @@ const FORCE_STOP_UNARCHIVE_RECHECK_MS = [5_000, 12_000]
 const IDLE_DSH_RECYCLE_LOOK_MS = 60_000
 /** How many restarts of sessions this hub keeps the result of: a page reads the run of the moment, and the last few. */
 const RESTART_RUNS_KEPT = 20
+/** A finished run is kept this long for a page that is still polling it, however many came after. */
+const RESTART_RUN_KEEP_MS = 30 * 60_000
+/** How many times the restart's own mark on a session's row is tried past a lost version race. */
+const RESTART_MARK_ATTEMPTS = 5
+/**
+ * How long after this hub ended a session's process an end report for that
+ * session may still be the last word of the process that was ended rather than
+ * the report of the one that came. Past this, a report is taken at its word: a
+ * session that really ends an hour later is not a late echo.
+ */
+const ENDED_PROCESS_ECHO_MS = 60_000
 /** How long a stop the hub could only record stays armed: it is sent again when the session reports running. */
 const PENDING_ABORT_TTL_MS = 10 * 60_000
 const STOP_POLL_MS = 50
@@ -501,7 +518,7 @@ export function setBotWakeRetryDelayForTests(delayMs: number | null): void {
 }
 
 /** `sendMessage` while a rewind, fork or resume holds the session's transcript. */
-function isTranscriptHeldError(error: unknown): boolean {
+export function isTranscriptHeldError(error: unknown): boolean {
     return error instanceof Error && error.message === 'Conversation history action already in progress'
 }
 
@@ -719,6 +736,31 @@ export class SyncEngine {
     private readonly restartRunByNamespace = new Map<string, string>()
     private readonly lastRestartAt = new Map<string, number>()
     /**
+     * A restart of one session under way, whoever asked for it (the route of a
+     * single restart, a run of many, the recovery a hub start owes): a second
+     * caller joins it instead of ending the same process a second time, and a
+     * message or a pick for the session waits for it the way it waits for a
+     * recycle (`inFlightDshRecycles`). Two ends of one process is what leaves a
+     * session with none — 2026-12-11 audit, and the reason `lastRestartAt`'s
+     * 30-second interval was never enough (a restart takes longer than that).
+     */
+    private readonly restartInFlight = new Map<string, Promise<RestartSessionOutcome>>()
+    /** How many restarts of a run are in flight: the namespace stays taken until they are done, cancelled or not. */
+    private readonly restartRunActive = new Map<string, number>()
+    /**
+     * The end of a session's process under way (see `endProcessForReopen`): one
+     * path ends one process. Taken before any await, because two paths can both
+     * pass the gates and then both ask the runner (2026-12-11 audit).
+     */
+    private readonly endsInFlight = new Set<string>()
+    /**
+     * The process this hub ended, per session, with when: an end report that
+     * arrives after it — the last word of a process that is already gone — is
+     * not the report of the process that came after it, and must not withdraw
+     * the new process's relay token or put its row away (`handleSessionEnd`).
+     */
+    private readonly endedProcesses = new Map<string, ProcessOfRecord & { at: number }>()
+    /**
      * A restart of one session or of many: how long a session's process is waited for to come back in a process of the
      * build the runner starts now, how often it is looked at, how many run at once (per machine and in the whole run),
      * how long a run may take (a per-session budget for a run of any size, plus headroom), how close two restarts of the
@@ -731,6 +773,8 @@ export class SyncEngine {
         perMachine: 2,
         global: 3,
         perSessionBudgetMs: 29_000,
+        /** Called as each session of a run is taken: a test moves the machine under the run here, and nothing else does. */
+        beforeCandidate: undefined as ((candidate: RestartCandidate) => void) | undefined,
         runHeadroomMs: 60_000,
         minIntervalMs: 30_000,
         startGraceMs: 60_000,
@@ -2029,6 +2073,28 @@ export class SyncEngine {
         const stop = this.stops.stopping.get(payload.sid)
         if (stop) stop.reportedEnd = true
         const before = this.sessionCache.getSession(payload.sid)
+        // A late report from a process this hub ended, after a process that came after it is running: the session is
+        // not over, and taking this for its end would withdraw the new process's relay token and put its row away
+        // (`resumeEndedSession` then reads a row that says it is not running). Which process a row names is the only
+        // generation there is: the report itself carries none (2026-12-11 audit).
+        const endedBefore = this.endedProcesses?.get(payload.sid)
+        if (endedBefore) {
+            // Only an echo of the end this hub made: soon after it, and while the row names a process other than the
+            // one that was ended. One report is taken this way and no more — a real end after it is not swallowed — and
+            // past the window a report is the session's own end, however recent the restart was (2026-12-11 audit: a
+            // late report withdrew the new process's token and put its row away).
+            const age = Date.now() - endedBefore.at
+            const isEcho = age <= ENDED_PROCESS_ECHO_MS
+                && before?.active === true
+                && this.cameAfterEndedProcess(before, endedBefore) === true
+            // The entry stays while it may still be needed: the end this hub made itself runs through here too (the
+            // row is not running then), and the echo is the report that comes after the one that replaced it.
+            if (isEcho || age > ENDED_PROCESS_ECHO_MS) this.endedProcesses?.delete(payload.sid)
+            if (isEcho) {
+                console.info(`[restart-all] session ${payload.sid}: an end report from the process that was ended arrived after the one that came; the running session is left alone`)
+                return
+            }
+        }
         if (before?.metadata?.opencodeClearOperation?.state === 'reserved' && payload.reason !== 'cleared') {
             const operation = before.metadata.opencodeClearOperation
             if (this.transitionClearOperation(payload.sid, before.namespace, operation, 'abort-needed')) {
@@ -4221,6 +4287,12 @@ export class SyncEngine {
         // has none for it any more (it lay unused past the relay's limit), the session's process is given a new
         // plan first, or every call it makes to the hub's entry would be refused.
         if (!this.modelRelay?.touch(sessionId)) await this.renewRelayPlan(sessionId)
+        // A restart of this session is ending its process and opening it again. The message waits for the process that
+        // comes instead of being handed to the one going away (which acks it as invoked and then dies, so the hub never
+        // replays it) — and instead of being refused outright in the half of the restart that holds the transcript for
+        // the resume (2026-12-11 audit).
+        const inflightRestart = this.restartInFlight?.get(sessionId)
+        if (inflightRestart) await inflightRestart.catch(() => undefined)
         if (this.historyActionsInFlight.has(sessionId) || this.openCodeRewindPending(sessionId)
             || this.sessionCache.getSession(sessionId)?.metadata?.dshForkPending) {
             throw new Error('Conversation history action already in progress')
@@ -4444,7 +4516,10 @@ export class SyncEngine {
         let outcome: ForceStopOutcome = 'detached'
         try {
             const metadata = this.sessionCache.getSession(sessionId)?.metadata
-            if (kill && metadata && await this.endSessionProcess(sessionId, session.namespace, metadata, state)) {
+            const attempt: EndAttempt = kill && metadata
+                ? await this.endSessionProcess(sessionId, session.namespace, metadata, state)
+                : 'refused'
+            if (kill && metadata && (attempt === 'stopped' || attempt === 'already_gone')) {
                 state.processEnded = true
                 await this.settleEndedProcess(sessionId, state)
                 // A task may have put a prompt in the queue while the stop was under way.
@@ -4562,22 +4637,65 @@ export class SyncEngine {
      * answered.
      */
     private newDshProcessNeedsNoByHandPermission(session: Session): boolean {
-        const machineId = session.metadata!.machineId!
+        return this.permissionWitnessed(session)
+    }
+
+    /**
+     * What each machine has shown about that permission, built in one pass over
+     * the sessions: for every machine, how many sessions count as a witness per
+     * build — the build the runner is of, or `any` for a session that cannot say
+     * which build it runs. Asking this per session (the shape it had) walked
+     * every session of the hub for every session of a plan: O(n²) with nothing
+     * awaited, so one press of the button froze the event loop (2026-12-11 audit).
+     */
+    private permissionWitnessIndex(): Map<string, Map<string, number>> {
+        const index = new Map<string, Map<string, number>>()
+        for (const other of this.sessionCache.getSessions()) {
+            if (!this.countsAsPermissionWitness(other)) continue
+            const machineId = other.metadata!.machineId!
+            const build = other.metadata!.startedCliMtimeMs
+            const key = typeof build === 'number' && Number.isFinite(build) ? String(build) : 'any'
+            const forMachine = index.get(machineId) ?? new Map<string, number>()
+            forMachine.set(key, (forMachine.get(key) ?? 0) + 1)
+            index.set(machineId, forMachine)
+        }
+        return index
+    }
+
+    /** A session whose process, alive now, answered the dialog for its build: another session of that machine may rely on it. */
+    private countsAsPermissionWitness(session: Session): boolean {
+        const metadata = session.metadata
+        if (session.active !== true || !metadata || metadata.flavor !== 'dsh' || !metadata.machineId) return false
+        return metadata.capabilities?.modelCatalogRoutes === true
+    }
+
+    /**
+     * Whether a process the machine's runner starts now has had the operating
+     * system's permission given already: the machine says its code identity is
+     * stable, or a process of the build the runner is of has come up on that
+     * machine (anywhere on it — the permission is the machine's, and reading it
+     * per folder left a session locked while the answer had been given in
+     * another folder). A session is never its own witness.
+     */
+    private permissionWitnessed(session: Session, index?: Map<string, Map<string, number>>): boolean {
+        const machineId = session.metadata?.machineId
+        if (!machineId) return false
         const machine = this.getMachineByNamespace(machineId, session.namespace)
         if (machine?.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.StableProcessIdentity) === true) return true
         const targetMtime = typeof machine?.metadata?.startedCliMtimeMs === 'number' && Number.isFinite(machine.metadata.startedCliMtimeMs)
             ? machine.metadata.startedCliMtimeMs
             : null
-        // The permission is the code identity's, for the machine: a process of the installed build that came up anywhere
-        // on it has answered it. (Reading the gate per folder — the first three segments of the home — left a session
-        // locked in one folder while the answer had been given in another; 2026-12-10 audit.)
-        return this.sessionCache.getSessions().some((other) => {
-            if (other.id === session.id || other.active !== true) return false
-            if (other.metadata?.machineId !== machineId || other.metadata?.flavor !== 'dsh') return false
-            if (other.metadata?.capabilities?.modelCatalogRoutes !== true) return false
-            if (targetMtime !== null) return other.metadata?.startedCliMtimeMs === targetMtime
-            return true
-        })
+        const witnesses = (index ?? this.permissionWitnessIndex()).get(machineId)
+        if (!witnesses) return false
+        const build = session.metadata?.startedCliMtimeMs
+        const key = targetMtime === null ? 'any' : String(targetMtime)
+        let count = witnesses.get(key) ?? 0
+        // It may be one of them itself — the session itself is not the answer it is asking for.
+        if (this.countsAsPermissionWitness(session)) {
+            const selfKey = typeof build === 'number' && Number.isFinite(build) ? String(build) : 'any'
+            if (selfKey === key) count -= 1
+        }
+        return count > 0
     }
 
     /**
@@ -4597,11 +4715,21 @@ export class SyncEngine {
         return this.resolveLocalResumeTarget(session.id, session.namespace).type === 'success'
     }
 
-    /** Nothing under way in the session that ending its process would cut: no turn, no request to answer, no job of its own running. */
-    private dshProcessIsIdle(session: Session): boolean {
-        return !session.thinking
-            && Object.keys(session.agentState?.requests ?? {}).length === 0
-            && this.store.sessionJobs.getPrimaryRunning(session.id) === null
+    /**
+     * Nothing under way in the session that ending its process would cut: no
+     * turn, no request to answer, no job of its own *running*. A `running` job
+     * row whose heartbeat stopped is a zombie (its supervisor died, its container
+     * was restarted, the machine slept) and is not work: three paths read that
+     * row as "the session is busy" forever, while the UI read staleness and
+     * showed the session idle — the list promising the opposite of the action
+     * (2026-12-11 audit). `releaseTurn` is for a caller that ends the turn itself
+     * first: a turn and a waiting request are then what it takes, not a reason
+     * to leave the session alone.
+     */
+    private dshProcessIsIdle(session: Session, releaseTurn = false): boolean {
+        const turnRuns = session.thinking || Object.keys(session.agentState?.requests ?? {}).length > 0
+        if (turnRuns && !releaseTurn) return false
+        return this.store.sessionJobs.getPrimaryLiveRunning(session.id) === null
     }
 
     /**
@@ -4612,27 +4740,73 @@ export class SyncEngine {
      * the session back (one it could not is left as it is). Whether the
      * session's process is gone.
      */
-    private endEarlierDshProcess(session: Session): Promise<boolean> {
-        return this.endProcessForReopen(session, { requireIdle: true, requireOldBuild: true, markReplaced: true })
+    private async endEarlierDshProcess(session: Session): Promise<boolean> {
+        const end = await this.endProcessForReopen(session, { requireIdle: true, requireOldBuild: true, markReplaced: true, backoff: true })
+        return end.ended
     }
 
-    /** Why ending the process here and now would not be right — null when it would be. The gates of `dshProcessMayBeEndedNow`, said one by one. */
+    /**
+     * Why a restart of this session here and now would not be right — null when
+     * it would be. **The one verdict for both sides of the button**: the plan the
+     * page reads (`planRestartOf` → `restartPlan.ts`) and the endpoint that acts
+     * (`restartSessionNow`) ask this, in this order, so that what the list
+     * promises is what the run does. 2026-12-11 audit: the two had drifted — the
+     * macOS permission gate, `not_dsh`, `pty`, `shared_process`, a terminal's
+     * process and a runner that is not up were in the plan only, and a single
+     * restart (which never went through the plan) acted on all of them.
+     *
+     * - `busy: 'all'` — nothing of the session's own may be under way.
+     * - `busy: 'turn'` — the caller ends a turn itself first: a turn and a
+     *   waiting request may be there, a background job and the work an agent's
+     *   tools left may not (an Abort does not end those).
+     * - `busy: 'none'` — nothing runs in the session: what is left on a row with
+     *   no process behind it is not work a restart would cut.
+     *
+     * A failure of a *background* recycle is not consulted: the sweep's backoff
+     * (`dshRecycleRetryAt`) says when the sweep may look again, not whether the
+     * person who asked for this session may. Their own repeat is bounded by
+     * `lastRestartAt` (`minIntervalMs`) instead (2026-12-11 audit: a restart that
+     * failed once locked its owner out for five minutes and reported
+     * `retry_pending`, a reason neither the route nor the dialog knew).
+     */
     private restartBlockedBy(
         session: Session,
-        opts: { includeBusy: boolean; allowStopped?: boolean } = { includeBusy: true }
+        opts: { busy: 'all' | 'turn' | 'none'; allowStopped?: boolean } = { busy: 'all' }
     ): string | null {
         if (session.active !== true && opts.allowStopped !== true) return 'not_running'
         if (session.metadata?.lifecycleState === 'archived') return 'archived'
         if (!session.metadata?.machineId) return 'no_machine'
+        // The gates of the plan's verdict table, in the plan's own order: a session it queues must be one this would
+        // end, one it skips must be left alone, and the first reason either finds must be the same reason.
+        if (session.metadata.flavor !== 'dsh') return 'not_dsh'
+        const startedByRunner = session.metadata.startedBy === 'runner'
+            || session.metadata.capabilities?.modelCatalogLaunch === true
+        if (!startedByRunner) return 'not_runner_started'
+        if (session.agentState?.startingMode === 'pty') return 'pty'
+        if (session.metadata.capabilities?.concurrentClients === true) return 'shared_process'
+        if (this.resolveLocalResumeTarget(session.id, session.namespace).type !== 'success') return 'no_resume_target'
         if (this.stops.stopping.has(session.id) || this.stops.requests.has(session.id)) return 'stop_in_flight'
+        if (opts.busy !== 'none' && !this.dshProcessIsIdle(session, opts.busy === 'turn')) return 'busy'
         if (this.historyActionsInFlight.has(session.id)) return 'history_action_in_flight'
         if (this.archivedForkPending(session.id, session.namespace)) return 'archived_fork_pending'
         if (this.openCodeRewindPending(session.id)) return 'opencode_rewind_pending'
-        const now = this.idleDshRecycleConfig?.now() ?? Date.now()
-        if ((this.dshRecycleRetryAt.get(session.id) ?? 0) > now) return 'retry_pending'
-        if (this.resolveLocalResumeTarget(session.id, session.namespace).type !== 'success') return 'no_resume_target'
-        if (!this.getMachineByNamespace(session.metadata.machineId, session.namespace)) return 'machine_offline'
-        if (opts.includeBusy && !this.dshProcessIsIdle(session)) return 'busy'
+        const machine = this.getMachineByNamespace(session.metadata.machineId, session.namespace)
+        if (!machine || machine.active !== true || machine.runnerState?.status !== 'running') return 'machine_offline'
+        // A runner that has not taken the build on disk starts the same old build
+        // again: the restart would report success and change nothing.
+        const installed = machine.metadata?.installedCliMtimeMs
+        const runnerBuild = machine.metadata?.startedCliMtimeMs
+        if (typeof installed === 'number' && Number.isFinite(installed)
+            && typeof runnerBuild === 'number' && Number.isFinite(runnerBuild)
+            && installed !== runnerBuild) {
+            return 'runner_not_on_installed_build'
+        }
+        // macOS asks each code identity once, by hand, before its first process
+        // touches one of the user's folders: a process started here can hang on a
+        // dialog nobody is there to answer, with every other process of that
+        // machine waiting behind it. The plan has always said so; this side did
+        // not, and the single-session route does not go through the plan at all.
+        if (!this.newDshProcessNeedsNoByHandPermission(session)) return 'permission_needed'
         return null
     }
 
@@ -4655,60 +4829,90 @@ export class SyncEngine {
      */
     private async endProcessForReopen(
         session: Session,
-        opts: { requireIdle: boolean; requireOldBuild: boolean; markReplaced: boolean }
-    ): Promise<boolean> {
+        opts: { requireIdle: boolean; requireOldBuild: boolean; markReplaced: boolean; backoff: boolean }
+    ): Promise<EndForReopenResult> {
         const sessionId = session.id
         const namespace = session.namespace
         const live = this.sessionCache.getSession(sessionId)
-        if (!live) return false
-        // Its owner may have stopped it, put it away or started something in it since the caller looked: the same
-        // conditions as the list and the pick ask (see `dshProcessMayBeEndedNow`) — or, where the caller ended what
-        // was under way itself, the ones a turn does not decide.
-        const blocked = opts.requireIdle
-            ? (this.dshProcessMayBeEndedNow(live) ? null : 'blocked')
-            : this.restartBlockedBy(live, { includeBusy: false })
-        if (blocked !== null) return false
-        const meta = live.metadata
-        if (!meta || !meta.machineId) return false
-        // A process of the build the runner starts already: nothing to end for.
-        if (opts.requireOldBuild && await this.earlierDshProcess(sessionId) === null) return false
-        // Once per runner build in this hub's run — and the mark is taken back when the attempt does not come off (see below).
-        const replacedKey = this.targetDshRecycleKey(live)
-        if (opts.markReplaced) this.dshProcessesReplaced.set(sessionId, replacedKey)
-        const state: ForceStopUnderWay = { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false }
-        this.stops.stopping.set(sessionId, state)
-        let ended = false
-        let socketLeft = true
+        if (!live) return { ended: false, reason: 'session_not_found' }
+        // One path ends one process — and this is taken before the first await, because
+        // both paths can pass the gates below and then both ask the runner (a sweep
+        // waiting for `earlierDshProcess` while a restart walks in). Two ends of one
+        // process is what leaves a session with none (2026-12-11 audit).
+        if (this.endsInFlight.has(sessionId)) {
+            console.info(`[dsh-recycle] session ${sessionId}: another path is ending its process; this one leaves it alone`)
+            return { ended: false, reason: 'end_in_flight' }
+        }
+        this.endsInFlight.add(sessionId)
         try {
-            console.info(`[dsh-recycle] session ${sessionId}: ${opts.requireOldBuild ? 'its process is of an earlier build; ' : ''}the runner of ${meta.machineId} is asked to end it`)
-            ended = await this.endSessionProcess(sessionId, namespace, meta, state)
-            if (!ended && !state.askedByPid) ended = await this.endProcessOfRecord(sessionId, meta, namespace, state)
-            if (ended) {
-                state.processEnded = true
-                socketLeft = await this.settleEndedProcess(sessionId, state)
+            // Its owner may have stopped it, put it away or started something in it since the caller looked: the same
+            // conditions as the list and the pick ask (see `dshProcessMayBeEndedNow`) — or, where the caller ended what
+            // was under way itself, the ones a turn does not decide.
+            const blocked = opts.requireIdle
+                ? (this.dshProcessMayBeEndedNow(live) ? null : 'blocked')
+                : this.restartBlockedBy(live, { busy: 'turn' })
+            if (blocked !== null) return { ended: false, reason: blocked }
+            const meta = live.metadata
+            if (!meta || !meta.machineId) return { ended: false, reason: 'no_machine' }
+            // A process of the build the runner starts already: nothing to end for.
+            if (opts.requireOldBuild && await this.earlierDshProcess(sessionId) === null) return { ended: false, reason: 'not_old_build' }
+            // Once per runner build in this hub's run — and the mark is taken back when the attempt does not come off (see below).
+            const replacedKey = this.targetDshRecycleKey(live)
+            if (opts.markReplaced) this.dshProcessesReplaced.set(sessionId, replacedKey)
+            // A stop of the owner's that is already here is the one that counts: this must not
+            // replace it, or the state it is watched through is lost and its finally no longer matches.
+            const state: ForceStopUnderWay = this.stops.stopping.get(sessionId)
+                ?? { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false }
+            if (!this.stops.stopping.has(sessionId)) this.stops.stopping.set(sessionId, state)
+            let attempt: EndAttempt = 'refused'
+            let ended = false
+            let socketLeft = true
+            try {
+                console.info(`[dsh-recycle] session ${sessionId}: ${opts.requireOldBuild ? 'its process is of an earlier build; ' : ''}the runner of ${meta.machineId} is asked to end it`)
+                attempt = await this.endSessionProcess(sessionId, namespace, meta, state)
+                // Only a question that went unanswered is worth asking a second way, by process number. `refused` means
+                // the runner was never asked: the process is one the hub does not end (a terminal's, a wrapper several
+                // sessions share), and the number of that very process is what the guards protect — going round them
+                // here is how a shared wrapper or a user's own terminal was killed by a session restart (2026-12-11
+                // audit, P0; the terminal's process is the one whose row carries `hostPid` and nothing else).
+                ended = attempt === 'stopped' || attempt === 'already_gone'
+                if (!ended && attempt === 'unknown' && !state.askedByPid) {
+                    ended = await this.endProcessOfRecord(sessionId, meta, namespace, state)
+                }
+                if (ended) {
+                    state.processEnded = true
+                    // Kept: an end report from the process that was ended can still arrive after the one that came.
+                    this.endedProcesses.set(sessionId, { ...this.processOfRecord(live), at: Date.now() })
+                    socketLeft = await this.settleEndedProcess(sessionId, state)
+                }
+                console.info(`[dsh-recycle] session ${sessionId}: ${ended ? 'its process is ended' : `its process is not ended (the runner said ${state.lastStatus ?? attempt})`}`)
+            } catch (error) {
+                console.warn(`[MODEL CATALOG] the process of dsh session ${sessionId} could not be ended to open it on the installed build (${error instanceof Error ? error.message : String(error)})`)
+            } finally {
+                if (this.stops.stopping.get(sessionId) === state) this.stops.stopping.delete(sessionId)
             }
-            console.info(`[dsh-recycle] session ${sessionId}: ${ended ? 'its process is ended' : `its process is not ended (the runner said ${state.lastStatus ?? 'nothing'})`}`)
-        } catch (error) {
-            console.warn(`[MODEL CATALOG] the process of dsh session ${sessionId} could not be ended to open it on the installed build (${error instanceof Error ? error.message : String(error)})`)
+            if (!ended) {
+                // Taken back: the next look may try again — after a while, and longer after each failure. A restart a
+                // person asked for does not write the sweep's backoff: it would lock them out of the session for five
+                // minutes over one transient failure, and its own repeat is bounded by `minIntervalMs` (2026-12-11 audit).
+                if (opts.markReplaced && this.dshProcessesReplaced.get(sessionId) === replacedKey) this.dshProcessesReplaced.delete(sessionId)
+                if (opts.backoff) this.noteDshRecycleFailure(sessionId)
+                return { ended: false, reason: attempt }
+            }
+            this.dshRecycleAttempts.delete(sessionId)
+            this.dshRecycleRetryAt.delete(sessionId)
+            // The runner says the process is gone, and the session's own connection is still here: that process may still be serving
+            // it, and a second one on the same dsh session is worse than a session left on the old build.
+            if (!socketLeft && this.messageService.hasCliSocket(sessionId)) {
+                console.warn(`[dsh-recycle] session ${sessionId}: its process was reported gone and its connection is still here; it is left as it is`)
+                return { ended: false, reason: 'socket_left' }
+            }
+            this.endWhatTheProcessLeft(sessionId)
+            const stillActive = this.sessionCache.getSession(sessionId)?.active === true
+            return stillActive ? { ended: false, reason: 'still_active' } : { ended: true }
         } finally {
-            if (this.stops.stopping.get(sessionId) === state) this.stops.stopping.delete(sessionId)
+            this.endsInFlight.delete(sessionId)
         }
-        if (!ended) {
-            // Taken back: the next look may try again — after a while, and longer after each failure.
-            if (opts.markReplaced && this.dshProcessesReplaced.get(sessionId) === replacedKey) this.dshProcessesReplaced.delete(sessionId)
-            this.noteDshRecycleFailure(sessionId)
-            return false
-        }
-        this.dshRecycleAttempts.delete(sessionId)
-        this.dshRecycleRetryAt.delete(sessionId)
-        // The runner says the process is gone, and the session's own connection is still here: that process may still be serving
-        // it, and a second one on the same dsh session is worse than a session left on the old build.
-        if (!socketLeft && this.messageService.hasCliSocket(sessionId)) {
-            console.warn(`[dsh-recycle] session ${sessionId}: its process was reported gone and its connection is still here; it is left as it is`)
-            return false
-        }
-        this.endWhatTheProcessLeft(sessionId)
-        return this.sessionCache.getSession(sessionId)?.active !== true
     }
 
     /** A recycle that did not come off: the next look waits, and longer after each one (5 min, 10, 20, ... at most an hour). */
@@ -4771,44 +4975,56 @@ export class SyncEngine {
     /**
      * Whether the session's row names a process that came after the one it named in `before`. The number the process was
      * given is what tells them apart; where neither side has one, the start marker, and only a process whose CLI socket
-     * is here is counted (one that is not could be the last of the process that went). A process is also of the build
-     * the machine's runner starts now, when that runner says which one that is: one that says an earlier build is the
-     * process that was ended, come back to say it is alive. Null when nothing names a process on either side — there is
-     * nothing to tell one from the next then, and the caller takes the row at its word.
+     * is here is counted (one that is not could be the last of the process that went).
+     *
+     * False when nothing tells them apart — no number and no marker on either side. A row that names nothing cannot be
+     * evidence of the process that came, and taking it as one is how a row left running by a dead process was reported
+     * as a session that came back (v29.223 incident, 2026-12-11 audit). The caller that has nothing to compare keeps its
+     * own evidence instead (see `restartSessionOnce`), rather than the wait answering on a silence.
+     *
+     * A process of the build the machine's runner starts now is the one a restart opened: that is the runner's build, or
+     * the build installed on the machine — a runner that has not taken it yet starts it all the same. Only a build that
+     * is neither is a process that came back to say it is alive.
      */
-    private cameAfterEndedProcess(session: Session, before: ProcessOfRecord): boolean | null {
+    private cameAfterEndedProcess(session: Session, before: ProcessOfRecord): boolean {
         const metadata = session.metadata
         const nowPid = typeof metadata?.hostPid === 'number' ? metadata.hostPid : undefined
         const nowMarker = metadata?.hostStartMarker
-        if (typeof before.hostPid === 'number' || nowPid !== undefined) {
-            if (before.hostPid === nowPid) return false
-        } else if (before.hostStartMarker !== undefined || nowMarker !== undefined) {
-            if (before.hostStartMarker === nowMarker) return false
-            if (!this.messageService.hasCliSocket(session.id)) return false
-        } else {
-            return null
-        }
+        const sameNamed = typeof before.hostPid === 'number' || nowPid !== undefined
+            ? before.hostPid === nowPid
+            : before.hostStartMarker === nowMarker
+        if (sameNamed) return false
+        const namesSomething = nowPid !== undefined || nowMarker !== undefined || before.hostPid !== undefined || before.hostStartMarker !== undefined
         const machineId = metadata?.machineId
         const machine = machineId ? this.getMachineByNamespace(machineId, session.namespace) : undefined
         const runnerMtime = machine?.metadata?.startedCliMtimeMs
-        if (typeof runnerMtime === 'number' && Number.isFinite(runnerMtime) && metadata?.startedCliMtimeMs !== runnerMtime) return false
+        const installedMtime = machine?.metadata?.installedCliMtimeMs
+        const build = metadata?.startedCliMtimeMs
+        const isNewBuild = typeof build === 'number' && Number.isFinite(build)
+            && ((typeof runnerMtime === 'number' && Number.isFinite(runnerMtime) && build === runnerMtime)
+                || (typeof installedMtime === 'number' && Number.isFinite(installedMtime) && build === installedMtime))
+        const saysItsBuild = typeof build === 'number' && Number.isFinite(build)
+
+        if (!namesSomething) return isNewBuild
+        // A marker that differs only counts with the socket here: without one it is the last word of the process that went.
+        if (!sameNamed && before.hostPid === undefined && nowPid === undefined
+            && before.hostStartMarker !== nowMarker && !this.messageService.hasCliSocket(session.id)) {
+            return false
+        }
+        // A different process is the one that came — unless it says a build that is neither the runner's nor the
+        // installed one, which is a process of an earlier build come back to say it is alive.
+        if (saysItsBuild) return isNewBuild
         return true
     }
 
-    /**
-     * Waits for a session whose process was ended to be up again in a process that came after it (see
-     * `cameAfterEndedProcess`): the row says it is running, and it names another process, of the build the runner starts
-     * now. A report of life that arrived late from the process that was ended — the last of its connection, handled
-     * before its going was — says the session is running too, and is not one: a row left running with no process behind
-     * it is the one thing this must not take for the session coming back. Whether one came.
-     */
     private async waitForNewProcess(sessionId: string, before: ProcessOfRecord, timeoutMs: number): Promise<boolean> {
         const until = Date.now() + timeoutMs
         for (;;) {
             // The row as the cache has it: what a process writes of itself arrives there (a socket's update-session),
             // and asking the database sixty times for it would say nothing more.
             const session = this.sessionCache.getSession(sessionId)
-            if (session?.active === true && this.cameAfterEndedProcess(session, before) !== false) return true
+            // Positive evidence only: a row that is running and names nothing is not a process that came.
+            if (session?.active === true && this.cameAfterEndedProcess(session, before) === true) return true
             if (Date.now() >= until) return false
             await new Promise((resolve) => setTimeout(resolve, this.restartConfig.pollMs))
         }
@@ -4822,11 +5038,19 @@ export class SyncEngine {
     private async resumeEndedSession(
         session: Session,
         before: ProcessOfRecord = this.processOfRecord(session),
-        opts: { permissionMode?: PermissionMode; confirmProcess?: boolean } = {}
+        opts: { permissionMode?: PermissionMode; confirmProcess?: boolean; refuseArchived?: boolean } = {}
     ): Promise<boolean> {
         // A stop came in while the process was being ended: the session is the owner's to open again, not this.
         if (this.stops.stopping.has(session.id) || this.stops.requests.has(session.id)) {
             console.info(`[dsh-recycle] session ${session.id}: a stop came in while its process was ended; it is not opened again`)
+            return false
+        }
+        // Put away while its process was being ended: opening it again would undo what the person just asked for. The
+        // archive route accepts a row that is inactive with a lifecycle state still running — exactly what the end of a
+        // restart leaves behind — and `resumeSession` itself clears an archive mark before it spawns, so nothing else
+        // would stop this (2026-12-11 audit: an archived session came back alive and kept spending tokens).
+        if (opts.refuseArchived === true && this.sessionCache.getSession(session.id)?.metadata?.lifecycleState === 'archived') {
+            console.info(`[dsh-recycle] session ${session.id}: it was archived while its process was ended; it is not opened again`)
             return false
         }
         // Opened again already, by whoever came first — in a process that came after the one ended. A row the ended
@@ -4841,6 +5065,11 @@ export class SyncEngine {
             console.warn(`[dsh-recycle] session ${session.id}: it is said to be running, but not in a process that came after the one ended; it is opened again`)
             this.endWhatTheProcessLeft(session.id)
         }
+        // The same again after the wait: the archive may have landed while the row was being watched.
+        if (opts.refuseArchived === true && this.sessionCache.getSession(session.id)?.metadata?.lifecycleState === 'archived') {
+            console.info(`[dsh-recycle] session ${session.id}: it was archived while its process was ended; it is not opened again`)
+            return false
+        }
         const resumed = await this.resumeSession(session.id, session.namespace, opts.permissionMode ? { permissionMode: opts.permissionMode } : undefined)
         if (resumed.type !== 'success') {
             console.warn(`[MODEL CATALOG] dsh session ${session.id} was to be opened again on the installed build and did not come back (${resumed.code}); it takes a reopen`)
@@ -4850,7 +5079,7 @@ export class SyncEngine {
         // other side: the answer a person asked for is waited for (`restartSessionNow`), one nobody asked for is not — the
         // sweep takes the runner's word, and its failure to come back is taken back in `reopenEarlierDshProcess`.
         const live = opts.confirmProcess === true ? this.sessionCache.getSession(session.id) : undefined
-        if (live?.active === true && this.cameAfterEndedProcess(live, before) === false
+        if (live?.active === true && this.cameAfterEndedProcess(live, before) !== true
             && !await this.waitForNewProcess(session.id, before, this.restartConfig.processCameMs)) {
             console.warn(`[dsh-recycle] session ${session.id}: it says it is running, and still names the process that was ended; not taken as opened again`)
             return false
@@ -4944,25 +5173,31 @@ export class SyncEngine {
         const wanted = opts.sessionIds === undefined ? null : new Set(opts.sessionIds)
         const sessions = this.sessionCache.getSessionsByNamespace(namespace)
             .filter((session) => wanted === null || wanted.has(session.id))
-        const runningJobs = this.store.sessionJobs.getPrimaryRunningBySessionIds(sessions.map((session) => session.id))
+        // Live only (see `getPrimaryLiveRunningBySessionIds`): a zombie `running` row must not hold a session against
+        // every restart and the sweep for the rest of the hub's run.
+        const runningJobs = this.store.sessionJobs.getPrimaryLiveRunningBySessionIds(sessions.map((session) => session.id))
         const runningSessionIds = new Set(runningJobs.keys())
-        const byId = new Map(sessions.map((session) => [session.id, session] as const))
+        // Read-only: the plan is what a page asks for before anything happens, and `dryRun` promises it starts nothing
+        // (2026-12-11 audit: the resume-target answer wrote a recovered agent session id back to the row).
         const resumeTargets = new Set(
             sessions
-                .filter((session) => this.resolveLocalResumeTarget(session.id, session.namespace).type === 'success')
+                .filter((session) => this.resolveLocalResumeTarget(session.id, session.namespace, { persist: false }).type === 'success')
                 .map((session) => session.id)
         )
+        const witness = this.permissionWitnessIndex()
         const archivedFork = new Set(sessions.filter((session) => this.archivedForkPending(session.id, session.namespace)).map((session) => session.id))
         const rewind = new Set(sessions.filter((session) => this.openCodeRewindPending(session.id)).map((session) => session.id))
         const machines: MachineView[] = this.machineCache.getMachinesByNamespace(namespace).map((machine) => ({
             id: machine.id,
             active: machine.active === true,
             runnerState: machine.runnerState ? { status: machine.runnerState.status } : null,
-            // What the runner runs now is what a restart opens; `buildAtStart` is only for a run that re-reads its plan.
+            // What the runner runs now is what a restart opens; `buildAtStart` is the same here — a run re-reads it from
+            // `restartCandidates` before each session (see `executeRestartRun`).
             startedCliMtimeMs: machine.metadata?.startedCliMtimeMs ?? null,
-            buildAtStart: null,
+            buildAtStart: machine.metadata?.startedCliMtimeMs ?? null,
             installedCliMtimeMs: machine.metadata?.installedCliMtimeMs ?? null,
         }))
+        const byId = new Map(sessions.map((session) => [session.id, session] as const))
         return planRestartSessions({
             sessions: sessions.map((session) => this.restartViewOf(session, runningSessionIds)),
             machines,
@@ -4971,9 +5206,12 @@ export class SyncEngine {
             stopping: new Set(this.stops.stopping.keys()),
             historyBusy: { actions: this.historyActionsInFlight, archivedFork, rewind },
             gate: {
+                // Answered from an index this plan built once: the question is the machine's (a process of the installed
+                // build that came up anywhere on it has answered the dialog), and asking it per session walked every
+                // session of the hub for every session — O(n²) with the event loop held (2026-12-11 audit).
                 needsByHandPermission: (sessionId: string): boolean => {
                     const session = byId.get(sessionId)
-                    return session === undefined || !this.newDshProcessNeedsNoByHandPermission(session)
+                    return session === undefined || !this.permissionWitnessed(session, witness)
                 },
             },
             opts: {
@@ -4999,6 +5237,36 @@ export class SyncEngine {
     ): Promise<RestartSessionOutcome> {
         const startedAt = this.restartConfig.now()
         this.assertSessionRestartEnabled()
+        // One restart of one session at a time, whoever asks: the route of a single restart, a run of many, the recovery
+        // at a hub start. A second caller joins the one in flight — two ends of one process leaves the session with
+        // none, and a restart takes far longer than the 30-second interval a second caller was once held back by
+        // (2026-12-11 audit).
+        const already = this.restartInFlight.get(sessionId)
+        if (already) {
+            const outcome = await already.catch((error: unknown) => ({
+                outcome: 'failed' as const,
+                code: error instanceof SessionRestartRefused ? error.code : 'restart_failed',
+                reason: error instanceof Error ? error.message : String(error),
+                ms: this.restartConfig.now() - startedAt,
+            }))
+            console.info(`[restart-all] session ${sessionId}: a restart was already on its way; its outcome is taken as this one's (${outcome.outcome})`)
+            return outcome
+        }
+        const attempt = this.restartSessionOnce(sessionId, namespace, opts, startedAt)
+        this.restartInFlight.set(sessionId, attempt)
+        try {
+            return await attempt
+        } finally {
+            if (this.restartInFlight.get(sessionId) === attempt) this.restartInFlight.delete(sessionId)
+        }
+    }
+
+    private async restartSessionOnce(
+        sessionId: string,
+        namespace: string,
+        opts: { includeBusy?: boolean; permissionMode?: PermissionMode; runId?: string; onPhase?: (phase: 'ending' | 'resuming') => void },
+        startedAt: number
+    ): Promise<RestartSessionOutcome> {
         const last = this.lastRestartAt.get(sessionId)
         if (last !== undefined && startedAt - last < this.restartConfig.minIntervalMs) {
             throw new SessionRestartRefused(
@@ -5026,44 +5294,65 @@ export class SyncEngine {
         }
         if (!live) return done({ outcome: 'skipped', reason: 'session_not_found', code: 'session_not_found' })
 
-        // Something under way, and the caller takes the interruption: ended first, then asked whether that was enough.
-        if (opts.includeBusy === true && !this.dshProcessIsIdle(live)) {
+        // Nothing runs in a session that is not running: what is left on its row of a turn or a job is not work a restart
+        // would cut. A caller that takes the interruption releases the turn it would abort — and nothing else: a
+        // background job or the work an agent's tools left outlives the Abort, and a restart is not to cut it
+        // (2026-12-11 audit: `includeBusy` queued those in the plan, aborted the turn anyway, and then skipped the
+        // session — the work cut and nothing restarted).
+        const busy: 'all' | 'turn' = opts.includeBusy === true ? 'turn' : 'all'
+        const preBlocked = this.restartBlockedBy(live, live.active === true ? { busy } : { busy: 'none', allowStopped: true })
+        if (preBlocked !== null) {
+            console.info(`[restart-all] session ${sessionId}: skipped (${preBlocked})`)
+            return done({ outcome: 'skipped', reason: preBlocked, ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
+        }
+        // Something under way the caller takes the interruption for, and nothing else holds: the turn is ended first.
+        // The interval starts here — before the first await of the teardown — so that a second path that reads it while
+        // this one is ending a process sees it and stands back.
+        this.lastRestartAt.set(sessionId, this.restartConfig.now())
+        if (opts.includeBusy === true && (live.thinking || Object.keys(live.agentState?.requests ?? {}).length > 0)) {
             console.info(`[restart-all] session ${sessionId}: something is under way in it; an Abort goes out first`)
             await this.abortOnceMore(sessionId).catch(() => false)
         }
         const current = this.sessionCache.getSession(sessionId) ?? live
-        // A session whose process is gone — the end of a restart this hub did not live to finish — is owed the process
-        // itself: there is nothing to end, and only the gates that would keep it from being opened again hold.
+        // The gates again, on the row as it is now: a stop, an archive, a history action or a job may have come in
+        // while the Abort was out, and a state that changed under a restart is not one it may go on with.
         const running = current.active === true
-        // Nothing runs in a session that is not running: what is left on its row of a turn or a job is not work a restart
-        // would cut, so only the other gates apply.
-        const blocked = running
-            ? this.restartBlockedBy(current)
-            : this.restartBlockedBy(current, { includeBusy: false, allowStopped: true })
-        if (blocked !== null || (running && !this.dshProcessMayBeEndedNow(current))) {
-            const reason = blocked ?? 'not_idle'
-            console.info(`[restart-all] session ${sessionId}: skipped (${reason})`)
-            return done({ outcome: 'skipped', reason, ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
+        const blocked = this.restartBlockedBy(current, running ? { busy } : { busy: 'none', allowStopped: true })
+        if (blocked !== null) {
+            console.info(`[restart-all] session ${sessionId}: skipped (${blocked})`)
+            return done({ outcome: 'skipped', reason: blocked, ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
+        }
+        // The turn the caller asked to interrupt did not end: ending the process now would cut it in half with the
+        // caller believing it was ended on purpose.
+        if (opts.includeBusy === true && running && current.thinking === true) {
+            console.info(`[restart-all] session ${sessionId}: skipped (busy_turn)`)
+            return done({ outcome: 'skipped', reason: 'busy_turn', ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
         }
 
         const processBefore = running ? this.processOfRecord(current) : before
         const runId = opts.runId ?? 'restart-now'
-        // Only a restart that is really taken starts the interval: a session that was skipped is not cooling down.
-        this.lastRestartAt.set(sessionId, this.restartConfig.now())
-        this.markRestartPending(sessionId, namespace, runId)
+        // A mark that could not be written is not one to end a process on: a hub that goes down between the end and
+        // the reopen would leave a session with no process and nobody owing it one (see `resumeInterruptedRestarts`).
+        if (!this.markRestartPending(sessionId, namespace, runId)) {
+            console.warn(`[restart-all] session ${sessionId}: the mark that it is owed a process could not be written; it is left as it is`)
+            return done({ outcome: 'failed', code: 'mark_not_written', reason: 'the session\'s row could not be marked', ...(processBefore.hostPid === undefined ? {} : { beforeHostPid: processBefore.hostPid }) })
+        }
         try {
             if (running) {
                 console.info(`[restart-all] session ${sessionId}: its process is ended`)
-                const ended = await this.endProcessForReopen(current, { requireIdle: true, requireOldBuild: false, markReplaced: false })
-                if (!ended) {
-                    // Nothing was taken: the session keeps the process it has, and a later look waits a while before it tries.
-                    this.dshProcessesReplaced.delete(sessionId)
-                    this.noteDshRecycleFailure(sessionId)
-                    console.warn(`[restart-all] session ${sessionId}: its process could not be ended; it is left as it is`)
+                const end = await this.endProcessForReopen(current, { requireIdle: false, requireOldBuild: false, markReplaced: false, backoff: false })
+                if (!end.ended) {
+                    // Nothing was taken: the session keeps the process it has. The sweep's backoff is not written for a
+                    // restart a person asked for — it would lock them out of the session over one transient failure.
+                    console.warn(`[restart-all] session ${sessionId}: its process could not be ended (${end.reason ?? 'unknown'}); it is left as it is`)
                     return done({
                         outcome: 'failed',
-                        code: 'process_not_ended',
-                        reason: 'the machine did not confirm the end of the process',
+                        code: end.reason === 'refused' ? 'process_end_refused' : end.reason === 'socket_left' ? 'socket_left' : 'process_not_ended',
+                        reason: end.reason === 'refused'
+                            ? 'the hub does not end this process (a terminal\'s, or one several sessions share)'
+                            : end.reason === 'socket_left'
+                                ? 'its process is gone and its connection is still here'
+                                : 'the machine did not confirm the end of the process',
                         ...(processBefore.hostPid === undefined ? {} : { beforeHostPid: processBefore.hostPid }),
                     })
                 }
@@ -5071,13 +5360,19 @@ export class SyncEngine {
                 console.info(`[restart-all] session ${sessionId}: it is not running; it is opened again`)
             }
             opts.onPhase?.('resuming')
-            const again = await this.resumeEndedSession(current, processBefore, { permissionMode: opts.permissionMode, confirmProcess: true })
+            // A row that names no process at all (a CLI from before the field, a row the hub made) leaves nothing to
+            // compare a came-back with: the answer the resume itself gave is the whole of it, rather than a wait that
+            // could only end in "did not come back".
+            const confirmProcess = processBefore.hostPid !== undefined || processBefore.hostStartMarker !== undefined
+            const again = await this.resumeEndedSession(current, processBefore, {
+                permissionMode: opts.permissionMode,
+                confirmProcess,
+                refuseArchived: true,
+            })
             const after = this.sessionCache.getSession(sessionId)
             if (!again) {
-                // Its process is gone and it did not come back: the mark of before is taken back, so that the next look
-                // (or the next run) may put it right — with the wait a failure owes.
-                this.dshProcessesReplaced.delete(sessionId)
-                this.noteDshRecycleFailure(sessionId)
+                // Its process is gone and it did not come back. Nothing of the sweep's is written here: this was asked
+                // for by a person, and their repeat is bounded by `minIntervalMs`, not by a five-minute lockout.
                 console.warn(`[restart-all] session ${sessionId}: it did not come back`)
                 return done({
                     outcome: 'failed',
@@ -5098,38 +5393,68 @@ export class SyncEngine {
         }
     }
 
-    /** The session is owed a process: marked on its row, which outlives this hub's process (see `resumeInterruptedRestarts`). */
-    private markRestartPending(sessionId: string, namespace: string, runId: string): void {
-        const session = this.sessionCache.getSession(sessionId)
-        const metadata = session?.metadata
-        if (!session || !metadata) return
-        const result = this.store.sessions.updateSessionMetadata(
-            sessionId,
-            {
-                ...metadata,
-                restartPendingAt: {
-                    at: this.restartConfig.now(),
-                    runId,
-                    by: 'hub',
-                    ...(typeof metadata.hostPid === 'number' ? { hostPid: metadata.hostPid } : {}),
-                    ...(typeof metadata.startedCliMtimeMs === 'number' ? { startedCliMtimeMs: metadata.startedCliMtimeMs } : {}),
-                },
+    /**
+     * The session is owed a process: marked on its row, which outlives this hub's
+     * process (see `resumeInterruptedRestarts`). Written with a retry, because
+     * the writers around it — the CLI's own `update-session`, a title, an
+     * archive undo, a lifecycle tick — bump the version under it, and a mark
+     * that silently did not land is a session that goes down with this hub and
+     * is never opened again. Whether it is on the row.
+     */
+    private markRestartPending(sessionId: string, namespace: string, runId: string): boolean {
+        return this.writeRestartMark(sessionId, namespace, (metadata) => ({
+            ...metadata,
+            restartPendingAt: {
+                at: this.restartConfig.now(),
+                runId,
+                by: 'hub',
+                ...(typeof metadata.hostPid === 'number' ? { hostPid: metadata.hostPid } : {}),
+                ...(typeof metadata.startedCliMtimeMs === 'number' ? { startedCliMtimeMs: metadata.startedCliMtimeMs } : {}),
             },
-            session.metadataVersion,
-            namespace,
-            { touchUpdatedAt: false }
-        )
-        if (result.result === 'success') this.sessionCache.refreshSession(sessionId)
+        }))
     }
 
-    /** The session is no longer owed one: the mark is taken off its row. */
-    private clearRestartPending(sessionId: string, namespace: string): void {
-        const session = this.sessionCache.getSession(sessionId)
-        const metadata = session?.metadata
-        if (!session || !metadata || metadata.restartPendingAt === undefined) return
-        const { restartPendingAt: _owed, ...rest } = metadata
-        const result = this.store.sessions.updateSessionMetadata(sessionId, rest, session.metadataVersion, namespace, { touchUpdatedAt: false })
-        if (result.result === 'success') this.sessionCache.refreshSession(sessionId)
+    /** The session is no longer owed one: the mark is taken off its row. Whether it is off. */
+    private clearRestartPending(sessionId: string, namespace: string): boolean {
+        return this.writeRestartMark(sessionId, namespace, (metadata) => {
+            const { restartPendingAt: _owed, ...rest } = metadata
+            return rest
+        })
+    }
+
+    /**
+     * One metadata write for the restart's mark, retried on a lost version race
+     * (`version_mismatch`) — the same shape as `markSessionArchivedFromHub`. A
+     * write that still does not land is said out loud: the two failure modes
+     * here are a session that is never opened again and a healthy session that
+     * is opened again behind the user's back.
+     */
+    private writeRestartMark(
+        sessionId: string,
+        namespace: string,
+        build: (metadata: NonNullable<Session['metadata']>) => NonNullable<Session['metadata']>
+    ): boolean {
+        for (let attempt = 0; attempt < RESTART_MARK_ATTEMPTS; attempt += 1) {
+            const session = attempt === 0
+                ? this.sessionCache.getSession(sessionId)
+                : this.sessionCache.refreshSession(sessionId) ?? this.sessionCache.getSession(sessionId)
+            const metadata = session?.metadata
+            if (!session || !metadata) {
+                console.warn(`[restart-all] session ${sessionId}: its row is gone; the mark of what it is owed is not written`)
+                return false
+            }
+            const result = this.store.sessions.updateSessionMetadata(sessionId, build(metadata), session.metadataVersion, namespace, { touchUpdatedAt: false })
+            if (result.result === 'success') {
+                this.sessionCache.refreshSession(sessionId)
+                return true
+            }
+            if (result.result !== 'version-mismatch') {
+                console.warn(`[restart-all] session ${sessionId}: its row would not take the mark of what it is owed (${result.result})`)
+                return false
+            }
+        }
+        console.warn(`[restart-all] session ${sessionId}: its row would not take the mark of what it is owed after ${RESTART_MARK_ATTEMPTS} tries (version_mismatch)`)
+        return false
     }
 
     /**
@@ -5143,9 +5468,18 @@ export class SyncEngine {
         opts: { machineIds?: string[]; sessionIds?: string[]; includeBusy?: boolean; dryRun?: boolean } = {}
     ): Promise<{ runId: string; plan: RestartPlan; status: 'queued' | 'running' }> {
         this.assertSessionRestartEnabled()
-        const running = this.currentSessionRestartRun(namespace)
-        if (running) {
-            throw new SessionRestartRefused('run_in_progress', `a restart of ${running.total} session(s) is already running for ${namespace} (${running.runId})`)
+        // A run of this namespace is taken until nothing of it is in flight any more — a cancelled or timed out run keeps
+        // its slot while its last sessions are still being ended and opened, because those are the processes a second run
+        // would end under the first one's feet (2026-12-11 audit: cancel freed the slot while three restarts were in the
+        // air, and the next run ended the processes the first one had just opened).
+        const taken = this.restartRunByNamespace.get(namespace)
+        if (taken !== undefined) {
+            const running = this.restartRuns.get(taken)
+            const active = this.restartRunActive.get(taken) ?? 0
+            if (running !== undefined && (running.state === 'running' || active > 0)) {
+                throw new SessionRestartRefused('run_in_progress', `a restart of ${running.total} session(s) is already running for ${namespace} (${running.runId})`)
+            }
+            this.restartRunByNamespace.delete(namespace)
         }
         const plan = this.planRestartOf(namespace, opts)
         const runId = `restart-${randomUUID()}`
@@ -5171,10 +5505,14 @@ export class SyncEngine {
         // The skipped ones are done already: nothing will happen to them.
         run.done = run.results.filter((result) => result.status === 'skipped').length
         this.restartRuns.set(runId, run)
-        // What a page asks for is the run of the moment and the last few: the rest is kept only as long as it is asked about.
+        this.restartRunActive.set(runId, 0)
+        // What a page asks for is the run of the moment and the last few: the rest is kept only as long as it is asked
+        // about. A run is dropped for its age and not for its place in the queue alone, so the one a page is polling
+        // right now is not the one that goes (2026-12-11 audit: the client polls a run and gets a 404).
+        const now = this.restartConfig.now()
         while (this.restartRuns.size > RESTART_RUNS_KEPT) {
             const oldest = [...this.restartRuns.values()]
-                .filter((kept) => kept.state !== 'running')
+                .filter((kept) => kept.state !== 'running' && now - (kept.finishedAt ?? kept.startedAt) > RESTART_RUN_KEEP_MS)
                 .sort((a, b) => a.startedAt - b.startedAt)[0]
             if (!oldest) break
             this.restartRuns.delete(oldest.runId)
@@ -5190,9 +5528,20 @@ export class SyncEngine {
         const waiting = [...candidates]
         const onMachine = new Map<string, number>()
         let active = 0
+        this.restartRunActive.set(run.runId, 0)
         const timer = setTimeout(() => {
+            // A run the user cancelled stays cancelled: the timer must not relabel it as one that ran out of time
+            // (the two read as different things on the page).
+            if (run.state !== 'running') return
             run.state = 'timed_out'
-            console.warn(`[restart-all] run=${run.runId} phase=timeout after ${timeoutMs} ms; ${waiting.length} not started`)
+            // The sessions it never started are answered for now, while the ones in flight are still being ended and
+            // opened: a row left `queued` under a run that is over reads as "waiting" on every page that asks.
+            const settled = this.settleUnstartedRows(run, 'run_timed_out')
+            // The slot goes at once: what is in flight keeps going, but a page that asks for a new run is not held back
+            // by a run that will never start anything again (2026-12-11 audit: it was, and neither cancel (409) nor
+            // start (409) would say why).
+            if (this.restartRunByNamespace.get(run.namespace) === run.runId) this.restartRunByNamespace.delete(run.namespace)
+            console.warn(`[restart-all] run=${run.runId} phase=timeout after ${timeoutMs} ms; ${waiting.length} not started, ${settled} settled`)
         }, timeoutMs)
         timer.unref?.()
         try {
@@ -5204,10 +5553,24 @@ export class SyncEngine {
                         const at = waiting.findIndex((candidate) => (onMachine.get(candidate.machineId) ?? 0) < this.restartConfig.perMachine)
                         if (at < 0) break
                         const candidate = waiting.splice(at, 1)[0]!
+                        // A seam for a test that needs the machine to change between two candidates (see `restartConfig`).
+                        this.restartConfig.beforeCandidate?.(candidate)
+                        // The build the machine's runner was of when this was planned (or, for a row planned without
+                        // one, now): a machine that changed under the run opens what the run did not plan for.
+                        const changedBuild = candidate.buildAtStart !== undefined
+                            && this.getMachineByNamespace(candidate.machineId, run.namespace)?.metadata?.startedCliMtimeMs !== candidate.buildAtStart
+                        if (changedBuild) {
+                            console.info(`[restart-all] run=${run.runId} session ${candidate.sessionId}: the runner of ${candidate.machineId} is of another build than the one this run planned on; it is left alone`)
+                            this.settleRestartResult(run, run.results.find((row) => row.sessionId === candidate.sessionId), {
+                                outcome: 'skipped', reason: 'runner_build_changed', ms: 0,
+                            })
+                            continue
+                        }
                         const result = run.results.find((row) => row.sessionId === candidate.sessionId)
                         if (result) result.status = 'ending'
                         onMachine.set(candidate.machineId, (onMachine.get(candidate.machineId) ?? 0) + 1)
                         active += 1
+                        this.restartRunActive.set(run.runId, active)
                         void this.restartSessionNow(candidate.sessionId, run.namespace, {
                             includeBusy,
                             runId: run.runId,
@@ -5225,6 +5588,7 @@ export class SyncEngine {
                             .finally(() => {
                                 onMachine.set(candidate.machineId, (onMachine.get(candidate.machineId) ?? 1) - 1)
                                 active -= 1
+                                this.restartRunActive.set(run.runId, active)
                                 pump()
                             })
                     }
@@ -5234,28 +5598,61 @@ export class SyncEngine {
             })
         } finally {
             clearTimeout(timer)
+            // A session the run never started is answered for: it stays `queued` no more. A cancelled or timed out run
+            // otherwise left rows the page reads as "waiting" in a run that has ended — `done < total` forever — and the
+            // client's "retry the failed N" counts only `failed` rows, so they were neither retried nor explained
+            // (2026-12-11 audit).
+            this.settleUnstartedRows(run, run.state === 'cancelled' ? 'run_cancelled' : 'run_timed_out')
+            run.state = run.state === 'running' ? 'done' : run.state
+            // Every row is settled: what the page counts and what it shows are the same rows.
+            run.done = run.total
+            run.finishedAt = this.restartConfig.now()
+            this.restartRunActive.delete(run.runId)
+            if (this.restartRunByNamespace.get(run.namespace) === run.runId) this.restartRunByNamespace.delete(run.namespace)
             const counts = { restarted: 0, skipped: 0, failed: 0 }
             for (const result of run.results) {
                 if (result.status === 'restarted') counts.restarted += 1
                 else if (result.status === 'failed') counts.failed += 1
                 else if (result.status === 'skipped') counts.skipped += 1
             }
-            run.state = run.state === 'running' ? 'done' : run.state
-            run.finishedAt = this.restartConfig.now()
-            if (this.restartRunByNamespace.get(run.namespace) === run.runId) this.restartRunByNamespace.delete(run.namespace)
             console.info(`[restart-all] run=${run.runId} phase=done state=${run.state} total=${run.total} done=${run.done} restarted=${counts.restarted} skipped=${counts.skipped} failed=${counts.failed} (${run.finishedAt - run.startedAt} ms)`)
         }
     }
 
-    private settleRestartResult(run: RestartRun, result: RestartRunResult | undefined, outcome: RestartSessionOutcome): void {
-        if (result) {
-            result.status = outcome.outcome
-            result.ms = outcome.ms
-            if (outcome.reason !== undefined) result.reason = outcome.reason
-            if (outcome.code !== undefined) result.code = outcome.code
-            if (outcome.beforeHostPid !== undefined) result.beforeHostPid = outcome.beforeHostPid
-            if (outcome.afterHostPid !== undefined) result.afterHostPid = outcome.afterHostPid
+    /**
+     * The rows of a run that nothing is going to happen to: the run was cancelled
+     * or ran out of time before they were started. They are `skipped` with the
+     * reason, not left `queued` — a run whose rows still say they are waiting
+     * after it has ended is one the page contradicts itself about, and the
+     * client's "retry the failed N" neither retries nor explains them
+     * (2026-12-11 audit). Nothing in flight is touched: that is still ending a
+     * process. How many were settled.
+     */
+    private settleUnstartedRows(run: RestartRun, reason: 'run_cancelled' | 'run_timed_out'): number {
+        let settled = 0
+        for (const result of run.results) {
+            if (result.status !== 'queued') continue
+            result.status = 'skipped'
+            result.reason = reason
+            settled += 1
         }
+        if (settled > 0) run.done += settled
+        return settled
+    }
+
+    private settleRestartResult(run: RestartRun, result: RestartRunResult | undefined, outcome: RestartSessionOutcome): void {
+        // A row that is not in the run is a report that has nowhere to go: counting it would make `done` and the rows
+        // the page shows disagree, and a second report for one row would count it twice (2026-12-11 audit).
+        if (!result) {
+            console.warn(`[restart-all] run=${run.runId} phase=settle a session's outcome has no row in this run; it is not counted (${outcome.outcome})`)
+            return
+        }
+        result.status = outcome.outcome
+        result.ms = outcome.ms
+        if (outcome.reason !== undefined) result.reason = outcome.reason
+        if (outcome.code !== undefined) result.code = outcome.code
+        if (outcome.beforeHostPid !== undefined) result.beforeHostPid = outcome.beforeHostPid
+        if (outcome.afterHostPid !== undefined) result.afterHostPid = outcome.afterHostPid
         run.done += 1
     }
 
@@ -5264,17 +5661,24 @@ export class SyncEngine {
         return run && run.namespace === namespace ? run : null
     }
 
+    /** The run of the moment for a namespace: one that is still starting sessions, not one that has been told to stop. */
     currentSessionRestartRun(namespace: string): RestartRun | null {
         const runId = this.restartRunByNamespace.get(namespace)
-        return runId === undefined ? null : this.restartRuns.get(runId) ?? null
+        const run = runId === undefined ? undefined : this.restartRuns.get(runId)
+        return run !== undefined && run.state === 'running' ? run : null
     }
 
-    /** Stops a run from starting anything more: what is in flight is not interrupted. Whether a running run was found. */
+    /**
+     * Stops a run from starting anything more: what is in flight is not interrupted. Whether a running run was found.
+     * The namespace stays taken while those in flight finish — the slot is released when nothing of the run is left —
+     * so a request that comes now is refused (`run_in_progress`) rather than ending the processes this run is opening.
+     */
     cancelSessionRestartRun(runId: string, namespace: string): boolean {
         const run = this.getSessionRestartRun(runId, namespace)
         if (!run || run.state !== 'running') return false
         run.state = 'cancelled'
-        if (this.restartRunByNamespace.get(namespace) === runId) this.restartRunByNamespace.delete(namespace)
+        // What it never started is answered for here, not whenever the last restart in flight happens to finish.
+        this.settleUnstartedRows(run, 'run_cancelled')
         console.info(`[restart-all] run=${runId} phase=cancel done=${run.done} of ${run.total}; what is in flight is not interrupted`)
         return true
     }
@@ -5288,40 +5692,66 @@ export class SyncEngine {
      */
     private async resumeInterruptedRestarts(): Promise<void> {
         try {
-            const pending = this.sessionCache.getSessions().filter((session) => session.metadata?.restartPendingAt !== undefined)
-            if (pending.length === 0) return
-            const startedAt = this.restartConfig.now()
+            const owed = this.sessionCache.getSessions().filter((session) => session.metadata?.restartPendingAt !== undefined)
+            if (owed.length === 0) return
             const notBefore = this.restartConfig.startedAt + this.restartConfig.startGraceMs
+            const startedAt = this.restartConfig.now()
             if (startedAt < notBefore) {
                 // The sessions' processes are still coming back to the hub: one that is not up yet is not one that failed.
-                console.info(`[restart-all] ${pending.length} session(s) a previous hub was restarting: looked at in ${notBefore - startedAt} ms`)
+                console.info(`[restart-all] ${owed.length} session(s) a previous hub was restarting: looked at in ${notBefore - startedAt} ms`)
                 await new Promise((resolve) => {
                     const timer = setTimeout(resolve, notBefore - this.restartConfig.now())
                     timer.unref?.()
                 })
                 if (this.stopped) return
             }
+            // Read after the wait, not before it: a run started while the hub was waiting has its own idea of which
+            // sessions are owed, and the sessions it is in the middle of are not this one's to touch.
+            const pending = owed
+                .map((session) => this.sessionCache.getSession(session.id) ?? session)
+                .filter((session) => session.metadata?.restartPendingAt !== undefined)
             for (const session of pending) {
-                const owedAt = session.metadata?.restartPendingAt?.at ?? 0
-                const live = this.sessionCache.getSession(session.id) ?? session
-                const now = this.restartConfig.now()
-                const owedPid = session.metadata?.restartPendingAt?.hostPid
-                const livePid = typeof live.metadata?.hostPid === 'number' ? live.metadata.hostPid : undefined
-                const cameBack = live.active === true && livePid !== undefined && (owedPid === undefined || livePid !== owedPid)
-                if (cameBack) {
-                    console.info(`[restart-all] session ${session.id}: it came back in a process of its own; nothing is owed`)
+                // A restart of this session is under way right now: it will clear the mark itself, and a second end of
+                // one process is what leaves a session with none.
+                if (this.restartInFlight.has(session.id) || this.inFlightDshRecycles.has(session.id)) {
+                    console.info(`[restart-all] session ${session.id}: a restart is on its way for it; what it was owed is that one's to settle`)
+                    continue
+                }
+                if (this.restartRunByNamespace.has(session.namespace)) {
+                    console.info(`[restart-all] session ${session.id}: a run is restarting sessions of ${session.namespace}; what it was owed is left to it`)
+                    continue
+                }
+                try {
+                    const owedAt = session.metadata?.restartPendingAt?.at ?? 0
+                    const owedPid = session.metadata?.restartPendingAt?.hostPid
+                    const owedBuild = session.metadata?.restartPendingAt?.startedCliMtimeMs
+                    const livePid = typeof session.metadata?.hostPid === 'number' ? session.metadata.hostPid : undefined
+                    const liveBuild = session.metadata?.startedCliMtimeMs
+                    // A process of its own: another number, or — where the row names none — one of the build the restart
+                    // was for. A row that names nothing is not evidence of a process that came (2026-12-11 audit).
+                    const cameBack = session.active === true
+                        && ((livePid !== undefined && (owedPid === undefined || livePid !== owedPid))
+                            || (livePid === undefined && owedPid === undefined
+                                && typeof liveBuild === 'number' && (owedBuild === undefined || liveBuild !== owedBuild)))
+                    if (cameBack) {
+                        console.info(`[restart-all] session ${session.id}: it came back in a process of its own; nothing is owed`)
+                        this.clearRestartPending(session.id, session.namespace)
+                        continue
+                    }
+                    if (this.restartConfig.now() - owedAt < this.restartConfig.interruptedWindowMs) {
+                        console.info(`[restart-all] session ${session.id}: a restart was owed and did not come off; it is restarted once more`)
+                        await this.restartSessionNow(session.id, session.namespace, { includeBusy: true, runId: `resume-${owedAt}` })
+                            .then((outcome) => console.info(`[restart-all] session ${session.id}: owed restart ${outcome.outcome}${outcome.reason ? ` (${outcome.reason})` : ''}`))
+                            .catch((error: unknown) => console.warn(`[restart-all] session ${session.id}: owed restart not done (${error instanceof Error ? error.message : String(error)})`))
+                        continue
+                    }
+                    console.info(`[restart-all] session ${session.id}: a restart owed since ${owedAt} is too old; it is left as it is`)
+                } finally {
+                    // Whatever came of it, the mark goes: a session left owing a restart is one every later hub start
+                    // ends and opens again for no reason. `restartSessionNow` clears it too when it ran; this is the
+                    // path where it returned early or threw before it could.
                     this.clearRestartPending(session.id, session.namespace)
-                    continue
                 }
-                if (now - owedAt < this.restartConfig.interruptedWindowMs) {
-                    console.info(`[restart-all] session ${session.id}: a restart was owed and did not come off; it is restarted once more`)
-                    await this.restartSessionNow(session.id, session.namespace, { includeBusy: true, runId: `resume-${owedAt}` })
-                        .then((outcome) => console.info(`[restart-all] session ${session.id}: owed restart ${outcome.outcome}${outcome.reason ? ` (${outcome.reason})` : ''}`))
-                        .catch((error: unknown) => console.warn(`[restart-all] session ${session.id}: owed restart not done (${error instanceof Error ? error.message : String(error)})`))
-                    continue
-                }
-                console.info(`[restart-all] session ${session.id}: a restart owed since ${owedAt} is too old; it is left as it is`)
-                this.clearRestartPending(session.id, session.namespace)
             }
         } catch (error) {
             console.warn(`[restart-all] the restarts a previous hub left owed could not be looked at (${error instanceof Error ? error.message : String(error)})`)
@@ -5339,6 +5769,10 @@ export class SyncEngine {
      */
     async sweepIdleDshRecycles(): Promise<boolean> {
         if (this.idleDshRecycleInFlight) return false
+        // A run of restarts is doing to the same machines what this would do one by one: they share one runner, and its
+        // spawns are not queued anywhere (2026-12-11 audit: restart 2 + wake gate 3 + a job wake + this = the machine
+        // starting far more processes than the 29-second budget per session allows, and half a batch failing for it).
+        if (this.restartRunByNamespace.size > 0) return false
         const now = this.idleDshRecycleConfig.now()
         if (now < this.idleDshRecycleConfig.notBefore) return false
         if (now - this.lastIdleDshRecycleAt < this.idleDshRecycleConfig.cooldownMs) return false
@@ -5376,12 +5810,15 @@ export class SyncEngine {
         for (const sessionId of this.dshRecycleLookedAt.keys()) {
             if (!seen.has(sessionId)) this.dshRecycleLookedAt.delete(sessionId)
         }
+        this.forgetRestartStateOfGoneSessions()
         const candidates = dshSessions
             .filter((session) => {
                 if (!this.dshProcessIsIdle(session) || session.derivedToolWork === true) return false
                 // Idle for that long by what the row says of itself, and by what the sweep has seen: one round at least.
                 if (now - this.lastDshWorkAt(session, now) < this.idleDshRecycleConfig.minIdleMs) return false
                 if (this.stops.stopping.has(session.id) || this.inFlightDshRecycles.has(session.id)) return false
+                // A restart of this session is under way, or its process is being ended: this is not a second path to it.
+                if (this.restartInFlight.has(session.id) || this.endsInFlight.has(session.id)) return false
                 // One that did not come back lately waits (see `noteDshRecycleFailure`), and is not looked at again before.
                 if ((this.dshRecycleRetryAt.get(session.id) ?? 0) > now) return false
                 if (this.historyActionsInFlight.has(session.id) || this.archivedForkPending(session.id, session.namespace) || this.openCodeRewindPending(session.id)) return false
@@ -5402,12 +5839,28 @@ export class SyncEngine {
             return await this.withinDeadline(
                 again,
                 this.idleDshRecycleConfig.sweepTimeoutMs,
-                `opening dsh session ${session.id} again on the installed build`,
-                // Not waited for any more: nor by a message or a pick that comes for the session now.
-                () => { if (this.inFlightDshRecycles.get(session.id) === again) this.inFlightDshRecycles.delete(session.id) }
+                `opening dsh session ${session.id} again on the installed build`
+                // Nothing is unregistered here: the work goes on, and a message, a pick or another restart that comes
+                // now must join it rather than start a second end of the same process (2026-12-11 audit: dropping the
+                // registration let a second path end a process this one was still working on).
             )
         }
         return false
+    }
+
+    /**
+     * The per-session state of restarts and recycles, dropped for the sessions
+     * that are gone. A hub runs for weeks and every session ever restarted left
+     * an entry behind: four maps that only ever grew — the same cleanup
+     * `dshIdleSince` and `dshRecycleLookedAt` already get (2026-12-11 audit).
+     */
+    private forgetRestartStateOfGoneSessions(): void {
+        const known = new Set(this.sessionCache.getSessions().map((session) => session.id))
+        for (const map of [this.lastRestartAt, this.dshRecycleAttempts, this.dshRecycleRetryAt, this.dshProcessesReplaced, this.endedProcesses]) {
+            for (const sessionId of map.keys()) {
+                if (!known.has(sessionId)) map.delete(sessionId)
+            }
+        }
     }
 
     /**
@@ -5485,23 +5938,31 @@ export class SyncEngine {
     }
 
     /**
-     * Have the runner end the session's process. True once it confirmed the
-     * process is gone; false when there is no runner to ask, none answered in
-     * time, or it says the process is still alive.
+     * Have the runner end the session's process, and say how far it got:
+     *
+     * - `stopped` / `already_gone` — the runner confirmed the process is gone.
+     * - `refused` — the runner was never asked: this is a process the hub does
+     *   not end on its own (a terminal's, a wrapper that serves several
+     *   sessions). Nobody may fall back to ending it by its number either: that
+     *   is the same process, and the guards above exist because ending it is
+     *   wrong, not because the RPC might fail (2026-12-11 audit, P0).
+     * - `unknown` — the runner was asked and did not confirm the process is
+     *   gone. Only here is a second question by process number worth asking.
+     * - `error` — the runner could not be asked at all.
      */
     private async endSessionProcess(
         sessionId: string,
         namespace: string,
         meta: NonNullable<Session['metadata']>,
         state: ForceStopUnderWay
-    ): Promise<boolean> {
+    ): Promise<EndAttempt> {
         const machineId = meta.codexResumePending?.machineId ?? meta.machineId
         const startedByRunner = Boolean(meta.codexResumePending) || meta.startedBy === 'runner' || meta.startedFromRunner === true
         // A wrapper that serves several sessions at once is not one session's to end.
-        if (!machineId || !startedByRunner || meta.capabilities?.concurrentClients === true) return false
+        if (!machineId || !startedByRunner || meta.capabilities?.concurrentClients === true) return 'refused'
         // Which Runner started the session is the CLI's word: the metadata is its own to write.
         // Only a Runner of the session's own namespace is asked to end anything.
-        if (!this.getMachineByNamespace(machineId, namespace)) return false
+        if (!this.getMachineByNamespace(machineId, namespace)) return 'refused'
 
         const askedAt = Date.now()
         state.askedAt = askedAt
@@ -5531,9 +5992,10 @@ export class SyncEngine {
                 machineId,
                 error: error instanceof Error ? error.message : error
             })
-            return false
+            return 'error'
         }
-        return status === 'stopped' || status === 'already_gone'
+        if (status === 'stopped' || status === 'already_gone') return status
+        return 'unknown'
     }
 
     /**
@@ -7467,8 +7929,9 @@ export class SyncEngine {
 
     async archiveSession(sessionId: string): Promise<void> {
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
-        // The session is over: what it was given to reach other machines' gateways is withdrawn.
-        this.modelRelay?.revokeSession(sessionId)
+        // The token goes when the archive has actually happened (the end of the session does it, below): withdrawing
+        // it first left a session alive with no token of its own whenever the cleanup refused to confirm the process
+        // was gone, and the archive answered 409 (2026-12-11 audit).
         const existing = this.archiveRequests.get(sessionId)
         if (existing) return existing
         const operation = this.archiveSessionOnce(sessionId)
@@ -7981,6 +8444,13 @@ export class SyncEngine {
         if (inflightRecycle) {
             await inflightRecycle.catch(() => false)
             session = this.sessionCache.getSession(sessionId)
+        }
+        // A restart ends this session's process and opens it again: a pick that arrived in that window is put on the
+        // process that comes, not on the one going away (2026-12-11 audit).
+        const inflightRestart = this.restartInFlight?.get(sessionId)
+        if (inflightRestart) {
+            await inflightRestart.catch(() => undefined)
+            session = this.sessionCache.getSession(sessionId) ?? session
         }
         // A model picked for a dsh session that still runs in a process of an earlier build, on a machine whose runner
         // writes its own routes back beside the catalog's: the session is opened again on the installed build first —
@@ -9138,7 +9608,7 @@ export class SyncEngine {
         return isKnownFlavor(flavor) ? flavor : 'claude'
     }
 
-    private resolveAgentResumeId(session: Session, namespace: string): string | null {
+    private resolveAgentResumeId(session: Session, namespace: string, opts: { persist?: boolean } = {}): string | null {
         const metadata = session.metadata
         if (!metadata) {
             return null
@@ -9146,7 +9616,7 @@ export class SyncEngine {
 
         const flavor = this.resolveFlavor(session)
         if (flavor === 'codex') {
-            return metadata.codexSessionId ?? this.recoverCodexSessionIdFromMessages(session.id, namespace)
+            return metadata.codexSessionId ?? this.recoverCodexSessionIdFromMessages(session.id, namespace, opts)
         }
         if (flavor === 'gemini') return metadata.geminiSessionId ?? null
         if (flavor === 'opencode') return metadata.opencodeSessionId ?? null
@@ -9172,10 +9642,16 @@ export class SyncEngine {
         // session/load). Never fall through to a stale cross-flavor id.
         if (flavor === 'zcode') return metadata.zcodeSessionId ?? null
 
-        return metadata.claudeSessionId ?? this.recoverClaudeSessionIdFromMessages(session.id, namespace)
+        return metadata.claudeSessionId ?? this.recoverClaudeSessionIdFromMessages(session.id, namespace, opts)
     }
 
-    resolveLocalResumeTarget(sessionId: string, namespace: string): LocalResumeTargetResult {
+    /**
+     * What a resume of the session would run. `persist: false` for a caller that
+     * only asks — a plan, a dry run — because recovering an agent session id from
+     * the transcript writes it back to the row, and a page that promises to start
+     * nothing must not write (2026-12-11 audit).
+     */
+    resolveLocalResumeTarget(sessionId: string, namespace: string, opts: { persist?: boolean } = {}): LocalResumeTargetResult {
         const access = this.sessionCache.resolveSessionAccess(sessionId, namespace)
         if (!access.ok) {
             return {
@@ -9198,7 +9674,7 @@ export class SyncEngine {
             return { type: 'error', message: 'Session metadata missing path', code: 'resume_unavailable' }
         }
 
-        const agentSessionId = this.resolveAgentResumeId(session, namespace)
+        const agentSessionId = this.resolveAgentResumeId(session, namespace, opts)
         if (!agentSessionId) {
             return {
                 type: 'error',
@@ -10366,18 +10842,18 @@ export class SyncEngine {
         return { type: 'success' }
     }
 
-    private recoverClaudeSessionIdFromMessages(sessionId: string, namespace: string): string | null {
+    private recoverClaudeSessionIdFromMessages(sessionId: string, namespace: string, opts: { persist?: boolean } = {}): string | null {
         const messages = this.messageService.getMessages(sessionId, 200)
         for (let i = messages.length - 1; i >= 0; i -= 1) {
             const found = this.extractClaudeSessionId(messages[i].content)
             if (!found) continue
 
-            return this.persistRecoveredAgentSessionId(sessionId, namespace, 'claudeSessionId', found)
+            return opts.persist === false ? found : this.persistRecoveredAgentSessionId(sessionId, namespace, 'claudeSessionId', found)
         }
         return null
     }
 
-    private recoverCodexSessionIdFromMessages(sessionId: string, namespace: string): string | null {
+    private recoverCodexSessionIdFromMessages(sessionId: string, namespace: string, opts: { persist?: boolean } = {}): string | null {
         const messages = this.messageService.getMessages(sessionId, 200)
         for (let i = messages.length - 1; i >= 0; i -= 1) {
             const content = messages[i].content
@@ -10386,7 +10862,7 @@ export class SyncEngine {
             const found = this.extractCodexParentThreadId(content)
             if (!found) continue
 
-            return this.persistRecoveredAgentSessionId(sessionId, namespace, 'codexSessionId', found)
+            return opts.persist === false ? found : this.persistRecoveredAgentSessionId(sessionId, namespace, 'codexSessionId', found)
         }
         return null
     }
@@ -11208,6 +11684,8 @@ export class SyncEngine {
             // comes will have, not the one of a process being ended.
             const onItsWay = this.inFlightDshRecycles.get(sessionId)
             if (onItsWay) await onItsWay.catch(() => false)
+            const onItsWayRestart = this.restartInFlight?.get(sessionId)
+            if (onItsWayRestart) await onItsWayRestart.catch(() => undefined)
             const current = this.sessionCache.getSession(sessionId) ?? session
             const replaced = current.active === true && current.agentState?.startingMode !== 'pty'
                 && this.dshProcessMayBeEndedNow(current) && await this.earlierDshProcess(sessionId) !== null
