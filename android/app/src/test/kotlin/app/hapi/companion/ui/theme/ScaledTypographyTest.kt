@@ -1,6 +1,7 @@
 package app.hapi.companion.ui.theme
 
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.isUnspecified
 import kotlin.math.abs
@@ -77,6 +78,40 @@ class ScaledTypographyTest {
         val scaled = HapiTypeScale.scaled(bare, 1.5f)
         assertTrue(scaled.fontSize.isUnspecified, "absent size must stay unspecified")
         assertTrue(scaled.lineHeight.isUnspecified, "absent leading must stay unspecified")
+    }
+
+    /**
+     * P6c: the app scale is applied through the composition's font scale, not
+     * by pre-multiplying the tokens — the density keeps `dp` and multiplies
+     * Android's own accessibility scale instead of replacing it.
+     */
+    @Test
+    fun `the app factor multiplies the platform font scale and leaves dp alone`() {
+        val platform = Density(density = 2.75f, fontScale = 1.3f)
+        val scaled = HapiTypeScale.densityFor(platform, 1.2f)
+        assertTrue(abs(2.75f - scaled.density) < 1e-6f, "dp must not follow the words (was ${scaled.density})")
+        assertTrue(abs(1.3f * 1.2f - scaled.fontScale) < 1e-6f, "the accessibility scale compounds (was ${scaled.fontScale})")
+    }
+
+    @Test
+    fun `the whole Display range rides the font scale`() {
+        val platform = Density(density = 3f, fontScale = 1f)
+        val factors = listOf(0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.3f)
+        factors.forEach { factor ->
+            val scaled = HapiTypeScale.densityFor(platform, factor)
+            assertTrue(abs(factor - scaled.fontScale) < 1e-6f, "font scale at $factor was ${scaled.fontScale}")
+            assertTrue(abs(3f - scaled.density) < 1e-6f, "density moved at $factor")
+        }
+    }
+
+    @Test
+    fun `a stock factor or a nonsense one keeps the ambient density object`() {
+        val platform = Density(density = 2f, fontScale = 1.15f)
+        assertTrue(platform === HapiTypeScale.densityFor(platform, 1f), "100% must not re-provide a density")
+        assertTrue(platform === HapiTypeScale.densityFor(platform, Float.NaN), "NaN renders at 100%")
+        assertTrue(platform === HapiTypeScale.densityFor(platform, 0f), "0 renders at 100%")
+        assertTrue(platform === HapiTypeScale.densityFor(platform, -1.2f), "a negative factor renders at 100%")
+        assertTrue(platform === HapiTypeScale.densityFor(platform, Float.POSITIVE_INFINITY), "infinity renders at 100%")
     }
 
     @Test

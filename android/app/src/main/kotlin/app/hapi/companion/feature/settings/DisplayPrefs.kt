@@ -54,8 +54,13 @@ enum class SessionListStatusMode(val storageKey: String) {
 
 /**
  * In-app font scale tiers (web `hapi-font-scale`: 0.8 | 0.9 | 1 | 1.1 | 1.2 |
- * 1.3, default 1). The factor multiplies the [app.hapi.companion.ui.theme.HapiTypography]
- * tiers and composes with the platform's sp scaling rather than replacing it.
+ * 1.3, default 1).
+ *
+ * Since P6c the factor is applied once for the whole app, as the composition's
+ * font scale ([app.hapi.companion.ui.theme.HapiFontScale]): settings pages, the
+ * session list, the home and the new-session form follow it exactly as the chat
+ * does — the web's global root `rem` — and it *multiplies* the platform's
+ * accessibility scale rather than replacing it.
  */
 enum class AppFontScale(val factor: Float) {
     XS(0.8f),
@@ -142,7 +147,7 @@ data class DisplaySettings(
     val sessionListStatusMode: SessionListStatusMode = SessionListStatusMode.STANDARD,
     /** Session metadata visibility gates. */
     val headerMetadata: SessionHeaderMetadata = SessionHeaderMetadata(),
-    /** In-app text scale over the chat typography tiers (web `hapi-font-scale`, default 1). */
+    /** App-wide in-app text scale (web `hapi-font-scale`, default 1); rides the composition's font scale. */
     val fontScale: AppFontScale = AppFontScale.M,
     /** Show an app-icon badge for unread sessions (Web default: off). */
     val appBadgeEnabled: Boolean = false,

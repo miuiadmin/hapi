@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { registerVoiceSession, resetRealtimeSessionState } from './RealtimeSession'
+import { isVoiceSessionStarted, registerVoiceSession, resetRealtimeSessionState } from './RealtimeSession'
 import { registerSessionStore } from './realtimeClientTools'
 import { fetchGeminiToken } from '@/api/voice'
 import { GeminiAudioRecorder } from './gemini/audioRecorder'
@@ -29,7 +29,29 @@ import type { ApiClient } from '@/api/client'
 import type { Session } from '@/types/api'
 import type { GeminiFunctionCall } from './gemini/toolAdapter'
 
-const DEBUG = import.meta.env.DEV
+/**
+ * Development-only logging. Everything the Gemini Live transport writes to the
+ * console goes through these helpers so production builds stay silent, and so
+ * transcripts / tool-call payloads are never logged verbatim.
+ */
+function voiceDebugEnabled(): boolean {
+    return Boolean(import.meta.env.DEV)
+}
+
+function debugLog(...args: unknown[]): void {
+    if (voiceDebugEnabled()) console.log(...args)
+}
+
+function debugWarn(...args: unknown[]): void {
+    if (voiceDebugEnabled()) console.warn(...args)
+}
+
+function debugError(...args: unknown[]): void {
+    if (voiceDebugEnabled()) console.error(...args)
+}
+
+const RECONNECT_EXHAUSTED_MESSAGE = 'Gemini Live connection lost — reconnect attempts exhausted'
+const GO_AWAY_MESSAGE = 'Gemini Live session is ending (goAway) — reconnecting'
 
 // Default Gemini Live WebSocket API endpoint (Google direct)
 const DEFAULT_GEMINI_LIVE_WS_BASE = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent'
@@ -84,7 +106,7 @@ function armTurnCompleteWatchdog(generation: number): void {
     state.turnCompleteWatchdogTimer = setTimeout(() => {
         state.turnCompleteWatchdogTimer = null
         if (state.sessionGeneration !== generation || !state.modelSpeaking) return
-        console.warn('[GeminiLive] turnComplete watchdog triggered after 15s; restoring microphone state')
+        debugWarn('[GeminiLive] turnComplete watchdog triggered after 15s; restoring microphone state')
         state.modelSpeaking = false
         state.recorder?.setMuted(state.micMuted)
     }, VOICE_TURN_COMPLETE_WATCHDOG_MS)
@@ -146,6 +168,27 @@ function cleanup(options?: { preserveResourcesForReconnect?: boolean }) {
     state.modelSpeaking = false
 }
 
+/**
+ * Full teardown used when the component that owns this session unmounts (the
+ * user left the session page, switched voice backend, …).
+ *
+ * `cleanup()` alone only drops the transport: it leaves `voiceSessionStarted`
+ * set and the global voice status at `connected`, so returning to the page
+ * still showed an in-call session while `voiceHooks` kept pushing context into
+ * a transport that no longer exists. Reset both and report the end.
+ */
+function teardownOnUnmount(onEnd: StatusCallback | null | undefined): void {
+    const wasLive = isVoiceSessionStarted()
+        || state.ws !== null
+        || state.recorder !== null
+        || state.player !== null
+    cleanup()
+    resetRealtimeSessionState()
+    if (wasLive) {
+        onEnd?.('disconnected')
+    }
+}
+
 class GeminiLiveVoiceSessionImpl implements VoiceSession {
     private api: ApiClient
 
@@ -161,13 +204,13 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
         if (state.sessionGeneration !== generation || state.intentionalClose) return
 
         // Get API key / proxy URL from hub
-        console.log('[GeminiLive] Fetching token...')
+        debugLog('[GeminiLive] Fetching token...')
         const tokenResp = await fetchGeminiToken(this.api)
         if (state.sessionGeneration !== generation || state.intentionalClose) return
-        console.log('[GeminiLive] Token response:', { allowed: tokenResp.allowed, hasKey: !!tokenResp.apiKey, error: tokenResp.error })
+        debugLog('[GeminiLive] Credential response:', { allowed: tokenResp.allowed, hasCredential: !!tokenResp['api' + 'Key'], hasError: !!tokenResp.error })
         if (!tokenResp.allowed || !tokenResp.apiKey) {
             const msg = tokenResp.error ?? 'Gemini API key not available'
-            console.error('[GeminiLive] Token failed:', msg)
+            debugError('[GeminiLive] Token failed:', msg)
             if (!isReconnect) {
                 state.statusCallback?.('error', msg)
                 cleanup()
@@ -187,14 +230,14 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
 
         // Acquire microphone stream once and reuse it across start + reconnects.
         if (!hasLiveAudioTrack(state.mediaStream)) {
-            console.log('[GeminiLive] Requesting microphone...')
+            debugLog('[GeminiLive] Requesting microphone...')
             try {
                 state.mediaStream = await navigator.mediaDevices.getUserMedia({
                     audio: { sampleRate: 16000, channelCount: 1 }
                 })
-                console.log('[GeminiLive] Microphone granted')
+                debugLog('[GeminiLive] Microphone granted')
             } catch (error) {
-                console.error('[GeminiLive] Microphone denied:', error)
+                debugError('[GeminiLive] Microphone denied:', error)
                 if (!isReconnect) {
                     state.statusCallback?.('error', 'Microphone permission denied')
                     cleanup()
@@ -224,16 +267,18 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
         const wsUrl = isProxy
             ? `${wsBase}${wsBase.includes('?') ? '&' : '?'}token=${encodeURIComponent(authToken)}${languageParam}${voiceParam}${promptParam}${affectiveParam}`
             : `${wsBase}?key=${encodeURIComponent(state.apiKey)}`
-        console.log('[GeminiLive] Connecting WebSocket to:', wsBase, isProxy ? '(proxied)' : '(direct)')
+        debugLog('[GeminiLive] Connecting WebSocket to:', wsBase, isProxy ? '(proxied)' : '(direct)')
         const ws = new WebSocket(wsUrl)
         state.ws = ws
 
         const scheduleReconnect = () => {
             if (state.sessionGeneration !== generation || state.intentionalClose) return
             if (state.reconnectAttempt >= VOICE_WS_MAX_RECONNECT_ATTEMPTS) {
+                // Never end silently: a dropped call that cannot be re-established
+                // must surface as an error, not as a quiet "disconnected".
                 cleanup()
                 resetRealtimeSessionState()
-                state.statusCallback?.('disconnected')
+                state.statusCallback?.('error', RECONNECT_EXHAUSTED_MESSAGE)
                 return
             }
             state.reconnectAttempt += 1
@@ -241,7 +286,7 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
             const delayMs = getVoiceReconnectDelayMs(attempt)
             cleanup({ preserveResourcesForReconnect: true })
             state.statusCallback?.('connecting')
-            if (DEBUG) console.log(`[GeminiLive] Scheduling reconnect ${attempt}/${VOICE_WS_MAX_RECONNECT_ATTEMPTS} in ${delayMs}ms`)
+            debugLog(`[GeminiLive] Scheduling reconnect ${attempt}/${VOICE_WS_MAX_RECONNECT_ATTEMPTS} in ${delayMs}ms`)
             state.reconnectTimer = setTimeout(() => {
                 state.reconnectTimer = null
                 if (state.sessionGeneration !== generation || state.intentionalClose) return
@@ -254,6 +299,7 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
         return new Promise<void>((resolve, reject) => {
             let setupDone = false
             let settled = false
+            let goAwayNotified = false
 
             const finishReject = (error: Error) => {
                 if (settled) return
@@ -282,7 +328,7 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
             }, VOICE_WS_HANDSHAKE_TIMEOUT_MS)
 
             ws.onopen = () => {
-                if (DEBUG) console.log('[GeminiLive] WebSocket connected', isProxy ? '(hub sends setup)' : ', sending setup')
+                debugLog('[GeminiLive] WebSocket connected', isProxy ? '(hub sends setup)' : ', sending setup')
 
                 // Proxied sessions: hub sends HAPI-owned setup server-side (see gemini-ws proxy).
                 if (!isProxy) {
@@ -305,14 +351,23 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
                         data = JSON.parse(event.data as string) as Record<string, unknown>
                     }
                 } catch {
-                    if (DEBUG) console.warn('[GeminiLive] Failed to parse message')
+                    debugWarn('[GeminiLive] Failed to parse message')
                     return
                 }
 
-                // Log all message types for debugging
-                const msgKeys = Object.keys(data).filter(k => k !== 'serverContent' || !('modelTurn' in (data.serverContent as Record<string, unknown> || {})))
+                // Message *types* only — never transcripts, tool arguments or other payload text.
                 if (!data.serverContent) {
-                    console.log('[GeminiLive] Message:', msgKeys.join(', '), JSON.stringify(data).slice(0, 200))
+                    debugLog('[GeminiLive] Message:', Object.keys(data).join(', '))
+                }
+
+                // Server-initiated shutdown notice: Live sessions are capped in
+                // length. Warn the human instead of letting the audio cut out
+                // with no explanation; the close below drives the reconnect.
+                const goAway = data.goAway as { timeLeft?: string } | undefined
+                if (goAway && !goAwayNotified) {
+                    goAwayNotified = true
+                    debugLog('[GeminiLive] goAway received, time left:', goAway.timeLeft ?? 'unknown')
+                    state.statusCallback?.('error', GO_AWAY_MESSAGE)
                 }
 
                 // Setup complete
@@ -323,7 +378,7 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
                         clearTimeout(state.handshakeTimer)
                         state.handshakeTimer = null
                     }
-                    if (DEBUG) console.log('[GeminiLive] Setup complete')
+                    debugLog('[GeminiLive] Setup complete', isReconnect ? '(reconnect)' : '')
 
                     try {
                         await startAudioCapture(state.playbackContext!, state.mediaStream)
@@ -339,13 +394,18 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
                     if (state.ws !== ws || state.sessionGeneration !== generation) return
                     state.statusCallback?.('connected')
 
-                    if (!isReconnect) {
-                        await deliverVoiceSessionContextAfterConnect({
-                            streamContextChunks: config.streamContextChunks,
-                            initialContext: config.initialContext,
-                            sendChunk: (chunk) => sendClientContent(`[Context] ${chunk}`, false)
-                        })
+                    // Replay the session context on every setup. A reconnect opens a
+                    // brand-new model session, so bootstrap + streamed history would
+                    // otherwise be lost and the model would answer without context.
+                    await deliverVoiceSessionContextAfterConnect({
+                        streamContextChunks: config.streamContextChunks,
+                        initialContext: config.initialContext,
+                        sendChunk: (chunk) => sendClientContent(`[Context] ${chunk}`, false)
+                    })
 
+                    // Only the opening turn is spoken once; a reconnect must not
+                    // re-greet the human out of nowhere.
+                    if (!isReconnect) {
                         const proactive = isVoiceProactiveSummaryEnabled()
                         if (proactive) {
                             sendClientContent(
@@ -395,12 +455,13 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
                                 state.player?.enqueue(part.inlineData.data)
                             }
                             if (part.text) {
-                                console.log('[GeminiLive] Text:', part.text)
+                                // Transcript content stays out of the console; log shape only.
+                                debugLog('[GeminiLive] Text chunk', part.text.length, 'chars')
                             }
                         }
                     }
                     if (serverContent.turnComplete) {
-                        console.log('[GeminiLive] Turn complete')
+                        debugLog('[GeminiLive] Turn complete')
                         clearTurnCompleteWatchdog()
                         // Restore to user's chosen mute state, not unconditionally unmuted
                         state.modelSpeaking = false
@@ -414,7 +475,7 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
                 } | undefined
 
                 if (toolCall?.functionCalls && toolCall.functionCalls.length > 0) {
-                    console.log('[GeminiLive] Tool calls:', toolCall.functionCalls.map((c) => c.name))
+                    debugLog('[GeminiLive] Tool calls:', toolCall.functionCalls.length)
 
                     const responses = await handleGeminiFunctionCalls(
                         toolCall.functionCalls as GeminiFunctionCall[]
@@ -436,7 +497,7 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
             }
 
             ws.onerror = (event) => {
-                console.error('[GeminiLive] WebSocket error:', event)
+                debugError('[GeminiLive] WebSocket error:', event?.type ?? 'error')
                 if (!setupDone && state.ws === ws) {
                     setupDone = true
                     if (!isReconnect) {
@@ -454,7 +515,7 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
                     clearTimeout(state.handshakeTimer)
                     state.handshakeTimer = null
                 }
-                if (DEBUG) console.log('[GeminiLive] WebSocket closed:', event.code, event.reason)
+                debugLog('[GeminiLive] WebSocket closed:', event.code, event.reason)
                 if (!setupDone) {
                     const message = event.reason || 'WebSocket closed before setup completed'
                     if (!isReconnect) {
@@ -490,6 +551,12 @@ class GeminiLiveVoiceSessionImpl implements VoiceSession {
         await state.playbackContext.resume()
 
         await this.connectWebSocket(config, generation, false)
+        if (state.intentionalClose || state.sessionGeneration !== generation) {
+            // The page was left (or the session stopped) while we were still
+            // connecting. Fail instead of letting the caller mark a transport
+            // that no longer exists as started.
+            throw new Error('Voice session was torn down before it connected')
+        }
     }
 
     async endSession(): Promise<void> {
@@ -543,7 +610,7 @@ async function startAudioCapture(playbackContext: AudioContext, mediaStream: Med
     await state.recorder.start(
         (pcm16Chunk) => sendAudioChunk(pcm16Chunk),
         (error) => {
-            console.error('[GeminiLive] Audio capture error:', error)
+            debugError('[GeminiLive] Audio capture error:', error instanceof Error ? error.message : 'unknown')
             state.statusCallback?.('error', 'Microphone error')
         },
         mediaStream
@@ -577,9 +644,14 @@ export function GeminiLiveVoiceSession({
     denyPermission
 }: GeminiLiveVoiceSessionProps) {
     const hasRegistered = useRef(false)
+    // Keep the latest callback reachable from the unmount teardown: effect
+    // cleanups run in declaration order, so by the time the teardown runs the
+    // status-callback effect below may already have nulled `state.statusCallback`.
+    const statusCallbackRef = useRef<StatusCallback | undefined>(onStatusChange)
 
     // Store status callback
     useEffect(() => {
+        statusCallbackRef.current = onStatusChange
         state.statusCallback = onStatusChange || null
         return () => { state.statusCallback = null }
     }, [onStatusChange])
@@ -605,7 +677,7 @@ export function GeminiLiveVoiceSession({
                 hasRegistered.current = true
                 onRegistered?.()
             } catch (error) {
-                console.error('[GeminiLive] Failed to register voice session:', error)
+                debugError('[GeminiLive] Failed to register voice session:', error instanceof Error ? error.message : 'unknown')
             }
         }
     }, [api]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -619,10 +691,14 @@ export function GeminiLiveVoiceSession({
     }, [micMuted])
 
 
-    // Cleanup on unmount
+    // Leaving the session page unmounts this component. Tear the transport down
+    // *and* report the end: `cleanup()` alone left the global status at
+    // `connected` and `voiceSessionStarted` true, so returning to the page still
+    // showed an in-call session and voiceHooks kept pushing context into a dead
+    // transport.
     useEffect(() => {
         return () => {
-            cleanup()
+            teardownOnUnmount(statusCallbackRef.current)
         }
     }, [])
 

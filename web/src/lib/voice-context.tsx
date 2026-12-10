@@ -16,20 +16,22 @@ interface VoiceContextValue {
 
 const VoiceContext = createContext<VoiceContextValue | null>(null)
 
+export const VOICE_BACKEND_MOUNT_TIMEOUT_MS = 5_000
+
 /**
  * Ask the mounted VoiceBackendSession to load + register the selected backend
  * chunk and wait until it is registered. Resolves early when a session is
- * already registered, and gives up after `timeoutMs` so a missing/slow
- * backend degrades to the old "No voice session registered" warning instead
- * of hanging the mic button forever.
+ * already registered. Gives up after `timeoutMs` and reports `false` so the
+ * caller can surface a real error instead of silently starting a session that
+ * has nobody registered to run it.
  */
 async function ensureVoiceBackendMounted(
     getVoiceSession: () => unknown,
-    timeoutMs = 5_000
-): Promise<void> {
-    if (getVoiceSession() !== null) return
+    timeoutMs = VOICE_BACKEND_MOUNT_TIMEOUT_MS
+): Promise<boolean> {
+    if (getVoiceSession() !== null) return true
     window.dispatchEvent(new Event(VOICE_BACKEND_MOUNT_REQUEST_EVENT))
-    if (getVoiceSession() !== null) return
+    if (getVoiceSession() !== null) return true
     await new Promise<void>((resolve) => {
         let settled = false
         const finish = () => {
@@ -42,6 +44,7 @@ async function ensureVoiceBackendMounted(
         const timer = window.setTimeout(finish, timeoutMs)
         window.addEventListener(VOICE_BACKEND_READY_EVENT, finish)
     })
+    return getVoiceSession() !== null
 }
 
 export function VoiceProvider({ children }: { children: ReactNode }) {
@@ -79,8 +82,15 @@ export function VoiceProvider({ children }: { children: ReactNode }) {
             import('@/lib/voicePickerPreferences'),
         ])
         // The backend component mounts lazily (chunk split); make sure it has
-        // registered its session before asking it to start.
-        await ensureVoiceBackendMounted(getVoiceSession)
+        // registered its session before asking it to start. A backend chunk that
+        // never registers must fail loudly — pressing the mic button used to do
+        // nothing at all (`[Voice] No voice session registered` warning only).
+        const backendMounted = await ensureVoiceBackendMounted(getVoiceSession)
+        if (!backendMounted) {
+            setCurrentSessionId(null)
+            setStatus('error', 'Voice backend did not load. Check your connection and try again.')
+            return
+        }
         const contextPlan = voiceHooks.prepareVoiceSession(sessionId)
         storeVoiceContextNotice(contextPlan.notice)
 
@@ -93,7 +103,7 @@ export function VoiceProvider({ children }: { children: ReactNode }) {
             streamChunks: contextPlan.streamChunks,
             notice: contextPlan.notice
         }, elevenLabsLang, voiceId)
-    }, [])
+    }, [setStatus])
 
     const stopVoice = useCallback(async () => {
         const [{ stopRealtimeSession }, { voiceHooks }] = await Promise.all([

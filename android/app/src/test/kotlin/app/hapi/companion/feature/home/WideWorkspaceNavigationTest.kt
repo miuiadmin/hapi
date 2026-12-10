@@ -1,0 +1,260 @@
+package app.hapi.companion.feature.home
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import app.hapi.companion.Routes
+import app.hapi.companion.ui.components.HapiButton
+import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.theme.HapiTheme
+import java.io.File
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/**
+ * The wide workspace's navigation contract (web `router.tsx` + `SessionDetailRoute`):
+ * hub pages keep the session sidebar, the routed page is one host moved between
+ * arrangements, and files open inside the third column.
+ */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [35], qualifiers = "w1280dp-h800dp-xxhdpi")
+class WideWorkspaceNavigationTest {
+
+    @get:Rule
+    val compose = createComposeRule()
+
+    @Test
+    fun `hub pages keep the session sidebar from 840dp and the rest do not`() {
+        val hubPages = listOf(
+            Routes.HOME,
+            Routes.CHAT,
+            Routes.TERMINAL,
+            Routes.FILES,
+            Routes.FILE_VIEWER,
+            Routes.SCRATCHLIST,
+            Routes.NEW_SESSION,
+        )
+        for (route in hubPages) {
+            assertTrue(keepsWideWorkspaceSidebar(840, route), "$route at 840dp")
+            assertTrue(keepsWideWorkspaceSidebar(1200, route), "$route at 1200dp")
+            assertFalse(keepsWideWorkspaceSidebar(839, route), "$route below the breakpoint")
+            assertFalse(keepsWideWorkspaceSidebar(412, route), "$route on a phone")
+        }
+        val replaced = listOf(
+            null,
+            Routes.BROWSE,
+            Routes.PAIRING,
+            Routes.SETTINGS,
+            Routes.SETTINGS_GENERAL,
+            Routes.SETTINGS_DISPLAY,
+        )
+        for (route in replaced) {
+            assertFalse(keepsWideWorkspaceSidebar(1200, route), "$route keeps its own arrangement")
+        }
+        assertEquals(WIDE_WORKSPACE_MIN_WIDTH_DP, 840)
+        assertTrue(wideWorkspaceSidebarRoutes.size >= 7)
+    }
+
+    @Test
+    fun `chat to files at 1200dp keeps the sidebar beside the page`() {
+        val probe = HostProbe()
+        // As in `HapiNavigation`: the rail follows the host's own route, and
+        // both the controller and the slot live outside the layout branches.
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                val nav = rememberNavController()
+                val entry by nav.currentBackStackEntryAsState()
+                val host = remember { hostSlot(probe, nav) }
+                probe.controller = nav
+                if (keepsWideWorkspaceSidebar(1200, entry?.destination?.route)) {
+                    WideWorkspaceScaffold(
+                        screenWidthDp = 1200,
+                        sidebar = { Box(Modifier.fillMaxSize().testTag(SIDEBAR)) },
+                        content = host,
+                    )
+                } else {
+                    host(Modifier.fillMaxSize())
+                }
+            }
+        }
+        compose.onNodeWithTag("chat-pane").assertIsDisplayed()
+        compose.onNodeWithTag(SIDEBAR).assertIsDisplayed()
+
+        compose.runOnIdle { probe.controller?.navigate(Routes.FILES) }
+        compose.onNodeWithTag("files-pane").assertIsDisplayed()
+        // Web `SessionsPage`: a child route keeps the rail, so the list never
+        // disappears under the file browser.
+        compose.onNodeWithTag(SIDEBAR).assertIsDisplayed()
+        assertEquals(1, probe.creations, "the host must not be rebuilt by a child route")
+    }
+
+    @Test
+    fun `moving the page between the wide and plain arrangements keeps the host`() {
+        val wide = mutableStateOf(true)
+        val probe = HostProbe()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                val nav = rememberNavController()
+                val host = remember { hostSlot(probe, nav) }
+                probe.controller = nav
+                if (wide.value) {
+                    WideWorkspaceScaffold(
+                        screenWidthDp = 1200,
+                        sidebar = { Box(Modifier.fillMaxSize().testTag(SIDEBAR)) },
+                        content = host,
+                    )
+                } else {
+                    host(Modifier.fillMaxSize())
+                }
+            }
+        }
+        compose.runOnIdle { assertNotNull(probe.controller).navigate(Routes.FILES) }
+        compose.onNodeWithTag("files-pane").assertIsDisplayed()
+
+        // The sidebar goes away (a hub-level page, a phone-sized window): the
+        // host is moved, not rebuilt — its back stack and transitions stay.
+        compose.runOnIdle { wide.value = false }
+        compose.onNodeWithTag(SIDEBAR).assertDoesNotExist()
+        compose.onNodeWithTag("files-pane").assertIsDisplayed()
+        assertEquals(1, probe.creations)
+
+        compose.runOnIdle { wide.value = true }
+        compose.onNodeWithTag(SIDEBAR).assertIsDisplayed()
+        compose.onNodeWithTag("files-pane").assertIsDisplayed()
+        assertEquals(1, probe.creations, "a layout switch must move the host, never rebuild it")
+        compose.runOnIdle { probe.controller?.navigateUp() }
+        compose.onNodeWithTag("chat-pane").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a file opened in the panel renders inside the third column`() {
+        val preview = mutableStateOf<WideFilesPanelPreview?>(null)
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                WideWorkspaceScaffold(
+                    screenWidthDp = 1200,
+                    sidebar = { Box(Modifier.fillMaxSize().testTag(SIDEBAR)) },
+                    panel = {
+                        WideFilesPanelBody(
+                            preview = preview.value,
+                            browser = {
+                                HapiButton(
+                                    label = "src/Main.kt",
+                                    onClick = { preview.value = WideFilesPanelPreview("session-1", "src/Main.kt", null) },
+                                )
+                            },
+                            viewer = { file ->
+                                Box(Modifier.fillMaxSize().testTag("panel-viewer")) {
+                                    Text(file.path)
+                                }
+                            },
+                        )
+                    },
+                    content = { modifier -> Box(modifier.testTag("routed-pane")) },
+                )
+            }
+        }
+        compose.onNodeWithTag(WIDE_FILES_PANEL_TAG).assertIsDisplayed()
+        compose.onNodeWithTag(SIDEBAR).assertIsDisplayed()
+        compose.onNodeWithTag("routed-pane").assertIsDisplayed()
+
+        compose.onNodeWithText("src/Main.kt").performClick()
+
+        // Web `SessionDetailRoute`: `file` renders in the same panel `<aside>`
+        // as `files`, so the sidebar, the page and the preview all stay.
+        compose.onNodeWithTag(WIDE_FILES_PANEL_VIEWER_TAG).assertIsDisplayed()
+        compose.onNodeWithTag(WIDE_FILES_PANEL_TAG).assertIsDisplayed()
+        compose.onNodeWithTag(SIDEBAR).assertIsDisplayed()
+        compose.onNodeWithTag("routed-pane").assertIsDisplayed()
+        compose.onNodeWithText("src/Main.kt").assertIsDisplayed()
+    }
+
+    @Test
+    fun `the pages sit in one remembered movable slot and the panel opens files in place`() {
+        val nav = repoRoot()
+            .resolve("android/app/src/main/kotlin/app/hapi/companion/Navigation.kt")
+            .readText()
+        assertTrue(
+            Regex("""remember\s*\{\s*movableContentOf<Modifier>""").containsMatchIn(nav),
+            "the NavHost must live in one remembered movable slot",
+        )
+        assertTrue(
+            nav.contains("content = navHostSlot,") &&
+                nav.contains("{ navHostSlot(Modifier.fillMaxSize()) }") &&
+                nav.contains("navHostSlot(Modifier.fillMaxSize())"),
+            "every arrangement must host the same slot",
+        )
+        assertTrue(
+            nav.contains("keepsWideWorkspaceSidebar(screenWidthDp, currentRoute)"),
+            "the sidebar must follow the hub-page route set",
+        )
+        val sidebar = nav.substringAfter("WideWorkspaceScaffold(").substringBefore("content = navHostSlot,")
+        assertTrue(
+            sidebar.contains("WideFilesPanelBody(") && sidebar.contains("widePreview = WideFilesPanelPreview("),
+            "the files panel must open the file in its own column",
+        )
+        assertFalse(
+            sidebar.contains("Routes.fileViewer("),
+            "the wide files panel must not route to the full-pane viewer",
+        )
+    }
+
+    private class HostProbe {
+        var controller: NavHostController? = null
+        var creations = 0
+    }
+
+    /**
+     * The production pattern: one `movableContentOf` around a real [NavHost]
+     * (whose controller is remembered outside the layout branches). A rebuilt
+     * host is visible: it would be recreated, and a fresh one would be back on
+     * the start destination.
+     */
+    private fun hostSlot(probe: HostProbe, nav: NavHostController): @Composable (Modifier) -> Unit =
+        movableContentOf<Modifier> { modifier ->
+            remember { probe.creations += 1 }
+            NavHost(navController = nav, startDestination = Routes.CHAT, modifier = modifier) {
+                composable(Routes.CHAT) {
+                    Box(Modifier.fillMaxSize().testTag("chat-pane")) { Text("chat") }
+                }
+                composable(Routes.FILES) {
+                    Box(Modifier.fillMaxSize().testTag("files-pane")) { Text("files") }
+                }
+            }
+        }
+
+    private fun repoRoot(): File {
+        val fixtures = File(checkNotNull(System.getProperty("hapi.fixtures.dir")))
+        return fixtures.parentFile.parentFile
+    }
+
+    private companion object {
+        const val SIDEBAR = "test-sidebar"
+    }
+}

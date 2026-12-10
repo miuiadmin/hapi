@@ -40,6 +40,7 @@ export class GeminiAudioRecorder {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
   private scriptNode: ScriptProcessorNode | null = null;
+  private sinkNode: GainNode | null = null;
   private muted: boolean = false;
   private silenceSuppressor: SilenceSuppressor = createSilenceSuppressor();
 
@@ -90,14 +91,16 @@ export class GeminiAudioRecorder {
         this.workletNode.port.onmessage = (event) => {
           handleSamples(event.data.samples as Float32Array);
         };
-        // Connect source → worklet → silent sink → destination.
+        // Connect source → worklet → zero-gain sink → destination.
         // The downstream connection is required so the audio graph pulls
-        // frames through the worklet node and port.onmessage fires.
+        // frames through the worklet node and port.onmessage fires, but the
+        // sink keeps the microphone signal out of the speakers.
         const sink = this.audioContext.createGain();
         sink.gain.value = 0;
         this.sourceNode.connect(this.workletNode);
         this.workletNode.connect(sink);
         sink.connect(this.audioContext.destination);
+        this.sinkNode = sink;
       } catch (e) {
         console.warn('[GeminiLive] AudioWorklet failed, falling back to ScriptProcessorNode', e);
         this.scriptNode = this.audioContext.createScriptProcessor(4096, 1, 1);
@@ -105,8 +108,15 @@ export class GeminiAudioRecorder {
           const inputData = event.inputBuffer.getChannelData(0);
           handleSamples(new Float32Array(inputData));
         };
+        // ScriptProcessorNode has to be connected to the destination for the
+        // graph to pull it, so route it through a zero-gain sink as well —
+        // connecting it directly would play our own microphone back.
+        const sink = this.audioContext.createGain();
+        sink.gain.value = 0;
         this.sourceNode.connect(this.scriptNode);
-        this.scriptNode.connect(this.audioContext.destination);
+        this.scriptNode.connect(sink);
+        sink.connect(this.audioContext.destination);
+        this.sinkNode = sink;
       }
     } catch (e) {
       if (onError) onError(e instanceof Error ? e : new Error(String(e)));
@@ -135,6 +145,11 @@ export class GeminiAudioRecorder {
     if (this.workletNode) {
       this.workletNode.disconnect();
       this.workletNode = null;
+    }
+
+    if (this.sinkNode) {
+      this.sinkNode.disconnect();
+      this.sinkNode = null;
     }
 
     if (this.sourceNode) {

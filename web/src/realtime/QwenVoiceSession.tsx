@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { registerVoiceSession, resetRealtimeSessionState } from './RealtimeSession'
+import { isVoiceSessionStarted, registerVoiceSession, resetRealtimeSessionState } from './RealtimeSession'
 import { registerSessionStore } from './realtimeClientTools'
 import { fetchQwenToken } from '@/api/voice'
 import { GeminiAudioRecorder } from './gemini/audioRecorder'
@@ -121,6 +121,29 @@ function cleanup(options?: { preserveResourcesForReconnect?: boolean }) {
     }
 }
 
+/**
+ * Full teardown used when the component that owns this session unmounts (the
+ * user left the session page, switched voice backend, …).
+ *
+ * `cleanup()` alone only drops the transport: it leaves `voiceSessionStarted`
+ * set and the global voice status at `connected`, so returning to the page
+ * still showed an in-call session while `voiceHooks` kept pushing context into
+ * a transport that no longer exists. Reset both and report the end.
+ */
+function teardownOnUnmount(onEnd: StatusCallback | null | undefined): void {
+    const wasLive = isVoiceSessionStarted()
+        || state.ws !== null
+        || state.recorder !== null
+        || state.player !== null
+    cleanup()
+    resetRealtimeSessionState()
+    if (wasLive) {
+        onEnd?.('disconnected')
+    }
+}
+
+const RECONNECT_EXHAUSTED_MESSAGE = 'Qwen realtime connection lost — reconnect attempts exhausted'
+
 function sendEvent(type: string, payload?: Record<string, unknown>): void {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return
     state.ws.send(JSON.stringify({
@@ -210,9 +233,11 @@ class QwenVoiceSessionImpl implements VoiceSession {
         const scheduleReconnect = () => {
             if (state.sessionGeneration !== generation || state.intentionalClose) return
             if (state.reconnectAttempt >= VOICE_WS_MAX_RECONNECT_ATTEMPTS) {
+                // Never end silently: a dropped call that cannot be re-established
+                // must surface as an error, not as a quiet "disconnected".
                 cleanup()
                 resetRealtimeSessionState()
-                state.statusCallback?.('disconnected')
+                state.statusCallback?.('error', RECONNECT_EXHAUSTED_MESSAGE)
                 return
             }
             state.reconnectAttempt += 1
@@ -550,8 +575,13 @@ export function QwenVoiceSession({
     denyPermission
 }: QwenVoiceSessionProps) {
     const hasRegistered = useRef(false)
+    // Keep the latest callback reachable from the unmount teardown: effect
+    // cleanups run in declaration order, so by the time the teardown runs the
+    // status-callback effect below may already have nulled `state.statusCallback`.
+    const statusCallbackRef = useRef<StatusCallback | undefined>(onStatusChange)
 
     useEffect(() => {
+        statusCallbackRef.current = onStatusChange
         state.statusCallback = onStatusChange || null
         return () => { state.statusCallback = null }
     }, [onStatusChange])
@@ -588,8 +618,13 @@ export function QwenVoiceSession({
         }
     }, [micMuted])
 
+    // Leaving the session page unmounts this component. Tear the transport down
+    // *and* report the end: `cleanup()` alone left the global status at
+    // `connected` and `voiceSessionStarted` true, so returning to the page still
+    // showed an in-call session and voiceHooks kept pushing context into a dead
+    // transport.
     useEffect(() => {
-        return () => { cleanup() }
+        return () => { teardownOnUnmount(statusCallbackRef.current) }
     }, [])
 
     return null

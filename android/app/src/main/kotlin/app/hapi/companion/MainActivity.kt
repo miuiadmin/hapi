@@ -24,6 +24,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.graphics.toArgb
 import app.hapi.companion.di.AppGraph
 import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.fcm.BadgeNotificationStatus
@@ -39,14 +40,15 @@ import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.companion.feature.settings.LocalBadgeNotificationAccess
 import app.hapi.companion.feature.settings.ThemeMode
 import app.hapi.companion.feature.settings.ThemeSettings
+import app.hapi.companion.feature.settings.ThemeStartup
+import app.hapi.companion.feature.settings.ThemeStartupSnapshot
 import app.hapi.companion.feature.share.parseSharedIntent
 import app.hapi.companion.push.PushBinding
 import app.hapi.companion.ui.components.HapiAppRoot
 import app.hapi.companion.ui.markdown.CodeWrapState
 import app.hapi.companion.ui.markdown.LocalCodeWrap
+import app.hapi.companion.ui.theme.HapiFontScale
 import app.hapi.companion.ui.theme.HapiTheme
-import app.hapi.companion.ui.theme.HapiTypeScale
-import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.protocol.pairing.BindLink
 import java.io.IOException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -70,6 +72,11 @@ private val DarkScrim: Int = android.graphics.Color.argb(0x80, 0x1B, 0x1B, 0x1B)
  *    → [AppGraph.pendingOpenSessionId];
  *  - system shares (ACTION_SEND / ACTION_SEND_MULTIPLE) parsed by
  *    [parseSharedIntent] → [AppGraph.receiveShare] → the share inbox.
+ *
+ * P6c: the first frame already wears the persisted choice, both in the window
+ * behind it ([ThemeStartup], a synchronous mirror of the DataStore) and in the
+ * composition's initial state, and the Display font scale is applied once for
+ * every screen ([HapiFontScale]).
  */
 // AppCompatActivity (not ComponentActivity) since B-M5a: the appcompat base
 // class is what applies AppCompatDelegate.setApplicationLocales on API < 33
@@ -90,11 +97,30 @@ class MainActivity : AppCompatActivity() {
             refreshBadgeEnvironment()
         }
 
+    /**
+     * P6c: the synchronous mirror of the appearance choice ([ThemeStartup]),
+     * read before the first composition and refreshed whenever the resolved
+     * theme changes.
+     */
+    private lateinit var appearanceSnapshot: ThemeStartupSnapshot
+
+    /**
+     * The appearance the composition starts from: the mirror's, or the
+     * follow-the-system default while nothing has been persisted yet.
+     */
+    private var firstFrameTheme: ThemeSettings = ThemeSettings()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         notificationPermissionInFlight = savedInstanceState?.getBoolean(NOTIFICATION_PERMISSION_IN_FLIGHT) == true
         autoNotificationPermissionHandled = savedInstanceState?.getBoolean(NOTIFICATION_PERMISSION_AUTO_HANDLED) == true
         enableEdgeToEdge()
+        // P6c: paint the window the first frame is drawn on from the persisted
+        // theme — the DataStore read that used to decide it is asynchronous, so
+        // a pinned light / OLED / preset / Material-You choice flashed the
+        // system's colors first. Nothing stored yet = the system's own colors.
+        appearanceSnapshot = ThemeStartupSnapshot(this)
+        firstFrameTheme = ThemeStartup.paintFirstFrame(this, appearanceSnapshot, ThemeStartup.systemDark(this))
         if (Build.VERSION.SDK_INT >= 30) {
             // Compose's imePadding is the single keyboard-inset owner. With the
             // default adjust mode, the AppCompat subdecor ALSO resizes the
@@ -116,19 +142,19 @@ class MainActivity : AppCompatActivity() {
             handleShareIntent(intent)
         }
         setContent {
-            // Follow-system default renders for the first frames while the
-            // DataStore read completes; the persisted choice then applies.
-            val theme by appGraph.themePrefs.settings.collectAsState(initial = ThemeSettings())
+            // P6c: the first frame already wears the persisted choice — the
+            // synchronous mirror seeds the state, so the DataStore read only
+            // confirms it (a fresh install starts on the system's colors).
+            val theme by appGraph.themePrefs.settings.collectAsState(initial = firstFrameTheme)
             val codeWrap by appGraph.codeWrapPrefs.wrap.collectAsState(initial = false)
             val scope = rememberCoroutineScope()
-            // P2 Display font scale: unscaled (1f) for the first frames, then
-            // the persisted tier. The factor composes with the platform's sp
-            // scaling inside the chat typography tiers.
+            // P2 Display font scale, app-wide since P6c: the factor rides the
+            // composition's font scale (HapiFontScale below), so settings,
+            // lists, home and forms follow it exactly as the chat does; the
+            // reading tokens stay at their base sizes so nothing is scaled
+            // twice.
             val display by appGraph.displayPrefs.settings.collectAsState(initial = DisplaySettings())
             val badgeStatus by badgeNotificationStatus.collectAsState()
-            val typeStyles = remember(display.fontScale) {
-                HapiTypeScale.stylesFor(display.fontScale.factor)
-            }
             // P2 Chat settings: composer Enter behavior + collapse defaults +
             // surface-color presets (default frame = pre-settings behavior).
             val chatSettings by appGraph.chatPrefs.settings.collectAsState(initial = ChatSettings())
@@ -147,35 +173,49 @@ class MainActivity : AppCompatActivity() {
                     navigationBarStyle = SystemBarStyle.auto(LightScrim, DarkScrim) { darkTheme },
                 )
             }
-            HapiTheme(
-                darkTheme = darkTheme,
-                dynamicColor = theme.dynamicColor,
-                oled = theme.mode == ThemeMode.OLED,
-                preset = theme.preset,
-            ) {
-                // Resolved inside the theme: both surfaces mix their preset
-                // accents onto the live themed neutral (surfaceContainerLow),
-                // re-mixed when the theme or a preference flips.
-                val surfaceBase = MaterialTheme.colorScheme.surfaceContainerLow
-                val chatSurfaceColors = remember(chatSettings, darkTheme, surfaceBase) {
-                    ChatSurfaces.resolveAll(chatSettings, surfaceBase, darkTheme)
-                }
-                CompositionLocalProvider(
-                    LocalAppGraph provides appGraph,
-                    LocalBadgeNotificationAccess provides BadgeNotificationAccess(badgeStatus, ::requestNotificationPermission),
-                    // The DataStore flow re-emits after every write, so all
-                    // code blocks recompose together (web same-tab broadcast).
-                    LocalCodeWrap provides CodeWrapState(codeWrap) { enabled ->
-                        scope.launch { appGraph.codeWrapPrefs.setWrap(enabled) }
-                    },
-                    LocalHapiTypeStyles provides typeStyles,
-                    LocalChatSettings provides chatSettings,
-                    LocalChatSurfaceColors provides chatSurfaceColors,
+            // P6c: the one place the Display font scale is applied — the
+            // composition's font scale (never the dp density), so every screen
+            // and the theme's own text measurer see the same number.
+            HapiFontScale(display.fontScale.factor) {
+                HapiTheme(
+                    darkTheme = darkTheme,
+                    dynamicColor = theme.dynamicColor,
+                    oled = theme.mode == ThemeMode.OLED,
+                    preset = theme.preset,
                 ) {
-                    // Pages pad themselves past the status and navigation bars
-                    // (edge-to-edge); the display cutout is kept clear for all
-                    // of them at once here.
-                    HapiAppRoot { HapiNavigation() }
+                    // P6c: keep the cold-start mirror current — this resolved
+                    // canvas (custom color overrides included) is what the next
+                    // launch paints before its first frame, and what the window
+                    // behind this one shows from now on.
+                    val windowBackground = MaterialTheme.colorScheme.background
+                    LaunchedEffect(theme, windowBackground) {
+                        val argb = windowBackground.toArgb()
+                        appearanceSnapshot.write(theme, argb)
+                        ThemeStartup.paintWindow(this@MainActivity, argb)
+                    }
+                    // Resolved inside the theme: both surfaces mix their preset
+                    // accents onto the live themed neutral (surfaceContainerLow),
+                    // re-mixed when the theme or a preference flips.
+                    val surfaceBase = MaterialTheme.colorScheme.surfaceContainerLow
+                    val chatSurfaceColors = remember(chatSettings, darkTheme, surfaceBase) {
+                        ChatSurfaces.resolveAll(chatSettings, surfaceBase, darkTheme)
+                    }
+                    CompositionLocalProvider(
+                        LocalAppGraph provides appGraph,
+                        LocalBadgeNotificationAccess provides BadgeNotificationAccess(badgeStatus, ::requestNotificationPermission),
+                        // The DataStore flow re-emits after every write, so all
+                        // code blocks recompose together (web same-tab broadcast).
+                        LocalCodeWrap provides CodeWrapState(codeWrap) { enabled ->
+                            scope.launch { appGraph.codeWrapPrefs.setWrap(enabled) }
+                        },
+                        LocalChatSettings provides chatSettings,
+                        LocalChatSurfaceColors provides chatSurfaceColors,
+                    ) {
+                        // Pages pad themselves past the status and navigation bars
+                        // (edge-to-edge); the display cutout is kept clear for all
+                        // of them at once here.
+                        HapiAppRoot { HapiNavigation() }
+                    }
                 }
             }
         }

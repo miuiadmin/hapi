@@ -3,13 +3,7 @@ package app.hapi.companion
 import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.width
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
@@ -24,6 +18,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -31,7 +26,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -52,7 +46,6 @@ import app.hapi.companion.di.AppGraph
 import app.hapi.companion.di.HubGraph
 import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.di.viewModelFactory
-import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.feature.chat.ChatHost
 import app.hapi.companion.feature.chat.ChatViewModel
@@ -115,6 +108,7 @@ import app.hapi.companion.feature.files.filesDirExpandDataStore
 import app.hapi.companion.feature.files.FilesViewModel
 import app.hapi.companion.feature.files.ViewerMode
 import app.hapi.companion.feature.home.HomeScreen
+import app.hapi.companion.feature.home.WideFilesPanelPreview
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPage
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserController
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
@@ -486,30 +480,52 @@ fun HapiNavigation() {
     val density = LocalDensity.current
     val windowInfo = LocalWindowInfo.current
     val screenWidthDp = with(density) { windowInfo.containerSize.width.toDp().value.toInt() }
-    val isWideWorkspace = app.hapi.companion.feature.home.isWideWorkspace(screenWidthDp)
     val wideFilesAvailable = app.hapi.companion.feature.home.isWideFilesPanelAvailable(screenWidthDp)
     val currentRoute = currentEntry?.destination?.route
     val wideSettingsCategory = settingsCategoryRoute(currentRoute).takeIf { isWideSettings(screenWidthDp) }
     val wideHubUrl = registryState.activeHubUrl
-    val showWideSidebar = isWideWorkspace &&
-        activeHubGraph != null &&
+    // Web `router.tsx`: the session list is the rail in the wide workspace and
+    // every hub page under it keeps that rail. The wide settings rail is a
+    // separate arrangement (branched below).
+    val showWideSidebar = activeHubGraph != null &&
         wideHubUrl != null &&
-        (currentRoute == Routes.HOME || currentRoute == Routes.CHAT)
+        app.hapi.companion.feature.home.keepsWideWorkspaceSidebar(screenWidthDp, currentRoute)
     val rootStoreOwner = checkNotNull(LocalViewModelStoreOwner.current)
     val openChatId by graph.openChatSessionId.collectAsState()
     var wideFilesSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    // The file open inside the third column (web: `files` ⇄ `file` in the same
+    // panel `<aside>`), never a full-pane route.
+    var widePreview by remember { mutableStateOf<WideFilesPanelPreview?>(null) }
     LaunchedEffect(openChatId, wideFilesAvailable, currentRoute) {
         if (!wideFilesAvailable || currentRoute != Routes.CHAT || wideFilesSessionId != openChatId) {
             wideFilesSessionId = null
+            widePreview = null
         }
     }
+    // A page of its own (chat ⇄ files ⇄ terminal) leaves the preview behind: it
+    // belongs to the session list column the user was on.
+    LaunchedEffect(currentEntry) { widePreview = null }
     // Every export entry reads its support from the local `hubGraph` in its
     // destination, never an outer value captured across a hub swap; the list,
     // sidebar and chat subtrees are keyed on the graph so an open dialog goes
     // with the fetcher that opened it.
 
     AppToasts(navController, activeHubGraph) {
-    val renderNavHost: @Composable (Modifier) -> Unit = { navModifier ->
+    // The pages live in one movable slot: the phone stack, the wide workspace
+    // (sidebar + page + files panel) and the wide settings rail each call the
+    // same content, so moving the host between arrangements carries its back
+    // stack and in-flight transitions instead of rebuilding it. The content is
+    // captured once (that is what makes the slot stable), so the few plain
+    // values it needs to stay current are handed to it as `rememberUpdatedState`
+    // (a `remember { movableContentOf { ... } }` freezes its captures).
+    val navRoute = rememberUpdatedState(currentEntry?.destination?.route)
+    val navWideWorkspace = rememberUpdatedState(
+        app.hapi.companion.feature.home.isWideWorkspace(screenWidthDp),
+    )
+    val navWideFilesPanel = rememberUpdatedState(
+        app.hapi.companion.feature.home.isWideFilesPanelAvailable(screenWidthDp),
+    )
+    val navHostSlot = remember { movableContentOf<Modifier> { navModifier ->
     NavHost(
         navController = navController,
         startDestination = startDestination,
@@ -561,7 +577,7 @@ fun HapiNavigation() {
             val activeHubUrl = registryState.activeHubUrl ?: return@composable
             val hubGraph = activeHubGraph ?: return@composable
             val scope = rememberCoroutineScope()
-            if (isWideWorkspace) {
+            if (navWideWorkspace.value) {
                 app.hapi.companion.feature.home.WideEmptySessionPane(
                     onNewSession = { navController.navigate(Routes.newSession()) },
                 )
@@ -687,8 +703,8 @@ fun HapiNavigation() {
                 factory = viewModelFactory { MachinesViewModelHolder(hubGraph) },
             )
             var modelConfigStates by remember(hubGraph) { mutableStateOf(emptyMap<String, String>()) }
-            LaunchedEffect(hubGraph, currentRoute) {
-                if (currentRoute == Routes.SETTINGS_MACHINES) {
+            LaunchedEffect(hubGraph, navRoute.value) {
+                if (navRoute.value == Routes.SETTINGS_MACHINES) {
                     modelConfigStates = try {
                         hubGraph.machineModelConfigStates()
                     } catch (cancellation: CancellationException) {
@@ -863,7 +879,10 @@ fun HapiNavigation() {
                     if (composedChat.value?.viewModel === holder.viewModel) composedChat.value = null
                 }
             }
-            val assignedShare = pendingShare?.takeIf { it.target == ShareTarget(hubGraph.hubUrl, sessionId) }
+            // Read the inbox here: the slot's captures are frozen, and a
+            // share can arrive while the chat is already open.
+            val assignedShare = shares.firstOrNull()
+                ?.takeIf { it.target == ShareTarget(hubGraph.hubUrl, sessionId) }
             val preparer = remember(appContext) { AttachmentPreparer(appContext) }
             LaunchedEffect(holder, assignedShare?.id, shares.size) {
                 val batch = assignedShare ?: return@LaunchedEffect
@@ -927,7 +946,7 @@ fun HapiNavigation() {
                     voiceInputMode = voiceSettings.voiceMode,
                     chatShortcuts = chatShortcuts,
                     onOpenFiles = {
-                        if (wideFilesAvailable) {
+                        if (navWideFilesPanel.value) {
                             wideFilesSessionId = if (wideFilesSessionId == sessionId) null else sessionId
                         } else {
                             navController.navigate(Routes.files(sessionId))
@@ -1318,12 +1337,12 @@ fun HapiNavigation() {
                 PairingScreen(
                     state = state,
                     prefill = prefill,
-                    notice = notice ?: pendingShare?.let { stringResource(R.string.share_pair_first) },
+                    notice = notice ?: shares.firstOrNull()?.let { stringResource(R.string.share_pair_first) },
                     language = pairingLanguage,
                     onSetLanguage = { chosen -> graph.scope.launch { graph.languagePrefs.setLanguage(chosen) } },
                     onDismissNotice = {
                         if (notice != null) graph.pairingNotice.value = null
-                        else pendingShare?.let { batch -> navigationScope.launch { graph.runShareAction { graph.shareInbox.discard(batch.id) } } }
+                        else shares.firstOrNull()?.let { batch -> navigationScope.launch { graph.runShareAction { graph.shareInbox.discard(batch.id) } } }
                     },
                     onScanQr = { navController.navigate(Routes.PAIRING_SCAN) },
                     onManualEntry = { navController.navigate(Routes.PAIRING_MANUAL) },
@@ -1390,6 +1409,7 @@ fun HapiNavigation() {
         }
     }
     }
+    }
     val wideHubGraph = activeHubGraph
     if (wideSettingsCategory != null && wideHubGraph != null && wideHubGraph.hubUrl == wideHubUrl) {
         var isOwner by remember(wideHubGraph) { mutableStateOf(false) }
@@ -1417,7 +1437,7 @@ fun HapiNavigation() {
                 }
             },
             onBack = ::backFromWideSettings,
-        ) { renderNavHost(Modifier.fillMaxSize()) }
+        ) { navHostSlot(Modifier.fillMaxSize()) }
         BackHandler(enabled = topLevel, onBack = ::backFromWideSettings)
     } else if (showWideSidebar && wideHubGraph != null && wideHubUrl != null) {
         val sidebarScope = rememberCoroutineScope()
@@ -1437,8 +1457,18 @@ fun HapiNavigation() {
         LaunchedEffect(sidebarVm, openChatId) {
             sidebarVm.setSelectedSessionId(openChatId)
         }
-        Row(Modifier.fillMaxSize()) {
-            Box(Modifier.width(app.hapi.companion.feature.home.wideSidebarWidth(screenWidthDp)).fillMaxHeight()) {
+        // The session whose files the third column shows, when the layout has
+        // room for it and the open chat is the one asked for.
+        val panelSessionId = wideFilesSessionId
+            ?.takeIf { wideFilesAvailable && currentRoute == Routes.CHAT && it == openChatId }
+        // The third column keeps the panel: the browser, or the file opened in
+        // it (web `SessionDetailRoute` renders `files` ⇄ `file` in one
+        // `<aside>`). Only leaving the session closes it.
+        val panelPreview = widePreview?.takeIf { it.sessionId == panelSessionId }
+        BackHandler(enabled = panelPreview != null) { widePreview = null }
+        app.hapi.companion.feature.home.WideWorkspaceScaffold(
+            screenWidthDp = screenWidthDp,
+            sidebar = {
                 // Keyed on the graph: a hub swap rebuilds the whole sidebar
                 // list, its open menu and any export dialog with it, so the
                 // new fetcher can never finish a row the old hub started.
@@ -1477,69 +1507,119 @@ fun HapiNavigation() {
                         }
                     }
                 }
-            }
-            Box(
-                Modifier
-                    .width(1.dp)
-                    .fillMaxHeight()
-                    .background(MaterialTheme.hapiTokens.divider),
-            )
-            renderNavHost(Modifier.weight(1f).fillMaxHeight())
-            val panelSessionId = wideFilesSessionId
-            if (wideFilesAvailable && currentRoute == Routes.CHAT && panelSessionId != null && panelSessionId == openChatId) {
-                Box(
-                    Modifier
-                        .width(1.dp)
-                        .fillMaxHeight()
-                        .background(MaterialTheme.hapiTokens.divider),
-                )
-                val panelContext = LocalContext.current
-                val panelSortPrefs = graph.directorySortPrefs
-                val panelTabPrefs = remember(wideHubGraph) { FilesTabPrefs(panelContext.hapiDataStore) }
-                val panelExpandPrefs = remember(wideHubGraph) { DirectoryExpandPrefs(panelContext.filesDirExpandDataStore) }
-                val panelFilesHolder = viewModel<FilesViewModelHolder>(
-                    viewModelStoreOwner = rootStoreOwner,
-                    key = "filesPanel:${wideHubGraph.hubUrl}:$panelSessionId",
-                    factory = viewModelFactory {
-                        FilesViewModelHolder(
-                            wideHubGraph,
-                            panelSessionId,
-                            filesStrings(panelContext),
-                            panelSortPrefs,
-                            panelTabPrefs,
-                            panelExpandPrefs,
-                        )
-                    },
-                )
-                val chatVm = composedChat.value?.takeIf { it.hubUrl == wideHubGraph.hubUrl }?.viewModel
-                val chatHeader by remember(chatVm) { derivedStateOf { chatVm?.uiState?.value?.header } }
-                Box(Modifier.width(app.hapi.companion.feature.home.wideFilesPanelWidth(screenWidthDp)).fillMaxHeight()) {
-                    FilesScreen(
-                        viewModel = panelFilesHolder.viewModel,
-                        header = chatHeader,
-                        onAddFileToComposer = chatVm?.let { model ->
-                            { path -> model.insertComposerText(path) }
+            },
+            panel = if (panelSessionId == null) null else {
+                {
+                    val panelContext = LocalContext.current
+                    val panelSortPrefs = graph.directorySortPrefs
+                    val panelTabPrefs = remember(wideHubGraph) { FilesTabPrefs(panelContext.hapiDataStore) }
+                    val panelExpandPrefs = remember(wideHubGraph) { DirectoryExpandPrefs(panelContext.filesDirExpandDataStore) }
+                    val panelFilesHolder = viewModel<FilesViewModelHolder>(
+                        viewModelStoreOwner = rootStoreOwner,
+                        key = "filesPanel:${wideHubGraph.hubUrl}:$panelSessionId",
+                        factory = viewModelFactory {
+                            FilesViewModelHolder(
+                                wideHubGraph,
+                                panelSessionId,
+                                filesStrings(panelContext),
+                                panelSortPrefs,
+                                panelTabPrefs,
+                                panelExpandPrefs,
+                            )
                         },
-                        onBack = { wideFilesSessionId = null },
-                        onOpenFile = { path, staged ->
-                            // Same browse-origin rule + hub-identity guard as
-                            // the phone route.
-                            if (graph.hubRegistry.activeHubUrl == wideHubGraph.hubUrl &&
-                                graph.activeHubGraph.value === wideHubGraph
-                            ) {
-                                navController.navigate(
-                                    Routes.fileViewer(panelSessionId, path, staged = staged, mode = if (staged == null) "file" else null)
-                                )
-                            }
+                    )
+                    val chatVm = composedChat.value?.takeIf { it.hubUrl == wideHubGraph.hubUrl }?.viewModel
+                    val chatHeader by remember(chatVm) { derivedStateOf { chatVm?.uiState?.value?.header } }
+                    app.hapi.companion.feature.home.WideFilesPanelBody(
+                        preview = panelPreview,
+                        browser = {
+                            FilesScreen(
+                                viewModel = panelFilesHolder.viewModel,
+                                header = chatHeader,
+                                onAddFileToComposer = chatVm?.let { model ->
+                                    { path -> model.insertComposerText(path) }
+                                },
+                                onBack = { wideFilesSessionId = null },
+                                onOpenFile = { path, staged ->
+                                    // Same browse-origin rule + hub-identity
+                                    // guard as the phone route; the target stays
+                                    // in this column (no full-pane viewer).
+                                    if (graph.hubRegistry.activeHubUrl == wideHubGraph.hubUrl &&
+                                        graph.activeHubGraph.value === wideHubGraph
+                                    ) {
+                                        widePreview = WideFilesPanelPreview(panelSessionId, path, staged)
+                                    }
+                                },
+                            )
+                        },
+                        viewer = { preview ->
+                            WidePanelFileViewer(
+                                hubGraph = wideHubGraph,
+                                preview = preview,
+                                onBack = { widePreview = null },
+                                onOpenFile = { targetPath ->
+                                    if (graph.hubRegistry.activeHubUrl == wideHubGraph.hubUrl &&
+                                        graph.activeHubGraph.value === wideHubGraph
+                                    ) {
+                                        widePreview = WideFilesPanelPreview(panelSessionId, targetPath, null)
+                                    }
+                                },
+                            )
                         },
                     )
                 }
-            }
-        }
+            },
+            content = navHostSlot,
+        )
     } else {
-        renderNavHost(Modifier.fillMaxSize())
+        navHostSlot(Modifier.fillMaxSize())
     }
     }
+}
+
+/**
+ * The file opened from the wide workspace's files panel, drawn inside that
+ * column (web: the `file` route under the same panel `<aside>` as `files`).
+ * The same viewer as the full-pane route, but closing it returns to the list
+ * instead of popping a destination, and the sidebar, list and preview stay on
+ * screen together.
+ */
+@Composable
+private fun WidePanelFileViewer(
+    hubGraph: HubGraph,
+    preview: WideFilesPanelPreview,
+    onBack: () -> Unit,
+    onOpenFile: (String) -> Unit,
+) {
+    val viewerContext = LocalContext.current
+    // Workspace root (web `useSession` metadata.path) for the markdown
+    // relative-link/image containment checks, as the full-pane route does.
+    val workspacePath = remember(hubGraph, preview.sessionId) {
+        hubGraph.sessionStore.currentDetail(preview.sessionId)?.metadata?.path
+    }
+    val holder = viewModel<FileViewerViewModelHolder>(
+        key = "panelFile:${hubGraph.hubUrl}:${preview.sessionId}:${preview.path}:${preview.staged}",
+        factory = viewModelFactory {
+            FileViewerViewModelHolder(
+                hubGraph,
+                preview.sessionId,
+                preview.path,
+                preview.staged,
+                // Directory/search rows open content mode; a change row opens
+                // the diff, exactly like the phone's panel tap.
+                mode = if (preview.staged == null) ViewerMode.FILE else null,
+                line = null,
+                strings = fileViewerStrings(viewerContext),
+                workspacePath = workspacePath,
+            )
+        },
+    )
+    FileViewerScreen(
+        viewModel = holder.viewModel,
+        onBack = onBack,
+        imageLoader = hubGraph.imageLoader,
+        onOpenFile = onOpenFile,
+    )
 }
 
 @Composable
