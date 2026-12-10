@@ -26,7 +26,7 @@ import type { AgentState, SessionPermissionMode } from '@/api/types'
 import type { Flavors, PermissionModeOf } from '@hapi/protocol/types'
 
 import { DshRemoteLauncher } from './dshRemoteLauncher'
-import { readDshLastUsedModel } from './utils/dshSessionState'
+import { readDshModelSelection } from './utils/dshSessionState'
 import { DshSession } from './session'
 import { dshModeForPreference, type DshMode } from './types'
 import { dshImageAttachmentsFor, formatDshUserMessage } from './utils/dshPromptContent'
@@ -42,17 +42,23 @@ async function dshProvidersToDefineForResume(
     dshLaunch: NonNullable<SessionLaunchPlan['dsh']>
 ): Promise<DshProviderAlias[] | undefined> {
     if (!dshSessionId) return undefined
-    const lastUsed = await readDshLastUsedModel(dshSessionId)
-    if (!lastUsed) return undefined
-    // The machine's own fixed route is the `llm` plugin's own provider, under its own name.
+    const selection = await readDshModelSelection(dshSessionId)
+    // dsh opens the session on its pending selection, else the one it last ran: both are wanted, the pending one first.
+    const wanted = [selection.pending, selection.lastUsed].filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+    if (wanted.length === 0) return undefined
     const defined = new Set<string>([
+        // The machine's own fixed route is the `llm` plugin's own provider, under its own name.
         DSH_OWN_ROUTE,
         ...dshLaunch.routes.map((route) => route.route),
         ...(dshLaunch.ownRoutes ?? []).map((route) => route.route),
     ])
-    if (defined.has(lastUsed.provider)) return undefined
-    logger.info(`[model-launch] the session was last run on provider "${lastUsed.provider}" (${lastUsed.model}), which the route table does not have; it is defined there, to open the session`)
-    return [{ provider: lastUsed.provider, modelId: lastUsed.model }]
+    const seeds: DshProviderAlias[] = []
+    for (const entry of wanted) {
+        if (defined.has(entry.provider) || seeds.some((seed) => seed.provider === entry.provider)) continue
+        logger.info(`[model-launch] the session is to be opened on provider "${entry.provider}" (${entry.model}), which the route table does not have; it is defined there, to open the session`)
+        seeds.push({ provider: entry.provider, modelId: entry.model })
+    }
+    return seeds.length > 0 ? seeds : undefined
 }
 
 export async function runDsh(opts: {
@@ -174,10 +180,14 @@ export async function runDsh(opts: {
     const { api, session, sessionInfo } = bootstrap
     setControlledByUser(session, startingMode)
 
+    // What dsh will open a session that is opened again on, by name, and the table does not have (see `dshProvidersToDefineForResume`):
+    // looked up once, and put in every write of the table — a handoff starts the next dsh from the same file.
+    let resumeProviderAliases: DshProviderAlias[] | undefined
     // After the session is known: the record of a fixed route about to be pointed names the session.
     if (initialLaunch?.dsh) {
         try {
-            catalogOverlayPath = await applyDshCatalogLaunch(initialLaunch.dsh, await dshProvidersToDefineForResume(opts.resumeSessionId, initialLaunch.dsh))
+            resumeProviderAliases = await dshProvidersToDefineForResume(opts.resumeSessionId, initialLaunch.dsh)
+            catalogOverlayPath = await applyDshCatalogLaunch(initialLaunch.dsh, resumeProviderAliases)
             initialCatalogRevision = initialLaunch.catalogRevision
         } catch (error) {
             // Without the route table the session still runs on the machine's
@@ -266,7 +276,7 @@ export async function runDsh(opts: {
         effortMode: 'ignore',
         onApply: async (config) => {
             if (config.launch?.dsh) {
-                const overlayPath = await applyDshCatalogLaunch(config.launch.dsh)
+                const overlayPath = await applyDshCatalogLaunch(config.launch.dsh, resumeProviderAliases)
                 launcherRef.current?.updateCatalogLaunch?.({
                     overlayPath,
                     revision: config.launch.catalogRevision,

@@ -457,6 +457,9 @@ describe('runDsh', () => {
         })
         type Provider = { api?: string; baseURL?: string; apiKeyEnv?: string; models?: Array<{ id: string }> }
         async function openAgain(stdin: string): Promise<Record<string, Provider>> {
+            return (await openAgainWithPath(stdin)).providers
+        }
+        async function openAgainWithPath(stdin: string): Promise<{ providers: Record<string, Provider>; path: string }> {
             stubStdin([stdin])
             harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>(() => undefined))
             harness.bootstrapExistingSession.mockResolvedValue({
@@ -468,8 +471,12 @@ describe('runDsh', () => {
             void runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project', existingSessionId: 'hapi-session-dsh', resumeSessionId: DSH_SESSION })
             await vi.waitFor(() => expect(harness.launcherConstructor.mock.calls.length).toBeGreaterThan(startedBefore))
             const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as { catalogOverlayPath?: string }
-            const rows = parseYaml(readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')) as Array<{ id: string; config?: { providers?: Record<string, Provider> } }>
-            return rows.find((row) => row.id === 'llm-pi-ai')!.config!.providers!
+            const path = launcherOpts.catalogOverlayPath!
+            return { providers: providersOf(path), path }
+        }
+        function providersOf(path: string): Record<string, Provider> {
+            const rows = parseYaml(readFileSync(path, 'utf8')) as Array<{ id: string; config?: { providers?: Record<string, Provider> } }>
+            return rows.find((row) => row.id === 'llm-pi-ai')?.config?.providers ?? {}
         }
 
         it('is defined on the table under that name, as the first of the catalog\'s routes, for the one model the session last ran', async () => {
@@ -493,6 +500,45 @@ describe('runDsh', () => {
                 models: [{ id: 'm2', name: 'Model Two' }],
             })
             expect(providers['hapi-222e0223']!.baseURL).toMatch(/\/dsh\/hapi-cccccccc$/)
+        })
+
+        it('also for the selection dsh has made and not run on yet, which outranks the one it last ran', async () => {
+            // dsh opens a session on its pending selection first (`pending ?? lastUsed`): a pick it never ran stays and outranks.
+            mkdirSync(join(dshHome, 'storages', 'session_projcache', 'sessions'), { recursive: true })
+            writeFileSync(join(dshHome, 'storages', 'session_projcache', 'sessions', `${DSH_SESSION}.json`), JSON.stringify({
+                version: 7,
+                record: { rows: { modelSelection: { ver: 3, seq: 294, val: { lastUsed: { provider: 'hapi-bbbbbbbb', model: 'm1' }, pending: { provider: 'hapi-8a1cdb8b', model: 'deepseek-v4-flash-aipm' } } } } },
+            }))
+            const providers = await openAgain(plan([routeB]))
+            // The route it last ran is in the table; the one it would open on is defined for it.
+            expect(Object.keys(providers).sort()).toEqual(['hapi-8a1cdb8b', 'hapi-bbbbbbbb'])
+            expect(providers['hapi-8a1cdb8b']).toMatchObject({ models: [{ id: 'deepseek-v4-flash-aipm' }] })
+        })
+
+        it('and it stays in the table when a later plan is written to the same session (a handoff starts the next dsh from it)', async () => {
+            lastUsed('hapi-8a1cdb8b', 'deepseek-v4-flash-aipm')
+            const opened = await openAgainWithPath(plan([routeB]))
+            expect(Object.keys(opened.providers)).toContain('hapi-8a1cdb8b')
+            const rpcOpts = harness.registerSessionConfigRpc.mock.calls.at(-1)![0] as { onApply: (config: Record<string, unknown>) => Promise<void> }
+            await rpcOpts.onApply({
+                model: '["hapi-cccccccc","m2"]',
+                launch: { catalogRevision: 2, dsh: { routes: [{ ...routeB, route: 'hapi-cccccccc', displayName: 'Gateway C', apiKeyEnv: 'HAPI_DSH_KEY_cccccccc', models: [{ id: 'm2' }] }] } },
+            })
+            const rewritten = providersOf(opened.path)
+            expect(Object.keys(rewritten).sort()).toEqual(['hapi-8a1cdb8b', 'hapi-cccccccc'])
+            // Still defined as the route that has the model the session was opened on… as the first of the table, here.
+            expect(rewritten['hapi-8a1cdb8b']).toMatchObject({ apiKeyEnv: 'HAPI_DSH_KEY_cccccccc', models: [{ id: 'deepseek-v4-flash-aipm' }] })
+        })
+
+        it('and in a table of its own when the plan carries no route at all (a machine the hub fills)', async () => {
+            lastUsed('hapi-8a1cdb8b', 'deepseek-v4-flash-aipm')
+            const providers = await openAgain(JSON.stringify({
+                catalogRevision: 1,
+                dsh: { own: { config: { api: 'openai-completions', baseURL: 'https://own.example.com/v1' }, models: [{ id: 'own-model' }] }, routes: [] },
+            }))
+            expect(Object.keys(providers)).toEqual(['hapi-8a1cdb8b'])
+            // As the machine's own route is, which is the only address the plan has here.
+            expect(providers['hapi-8a1cdb8b']).toMatchObject({ baseURL: 'https://own.example.com/v1', models: [{ id: 'deepseek-v4-flash-aipm' }] })
         })
 
         it('and not when the table has the name already', async () => {

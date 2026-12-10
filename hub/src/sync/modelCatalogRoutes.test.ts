@@ -1664,5 +1664,99 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         now += 130_000
         expect(await engine.sweepIdleDshRecycles()).toBe(true)
         expect(stopped.at(-1)).toBe(justIdle.id)
+
+        // A session with a job running is never touched (the live hub's d1136dbe holds one); once that job is done, it is.
+        const ofBuild = (build: number) => {
+            machine.metadata!.startedCliMtimeMs = build
+            machine.metadata!.installedCliMtimeMs = build
+            for (const other of seenRows.getSessions()) {
+                if (other.metadata?.flavor === 'dsh') other.metadata!.startedCliMtimeMs = build
+            }
+        }
+        ofBuild(700)
+        const busy = makeDsh('idle-with-a-job', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        store.sessionJobs.upsert(busy.id, 'hub.py', { label: 'hub.py', status: 'running' })
+        cache.sessionCache.refreshSession(busy.id)
+        ;(engine.getSession(busy.id) as { active: boolean }).active = true
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped).not.toContain(busy.id)
+        store.sessionJobs.upsert(busy.id, 'hub.py', { label: 'hub.py', status: 'completed' })
+        cache.sessionCache.refreshSession(busy.id)
+        ;(engine.getSession(busy.id) as { active: boolean }).active = true
+        idleSince.set(busy.id, now)
+        now += 130_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped).toContain(busy.id)
+
+        // An attempt that did not come off is taken back, and tried again after a while — not on the next look, and not never.
+        ofBuild(800)
+        const flaky = makeDsh('idle-the-runner-would-not-end', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        gateway.rpcGateway.stopRunnerSession = (async (_machineId: string, target: string) => { stopped.push(target); return 'still_alive' as const }) as never
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        const askedAtFirstTry = stopped.filter((target) => target === flaky.id).length
+        expect(askedAtFirstTry).toBe(1)
+        // Inside the wait it now owes: not asked again.
+        now += 20_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped.filter((target) => target === flaky.id)).toHaveLength(askedAtFirstTry)
+        // Once the wait is over and the runner can end it, it is opened again like any other.
+        gateway.rpcGateway.stopRunnerSession = (async (_machineId: string, target: string) => { stopped.push(target); return 'stopped' as const }) as never
+        now += 6 * 60_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(spawned).toContainEqual(expect.objectContaining({ sessionId: flaky.id, resumeSessionId: 'dsh-idle-the-runner-would-not-end' }))
+
+        // A session the owner is stopping is theirs: not ended and opened again under them.
+        ofBuild(900)
+        const stopping = makeDsh('idle-being-stopped', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        const stops = engine as unknown as { stops: { stopping: Map<string, unknown> } }
+        stops.stops.stopping.set(stopping.id, { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false })
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped).not.toContain(stopping.id)
+        stops.stops.stopping.delete(stopping.id)
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped).toContain(stopping.id)
+
+        // A process reported gone while the session's own connection is still here is left as it is: a second wrapper on one
+        // dsh session is worse than a session left on the old build.
+        ofBuild(1000)
+        const stillConnected = makeDsh('idle-still-connected', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        sockets.messageService.hasCliSocket = (id) => id === stillConnected.id
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(spawned.filter((call) => call.sessionId === stillConnected.id)).toHaveLength(0)
+        sockets.messageService.hasCliSocket = hasCliSocket
+
+        // A session put away is not opened again.
+        ofBuild(1100)
+        const putAway = makeDsh('idle-put-away', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        const row = engine.getSession(putAway.id)!
+        store.sessions.updateSessionMetadata(row.id, { ...row.metadata!, lifecycleState: 'archived' }, row.metadataVersion, 'default')
+        cache.sessionCache.refreshSession(row.id)
+        ;(engine.getSession(putAway.id) as { active: boolean }).active = true
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped).not.toContain(putAway.id)
+
+        // The switch the hub's environment holds stops the sweep without a build (the tick starts it as a job of its own: give it a turn).
+        const sweep = spyOn(Object.getPrototypeOf(engine) as { sweepIdleDshRecycles(): Promise<boolean> }, 'sweepIdleDshRecycles')
+        const tick = () => (engine as unknown as { sweepIdleDshRecycleFromTick(): void }).sweepIdleDshRecycleFromTick()
+        const turn = () => new Promise((resolve) => setTimeout(resolve, 20))
+        // (The engine of this suite was stopped at the start; the tick only starts its job while it runs.)
+        const stoppedFlag = engine as unknown as { stopped: boolean }
+        stoppedFlag.stopped = false
+        process.env.HAPI_DSH_IDLE_RECYCLE = 'off'
+        tick()
+        await turn()
+        expect(sweep).not.toHaveBeenCalled()
+        delete process.env.HAPI_DSH_IDLE_RECYCLE
+        tick()
+        await turn()
+        expect(sweep).toHaveBeenCalledTimes(1)
+        stoppedFlag.stopped = true
+        sweep.mockRestore()
     }, SLOW)
 })

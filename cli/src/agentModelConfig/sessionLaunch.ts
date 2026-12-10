@@ -396,6 +396,11 @@ export function buildCatalogDshOverlayYaml(
                 apiKeyEnv: CATALOG_FIXED_ROUTE_KEY_ENV,
                 models: withOutputCap({ id: alias.modelId }) as Record<string, unknown>,
             }
+        } else if (own) {
+            // The machine's own route, which the plan carries anyway: the session opens on the name it has, and the wrapper
+            // moves it to the model the hub has for it as soon as it is open.
+            const { models: _ownModels, model: _ownModel, ...definition } = own.config
+            providers[alias.provider] = { ...definition, models: [withOutputCap({ id: alias.modelId })] }
         }
     }
     const entries: Parameters<typeof serializeDshOverlay>[0] = []
@@ -419,7 +424,7 @@ export function buildCatalogDshOverlayYaml(
     // fills (`own`, or nothing of its own). On a machine whose own routes another tool wrote
     // (`fixed`) only together with `ownRoutes`, the machine's own repeated: a patch replaces the
     // row whole, so writing it without them would take the machine's own routes out of the session.
-    if (routes.length > 0 || (!own && !fixed) || (ownRoutes?.length ?? 0) > 0) {
+    if (routes.length > 0 || (!own && !fixed) || (ownRoutes?.length ?? 0) > 0 || (alsoKnownAs?.length ?? 0) > 0) {
         entries.push({ id: DSH_PLUGIN_IDS.piAi, config: { providers } })
     }
     return serializeDshOverlay(entries) + '\n'
