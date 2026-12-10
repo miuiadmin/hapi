@@ -1301,12 +1301,16 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         // No process of the installed build is up in that part of the user's home (the one that ran there is gone).
         ;(engine.getSession(current.id) as { active: boolean }).active = false
         const unsigned = await earlier('routes-earlier-unsigned')
+        // Its list stays the one its running process can be given — the other gateway's model is not on it — since that is
+        // the process a pick goes to.
+        expect((await engine.listDshModelsForSession(unsigned.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(false)
         await engine.applySessionConfig(unsigned.id, { model: dshModelValue(gxRoute, 'gpt-x') })
         // Dealt with as before: the plan its running process can take is pushed to that process, and nothing is ended.
         expect(stopped).toEqual([idle.id, writing.id])
         expect(own(unsigned.id)).toEqual([dshModelValue(gxRoute, 'gpt-x'), gxId, 'active', '-'])
-        // One comes up there: the next pick replaces the process.
+        // One comes up there: the list is the one of the process that comes, and the next pick replaces the process.
         ;(engine.getSession(current.id) as { active: boolean }).active = true
+        expect((await engine.listDshModelsForSession(unsigned.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(true)
         await engine.applySessionConfig(unsigned.id, { model: dshModelValue(gxRoute, 'gpt-x') })
         expect(stopped).toEqual([idle.id, writing.id, unsigned.id])
         expect(own(unsigned.id)[2]).toBe('active')

@@ -10166,11 +10166,13 @@ export class SyncEngine {
         const machineId = session?.metadata?.machineId
         // A session whose agent process predates the catalog switches models the way it always did.
         if (machineId && session.metadata?.capabilities?.modelCatalogLaunch === true) {
-            // One still running in a process of an earlier build, on a machine whose runner writes its own routes back
-            // beside the catalog's, is opened again on the installed build the moment a model is picked for it: its
-            // list is what that process will have.
-            const replaced = session.active === true && session.metadata.capabilities.modelCatalogRoutes !== true
-                && session.agentState?.startingMode !== 'pty' && this.dshProcessIsIdle(session) && await this.modelCatalog.wantsNewDshProcess(machineId)
+            // One still running in a process of an earlier build that the hub opens again on the installed build before a model
+            // picked for it is applied — the same conditions as for that (`earlierDshProcess`), and only when nothing is under
+            // way — has the list of the process that comes. One it would keep (on a machine where a new process may wait for a
+            // permission someone has to give by hand, or one it has tried already) keeps the list of the one that runs: a model
+            // listed is one a pick can put the session on.
+            const replaced = session.active === true && session.agentState?.startingMode !== 'pty'
+                && this.dshProcessIsIdle(session) && await this.earlierDshProcess(sessionId) !== null
             const fromCatalog = await this.modelCatalog.listDshModels(machineId, {
                 model: session.model,
                 modelSourceId: session.metadata?.modelSourceId,
