@@ -975,6 +975,7 @@
     <string name="chat_session_actions">Session actions</string>
     <string name="chat_scratchlist_badge">Scratchlist</string>
     <string name="chat_retry">Retry</string>
+    <string name="chat_retrying">Retrying…</string>
     <string name="chat_loading_messages">Loading messages…</string>
     <string name="chat_loading_older">Loading older messages…</string>
     <string name="chat_load_failed_title">Couldn’t load this session</string>
@@ -1780,7 +1781,8 @@
     <string name="sessions_reopen_cursor_unverified">Could not verify Cursor chat data (runner may be outdated). Reopen is still available — upgrade the CLI on that machine if reopen fails.</string>
     <string name="chat_inactive_disconnected_resume">The agent is not connected. Sending a message will attempt to reconnect it.</string>
     <string name="chat_inactive_disconnected">The agent is not connected.</string>
-    <string name="chat_inactive_auto_resume">This session is archived. Send a message to reopen it.</string>
+        <string name="chat_inactive_checking">Checking the session connection…</string>
+<string name="chat_inactive_auto_resume">This session is archived. Send a message to reopen it.</string>
     <string name="chat_inactive_cannot_resume">This session is archived and cannot be resumed.</string>
     <string name="chat_cursor_migration_title">Upgrading Cursor session</string>
     <string name="chat_cursor_migration_body">Switching this legacy chat to the safer ACP protocol. This takes 15-20 seconds for sessions with long history; your conversation will resume automatically and any draft text will survive.</string>

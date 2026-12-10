@@ -1426,6 +1426,60 @@ class ChatViewModelTest {
         harness.viewModel.stop()
     }
 
+    /**
+     * P6m: a cold open that failed keeps its notice while the retry is out —
+     * web `getMessageWindowLoadStatus` reads `failed`, then `retrying`, then
+     * `failed` again — and the skeleton (the first page's alone) never comes
+     * back between them. Only a sync that settles without a warning trades
+     * the notice for rows.
+     */
+    @Test
+    fun `P6m a failed cold open keeps its notice through the retry, and only a successful sync brings rows`() = runTest {
+        val harness = Harness(this, ScriptedTransport(listOf("ok")))
+        harness.api.tailFailure = true
+        harness.viewModel.start()
+        runCurrent()
+
+        // Settled failure: the notice, never the skeleton.
+        val failed = harness.viewModel.uiState.first { it.loadFailed && !it.isSyncingTail }
+        assertFalse(failed.loadRetrying, "no retry is out yet")
+        assertFalse(failed.isInitialLoading, "a settled failure is the notice, not the skeleton")
+
+        // The automatic retry (2 s) is out and its request is still on the wire:
+        // the notice stays up and its button says the attempt is running.
+        val gate = CompletableDeferred<Unit>()
+        harness.api.tailGate = gate
+        advanceTimeBy(2_000L)
+        runCurrent()
+        val retrying = harness.viewModel.uiState.value
+        assertTrue(retrying.isSyncingTail, "the retry really is in flight")
+        assertTrue(retrying.loadRetrying, "the retry is out — the notice says so")
+        assertFalse(retrying.loadFailed, "the settled word gives way to the running one")
+        assertFalse(retrying.isInitialLoading, "never the skeleton: the first page already failed")
+
+        // It fails too: the notice is back, settled, and Retry is offered again.
+        gate.complete(Unit)
+        harness.api.tailGate = null
+        runCurrent()
+        val failedAgain = harness.viewModel.uiState.first { it.loadFailed && !it.isSyncingTail }
+        assertFalse(failedAgain.loadRetrying)
+
+        // Only a sync that settles without a warning swaps the notice for rows.
+        harness.api.tailFailure = false
+        harness.api.tailResponses += MessagesResponse(
+            messages = listOf(agentMessage("a-recovered", seq = 1, at = 1000, text = "Back online")),
+            page = page("latest", hasMore = false, nextBeforeAt = 1000, nextBeforeSeq = 1),
+        )
+        harness.viewModel.retry()
+        runCurrent()
+        val recovered = harness.viewModel.uiState.first { it.blocks.isNotEmpty() }
+        assertFalse(recovered.loadFailed)
+        assertFalse(recovered.loadRetrying)
+        assertFalse(recovered.isInitialLoading)
+
+        harness.viewModel.stop()
+    }
+
     @Test
     fun `OPT-27 localizedWindowWarningRes maps raw English errors to localized string resources`() {
         assertEquals(

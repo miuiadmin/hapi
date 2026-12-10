@@ -178,6 +178,11 @@ fun FilesScreen(
      */
     actions: (@Composable () -> Unit)? = null,
 ) {
+    // Entering the page (web: the files route's queries mounting with their cached
+    // data). The first entry loads everything; a later entry — the holder keeps the
+    // view model across the route — refreshes the open tab in the background, which
+    // is why this is a `DisposableEffect` on the view model and not a one-shot
+    // `LaunchedEffect`: each new composition of this screen is one more entry.
     DisposableEffect(viewModel) {
         viewModel.start()
         onDispose { }

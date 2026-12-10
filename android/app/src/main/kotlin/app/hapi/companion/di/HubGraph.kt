@@ -32,6 +32,7 @@ import app.hapi.data.sse.SseTokenProvider
 import app.hapi.data.sse.SyncEventRouter
 import app.hapi.data.sse.SyncTargets
 import app.hapi.data.sse.VisibilityReporter
+import app.hapi.data.store.AgyCatalogAnnouncements
 import app.hapi.data.store.BotStore
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineStore
@@ -476,6 +477,13 @@ class HubGraph(
         foreground = lifecycleForeground,
     )
 
+    /**
+     * `machine-agy-models-updated` fan-out to the pickers showing a catalog
+     * (web: one React-Query entry per machine, invalidated for every consumer).
+     * Hub-scoped like the stores: a hub switch drops the pickers with it.
+     */
+    val agyCatalogs: AgyCatalogAnnouncements = AgyCatalogAnnouncements(scope)
+
     val syncTargets: SyncTargets = StoreSyncTargets(
         sessions = sessionStore,
         machines = machineStore,
@@ -486,6 +494,7 @@ class HubGraph(
         onResyncEvent = connectionChrome::onResyncEvent,
         tasks = sessionTasks,
         bots = botStore,
+        agyCatalogs = agyCatalogs,
     )
 
     val syncEventRouter: SyncEventRouter = SyncEventRouter(syncTargets)

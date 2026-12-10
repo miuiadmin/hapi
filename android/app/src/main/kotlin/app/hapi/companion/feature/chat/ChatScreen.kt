@@ -311,6 +311,10 @@ internal fun ChatScreen(
     val sessionOutage by viewModel.sessionOutageNotice.collectAsState()
     val globalConnectionNotice by viewModel.globalConnectionNotice.collectAsState()
     val isOffline = globalConnectionNotice is GlobalConnectionNotice.Offline
+    // Web `loadStatus === 'failed' || loadStatus === 'retrying'`: the failure
+    // notice is up for a failed load and stays up while its retry is out — the
+    // skeleton is the first page's alone.
+    val loadFailed = state.loadFailed || state.loadRetrying
     val historyPaging by viewModel.historyPaging.collectAsState()
     val jumpToken by viewModel.jumpToken.collectAsState()
     val jumpingLatest by viewModel.jumpingLatest.collectAsState()
@@ -351,6 +355,8 @@ internal fun ChatScreen(
     val stopFacts by viewModel.stopNotice.collectAsState()
     val reopenCard by viewModel.reopenCard.collectAsState()
     val reopenPending by viewModel.reopenPending.collectAsState()
+    // A `GET /api/sessions/:id` is out over this session (web `useSession`'s `isFetching`).
+    val inactiveChecking by viewModel.inactiveChecking.collectAsState()
     val configState by viewModel.config.collectAsState()
     // Feeds the delete dialog's scratchlist count hint (web
     // `useScratchlistCount`, shared by the same store state).
@@ -1248,11 +1254,16 @@ internal fun ChatScreen(
                     // The stopped session's notice (web `inactiveBanner`), last of
                     // the header's notices. It goes while a reopen is in flight:
                     // the status line above the composer says "restoring" instead.
-                    if (!state.header.active && !reopenPending && !state.isInitialLoading && !state.loadFailed) {
+                    // A session known to be stopped whose detail is being read again
+                    // says it is checking the connection (web `session.inactive.checking`),
+                    // and goes back to the archived/disconnected copy once the read
+                    // settles, answered or not.
+                    if (!state.header.active && !reopenPending && !state.isInitialLoading && !loadFailed) {
                         inactiveSessionBanner(
                             active = false,
                             archived = state.inactiveArchived,
                             canResume = state.inactiveCanResume,
+                            checking = inactiveChecking,
                         )?.let { InactiveSessionBanner(it) }
                     }
                 }
@@ -1272,7 +1283,7 @@ internal fun ChatScreen(
                 val showWaitingWithHistoryNotice = threadWaiting != null && (agentTerminal == null || !agentTerminalVisible)
                 if (showWaitingWithHistoryNotice) {
                     when {
-                        state.loadFailed -> DegradedBanner(R.string.chat_outbox_history_load_failed, viewModel::retry)
+                        loadFailed -> DegradedBanner(R.string.chat_outbox_history_load_failed, viewModel::retry)
                         state.isInitialLoading -> Box(Modifier.align(Alignment.CenterHorizontally).padding(vertical = 4.dp)) {
                             SyncingTailPill(R.string.chat_loading_messages, "chat-outbox-history-loading")
                         }
@@ -1290,7 +1301,10 @@ internal fun ChatScreen(
                         // turning while it is read; never the failure state's Retry.
                         sessionNotFound -> SessionNotFound()
                         state.isInitialLoading && !showWaitingWithHistoryNotice -> InitialLoading()
-                        state.loadFailed && !showWaitingWithHistoryNotice -> LoadFailed(onRetry = viewModel::retry)
+                        loadFailed && !showWaitingWithHistoryNotice -> LoadFailed(
+                            retrying = state.loadRetrying,
+                            onRetry = viewModel::retry,
+                        )
                         // Web parity: the visible agent terminal REPLACES the
                         // transcript (web hides the thread with display:none);
                         // the composer below stays for chat.
@@ -1328,7 +1342,7 @@ internal fun ChatScreen(
                             } else null,
                         )
                     }
-                    val windowWarning = state.warning?.takeUnless { state.loadFailed || sessionNotFound || it == CONTEXT_TARGET_UNAVAILABLE_WARNING }
+                    val windowWarning = state.warning?.takeUnless { loadFailed || sessionNotFound || it == CONTEXT_TARGET_UNAVAILABLE_WARNING }
                     when {
                         locateFailure != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
                             DegradedBanner(
@@ -1342,7 +1356,7 @@ internal fun ChatScreen(
                         windowWarning != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
                             DegradedBanner(localizedWindowWarningRes(windowWarning), viewModel::retry)
                         }
-                        !state.isInitialLoading && !state.loadFailed && state.isSyncingTail &&
+                        !state.isInitialLoading && !loadFailed && state.isSyncingTail &&
                             state.blocks.isNotEmpty() && state.warning == null ->
                             Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) { SyncingTailPill() }
                         else -> Unit
@@ -2435,8 +2449,14 @@ private fun InitialLoading() {
     }
 }
 
+/**
+ * The failure state (web `MessageLoadFailure`): what went wrong, and the one
+ * action that asks again. [retrying] is a retry already out — the button says
+ * so and does nothing until the attempt settles (web `disabled`, `Retrying…`),
+ * so a second tap cannot put a third sync behind the second.
+ */
 @Composable
-private fun LoadFailed(onRetry: () -> Unit) {
+internal fun LoadFailed(retrying: Boolean = false, onRetry: () -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize().padding(32.dp),
         verticalArrangement = Arrangement.Center,
@@ -2450,7 +2470,13 @@ private fun LoadFailed(onRetry: () -> Unit) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(modifier = Modifier.size(12.dp))
-        TextButton(onClick = onRetry) { Text(stringResource(R.string.chat_retry)) }
+        TextButton(
+            onClick = onRetry,
+            enabled = !retrying,
+            modifier = Modifier.testTag("chat-load-failed-retry"),
+        ) {
+            Text(stringResource(if (retrying) R.string.chat_retrying else R.string.chat_retry))
+        }
     }
 }
 

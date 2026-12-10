@@ -85,6 +85,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
@@ -107,6 +108,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.AnnotatedString
@@ -147,6 +149,9 @@ import app.hapi.companion.ui.components.webIcon
 import app.hapi.companion.feature.settings.DisplaySettings
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
+import app.hapi.companion.ui.theme.HapiTokenSet
+import app.hapi.companion.ui.theme.LocalHapiExtendedColors
+import app.hapi.companion.ui.theme.LocalHapiTokens
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.data.store.BotListState
@@ -1277,6 +1282,7 @@ internal fun SessionRows(
                                         showStoppedTime = showStoppedTime,
                                         showPrChip = showPrChip,
                                         prChipDisplay = prChipDisplay,
+                                        selected = row.id == selectedSessionId,
                                     )
                                 }
                             }
@@ -1321,6 +1327,7 @@ internal fun SessionRows(
                                             showStoppedTime = showStoppedTime,
                                             showPrChip = showPrChip,
                                             prChipDisplay = prChipDisplay,
+                                            selected = row.id == selectedSessionId,
                                         )
                                     }
                                 }
@@ -1353,6 +1360,7 @@ internal fun SessionRows(
                             showStoppedTime = showStoppedTime,
                             showPrChip = showPrChip,
                             prChipDisplay = prChipDisplay,
+                            selected = row.id == selectedSessionId,
                         )
                     }
                 }
@@ -1412,6 +1420,7 @@ internal fun SessionRows(
                                         showStoppedTime = showStoppedTime,
                                         showPrChip = showPrChip,
                                         prChipDisplay = prChipDisplay,
+                                        selected = row.id == selectedSessionId,
                                     )
                                 }
                             }
@@ -1778,6 +1787,13 @@ private fun SessionRow(
     showStoppedTime: Boolean = true,
     showPrChip: Boolean = false,
     prChipDisplay: PrChipDisplayProfile? = null,
+    /**
+     * The open session (web `aria-current="page"`): its row wears the current
+     * row's wash and says so to assistive technology. Being the open one never
+     * changes what the list composes — the fold that keeps it visible is
+     * `SessionPreviewFold.visible`'s, not this flag's.
+     */
+    selected: Boolean = false,
 ) {
     val rowPrefs = LocalSessionRowDisplayPrefs.current
     val compact = rowPrefs.compactRows
@@ -1794,11 +1810,22 @@ private fun SessionRow(
     } else {
         listOfNotNull(row.projectLabel ?: "Other", row.machine?.let { machineFilterLabel(it) }).joinToString(" · ")
     }
+    // The web raises the current row's `--app-hint` on the row itself
+    // (`index.css`), so everything under it — the meta line, the time, the
+    // quiet marks — brightens with it.
+    val tokens = MaterialTheme.hapiTokens
+    val extended = MaterialTheme.hapi
+    val selectedHint = sessionRowSelectedHint(tokens)
+    CompositionLocalProvider(
+        LocalHapiTokens provides if (selected) tokens.copy(hint = selectedHint) else tokens,
+        LocalHapiExtendedColors provides if (selected) extended.copy(hint = selectedHint) else extended,
+    ) {
     Row(
         modifier = Modifier
             .testTag("session-row-${row.id}")
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) sessionRowSelectedBackground(tokens) else Color.Transparent)
             .onGloballyPositioned { position = it }
             .pointerInput(row.id) {
                 awaitEachGesture {
@@ -1839,8 +1866,12 @@ private fun SessionRow(
                     onLongPress(row, at ?: Offset.Unspecified)
                 },
             )
-            // web: for assistive technology, the row says it has new activity (`sr-only`).
-            .semantics(mergeDescendants = true) { if (row.unread) stateDescription = newActivity }
+            // web: for assistive technology, the row says it has new activity (`sr-only`) — and
+            // which row is the open one (`aria-current="page"` → `selected`).
+            .semantics(mergeDescendants = true) {
+                if (row.unread) stateDescription = newActivity
+                if (selected) this.selected = true
+            }
             .padding(start = 10.dp, end = 8.dp, top = if (compact) 6.dp else 8.dp, bottom = if (compact) 6.dp else 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1859,7 +1890,24 @@ private fun SessionRow(
             if (!meta.isNullOrEmpty()) MetaLine(meta)
         }
     }
+    }
 }
+
+/**
+ * The current row's fill — web `.session-list-row:has(> .session-list-item[aria-current="page"])`
+ * (`index.css`): `color-mix(in srgb, var(--app-fg) 16%, var(--app-bg))`.
+ * The foreground at 16% over the canvas is the same paint: the row sits on
+ * that canvas, so the alpha composites over exactly the `--app-bg` term.
+ */
+internal fun sessionRowSelectedBackground(tokens: HapiTokenSet): Color = tokens.fg.copy(alpha = 0.16f)
+
+/**
+ * …and its `--app-hint`, which the web lifts to `color-mix(in srgb, var(--app-fg) 75%, var(--app-bg))`
+ * so the open row's quiet text (meta line, time, marks) reads as bright as
+ * its neighbours' titles.
+ */
+internal fun sessionRowSelectedHint(tokens: HapiTokenSet): Color =
+    tokens.fg.copy(alpha = 0.75f).compositeOver(tokens.bg)
 
 /** The agent's glyph in a 24px box (or 16px when [compact]), in the foreground color, its presence mark on the corner. */
 @Composable

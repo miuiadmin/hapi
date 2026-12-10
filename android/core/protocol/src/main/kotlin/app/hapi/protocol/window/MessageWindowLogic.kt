@@ -385,6 +385,12 @@ object MessageWindowLogic {
      * bumps too — an older-page response captured before this point must not
      * commit while the tail request is in flight, or a reset can mistake it
      * for concurrent SSE.
+     *
+     * [MessageWindowState.warning] is cleared — this attempt may be the one
+     * that works — but [MessageWindowState.loadFailed] is **not**: it is what
+     * keeps the failure notice (and its retrying button) up while the retry
+     * that follows a failed load is out, instead of trading it for the
+     * first-page skeleton and back.
      */
     fun beginTailSync(previous: MessageWindowState): MessageWindowState = previous.copy(
         syncGeneration = previous.syncGeneration + 1,
@@ -394,11 +400,17 @@ object MessageWindowLogic {
         warning = null,
     )
 
+    /**
+     * Web `finishTailSync`: settle the attempt [generation]. [warning] is
+     * this attempt's own verdict, so it also decides
+     * [MessageWindowState.loadFailed] — a warning failed the load, no warning
+     * retried it successfully (rows and all).
+     */
     fun finishTailSync(previous: MessageWindowState, generation: Long, warning: String?): MessageWindowState =
         if (previous.syncGeneration != generation) {
             previous
         } else {
-            previous.copy(isSyncingTail = false, warning = warning)
+            previous.copy(isSyncingTail = false, warning = warning, loadFailed = warning != null)
         }
 
     /**

@@ -110,6 +110,16 @@ data class MessageWindowState(
     val isSyncingTail: Boolean = false,
     val isLoadingMore: Boolean = false,
     val warning: String? = null,
+    /**
+     * The last tail sync failed (web `loadFailed`). [warning] alone cannot say
+     * it: a retry clears the warning the moment it starts, and the reader
+     * must keep the failure notice while its next attempt is out — the
+     * skeleton is the first page's alone. Set by [MessageWindowLogic.finishTailSync]
+     * from the warning it settles with, and left untouched by
+     * [MessageWindowLogic.beginTailSync], so a sync in flight still knows the
+     * load it is retrying had failed.
+     */
+    val loadFailed: Boolean = false,
     val viewMode: MessageViewMode = MessageViewMode.Tail,
     /** Local presentation policy, never persisted or sent to the hub. */
     val historyRetentionLimit: Int = HISTORY_WINDOW_SIZE,

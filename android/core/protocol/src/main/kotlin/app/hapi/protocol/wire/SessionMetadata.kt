@@ -105,6 +105,23 @@ data class SessionMetadata(
      * unknown); history actions are refused while set.
      */
     val conversationHistoryDiverged: Boolean? = null,
+    /**
+     * `metadata.claudeRewind` (`MetadataSchema`): the durable re-arm record of
+     * Claude's native rewind (`--resume-session-at`, v2.1.223+). Presence means
+     * the native branch is still pending — the hub already cut the transcript
+     * and the CLI keeps the boundary flag on every spawn until the dropped
+     * turns leave the native active chain — so the hub refuses every history
+     * RPC (fork/rewind) while it is set. Web `isConversationHistoryBlocked`
+     * (`MessageActions.tsx`) hides the same entries off it; the chat reads it
+     * through `claudeRewindPending` (`chat/ConversationHistoryActions.kt`).
+     *
+     * Kept as any JSON value on purpose: the hub's own schema closes this field
+     * with `.catch(undefined)`, so a malformed value — an older hub's shape, a
+     * garbage scalar — is dropped *alone*. Modeling it as a class would fail
+     * the whole metadata decode and take `path`, `host`, `flavor`, `machineId`
+     * and every other field with it.
+     */
+    val claudeRewind: JsonElement? = null,
     /** Hub-owned "translate my messages to English" toggle; written only via
      * `PATCH /api/sessions/:id {translateInput}`. Absent ⇒ off.
      */

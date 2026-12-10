@@ -38,6 +38,8 @@ import app.hapi.companion.feature.chat.trace.OpenTraceLegKind
 import app.hapi.companion.feature.chat.trace.SessionOpenTrace
 import app.hapi.companion.feature.chat.trace.SessionOpenTraceTracker
 import app.hapi.companion.ui.markdown.MarkdownRenderCache
+import app.hapi.data.store.AgyCatalogAnnouncements
+import app.hapi.data.store.AgyCatalogRefresh
 import app.hapi.data.store.BotApi
 import app.hapi.data.store.BotArchiveAfterRemoval
 import app.hapi.data.store.BotHomeChatGuard
@@ -602,6 +604,13 @@ data class ChatUiState(
     val isInitialLoading: Boolean,
     /** Initial load produced nothing and the last attempt failed → error state. */
     val loadFailed: Boolean,
+    /**
+     * The failed load's retry is out (web `MessageWindowLoadStatus`'s
+     * `retrying`): the failure notice stays — with its button saying so and
+     * disabled until the attempt settles — rather than trading it for the
+     * first-page skeleton and back. Never true together with [isInitialLoading].
+     */
+    val loadRetrying: Boolean = false,
     /** Tail sync warning — the connection/staleness banner. */
     val warning: String?,
     /** Bumps on tail-side content changes. */
@@ -1292,6 +1301,11 @@ class ChatViewModel(
     private val messageWindows: MessageWindowStores,
     private val sseEngine: SseEngine,
     private val syncTargets: SyncTargets,
+    /**
+     * `machine-agy-models-updated` fan-out ([AgyCatalogAnnouncements]): the model sheet's agy rows follow the
+     * machine's listing while the sheet is open (web `useAgyModels`, mounted only there). Null ⇒ no sheet listening.
+     */
+    private val agyCatalogs: AgyCatalogAnnouncements? = null,
     private val scope: CoroutineScope,
     private val drafts: ChatDrafts? = null,
     /** Attachment-reference drafts; null ⇒ tray never persists (tests/previews). */
@@ -2182,6 +2196,19 @@ class ChatViewModel(
      * because rename/delete share that flag and would cross-talk.
      */
     private val sendReopenFailure = MutableStateFlow(false)
+    /**
+     * `GET /api/sessions/:id` reads that are out for this session (web
+     * `useSession`'s `isFetching`). The inactive notice says "checking the
+     * session connection" while one is out over a session last seen stopped
+     * (`inactiveSessionBannerKey`, `web/src/lib/sessionResume.ts:77-83`) and
+     * goes back to the archived/disconnected copy the moment it settles —
+     * answered or not.
+     */
+    private val detailChecksInFlight = MutableStateFlow(0)
+    val inactiveChecking: StateFlow<Boolean> = detailChecksInFlight
+        .map { it > 0 }
+        .stateIn(scope, SharingStarted.Eagerly, false)
+
     private val reopenPendingState = MutableStateFlow(false)
 
     /** A reopen is in flight — the line above the composer says "restoring" (web `resuming`). */
@@ -2606,6 +2633,11 @@ class ChatViewModel(
         scope.launch { parkWhatTheAgentLeaves() }
         // The tasks are read when the chat opens (web: the panel's query is enabled with the page).
         sessionTasks?.refresh(sessionId)
+        // The machine announced a newer agy listing (web `applyAgyCatalogAnnouncement`): the sheet that is
+        // showing that machine's catalog reads it again — the rows change, the pick does not.
+        agyCatalogs?.let { announcements ->
+            scope.launch { announcements.refreshes.collect(::applyAgyCatalogRefresh) }
+        }
         scope.launch { askForTheCodexModelsWhenTheSessionMayListThem() }
         // A file added, taken away or moved is a touch of the composer.
         scope.launch {
@@ -2951,8 +2983,8 @@ class ChatViewModel(
     }
 
     private val historyPreviewSeq = AtomicLong(0L)
-    private var pendingPreviewRequest: Pair<String, String?>? = null
-    private var lastFailedPreviewRequest: Pair<String, String?>? = null
+    private var pendingPreviewRequest: Pair<HistoryIntent, String?>? = null
+    private var lastFailedPreviewRequest: Pair<HistoryIntent, String?>? = null
     private var historyThinkingObserver: Job? = null
     private var lastObservedThinking: Boolean? = null
 
@@ -4157,6 +4189,21 @@ class ChatViewModel(
     }
 
     /**
+     * The session's detail read with the notice's "checking" window around it:
+     * [inactiveChecking] is true for as long as the answer is out, whichever
+     * path asked (open, retry, resume, archive, config change) — the web's
+     * single query has one `isFetching` for all of them.
+     */
+    private suspend fun recheckSessionDetail(): Session {
+        detailChecksInFlight.update { it + 1 }
+        try {
+            return sessionStore.loadSessionDetail(sessionId)
+        } finally {
+            detailChecksInFlight.update { it - 1 }
+        }
+    }
+
+    /**
      * The session's detail, read once (web `useSession`'s query). Any failure
      * but one is the load-failure state with its retry. A 404 is its own word
      * (web `isSessionNotFoundError`: `retry: false`): the hub has no such
@@ -4165,7 +4212,7 @@ class ChatViewModel(
      */
     private suspend fun loadDetail() {
         try {
-            sessionStore.loadSessionDetail(sessionId)
+            recheckSessionDetail()
             detailLoadFailed.value = false
             mutableSessionNotFound.value = false
         } catch (cancellation: CancellationException) {
@@ -6154,7 +6201,7 @@ class ChatViewModel(
                     detail.metadata?.let { detail.copy(metadata = it.copy(translateInput = enabled)) } ?: detail
                 }
                 try {
-                    sessionStore.loadSessionDetail(sessionId)
+                    recheckSessionDetail()
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (_: Exception) {
@@ -6252,7 +6299,7 @@ class ChatViewModel(
                     // invalidates and refetches the session after archiving):
                     // best-effort — a failure here leaves SSE to bring truth.
                     try {
-                        sessionStore.loadSessionDetail(sessionId)
+                        recheckSessionDetail()
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: Exception) {
@@ -6268,7 +6315,7 @@ class ChatViewModel(
                     // a refetch that fails says nothing new; the failure
                     // dialog already spoke.
                     try {
-                        sessionStore.loadSessionDetail(sessionId)
+                        recheckSessionDetail()
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: Exception) {
@@ -6356,10 +6403,10 @@ class ChatViewModel(
                     val pending = pendingPreviewRequest
                     val legacy = historyDialog.value
                     if (current == null && pending == null && !historyPreviewLoading.value) return@collect
-                    val intent = current?.intent ?: pending?.first ?: when (legacy) {
-                        is PendingHistoryAction.ForkCurrent -> "current"
-                        is PendingHistoryAction.ForkAtMessage -> "message"
-                        is PendingHistoryAction.Rewind -> "rewind"
+                    val intent = current?.intent?.let(HistoryIntent::ofWire) ?: pending?.first ?: when (legacy) {
+                        is PendingHistoryAction.ForkCurrent -> HistoryIntent.CURRENT
+                        is PendingHistoryAction.ForkAtMessage -> HistoryIntent.MESSAGE
+                        is PendingHistoryAction.Rewind -> HistoryIntent.REWIND
                         null -> null
                     } ?: return@collect
                     val msgId = current?.messageLocalId ?: pending?.second ?: when (legacy) {
@@ -6379,31 +6426,31 @@ class ChatViewModel(
      */
     @MainThread
     fun requestForkCurrent() {
-        if (!historyRequestsAllowed()) return
+        if (!historyRequestsAllowed(HistoryIntent.CURRENT)) return
         historyPreviewStale.value = false
         fallbackForkTarget.value = null
-        fetchForkPreview("current", null)
+        fetchForkPreview(HistoryIntent.CURRENT, null)
     }
 
     /** Opens the fork-at-message preview (or legacy confirm dialog) for [messageLocalId]. */
     @MainThread
     fun requestForkAtMessage(messageLocalId: String) {
-        if (!historyRequestsAllowed()) return
+        if (!historyRequestsAllowed(HistoryIntent.MESSAGE)) return
         historyPreviewStale.value = false
         fallbackForkTarget.value = null
-        fetchForkPreview("message", messageLocalId)
+        fetchForkPreview(HistoryIntent.MESSAGE, messageLocalId)
     }
 
     /** Opens the rewind preview (or legacy confirm dialog) for [messageLocalId]. */
     @MainThread
     fun requestRewind(messageLocalId: String) {
-        if (!historyRequestsAllowed()) return
+        if (!historyRequestsAllowed(HistoryIntent.REWIND)) return
         historyPreviewStale.value = false
         fallbackForkTarget.value = null
-        fetchForkPreview("rewind", messageLocalId)
+        fetchForkPreview(HistoryIntent.REWIND, messageLocalId)
     }
 
-    private fun fetchForkPreview(intent: String, messageLocalId: String?) {
+    private fun fetchForkPreview(intent: HistoryIntent, messageLocalId: String?) {
         val seq = historyPreviewSeq.incrementAndGet()
         pendingPreviewRequest = intent to messageLocalId
         historyPreviewLoading.value = true
@@ -6412,14 +6459,14 @@ class ChatViewModel(
         scope.launch {
             try {
                 val response = withContext(workerContext) {
-                    api.forkPreview(sessionId, intent, messageLocalId)
+                    api.forkPreview(sessionId, intent.wire, messageLocalId)
                 }
                 if (seq != historyPreviewSeq.get()) return@launch
                 pendingPreviewRequest = null
                 lastFailedPreviewRequest = null
                 historyDialog.value = null
                 historyPreview.value = ForkPreviewUiState(
-                    intent = intent,
+                    intent = intent.wire,
                     messageLocalId = messageLocalId,
                     response = response,
                     view = buildForkPreviewView(response),
@@ -6443,16 +6490,16 @@ class ChatViewModel(
                     // Older hub without `/fork-preview`: fall back to the legacy confirm dialog.
                     historyPreview.value = null
                     historyDialog.value = when (intent) {
-                        "current" -> PendingHistoryAction.ForkCurrent
-                        "message" -> PendingHistoryAction.ForkAtMessage(messageLocalId.orEmpty())
-                        else -> PendingHistoryAction.Rewind(messageLocalId.orEmpty())
+                        HistoryIntent.CURRENT -> PendingHistoryAction.ForkCurrent
+                        HistoryIntent.MESSAGE -> PendingHistoryAction.ForkAtMessage(messageLocalId.orEmpty())
+                        HistoryIntent.REWIND -> PendingHistoryAction.Rewind(messageLocalId.orEmpty())
                     }
                 } else {
                     historyPreview.value = null
                     historyDialog.value = null
                     lastFailedPreviewRequest = intent to messageLocalId
                     historyPreviewError.value = ForkPreviewErrorUi(
-                        intent = intent,
+                        intent = intent.wire,
                         refusal = dialogRefusal(error),
                         canRetry = error !is ApiError,
                     )
@@ -6516,14 +6563,14 @@ class ChatViewModel(
             if (!historyActionPending.compareAndSet(expect = false, update = true)) return
             historyRefusal.value = null
             scope.launch {
-                if (preview.intent == "rewind") {
+                if (preview.intent == HistoryIntent.REWIND.wire) {
                     runHistoryRewind(
                         messageLocalId = preview.messageLocalId.orEmpty(),
                         boundary = preview.response.boundary,
                         fromPreview = preview,
                     )
                 } else {
-                    val messageLocalId = if (preview.intent == "message") preview.messageLocalId else null
+                    val messageLocalId = if (preview.intent == HistoryIntent.MESSAGE.wire) preview.messageLocalId else null
                     val latestCompleted = if (preview.response.mode == "latestCompleted") true else null
                     runHistoryFork(
                         messageLocalId = messageLocalId,
@@ -6587,17 +6634,32 @@ class ChatViewModel(
         historyRefusal.value = null
         historyPreviewStale.value = false
         fallbackForkTarget.value = messageLocalId
-        fetchForkPreview("message", messageLocalId)
+        fetchForkPreview(HistoryIntent.MESSAGE, messageLocalId)
     }
 
-    private fun historyRequestsAllowed(): Boolean {
+    /**
+     * Whether [intent] may be asked for right now — the ViewModel's half of
+     * the role × intent lock ([ChatHistoryGate.permits] is the row's half).
+     *
+     * A running turn refuses the current fork and rewind but not the codex
+     * message-level fork (web `allowForkWhileRunning`). An inactive session is
+     * left with the two archived views the web keeps: the DSH derived one
+     * while its source runner is online, and the codex inactive fork off the
+     * native id + machine binding (web `allowInactiveFork`) — neither offers
+     * a rewind, so that intent stops here.
+     */
+    private fun historyRequestsAllowed(intent: HistoryIntent): Boolean {
         if (historyActionPending.value || historyPreviewLoading.value) return false
         val detail = currentDetail() ?: return false
-        if (detail.thinking || terminalControlled(detail)) return false
+        if (terminalControlled(detail)) return false
+        val codex = currentFlavor() == "codex"
+        if (detail.thinking) return codex && intent == HistoryIntent.MESSAGE
+        if (detail.active) return true
+        if (intent == HistoryIntent.REWIND) return false
+        if (isInactiveCodexForkable(detail, currentSummary())) return true
         // The DSH historical view stays actionable on an archived session
         // while its source runner is online (web `dshHistoricalFork` bypass).
-        return detail.active
-            || (!dshHistoricalForkSuppressed.value && isDshHistoricalForkMachine(detail, machineStore.machines.value))
+        return !dshHistoricalForkSuppressed.value && isDshHistoricalForkMachine(detail, machineStore.machines.value)
     }
 
     /**
@@ -6631,7 +6693,8 @@ class ChatViewModel(
             if (fromPreview != null && error is ApiError && error.code == BOUNDARY_MOVED_CODE) {
                 historyPreviewStale.value = true
                 historyActionPending.value = false
-                fetchForkPreview(fromPreview.intent, fromPreview.messageLocalId)
+                HistoryIntent.ofWire(fromPreview.intent)
+                    ?.let { fetchForkPreview(it, fromPreview.messageLocalId) }
                 return
             }
             if (fromPreview != null && error is ApiError && currentDetail()?.metadata?.flavor == "dsh"
@@ -6690,7 +6753,8 @@ class ChatViewModel(
                 fromPreview != null && error is ApiError && error.code == BOUNDARY_MOVED_CODE -> {
                     historyPreviewStale.value = true
                     historyActionPending.value = false
-                    fetchForkPreview(fromPreview.intent, fromPreview.messageLocalId)
+                    HistoryIntent.ofWire(fromPreview.intent)
+                        ?.let { fetchForkPreview(it, fromPreview.messageLocalId) }
                     return
                 }
                 error is ApiError && error.code == REWIND_FALLBACK_CODE -> {
@@ -7624,7 +7688,7 @@ class ChatViewModel(
             if (store != null) {
                 launch { runCatching { store.syncTail(ensureAfterCurrent = true, allowingHistoryReset = true) } }
             }
-            launch { runCatching { sessionStore.loadSessionDetail(sessionId) } }
+            launch { runCatching { recheckSessionDetail() } }
         }
     }
 
@@ -7730,7 +7794,7 @@ class ChatViewModel(
                 // Another client may have consumed/withdrawn the proposal, even
                 // after a failure. Refresh without resubmitting an uncertain POST.
                 try {
-                    sessionStore.loadSessionDetail(sessionId)
+                    recheckSessionDetail()
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (_: Exception) {
@@ -8140,7 +8204,7 @@ class ChatViewModel(
      */
     private suspend fun reloadDetailBestEffort() {
         try {
-            withContext(wireDispatcher) { sessionStore.loadSessionDetail(sessionId) }
+            withContext(wireDispatcher) { recheckSessionDetail() }
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (_: Exception) {
@@ -8343,6 +8407,40 @@ class ChatViewModel(
             loadedFlavor = if (models.isNotEmpty()) "agy" else null,
             agyModels = models.takeIf { it.isNotEmpty() },
         )
+    }
+
+    /**
+     * Web `useAgyModels` under `applyAgyCatalogAnnouncement`: the machine published a newer catalog, so
+     * the sheet re-reads the rows — and only the rows. The pick lives on the session (`detail.model` /
+     * `detail.effort`), which nothing here touches. The sheet is the only thing that ever loads this
+     * catalog ([loadModelOptions]), so an announcement heard while it is closed asks for nothing.
+     */
+    private fun applyAgyCatalogRefresh(refresh: AgyCatalogRefresh) {
+        val detail = currentDetail() ?: return
+        val machineId = detail.metadata?.machineId ?: return
+        val announced = when (refresh) {
+            is AgyCatalogRefresh.Machine -> refresh.machineId
+            AgyCatalogRefresh.All -> machineId
+        }
+        if (announced != machineId) return
+        // Only a sheet that holds this machine's catalog: `loadedFlavor == "agy"` is the answer that filled it.
+        if (catalogs.value.loadedFlavor != "agy") return
+        val askedFor = machineId
+        scope.launch {
+            val response = try {
+                api.getMachineAgyModels(askedFor)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
+            }
+            val models = response?.takeIf { it.success }?.availableModels.orEmpty()
+            if (models.isEmpty()) return@launch
+            catalogs.update { current ->
+                // A sheet that closed (or moved to another flavor) meanwhile keeps what it holds.
+                if (current.loadedFlavor != "agy") current else current.copy(agyModels = models)
+            }
+        }
     }
 
     private val agyPresetCatalog: List<AgyModelSummary> =
@@ -8605,7 +8703,7 @@ class ChatViewModel(
                 // may have moved other fields since the optimistic write) — the
                 // web asks for the session again too — and say it was not
                 // confirmed, with a way to ask again (web `reportChangeNotConfirmed`).
-                runCatching { sessionStore.loadSessionDetail(sessionId) }
+                runCatching { recheckSessionDetail() }
                 notice(ChatNotice.ChangeNotConfirmed(configChangeRefusal(error)) { runConfigChange(optimistic, call) })
             } finally {
                 configOpPending.value = false
@@ -8875,6 +8973,10 @@ class ChatViewModel(
 
     private fun currentDetail(): Session? =
         sessionStore.currentDetail(sessionId)
+
+    /** The list row for this session, as the store holds it right now. */
+    private fun currentSummary(): SessionSummary? =
+        sessionStore.sessions.value.firstOrNull { it.id == sessionId }
 
     private fun currentFlavor(): String? =
         currentDetail()?.metadata?.flavor
@@ -9278,6 +9380,15 @@ class ChatViewModel(
         // syncGeneration 0 = no tail sync has even begun (the moment between
         // open and syncTail) — still "loading", never a flash of empty state.
         val syncSettled = !window.isSyncingTail && window.syncGeneration > 0
+        // The load failed and nothing has been read into the window (web
+        // `getMessageWindowLoadStatus`'s `failed` / `retrying` pair). The
+        // window's `loadFailed` is what survives the retry that clears
+        // `warning`; a failed detail read counts once a sync has at least run,
+        // so the moment between open and syncTail stays "loading" rather than
+        // blank.
+        val coldLoadFailed = window.loadFailed ||
+            window.warning != null ||
+            (inputs.detailLoadFailed && window.syncGeneration > 0)
         val flavor = inputs.detail?.metadata?.flavor ?: inputs.summary?.metadata?.flavor
         // Composer-strip context readout rides the session-level usage
         // projection; the window falls back to a flavor/model estimate when
@@ -9308,9 +9419,13 @@ class ChatViewModel(
             hasMore = window.hasMore,
             isLoadingOlder = window.isLoadingMore,
             isSyncingTail = window.isSyncingTail,
-            isInitialLoading = isEmpty && !syncSettled && window.warning == null,
-            loadFailed = isEmpty && syncSettled &&
-                (window.warning != null || inputs.detailLoadFailed),
+            // A failed load keeps its notice while the next attempt is out:
+            // the skeleton is the first page's alone (web `showSkeleton` is
+            // `loadStatus === 'loading'`, and a failed-then-retrying window
+            // reads `retrying`).
+            isInitialLoading = isEmpty && !syncSettled && !coldLoadFailed,
+            loadFailed = isEmpty && syncSettled && coldLoadFailed,
+            loadRetrying = isEmpty && window.isSyncingTail && coldLoadFailed,
             warning = window.warning,
             tailRevision = window.tailRevision,
             historyVersion = window.historyVersion,
@@ -9361,13 +9476,21 @@ class ChatViewModel(
     }
 
     /**
-     * Session-level fork/rewind availability (web `MessageActions` gating):
-     * capabilities from the session detail, per-message boundary flags from
-     * `metadata.conversationHistoryPoints`, and the latest completed
-     * boundary computed over the visible blocks. Locked while thinking or
-     * while a history RPC is in flight (`actionsLocked`); unavailable for
-     * inactive, terminal-controlled, or history-diverged sessions. All-off
-     * when the flavor reports no conversation-history capabilities.
+     * Session-level fork/rewind availability (web `UserMessage.tsx` /
+     * `MessageActions.tsx` gating): capabilities from the session detail,
+     * per-message boundary flags from `metadata.conversationHistoryPoints`,
+     * and the latest completed boundary computed over the visible blocks.
+     * The lock is role × intent ([ChatHistoryGate.permits]): a history RPC in
+     * flight or a running turn takes the rows down, except the running codex
+     * turn's latest-completed message fork ([ChatHistoryGate.allowForkWhileRunning],
+     * web `allowForkWhileRunning`). Unavailable for terminal-controlled
+     * sessions, for history-diverged ones, and — outside the DSH-derived view —
+     * while a Claude rewind intent is pending (web `isConversationHistoryBlocked`).
+     * All-off when the flavor reports no conversation-history capabilities.
+     *
+     * Inactive sessions: web `allowInactiveFork` keeps an archived codex
+     * session forkable off its native id + machine binding alone, both fork
+     * modes and no rewind; every other inactive session stays dark.
      *
      * DSH: old wrappers persist no conversation-history capability or points,
      * so the gate is derived live (web `dshFork` lib) — flavor + native dsh id
@@ -9375,14 +9498,19 @@ class ChatViewModel(
      * message fork only (no current fork, no rewind), anchored at invoked user
      * rows with a completed round before them; assistant rows map to the next
      * user row. An archived session keeps the entries while its source runner
-     * is online.
+     * is online. The Claude rewind intent never touches this view: it is
+     * Claude's own re-arm record, and the web's derived DSH gate carries no
+     * such condition.
      */
     private fun buildHistoryGate(inputs: PipelineInputs, visibleBlocks: List<VisibleChatBlock>): ChatHistoryGate {
         val detail = inputs.detail ?: return ChatHistoryGate()
         val metadata = detail.metadata ?: return ChatHistoryGate()
+        val flavor = metadata.flavor ?: inputs.summary?.metadata?.flavor
         val capabilities = metadata.capabilities?.conversationHistory
         val dshHistorical = !inputs.dshHistoricalForkSuppressed
             && isDshHistoricalForkMachine(detail, inputs.machines)
+        val inactiveCodexFork = !dshHistorical && isInactiveCodexForkable(detail, inputs.summary)
+        val claudeRewind = metadata.claudeRewindPending()
         val dshPoints = if (dshHistorical) deriveDshHistoryPoints(visibleBlocks) else null
         var forkCurrent = capabilities?.forkCurrent == true
         var forkAtMessage = capabilities?.forkAtMessage == true
@@ -9395,6 +9523,13 @@ class ChatViewModel(
             forkAtMessage = true
             historyPoints = dshPoints ?: emptyMap()
             assistantForkAnchors = resolveAssistantForkAnchors(visibleBlocks, dshPoints)
+        } else if (inactiveCodexFork) {
+            // Web `SessionChat.tsx` `allowInactiveFork` → the thread's
+            // `history` becomes `{ forkCurrent, forkAtMessage }` outright,
+            // whatever capabilities the archived session still carries.
+            forkCurrent = true
+            forkAtMessage = true
+            rewindToMessage = false
         }
         if (!forkCurrent && !forkAtMessage && !rewindToMessage) {
             return ChatHistoryGate()
@@ -9411,11 +9546,34 @@ class ChatViewModel(
             ),
             dshHistorical = dshHistorical,
             assistantForkAnchors = assistantForkAnchors,
-            available = (detail.active || dshHistorical)
+            available = (detail.active || dshHistorical || inactiveCodexFork)
                 && !terminalControlled(detail)
-                && metadata.conversationHistoryDiverged != true,
-            locked = detail.thinking || inputs.historyActionPending,
+                && metadata.conversationHistoryDiverged != true
+                && (dshHistorical || !claudeRewind),
+            actionPending = inputs.historyActionPending,
+            running = detail.thinking,
+            // Web `UserMessage.tsx`: `showHistoricalFork && flavor === 'codex'`.
+            allowForkWhileRunning = detail.thinking && flavor == "codex",
         )
+    }
+
+    /**
+     * Web `SessionChat.tsx` `allowInactiveFork`: an inactive codex session is
+     * forkable when it still has a native session id and a machine binding —
+     * `sessionInactive && flavor === 'codex' && codexSessionId && machineId`.
+     * The very evidence the list row forks an archived session off
+     * (`SessionSummary.listForkMode` → [SessionListForkMode.Archived] read off
+     * `metadata.agentSessionId`, which projects the codex native id), so the
+     * list and the chat never disagree about the same row.
+     */
+    private fun isInactiveCodexForkable(detail: Session, summary: SessionSummary?): Boolean {
+        val metadata = detail.metadata ?: return false
+        if (detail.active) return false
+        val flavor = metadata.flavor ?: summary?.metadata?.flavor
+        if (flavor != "codex") return false
+        val agentSessionId = metadata.codexSessionId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: summary?.metadata?.agentSessionId?.trim()?.takeIf { it.isNotEmpty() }
+        return agentSessionId != null && !metadata.machineId.isNullOrBlank()
     }
 
     // Web's assistant-ui drops blank reasoning parts; hide them before native

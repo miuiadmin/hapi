@@ -204,8 +204,19 @@ class FilesViewModel(
     /** Caps concurrent `listDirectory` RPCs when restoring expanded trees or refreshing. */
     private val restoreDirSemaphore = Semaphore(MAX_CONCURRENT_DIR_LOADS)
 
+    /**
+     * The page entered (web: the files route's queries mounting, `DirectoryTree`
+     * with them). The first entry reads everything it shows; every later entry
+     * reads what the open tab shows again **in the background** — the rows in
+     * hand stay put while the answer is out (a `useQuery` remount refetches with
+     * its cached `data`, never a skeleton), and the expanded folders and every
+     * list's scroll place are left as they were. See [refreshCurrentTab].
+     */
     fun start() {
-        if (started) return
+        if (started) {
+            refreshCurrentTab()
+            return
+        }
         started = true
         refreshChanges()
         loadDirectory(ROOT)
@@ -255,14 +266,41 @@ class FilesViewModel(
         }
     }
 
+    /**
+     * Re-entry into the page: the tab that is showing is read again without
+     * anything on screen moving first (web `files.tsx` remount + `DirectoryTree`'s
+     * per-folder queries refetching on mount).
+     */
+    private fun refreshCurrentTab() {
+        when (tabState.value) {
+            FilesTab.CHANGES -> scope.launch { loadChanges(background = true) }
+            FilesTab.DIRECTORIES -> {
+                // DirectoryTree is mounted root-first: a re-entry re-lists the
+                // root as well as every folder the operator left open.
+                loadDirectory(ROOT, throttle = true, keepEntries = true)
+                for (path in expanded.value - ROOT) loadDirectory(path, throttle = true, keepEntries = true)
+            }
+        }
+    }
+
     // ------------------------------------------------------------- changes --
 
     fun refreshChanges() {
         scope.launch { loadChanges() }
     }
 
-    private suspend fun loadChanges() {
-        changesState.update { it.copy(loading = true, error = null) }
+    /**
+     * [background] is the re-entry read: the list in hand is not taken down for
+     * it — no `loading` over rows that are showing, and a failed read leaves
+     * them with the banner beside them (react-query keeps `data` through a
+     * failed refetch and surfaces the error on top of it).
+     */
+    private suspend fun loadChanges(background: Boolean = false) {
+        val shown = changesState.value
+        val keepList = background && shown.status != null
+        if (!keepList) {
+            changesState.update { it.copy(loading = true, error = null) }
+        }
 
         // Web `useGitStatusFiles`: a status that did not come is an error and no list; the words are `formatGitStatusError`'s.
         val statusResult = try {
@@ -270,11 +308,15 @@ class FilesViewModel(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            changesState.value = ChangesUiState(loading = false, status = null, error = formatGitStatusError(e.message, strings))
+            changesState.value = failedChanges(formatGitStatusError(e.message, strings), keepList, shown)
             return
         }
         if (!statusResult.success) {
-            changesState.value = ChangesUiState(loading = false, status = null, error = formatGitStatusError(statusResult.error ?: statusResult.stderr, strings))
+            changesState.value = failedChanges(
+                formatGitStatusError(statusResult.error ?: statusResult.stderr, strings),
+                keepList,
+                shown,
+            )
             return
         }
 
@@ -309,6 +351,10 @@ class FilesViewModel(
             error = errors.joinToString(" ").ifEmpty { null },
         )
     }
+
+    /** A status that did not come: the list it had stays (a background read), or is replaced by the failure. */
+    private fun failedChanges(error: String, keepList: Boolean, shown: ChangesUiState): ChangesUiState =
+        if (keepList) shown.copy(loading = false, error = error) else ChangesUiState(loading = false, status = null, error = error)
 
     private fun describeNumstatFailure(
         result: GitCommandResponse?,
@@ -368,9 +414,14 @@ class FilesViewModel(
         for (path in expanded.value) loadDirectory(path, throttle = true)
     }
 
-    private fun loadDirectory(path: String, throttle: Boolean = false) {
-        nodes.update { it + (path to DirNode()) }
-        rebuildBrowse()
+    private fun loadDirectory(path: String, throttle: Boolean = false, keepEntries: Boolean = false) {
+        // A re-entry read leaves the folder exactly as it is until its answer lands:
+        // no placeholder row, no skeleton, no rebuild (so nothing re-measures above
+        // the list's scroll place either).
+        if (!keepEntries || nodes.value[path] == null) {
+            nodes.update { it + (path to DirNode()) }
+            rebuildBrowse()
+        }
         scope.launch {
             val fetch: suspend () -> DirNode = {
                 try {

@@ -52,6 +52,12 @@ class StoreSyncTargets(
      */
     private val tasks: SessionTaskStore? = null,
     private val bots: BotStore? = null,
+    /**
+     * The agy catalogs pickers still hold (`machine-agy-models-updated`, and
+     * the full re-read a gap handshake owes them, web `refreshAllAgyCatalogs`).
+     * null ⇒ announcements are dropped (tests without a picker).
+     */
+    private val agyCatalogs: AgyCatalogAnnouncements? = null,
     internal val resyncQueue: GapResyncQueue = GapResyncQueue(scope),
 ) : SyncTargets {
 
@@ -174,6 +180,16 @@ class StoreSyncTargets(
         onToastEvent(event)
     }
 
+    /**
+     * Web `applyAgyCatalogAnnouncement` in `useSSE.ts:1263-1265`: the machine's
+     * cached listing moved, so every picker showing that machine reads it
+     * again. Debounced per machine, and only pickers that are open collect it —
+     * an announcement for a machine no form has open asks for nothing.
+     */
+    override fun onAgyModelsUpdated(machineId: String) {
+        agyCatalogs?.announce(machineId)
+    }
+
     override fun onHandshake(scope: SseSubscriptionKey, subscriptionId: String?) {
         onHandshakeEvent(scope, subscriptionId)
     }
@@ -280,6 +296,19 @@ class StoreSyncTargets(
                                 )
                             }
                         }
+                    }
+                    // Web `App.tsx:479` (`refreshAllAgyCatalogs`): the announcements made
+                    // during the gap are gone, so every agy catalog still open is read again —
+                    // the one correction those pickers get, on either pipe's gap.
+                    val announcements = agyCatalogs
+                    if (announcements != null) {
+                        add(
+                            GapResyncTask(
+                                key = "agy-catalogs",
+                                priority = GapResyncPriority.NORMAL,
+                                run = { announcements.announceAll() },
+                            ),
+                        )
                     }
                 }
                 val jobs = resyncQueue.enqueueBatch(batch)

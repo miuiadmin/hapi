@@ -54,7 +54,8 @@ interface SyncTargets {
      * (`machine-agy-models-updated`; web cancels + invalidates its
      * `machine-agy-models` query in `applyAgyCatalogAnnouncement`). Clients
      * refetch `GET /api/machines/:id/agy-models` — the create form refetches
-     * on open/machine switch, so the default is a no-op.
+     * on open/machine switch, so the default is a no-op. Only a picker that is
+     * open for [machineId] asks again (`AgyCatalogAnnouncements`).
      */
     fun onAgyModelsUpdated(machineId: String) {}
 

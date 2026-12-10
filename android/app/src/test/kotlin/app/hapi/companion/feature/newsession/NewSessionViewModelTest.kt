@@ -3,6 +3,7 @@
 package app.hapi.companion.feature.newsession
 
 import app.hapi.data.api.ApiError
+import app.hapi.data.store.AgyCatalogAnnouncements
 import app.hapi.data.store.MachineListStore
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPrefs
 import app.hapi.protocol.catalog.AgentFlavor
@@ -1084,6 +1085,7 @@ class NewSessionViewModelTest {
         initialMachineId: String? = null,
         scope: CoroutineScope = newVmScope(),
         browserPrefs: DirectoryBrowserPrefs? = null,
+        agyCatalogs: AgyCatalogAnnouncements? = null,
     ): NewSessionViewModel = NewSessionViewModel(
         gateway = gateway,
         machineStore = machines,
@@ -1091,7 +1093,19 @@ class NewSessionViewModelTest {
         scope = scope,
         initialMachineId = initialMachineId,
         browserPrefs = browserPrefs,
+        agyCatalogs = agyCatalogs,
     )
+
+    /** An announcements bus on the test scheduler, as `HubGraph` builds it on the hub's scope. */
+    private fun kotlinx.coroutines.test.TestScope.agyAnnouncements(debounceMs: Long = 20): AgyCatalogAnnouncements =
+        AgyCatalogAnnouncements(CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)), debounceMs)
+
+    /** Lets the announcement's window close and the form's re-read land. */
+    private fun kotlinx.coroutines.test.TestScope.settleAnnouncement(debounceMs: Long = 20) {
+        advanceTimeBy(debounceMs + 1)
+        runCurrent()
+        advanceUntilIdle()
+    }
 
     @Test
     fun `browser show-hidden restores from prefs and persists toggles`() = runTest {
@@ -2080,6 +2094,123 @@ class NewSessionViewModelTest {
         val ready = vm.uiState.value.agy
         assertTrue(ready is AgyUi.Ready)
         assertEquals("auto", ready.selected)
+    }
+
+    // ---------------------------------- machine's agy catalog announcements --
+
+    @Test
+    fun `a machine announcement re-reads the open agy catalog and leaves the pick alone`() = runTest {
+        val gateway = FakeGateway().apply {
+            agyResults = mutableListOf(agySuccess(AgyModelSummary(modelId = "gemini-3.7-flash-high", name = null)))
+        }
+        val announcements = agyAnnouncements()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs(), agyCatalogs = announcements)
+        advanceUntilIdle()
+        vm.setAgent("agy")
+        advanceUntilIdle()
+        assertEquals(listOf("m1" to false), gateway.agyCalls)
+
+        // The user's pick, then the machine publishes a newer listing (web `machine-agy-models-updated`).
+        vm.setModel("gemini-3.7-flash-high")
+        advanceUntilIdle()
+        gateway.agyResults = mutableListOf(
+            agySuccess(AgyModelSummary(modelId = "gemini-3.8-flash-high", name = "Gemini 3.8 Flash (High)")),
+        )
+        announcements.announce("m1")
+        settleAnnouncement()
+
+        // The rows came again, without the cache skip and without a retry's flag…
+        assertEquals(listOf("m1" to false, "m1" to false), gateway.agyCalls)
+        assertFalse((vm.uiState.value.agy as AgyUi.Ready).fetching)
+        val ready = vm.uiState.value.agy
+        assertTrue(ready is AgyUi.Ready)
+        assertEquals(listOf("auto", "gemini-3.7-flash-high", "gemini-3.8-flash-high"), ready.options.map { it.value })
+        // …and the pick did not move: the model the catalog no longer lists stays selected.
+        assertEquals("gemini-3.7-flash-high", ready.selected)
+        assertEquals("gemini-3.7-flash-high", vm.uiState.value.form.model)
+    }
+
+    @Test
+    fun `an announcement for another machine asks for nothing`() = runTest {
+        val gateway = FakeGateway().apply {
+            agyResults = mutableListOf(agySuccess(AgyModelSummary(modelId = "gemini-3.7-flash-high", name = null)))
+        }
+        val announcements = agyAnnouncements()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs(), agyCatalogs = announcements)
+        advanceUntilIdle()
+        vm.setAgent("agy")
+        advanceUntilIdle()
+        assertEquals(listOf("m1" to false), gateway.agyCalls)
+
+        announcements.announce("m2")
+        settleAnnouncement()
+
+        assertEquals(listOf("m1" to false), gateway.agyCalls)
+    }
+
+    @Test
+    fun `an announcement heard while the form is not on agy asks for nothing`() = runTest {
+        val gateway = FakeGateway().apply {
+            agyResults = mutableListOf(agySuccess(AgyModelSummary(modelId = "gemini-3.7-flash-high", name = null)))
+        }
+        val announcements = agyAnnouncements()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs(), agyCatalogs = announcements)
+        advanceUntilIdle()
+        // Claude is the form's agent: no agy picker is open, so no catalog is held.
+        assertTrue(vm.uiState.value.agy is AgyUi.Hidden)
+        announcements.announce("m1")
+        settleAnnouncement()
+        assertEquals(emptyList(), gateway.agyCalls)
+
+        // A gap reads every catalog its holders show — still none here.
+        announcements.announceAll()
+        settleAnnouncement()
+        assertEquals(emptyList(), gateway.agyCalls)
+    }
+
+    @Test
+    fun `a gap reads the open catalog of the picked machine`() = runTest {
+        val gateway = FakeGateway().apply {
+            agyResults = mutableListOf(
+                agySuccess(AgyModelSummary(modelId = "gemini-3.7-flash-high", name = null)),
+                agySuccess(AgyModelSummary(modelId = "gemini-3.8-flash-high", name = null)),
+            )
+        }
+        val announcements = agyAnnouncements()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs(), agyCatalogs = announcements)
+        advanceUntilIdle()
+        vm.setAgent("agy")
+        advanceUntilIdle()
+        assertEquals(listOf("m1" to false), gateway.agyCalls)
+
+        announcements.announceAll()
+        settleAnnouncement()
+
+        assertEquals(listOf("m1" to false, "m1" to false), gateway.agyCalls)
+        val ready = vm.uiState.value.agy
+        assertTrue(ready is AgyUi.Ready)
+        assertEquals(listOf("auto", "gemini-3.8-flash-high"), ready.options.map { it.value })
+    }
+
+    @Test
+    fun `an announcement read that fails keeps the rows in hand`() = runTest {
+        val gateway = FakeGateway().apply {
+            agyResults = mutableListOf(agySuccess(AgyModelSummary(modelId = "gemini-3.7-flash-high", name = null)))
+        }
+        val announcements = agyAnnouncements()
+        val vm = buildViewModel(gateway, FakeMachineStore(listOf(machine("m1"))), FakePrefs(), agyCatalogs = announcements)
+        advanceUntilIdle()
+        vm.setAgent("agy")
+        advanceUntilIdle()
+
+        gateway.agyResults = mutableListOf(AgyModelsResponse(success = false, error = "hub said no"))
+        announcements.announce("m1")
+        settleAnnouncement()
+
+        // A failed re-read is not an error wall over a catalog that is showing.
+        val ready = vm.uiState.value.agy
+        assertTrue(ready is AgyUi.Ready)
+        assertEquals(listOf("auto", "gemini-3.7-flash-high"), ready.options.map { it.value })
     }
 
     @Test

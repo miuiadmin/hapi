@@ -1,11 +1,19 @@
 package app.hapi.companion.feature.chat
 
 import app.hapi.data.api.ApiError
+import app.hapi.protocol.wire.HapiJson
+import app.hapi.protocol.wire.SessionMetadata
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * [messageHistoryActions] — the per-row fork/rewind gating port of the web
@@ -22,7 +30,6 @@ class ConversationHistoryActionsTest {
         historyPoints = mapOf("lm-1" to true, "lm-2" to true),
         latestBoundaryKey = "user-text:u2",
         available = true,
-        locked = false,
     )
 
     // ---------------------------------------------------------------- user --
@@ -93,8 +100,8 @@ class ConversationHistoryActionsTest {
     // ----------------------------------------------------------------- off --
 
     @Test
-    fun `locked gate hides every action`() {
-        val actions = messageHistoryActions("user", "lm-1", "user-text:u1", fullGate.copy(locked = true))
+    fun `an action in flight hides every action`() {
+        val actions = messageHistoryActions("user", "lm-1", "user-text:u1", fullGate.copy(actionPending = true))
         assertTrue(actions.isEmpty)
     }
 
@@ -127,7 +134,6 @@ class ConversationHistoryActionsTest {
         dshHistorical = true,
         assistantForkAnchors = mapOf("agent-text:a1:0" to "lm-2", "agent-text:a2:0" to "lm-3"),
         available = true,
-        locked = false,
     )
 
     @Test
@@ -207,6 +213,139 @@ class ConversationHistoryActionsTest {
                 ApiError.from(404, """{"error":"Historical fork is not supported for this session"}"""),
             ),
         )
+    }
+
+    // --------------------------------------------- running codex fork --
+
+    /**
+     * Web `allowForkWhileRunning` (`UserMessage.tsx`): a running codex turn
+     * keeps the *message-level* fork — anchored before the latest completed
+     * round, never from the live tail — and nothing else.
+     */
+    private val runningCodexGate = fullGate.copy(running = true, allowForkWhileRunning = true)
+
+    @Test
+    fun `running codex forks before the latest completed turn`() {
+        // A user-only finished turn is the latest completed boundary while the
+        // next one runs; the row offers the message fork, not the current one.
+        val actions = messageHistoryActions("user", "lm-2", "user-text:u2", runningCodexGate)
+        assertEquals(HistoryActionKind.ForkAtMessage, actions.fork)
+        assertFalse(actions.rewind, "web draws the rewind only when the thread is idle")
+    }
+
+    @Test
+    fun `running codex keeps nothing on a boundary without a native point`() {
+        // No native point ⇒ no historical fork, and the current fork stays off
+        // while the turn runs.
+        val actions = messageHistoryActions("user", null, "user-text:u2", runningCodexGate)
+        assertTrue(actions.isEmpty)
+    }
+
+    @Test
+    fun `running codex still hides the assistant rows`() {
+        val gate = runningCodexGate.copy(latestBoundaryKey = "agent-text:a1", assistantForkAnchors = mapOf("agent-text:a1" to "lm-2"))
+        assertTrue(messageHistoryActions("assistant", null, "agent-text:a1", gate).isEmpty)
+    }
+
+    @Test
+    fun `a running turn without the codex exception hides every row`() {
+        // Every other flavor at runtime: web's `!threadIsRunning` guards leave
+        // no button, current fork and rewind included.
+        val gate = fullGate.copy(running = true)
+        assertTrue(messageHistoryActions("user", "lm-2", "user-text:u2", gate).isEmpty)
+        assertTrue(messageHistoryActions("user", "lm-1", "user-text:u1", gate).isEmpty)
+        val assistantGate = gate.copy(latestBoundaryKey = "agent-text:a1")
+        assertTrue(messageHistoryActions("assistant", null, "agent-text:a1", assistantGate).isEmpty)
+    }
+
+    // ----------------------------------------- archived codex inactive fork --
+
+    @Test
+    fun `an inactive codex gate keeps both forks and no rewind`() {
+        // Web `SessionChat.tsx` `allowInactiveFork` → `history` is
+        // `{ forkCurrent, forkAtMessage }`; the hub needs no capability flags.
+        val gate = ChatHistoryGate(
+            forkCurrent = true,
+            forkAtMessage = true,
+            historyPoints = mapOf("lm-1" to true, "lm-2" to true),
+            latestBoundaryKey = "user-text:u2",
+            available = true,
+        )
+        assertEquals(
+            HistoryActionKind.ForkCurrent,
+            messageHistoryActions("user", "lm-2", "user-text:u2", gate).fork,
+        )
+        val older = messageHistoryActions("user", "lm-1", "user-text:u1", gate)
+        assertEquals(HistoryActionKind.ForkAtMessage, older.fork)
+        assertFalse(older.rewind)
+    }
+
+    // ------------------------------------------- claude rewind intent gate --
+
+    /** The record the hub writes (`MetadataSchema.claudeRewind`). */
+    private fun rewindIntent() = buildJsonObject {
+        put("targetLocalId", "local-1")
+        put("truncateFromLocalId", "local-1")
+        put("keepBoundary", "boundary-uuid")
+        put("droppedPrompts", JsonArray(listOf(JsonPrimitive("prompt-uuid"))))
+    }
+
+    private fun metadataWithRewind(rewind: JsonElement?): SessionMetadata = SessionMetadata(
+        path = "/repo/app",
+        host = "devbox",
+        flavor = "claude",
+        claudeRewind = rewind,
+    )
+
+    @Test
+    fun `a rewind intent blocks history mutations`() {
+        // Web `isConversationHistoryBlocked`: diverged OR claudeRewind.
+        assertTrue(metadataWithRewind(rewindIntent()).claudeRewindPending())
+    }
+
+    @Test
+    fun `no rewind intent reads as clear`() {
+        assertFalse(metadataWithRewind(null).claudeRewindPending())
+        assertFalse(metadataWithRewind(JsonPrimitive(false)).claudeRewindPending())
+        assertFalse(metadataWithRewind(JsonObject(emptyMap())).claudeRewindPending())
+    }
+
+    @Test
+    fun `a legacy-shaped or garbage rewind value reads as clear instead of blocking`() {
+        // An older hub's shape (`requestedLocalId`/`phase`/`operationId`) is
+        // what `MetadataSchema.catch(undefined)` drops; so is a bare scalar.
+        val legacy = buildJsonObject {
+            put("operationId", "op-1")
+            put("phase", "pending")
+            put("requestedLocalId", "local-1")
+            put("truncateFromLocalId", "local-1")
+            put("keepBoundary", "boundary-uuid")
+            put("cutoffSeq", 7)
+        }
+        assertFalse(metadataWithRewind(legacy).claudeRewindPending())
+        assertFalse(metadataWithRewind(JsonPrimitive("legacy")).claudeRewindPending())
+        assertFalse(metadataWithRewind(JsonArray(emptyList())).claudeRewindPending())
+        // A half record is not the intent either: every id must be a non-blank string.
+        val half = buildJsonObject {
+            put("targetLocalId", "  ")
+            put("truncateFromLocalId", "local-1")
+            put("keepBoundary", "boundary-uuid")
+        }
+        assertFalse(metadataWithRewind(half).claudeRewindPending())
+    }
+
+    @Test
+    fun `a garbage rewind value still decodes the whole metadata`() {
+        // The field is any JSON value on purpose: a bad one must not take
+        // `path`, `host`, `flavor` or `machineId` down with it.
+        val decoded = HapiJson.decodeFromString<SessionMetadata>(
+            """{"path":"/repo/app","host":"devbox","flavor":"claude","machineId":"m-1","claudeRewind":"legacy"}""",
+        )
+        assertEquals("/repo/app", decoded.path)
+        assertEquals("devbox", decoded.host)
+        assertEquals("claude", decoded.flavor)
+        assertEquals("m-1", decoded.machineId)
+        assertFalse(decoded.claudeRewindPending())
     }
 
     // ------------------------------------------------ rewind error classes --

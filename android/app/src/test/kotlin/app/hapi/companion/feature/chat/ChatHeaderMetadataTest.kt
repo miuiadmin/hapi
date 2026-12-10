@@ -92,4 +92,19 @@ class ChatHeaderMetadataTest {
         assertEquals(InactiveSessionBanner.AUTO_RESUME, inactiveSessionBanner(false, archived = true, canResume = true))
         assertEquals(InactiveSessionBanner.CANNOT_RESUME, inactiveSessionBanner(false, archived = true, canResume = false))
     }
+
+    @Test
+    fun `a re-checked stopped session says it is checking the connection`() {
+        // Web `sessionResume.ts:77-83`: `checking` comes before every other stop
+        // verdict, because the read is exactly the question of whether the
+        // archived/disconnected copy still holds.
+        assertEquals(InactiveSessionBanner.CHECKING, inactiveSessionBanner(false, archived = false, canResume = true, checking = true))
+        assertEquals(InactiveSessionBanner.CHECKING, inactiveSessionBanner(false, archived = false, canResume = false, checking = true))
+        assertEquals(InactiveSessionBanner.CHECKING, inactiveSessionBanner(false, archived = true, canResume = false, checking = true))
+    }
+
+    @Test
+    fun `a live session stays quiet even while it is read again`() {
+        assertNull(inactiveSessionBanner(active = true, archived = false, canResume = true, checking = true))
+    }
 }

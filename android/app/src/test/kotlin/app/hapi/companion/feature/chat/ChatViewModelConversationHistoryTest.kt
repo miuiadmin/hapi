@@ -17,6 +17,7 @@ import app.hapi.protocol.wire.SessionMetadata
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -27,6 +28,8 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
@@ -132,6 +135,11 @@ private fun historyDetail(
     diverged: Boolean? = null,
     agentState: AgentState? = null,
     activeTurnStartedAt: Long? = null,
+    flavor: String = "codex",
+    codexSessionId: String? = null,
+    machineId: String? = null,
+    lifecycleState: String? = null,
+    claudeRewind: JsonElement? = null,
 ): Session = Session(
     id = SESSION_ID,
     namespace = "default",
@@ -142,10 +150,14 @@ private fun historyDetail(
     metadata = SessionMetadata(
         path = "/repo/app",
         host = "devbox",
-        flavor = "codex",
+        flavor = flavor,
+        machineId = machineId,
+        codexSessionId = codexSessionId,
+        lifecycleState = lifecycleState,
         capabilities = SessionCapabilities(conversationHistory = capabilities),
         conversationHistoryPoints = points,
         conversationHistoryDiverged = diverged,
+        claudeRewind = claudeRewind,
     ),
     metadataVersion = 1,
     agentState = agentState,
@@ -217,11 +229,187 @@ class ChatViewModelConversationHistoryTest {
         val h = historyHarness(this, api, historyDetail(thinking = true))
         h.startWithTurn()
 
-        assertTrue(h.viewModel.uiState.first { it.blocks.isNotEmpty() }.historyGate.locked)
+        val gate = h.viewModel.uiState.first { it.blocks.isNotEmpty() }.historyGate
+        assertTrue(gate.locked)
+        // The current fork and the rewind are refused while the turn runs; the
+        // codex message fork is the one intent `allowForkWhileRunning` keeps.
+        assertFalse(gate.permits("user", HistoryIntent.CURRENT))
+        assertFalse(gate.permits("user", HistoryIntent.REWIND))
         h.viewModel.requestForkCurrent()
         h.viewModel.requestRewind("u-local-1")
         runCurrent()
         assertNull(h.viewModel.conversationHistory.value.dialog)
+        assertTrue(api.previewCalls.value.isEmpty())
+        h.viewModel.stop()
+    }
+
+    // ------------------------------------------------- running codex fork --
+
+    /**
+     * A running turn with two prompts: the first prompt's round is the latest
+     * completed boundary, so its user row keeps the message fork while the
+     * second one runs (web `allowForkWhileRunning`).
+     */
+    private suspend fun Harness.startWithRunningSecondPrompt(): ChatHistoryGate {
+        api.tailResponses += MessagesResponse(
+            listOf(userRow("u1", "u-local-1", 1_000), userRow("u2", "u-local-2", 3_000)),
+            page("latest", hasMore = false),
+        )
+        viewModel.start()
+        val state = viewModel.uiState.first { it.blocks.isNotEmpty() }
+        return state.historyGate
+    }
+
+    @Test
+    fun `a running codex turn keeps the latest completed message fork`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(
+            this,
+            api,
+            // The running prompt is not a completed boundary: only the first is a point.
+            historyDetail(thinking = true, points = mapOf("u-local-1" to true)),
+        )
+        val gate = h.startWithRunningSecondPrompt()
+
+        assertTrue(gate.available)
+        assertTrue(gate.locked)
+        assertTrue(gate.allowForkWhileRunning)
+        assertEquals("user-text:u1", gate.latestBoundaryKey)
+        // The latest completed user row forks before itself — never from the live tail.
+        val completed = messageHistoryActions("user", "u-local-1", "user-text:u1", gate)
+        assertEquals(HistoryActionKind.ForkAtMessage, completed.fork)
+        assertFalse(completed.rewind, "web draws the rewind only when the thread is idle")
+        // The running prompt has no completed round to fork, and no other intent survives.
+        assertTrue(messageHistoryActions("user", "u-local-2", "user-text:u2", gate).isEmpty)
+
+        // The request itself is let through: the preview is asked for the boundary row.
+        api.previewResponses.addLast(Result.success(messagePreview()))
+        h.viewModel.requestForkAtMessage("u-local-1")
+        h.viewModel.conversationHistory.first { it.preview != null }
+        assertEquals(listOf("message" to "u-local-1"), api.previewCalls.value)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `a running turn of another flavor keeps no entry at all`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(
+            this,
+            api,
+            historyDetail(thinking = true, flavor = "claude", points = mapOf("u-local-1" to true)),
+        )
+        val gate = h.startWithRunningSecondPrompt()
+
+        assertFalse(gate.allowForkWhileRunning, "web scopes the running exception to codex")
+        assertFalse(gate.enabled)
+        assertTrue(messageHistoryActions("user", "u-local-1", "user-text:u1", gate).isEmpty)
+        // And the ViewModel refuses the request the row could not make.
+        h.viewModel.requestForkAtMessage("u-local-1")
+        runCurrent()
+        assertTrue(api.previewCalls.value.isEmpty())
+        h.viewModel.stop()
+    }
+
+    // ------------------------------------------ archived codex inactive fork --
+
+    @Test
+    fun `an archived codex session forks off its native id and machine binding`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(
+            this,
+            api,
+            historyDetail(
+                active = false,
+                // An archived session's capabilities are gone; the fork rests on the ids.
+                capabilities = null,
+                points = mapOf("u-local-1" to true),
+                codexSessionId = "codex-native-1",
+                machineId = "m-1",
+                lifecycleState = "archived",
+            ),
+        )
+        h.startWithTurn()
+
+        val gate = h.viewModel.uiState.first { it.historyGate.available }.historyGate
+        assertTrue(gate.forkCurrent, "web `allowInactiveFork` turns the current fork on too")
+        assertTrue(gate.forkAtMessage)
+        assertFalse(gate.rewindToMessage, "…and never a rewind")
+        assertFalse(gate.locked)
+        assertEquals(
+            HistoryActionKind.ForkAtMessage,
+            messageHistoryActions("user", "u-local-1", "user-text:u1", gate).fork,
+        )
+
+        api.previewResponses.addLast(Result.success(messagePreview()))
+        h.viewModel.requestForkAtMessage("u-local-1")
+        h.viewModel.conversationHistory.first { it.preview != null }
+        assertEquals(listOf("message" to "u-local-1"), api.previewCalls.value)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `an inactive codex session without the machine binding stays dark`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(
+            this,
+            api,
+            historyDetail(
+                active = false,
+                capabilities = null,
+                codexSessionId = "codex-native-1",
+                machineId = null,
+                lifecycleState = "archived",
+            ),
+        )
+        h.startWithTurn()
+
+        assertEquals(ChatHistoryGate(), h.viewModel.uiState.first { it.blocks.isNotEmpty() }.historyGate)
+        h.viewModel.stop()
+    }
+
+    // ------------------------------------------------- claude rewind intent --
+
+    /** The record the hub writes for a pending Claude rewind (`MetadataSchema`). */
+    private fun rewindIntent(): JsonElement = buildJsonObject {
+        put("targetLocalId", "u-local-1")
+        put("truncateFromLocalId", "u-local-2")
+        put("keepBoundary", "boundary-uuid")
+        put("droppedPrompts", kotlinx.serialization.json.JsonArray(listOf(JsonPrimitive("drop-1"))))
+    }
+
+    @Test
+    fun `a claude rewind intent blocks the history entries`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(this, api, historyDetail(claudeRewind = rewindIntent()))
+        h.startWithTurn()
+
+        val gate = h.viewModel.uiState.first { it.blocks.isNotEmpty() }.historyGate
+        assertFalse(gate.available, "web `isConversationHistoryBlocked`: diverged OR claudeRewind")
+        assertTrue(messageHistoryActions("user", "u-local-1", "user-text:u1", gate).isEmpty)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `a garbage claude rewind value neither blocks nor breaks the gate`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(this, api, historyDetail(claudeRewind = JsonPrimitive("legacy")))
+        h.startWithTurn()
+
+        val gate = h.viewModel.uiState.first { it.historyGate.available }.historyGate
+        assertTrue(gate.forkCurrent)
+        assertNotNull(messageHistoryActions("user", "u-local-1", "user-text:u1", gate).fork)
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `the claude rewind intent never touches the dsh derived view`() = runTest {
+        val api = HistoryApi()
+        val h = historyHarness(this, api, dshDetail(claudeRewind = rewindIntent()))
+        h.machineStore.backing.value = listOf(dshMachine())
+        h.startWithThreeRounds()
+
+        val gate = h.viewModel.uiState.first { it.historyGate.enabled }.historyGate
+        assertTrue(gate.dshHistorical)
         h.viewModel.stop()
     }
 
@@ -830,7 +1018,7 @@ class ChatViewModelConversationHistoryTest {
     // ---------------------------------------------------------------- dsh --
 
     /** Old-wrapper DSH session: no conversationHistory capability, no points. */
-    private fun dshDetail(active: Boolean = true): Session = Session(
+    private fun dshDetail(active: Boolean = true, claudeRewind: JsonElement? = null): Session = Session(
         id = SESSION_ID,
         namespace = "default",
         seq = 3,
@@ -843,6 +1031,7 @@ class ChatViewModelConversationHistoryTest {
             flavor = "dsh",
             machineId = "m-1",
             dshSessionId = "dsh-native-1",
+            claudeRewind = claudeRewind,
         ),
         metadataVersion = 1,
         agentState = null,

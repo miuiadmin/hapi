@@ -1,10 +1,12 @@
 package app.hapi.protocol.window
 
 import app.hapi.protocol.wire.DecryptedMessage
+import app.hapi.protocol.wire.MessagesPage
 import app.hapi.protocol.wire.OptionalField
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -227,5 +229,84 @@ class MessageWindowLogicTest {
         assertFalse(smallPersisted.hasMore)
         assertEquals(100L, smallPersisted.oldestPositionAt)
         assertEquals(1L, smallPersisted.oldestPositionSeq)
+    }
+
+    // ------------------------------------------- cold-open retry (P6m) --
+
+    private fun latestPage() = MessagesPage(
+        direction = "latest",
+        limit = 20,
+        epoch = 3,
+        reset = false,
+        nextBeforeSeq = 1,
+        nextBeforeAt = 10,
+        snapshotHeadSeq = 1,
+        snapshotHeadAt = 10,
+        hasMore = false,
+    )
+
+    /**
+     * A failed tail sync leaves its warning behind; the retry that follows
+     * clears it the moment it starts (web `beginTailSync`) — but
+     * `loadFailed` stays, and that flag is what keeps the failure notice up
+     * for the retry instead of trading it for the first-page skeleton and
+     * back (web `getMessageWindowLoadStatus`: `retrying`).
+     */
+    @Test
+    fun `a failed tail sync keeps loadFailed through the retry that clears its warning`() {
+        val settled = MessageWindowLogic.finishTailSync(
+            MessageWindowLogic.beginTailSync(MessageWindowLogic.createState("s")),
+            generation = 1,
+            warning = "Failed to synchronize messages",
+        )
+        assertTrue(settled.loadFailed)
+        assertFalse(settled.isSyncingTail)
+        assertEquals("Failed to synchronize messages", settled.warning)
+
+        val retrying = MessageWindowLogic.beginTailSync(settled)
+        assertTrue(retrying.isSyncingTail)
+        assertNull(retrying.warning, "the retry's own attempt starts from a clean word")
+        assertTrue(retrying.loadFailed, "…while the reader keeps the failure it is retrying")
+
+        // The retry fails too: the word comes back, the flag never blinked.
+        val failedAgain = MessageWindowLogic.finishTailSync(retrying, retrying.syncGeneration, "Connection reset")
+        assertTrue(failedAgain.loadFailed)
+        assertEquals("Connection reset", failedAgain.warning)
+    }
+
+    /** Only the sync's own successful settle retires the flag — a page landing first does not. */
+    @Test
+    fun `loadFailed clears when the retried sync settles without a warning`() {
+        val failed = MessageWindowLogic.finishTailSync(
+            MessageWindowLogic.beginTailSync(MessageWindowLogic.createState("s")),
+            generation = 1,
+            warning = "boom",
+        )
+        val recovering = MessageWindowLogic.beginTailSync(failed)
+        val applied = MessageWindowLogic.applyLatestResponse(
+            recovering,
+            responseMessages = listOf(userRow("u-1", 1, 10)),
+            page = latestPage(),
+            replaceServerRows = true,
+            requestBaseline = emptyMap(),
+        )
+        assertTrue(applied.loadFailed, "the rows are not the verdict: the sync has not settled yet")
+
+        val settled = MessageWindowLogic.finishTailSync(applied, applied.syncGeneration, warning = null)
+        assertFalse(settled.loadFailed)
+        assertNull(settled.warning)
+        assertEquals(listOf("u-1"), settled.messages.map { it.id })
+    }
+
+    /** A superseded attempt commits nothing — its warning, and so the flag, stay as they are. */
+    @Test
+    fun `a superseded tail sync leaves loadFailed alone`() {
+        val failed = MessageWindowLogic.finishTailSync(
+            MessageWindowLogic.beginTailSync(MessageWindowLogic.createState("s")),
+            generation = 1,
+            warning = "boom",
+        )
+        val superseded = MessageWindowLogic.finishTailSync(failed, generation = 0, warning = null)
+        assertTrue(superseded === failed)
     }
 }

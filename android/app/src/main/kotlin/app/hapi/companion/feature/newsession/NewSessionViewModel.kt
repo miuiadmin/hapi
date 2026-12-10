@@ -22,6 +22,8 @@ import app.hapi.companion.feature.sessions.apiErrorMessage
 import app.hapi.companion.feature.sessions.modelUnavailableReasonEn
 import app.hapi.companion.feature.sessions.modelUnavailableRefusal
 import app.hapi.data.store.MachineListStore
+import app.hapi.data.store.AgyCatalogAnnouncements
+import app.hapi.data.store.AgyCatalogRefresh
 import app.hapi.protocol.catalog.AgentFlavor
 import app.hapi.protocol.catalog.CodexCollaborationMode
 import app.hapi.protocol.catalog.CopilotAgentMode
@@ -382,6 +384,12 @@ class NewSessionViewModel(
     },
     /** The session list is asked for again after a history import brought something in (web `refetchSessions`). */
     private val refreshSessions: suspend () -> Unit = {},
+    /**
+     * `machine-agy-models-updated` fan-out ([AgyCatalogAnnouncements]): a machine announced a newer listing while
+     * this form is on that machine's agy catalog, so its rows are read again (web `useAgyModels`, whose query is
+     * mounted here and invalidated by `applyAgyCatalogAnnouncement`). Null ⇒ nothing listens, nothing is asked for.
+     */
+    private val agyCatalogs: AgyCatalogAnnouncements? = null,
 ) {
     private val form = MutableStateFlow(NewSessionForm())
     private val prefsData = MutableStateFlow(NewSessionPrefsData())
@@ -629,6 +637,13 @@ class NewSessionViewModel(
         browserPrefs?.let { target ->
             scope.launch {
                 browserIncludeHidden = runCatching { target.readShowHidden() }.getOrDefault(false)
+            }
+        }
+        // The machine announced a newer agy listing (web `applyAgyCatalogAnnouncement`): while this form is the
+        // one holding that machine's catalog it reads it again — the rows change, the pick does not.
+        agyCatalogs?.let { announcements ->
+            scope.launch {
+                announcements.refreshes.collect { refresh -> applyAgyCatalogRefresh(refresh) }
             }
         }
         scope.launch {
@@ -1758,12 +1773,19 @@ class NewSessionViewModel(
     /**
      * `useAgyModels`: [refresh] spends the once-per-load cache skip (Retry);
      * a retry over a loaded catalog keeps the old rows while fetching.
+     *
+     * [announced] is the machine's own `machine-agy-models-updated` (web
+     * `applyAgyCatalogAnnouncement`): the rows in hand are re-read, so nothing
+     * of the list moves until the answer lands — no `Load.Loading` over a
+     * catalog that is showing, and a failed re-read leaves the list as it was
+     * (the web keeps the query's `data` through a failed refetch). The pick is
+     * never reconciled here: only the list changed under it.
      */
-    private fun refreshAgyModels(machineId: String, refresh: Boolean) {
-        if (!refresh && agyKey == machineId && flavorCatalogs.value.agy !is Load.Idle) return
+    private fun refreshAgyModels(machineId: String, refresh: Boolean, announced: Boolean = false) {
+        if (!announced && !refresh && agyKey == machineId && flavorCatalogs.value.agy !is Load.Idle) return
         agyKey = machineId
         agyJob?.cancel()
-        if (flavorCatalogs.value.agy !is Load.Ready) {
+        if (!announced && flavorCatalogs.value.agy !is Load.Ready) {
             flavorCatalogs.update { it.copy(agy = Load.Loading, agyFetching = false) }
         }
         agyJob = scope.launch {
@@ -1786,9 +1808,28 @@ class NewSessionViewModel(
                 Load.Failed(error.message ?: strings.agyLoadFailed)
             }
             if (agyKey != machineId) return@launch
+            if (announced && state is Load.Failed) return@launch
             flavorCatalogs.update { it.copy(agy = state, agyFetching = false) }
-            if (state is Load.Ready) reconcileAgySelection(state.value)
+            if (state is Load.Ready && !announced) reconcileAgySelection(state.value)
         }
+    }
+
+    /**
+     * One announcement, judged against what this form is showing: the machine's
+     * catalog is the form's own only while the agent is `agy` and that machine
+     * is the picked one — any other machine, any other agent, and nothing is
+     * asked for (no picker holds it).
+     */
+    private fun applyAgyCatalogRefresh(refresh: AgyCatalogRefresh) {
+        val current = form.value
+        if (current.agent != "agy") return
+        val machineId = current.machineId ?: return
+        val announced = when (refresh) {
+            is AgyCatalogRefresh.Machine -> refresh.machineId
+            AgyCatalogRefresh.All -> machineId
+        }
+        if (announced != machineId) return
+        refreshAgyModels(machineId, refresh = false, announced = true)
     }
 
     private fun refreshCursorModels(machineId: String) {

@@ -18,6 +18,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
@@ -50,9 +51,16 @@ internal class FakeFilesGateway : FilesGateway {
     val statusCalls = mutableListOf<String>()
     val readFileCalls = mutableListOf<String>()
 
+    /** Parks the next status read until it is completed (a slow hub: what the list shows meanwhile). */
+    var statusGate: CompletableDeferred<Unit>? = null
+
+    /** Parks the next directory listing until it is completed. */
+    var directoryGate: CompletableDeferred<Unit>? = null
+
     override suspend fun gitStatus(sessionId: String): GitCommandResponse {
         throwOnStatus?.let { throw it }
         statusCalls += sessionId
+        statusGate?.await()
         return statusResult
     }
 
@@ -78,6 +86,7 @@ internal class FakeFilesGateway : FilesGateway {
 
     override suspend fun listDirectory(sessionId: String, path: String?): ListDirectoryResponse {
         listDirectoryCalls += path
+        directoryGate?.await()
         return directories[path] ?: ListDirectoryResponse(success = true, entries = emptyList())
     }
 }
@@ -796,5 +805,108 @@ class FilesViewModelTest {
         }
         advanceUntilIdle()
         assertTrue(peak.get() <= 3, "peak concurrent listDirectory calls must be <= 3, was ${peak.get()}")
+    }
+
+    // --------------------------------------------- entering the page again --
+
+    /**
+     * Web: the files route's queries remount on every entry into the page, and
+     * a remount refetches with the cached data in hand — so the list is read
+     * again while the rows it had stay on screen (no skeleton, no cleared list).
+     */
+    @Test
+    fun `entering the page again refreshes the changes list without taking it down`() = runTest {
+        val gateway = FakeFilesGateway().apply { statusResult = GitCommandResponse(success = true, stdout = porcelain) }
+        val viewModel = buildViewModel(gateway)
+        viewModel.start()
+        advanceUntilIdle()
+        val first = assertNotNull(viewModel.changes.value.status)
+        assertEquals(1, gateway.statusCalls.size)
+
+        gateway.statusResult = GitCommandResponse(success = true, stdout = "# branch.head release")
+        gateway.statusGate = CompletableDeferred()
+        viewModel.start()
+        runCurrent()
+
+        // Read again, and the answer is not in yet: what was shown is still shown.
+        assertEquals(2, gateway.statusCalls.size)
+        val during = viewModel.changes.value
+        assertFalse(during.loading)
+        assertEquals(first, during.status)
+
+        gateway.statusGate?.complete(Unit)
+        advanceUntilIdle()
+        assertEquals("release", viewModel.changes.value.status?.branch)
+        assertFalse(viewModel.changes.value.loading)
+    }
+
+    @Test
+    fun `a background re-read that fails keeps the rows and says so beside them`() = runTest {
+        val gateway = FakeFilesGateway().apply { statusResult = GitCommandResponse(success = true, stdout = porcelain) }
+        val viewModel = buildViewModel(gateway)
+        viewModel.start()
+        advanceUntilIdle()
+        val first = assertNotNull(viewModel.changes.value.status)
+
+        gateway.statusResult = GitCommandResponse(success = false, error = "Session path not available")
+        viewModel.start()
+        advanceUntilIdle()
+
+        val state = viewModel.changes.value
+        assertEquals(first, state.status)
+        assertEquals("Git status unavailable: Session path not available", state.error)
+        assertFalse(state.loading)
+    }
+
+    @Test
+    fun `entering the page again re-lists the open folders and keeps the tree as it was`() = runTest {
+        val gateway = FakeFilesGateway().apply {
+            directories[null] = ListDirectoryResponse(success = true, entries = listOf(dir("docs"), dir("src")))
+            directories["src"] = ListDirectoryResponse(success = true, entries = listOf(file("app.ts", size = 10)))
+        }
+        val viewModel = buildViewModel(gateway)
+        viewModel.setTab(FilesTab.DIRECTORIES)
+        viewModel.start()
+        advanceUntilIdle()
+        viewModel.toggleDirectory("src")
+        advanceUntilIdle()
+        val before = viewModel.browse.value.rows
+        assertEquals(listOf("s1", "docs", "src", "app.ts"), before.map { rowName(it) })
+        val listedOnce = gateway.listDirectoryCalls.toList()
+
+        gateway.directoryGate = CompletableDeferred()
+        viewModel.start()
+        runCurrent()
+
+        // The folders that are open are read again…
+        assertEquals(listedOnce + listOf(null, "src"), gateway.listDirectoryCalls)
+        // …and nothing of the tree moves meanwhile: no loading row, no re-measure.
+        assertEquals(before, viewModel.browse.value.rows)
+
+        gateway.directoryGate?.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(before, viewModel.browse.value.rows)
+        assertEquals(listedOnce + listOf(null, "src"), gateway.listDirectoryCalls)
+    }
+
+    @Test
+    fun `entering the page again on another tab refreshes that tab only`() = runTest {
+        val gateway = FakeFilesGateway().apply {
+            statusResult = GitCommandResponse(success = true, stdout = porcelain)
+            directories[null] = ListDirectoryResponse(success = true, entries = listOf(dir("src")))
+        }
+        val viewModel = buildViewModel(gateway)
+        viewModel.start()
+        advanceUntilIdle()
+        viewModel.setTab(FilesTab.DIRECTORIES)
+        advanceUntilIdle()
+        assertEquals(listOf<String?>(null), gateway.listDirectoryCalls)
+
+        viewModel.start()
+        advanceUntilIdle()
+
+        // The tab that shows is the one read again; the changes list is left alone.
+        assertEquals(listOf<String?>(null, null), gateway.listDirectoryCalls)
+        assertEquals(1, gateway.statusCalls.size)
     }
 }

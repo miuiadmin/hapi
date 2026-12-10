@@ -2125,6 +2125,7 @@ private class ChatViewModelHolder(
         messageWindows = hubGraph.messageWindows,
         sseEngine = hubGraph.sseEngine,
         syncTargets = hubGraph.syncTargets,
+        agyCatalogs = hubGraph.agyCatalogs,
         scope = scope,
         drafts = hubGraph.chatDrafts,
         scratchlist = hubGraph.scratchlistStore,
@@ -2599,6 +2600,8 @@ private class NewSessionViewModelHolder(
         importStrings = importStrings,
         // Web `refetchSessions` after a history import brought something in.
         refreshSessions = { hubGraph.sessionStore.refresh() },
+        // `machine-agy-models-updated`: the agy rows of the open form follow the machine's listing.
+        agyCatalogs = hubGraph.agyCatalogs,
     )
 
     override fun onCleared() {

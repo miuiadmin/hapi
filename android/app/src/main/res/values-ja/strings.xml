@@ -992,11 +992,13 @@
     <string name="chat_header_item_updated_at">"更新: "</string>
     <string name="chat_inactive_disconnected_resume">エージェントは未接続です。メッセージを送ると再接続を試みます。</string>
     <string name="chat_inactive_disconnected">エージェントは未接続です。</string>
-    <string name="chat_inactive_auto_resume">このセッションはアーカイブされています。メッセージを送ると再開できます。</string>
+        <string name="chat_inactive_checking">接続を確認中…</string>
+<string name="chat_inactive_auto_resume">このセッションはアーカイブされています。メッセージを送ると再開できます。</string>
     <string name="chat_inactive_cannot_resume">このセッションはアーカイブされており、再開できません。</string>
     <string name="chat_session_actions">セッション操作</string>
     <string name="chat_scratchlist_badge">スクラッチリスト</string>
     <string name="chat_retry">再試行</string>
+    <string name="chat_retrying">再試行中…</string>
     <string name="chat_loading_messages">メッセージを読み込み中…</string>
     <string name="chat_loading_older">以前のメッセージを読み込み中…</string>
     <string name="chat_load_failed_title">このセッションを読み込めませんでした</string>

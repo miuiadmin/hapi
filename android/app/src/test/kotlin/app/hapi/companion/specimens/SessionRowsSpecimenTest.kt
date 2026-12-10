@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -332,7 +334,47 @@ class SessionRowsSpecimenTest {
         capture("rows-tall-sections", SpecimenTheme.Light)
     }
 
+    /**
+     * The open session's row (web `SessionList.tsx`'s `selected` →
+     * `aria-current="page"`, painted by `index.css`'s current-row rule): a 16%
+     * wash of the foreground over the canvas and its hint text lifted to 75%
+     * of it, so the row the reader has open reads as one piece while the rows
+     * around it stay quiet.
+     */
+    @Test
+    @Config(qualifiers = "zh-rCN-w412dp-h915dp-xxhdpi")
+    fun selectedRowLight() {
+        show(SpecimenTheme.Light, selectedSessionId = "rs-unread")
+        // The open row says so to assistive technology — and only it does.
+        assertEquals(
+            true,
+            compose.onNodeWithTag("session-row-rs-unread", useUnmergedTree = true)
+                .fetchSemanticsNode().config.getOrNull(SemanticsProperties.Selected),
+            "the open row is the selected one",
+        )
+        assertNull(
+            compose.onNodeWithTag("session-row-rs-working", useUnmergedTree = true)
+                .fetchSemanticsNode().config.getOrNull(SemanticsProperties.Selected),
+            "a row that is not open carries no selected state at all",
+        )
+        // The wash is the row's own: a pixel of its left padding is darker than
+        // the same pixel of a plain row, which is the canvas.
+        val open = rowFill("session-row-rs-unread")
+        val plain = rowFill("session-row-rs-working")
+        assertTrue(
+            open.luminance() < plain.luminance(),
+            "the open row is washed 16% toward the foreground: ${open.luminance()} vs ${plain.luminance()}",
+        )
+        capture("rows-selected", SpecimenTheme.Light)
+    }
+
     // ------------------------------------------------------------- fixture --
+
+    /** A pixel of a row's own padding: inside its wash, clear of the glyph and of the text. */
+    private fun rowFill(tag: String): Color {
+        val pixels = compose.pixelsOf(view, tag)
+        return Color(pixels.getPixel(2, pixels.height / 2))
+    }
 
     private fun job(startedAgo: Long, heartbeatAgo: Long, edit: AttachedJob.() -> AttachedJob = { this }) = edit(
         AttachedJob(
@@ -400,6 +442,7 @@ class SessionRowsSpecimenTest {
         unfold: Boolean = false,
         detailed: Boolean = false,
         sections: List<SessionSectionUi> = defaultSections(),
+        selectedSessionId: String? = null,
     ) {
         compose.setContent {
             view = LocalView.current
@@ -430,6 +473,7 @@ class SessionRowsSpecimenTest {
                             sections = sections,
                             previewLimit = 8,
                             detailedStatus = detailed,
+                            selectedSessionId = selectedSessionId,
                             nowMs = now,
                             onOpen = { _, _ -> },
                             onLongPress = { _, _ -> },

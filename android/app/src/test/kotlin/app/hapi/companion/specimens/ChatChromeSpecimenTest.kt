@@ -23,6 +23,7 @@ import app.hapi.companion.feature.chat.HeaderAction
 import app.hapi.companion.feature.chat.HeaderSecondary
 import app.hapi.companion.feature.chat.HeaderSecondary.Kind
 import app.hapi.companion.feature.chat.InactiveSessionBanner
+import app.hapi.companion.feature.chat.LoadFailed
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.blocks.AgentEventBlockView
 import app.hapi.companion.feature.chat.blocks.AgentReasoningBlockView
@@ -70,6 +71,28 @@ class ChatChromeSpecimenTest {
     @Test fun blocksLight() = blocks(SpecimenTheme.Light)
     @Test fun blocksDark() = blocks(SpecimenTheme.Dark)
     @Test fun blocksOled() = blocks(SpecimenTheme.Oled)
+    @Test fun loadFailureLight() = loadFailure(SpecimenTheme.Light)
+    @Test fun loadFailureDark() = loadFailure(SpecimenTheme.Dark)
+    @Test fun loadFailureOled() = loadFailure(SpecimenTheme.Oled)
+
+    /**
+     * The failure state (web `MessageLoadFailure`): the app's sentence, one
+     * line of its hint, and the button that asks again — "Retrying…" while an
+     * attempt is out, which is the state a cold open that failed sits in
+     * between two tries.
+     */
+    private fun loadFailure(theme: SpecimenTheme) {
+        compose.setContent {
+            Specimen(theme, margins = 0.dp) {
+                Box(Modifier.fillMaxWidth().height(240.dp)) {
+                    LoadFailed(retrying = true, onRetry = {})
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Retrying…").assertIsDisplayed()
+        compose.captureSpecimen("chat-load-failed", theme)
+    }
 
     /**
      * `SessionHeader.tsx` on a phone (412px), measured on its reference shot:
