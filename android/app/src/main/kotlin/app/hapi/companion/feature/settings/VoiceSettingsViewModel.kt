@@ -12,8 +12,12 @@ import app.hapi.protocol.wire.VoiceCatalogs
 import app.hapi.protocol.wire.VoiceInfo
 import app.hapi.protocol.wire.transcriptionCredentialsUpdate
 import app.hapi.protocol.wire.providerCredential
+import app.hapi.protocol.voice.ELEVENLABS_WEBRTC_PROMPT_MAX_BYTES
 import app.hapi.protocol.voice.VOICE_CHARACTER_MAX_LENGTH
 import app.hapi.protocol.voice.VOICE_IDENTITY_MAX_LENGTH
+import app.hapi.protocol.voice.VOICE_SYSTEM_PROMPT_MAX_LENGTH
+import app.hapi.protocol.voice.VoiceBackendKind
+import app.hapi.protocol.voice.resolveComposedVoiceSystemPrompt
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -111,6 +115,50 @@ fun parseVoiceMaxDuration(input: String): Int? {
     return parsed.takeIf { it in VOICE_MAX_DURATION_MIN_SECONDS..VOICE_MAX_DURATION_MAX_SECONDS }
 }
 
+/**
+ * What the Advanced page reports of the prompt a session would compose, the
+ * web's `VoiceDiagnosticsControls` (`settings/voice-advanced.tsx` plus its
+ * `settings.voice.wireBudget.*` lines): the backend and language in play, the
+ * budget the prompt is held to, the composed size in bytes, and whether the
+ * backend's cap had to trim it. Read-only — nothing here is a preference.
+ */
+data class VoicePromptDiagnostics(
+    /** The hub's backend id (`VoiceCatalogs.backendLabel`), null while none is effective yet. */
+    val backend: String? = null,
+    /** The stored dictation language code, null for auto-detect. */
+    val language: String? = null,
+    /** ElevenLabs' wire cap in bytes; null on the backends that carry no such cap. */
+    val wireBudgetBytes: Int? = null,
+    /** Web `settings.voice.wireBudget.storage`: the local storage cap, in chars. */
+    val storageBudgetChars: Int = VOICE_SYSTEM_PROMPT_MAX_LENGTH,
+    /** Web `settings.voice.wireBudget.composedSize`, in UTF-8 bytes. */
+    val composedBytes: Int = 0,
+    /** Web `settings.voice.wireBudget.promptTruncated`. */
+    val truncated: Boolean = false,
+)
+
+/**
+ * The diagnostics of [settings] on [backend] with [language]: the same
+ * composition a session sends (`VoiceAssistantController.resolvePlan`), held
+ * to the same caps — ElevenLabs' 12 000-byte wire budget, which is what
+ * truncates; the other backends truncate nothing there.
+ */
+fun voicePromptDiagnostics(
+    settings: VoiceSettings,
+    language: String?,
+    backend: String?,
+): VoicePromptDiagnostics {
+    val kind = VoiceBackendKind.fromId(backend)
+    val composed = resolveComposedVoiceSystemPrompt(settings.toPersonalityPreferences(), language, kind)
+    return VoicePromptDiagnostics(
+        backend = backend,
+        language = language,
+        wireBudgetBytes = if (kind == VoiceBackendKind.ELEVENLABS) ELEVENLABS_WEBRTC_PROMPT_MAX_BYTES else null,
+        composedBytes = composed.wireBytes,
+        truncated = composed.truncated,
+    )
+}
+
 data class VoiceSettingsUiState(
     val settings: VoiceSettings = VoiceSettings(),
     val isOwner: Boolean = false,
@@ -121,6 +169,8 @@ data class VoiceSettingsUiState(
     val providers: List<TranscriptionProviderInfo> = emptyList(),
     val storedProviderId: String? = null,
     val language: String? = null,
+    /** The Advanced page's read-only prompt card, kept in step with the layers above. */
+    val diagnostics: VoicePromptDiagnostics = VoicePromptDiagnostics(),
     val voices: List<VoiceInfo> = VoiceCatalogs.ELEVENLABS_FALLBACK_VOICES,
     val playingVoiceId: String? = null,
     val credentials: TranscriptionCredentialStatus? = null,
@@ -202,6 +252,7 @@ class VoiceSettingsViewModel(
                     providers = providers,
                     storedProviderId = provId,
                     language = lang,
+                    diagnostics = voicePromptDiagnostics(s, lang, effectiveBackend),
                 )
             }.combine(ownerState) { ui, owner ->
                 ui.copy(isOwner = owner)

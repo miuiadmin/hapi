@@ -38,6 +38,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -52,6 +53,7 @@ import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
+import java.io.File
 
 
 
@@ -73,6 +75,10 @@ fun ShareScreen(
     val list by sessions.uiState.collectAsState()
     val selection by target.state.collectAsState()
     var hubMenu by remember { mutableStateOf(false) }
+    // Share payloads live under the inbox root (the graph builds the inbox
+    // there); resolving the model per row keeps the copied file on hand.
+    val context = LocalContext.current
+    val shareRoot = remember(context) { File(context.applicationContext.noBackupFilesDir, ShareInbox.ROOT_DIR) }
     BackHandler(onBack = onCancel)
     DisposableEffect(sessions) {
         sessions.start()
@@ -129,27 +135,18 @@ fun ShareScreen(
                     modifier = Modifier.padding(16.dp))
             }
             items(batch.files, key = { it.id }) { file ->
-                ListItem(
-                    headlineContent = { Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                    supportingContent = { Text(when (file.status) {
-                        SharedFileStatus.Copying -> stringResource(R.string.share_copying)
-                        SharedFileStatus.Ready -> "${file.size / 1024} KiB"
-                        SharedFileStatus.TooLarge -> stringResource(R.string.share_too_large)
-                        SharedFileStatus.Unreadable -> stringResource(R.string.share_unreadable)
-                        SharedFileStatus.Interrupted -> stringResource(R.string.share_interrupted)
-                    }) },
-                    trailingContent = {
-                        Row {
-                            if (file.status !in setOf(SharedFileStatus.Ready, SharedFileStatus.Copying)) {
-                                TextButton(onClick = { onRetryFile(file.id) }, enabled = !selection.busy) {
-                                    Text(stringResource(R.string.share_retry))
-                                }
-                            }
-                            TextButton(onClick = { onRemoveFile(file.id) }, enabled = !selection.busy) {
-                                Text(stringResource(R.string.share_remove))
-                            }
-                        }
-                    },
+                // Image attachments show the 64dp twin of the web share
+                // preview's thumbnail; the inbox's copied payload is the source
+                // once the copy landed (the status key re-resolves on arrival).
+                val thumbnail = remember(file, shareRoot, batch.id) {
+                    ShareThumbnails.model(shareRoot, batch.id, file)
+                }
+                ShareAttachmentRow(
+                    file = file,
+                    thumbnail = thumbnail,
+                    busy = selection.busy,
+                    onRetry = { onRetryFile(file.id) },
+                    onRemove = { onRemoveFile(file.id) },
                 )
             }
             item {
@@ -206,6 +203,45 @@ fun ShareScreen(
             dismissButton = { HapiDialogDismissButton(stringResource(R.string.share_cancel), onClick = target::dismissConfirmation) },
         )
     }
+}
+
+/**
+ * One shared attachment row: filename, copy status/size, retry/remove, and —
+ * for images — the 64dp rounded thumbnail (web `SharePreview`'s `h-16 w-16
+ * rounded object-cover`). Non-image files keep the plain row, and an image
+ * whose bytes cannot be read falls back to [ShareThumbnailFallback].
+ */
+@Composable
+internal fun ShareAttachmentRow(
+    file: SharedFile,
+    thumbnail: Any?,
+    busy: Boolean,
+    onRetry: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    ListItem(
+        headlineContent = { Text(file.filename, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        supportingContent = { Text(when (file.status) {
+            SharedFileStatus.Copying -> stringResource(R.string.share_copying)
+            SharedFileStatus.Ready -> "${file.size / 1024} KiB"
+            SharedFileStatus.TooLarge -> stringResource(R.string.share_too_large)
+            SharedFileStatus.Unreadable -> stringResource(R.string.share_unreadable)
+            SharedFileStatus.Interrupted -> stringResource(R.string.share_interrupted)
+        }) },
+        leadingContent = if (ShareThumbnails.isImage(file)) ({ ShareFileThumbnail(thumbnail) }) else null,
+        trailingContent = {
+            Row {
+                if (file.status !in setOf(SharedFileStatus.Ready, SharedFileStatus.Copying)) {
+                    TextButton(onClick = onRetry, enabled = !busy) {
+                        Text(stringResource(R.string.share_retry))
+                    }
+                }
+                TextButton(onClick = onRemove, enabled = !busy) {
+                    Text(stringResource(R.string.share_remove))
+                }
+            }
+        },
+    )
 }
 
 /** Route creation does not bind the batch; only a successful spawn can do that. */

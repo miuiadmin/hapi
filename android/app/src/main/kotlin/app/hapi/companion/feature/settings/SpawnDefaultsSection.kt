@@ -61,7 +61,8 @@ internal fun SpawnDefaultsSection(defaults: PeerSpawnDefaults, onChange: (PeerSp
             columns = 5,
         )
         SettingsDivider()
-        // The chosen agent's own modes (`getPermissionModesForFlavor`), named as the web names them; two columns on a phone.
+        // The chosen agent's own modes (`getPermissionModesForFlavor`), named as the web names them, four to a row —
+        // `grid-cols-2 sm:grid-cols-4`, so two on a phone and four on a wide column.
         // A mode the agent does not have is still what is sent until another is picked: the hub resolves it, as it does for the web.
         SettingsChoiceGroup(
             label = stringResource(R.string.settings_spawn_permission_mode),
@@ -69,6 +70,7 @@ internal fun SpawnDefaultsSection(defaults: PeerSpawnDefaults, onChange: (PeerSp
             options = PermissionModes.forFlavor(agent).map { SettingsChoice(value = it.wireId, label = it.label) },
             selected = defaults.permissionMode.orEmpty(),
             onSelect = { picked -> onChange(defaults.copy(permissionMode = picked)) },
+            columns = 4,
         )
         SettingsDivider()
         SpawnModelField(model = defaults.models[agent].orEmpty(), onSave = { model -> onChange(defaults.copy(models = defaults.models + (agent to model))) })

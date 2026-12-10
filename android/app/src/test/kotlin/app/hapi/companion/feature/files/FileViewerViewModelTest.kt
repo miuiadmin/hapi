@@ -29,8 +29,7 @@ class FileViewerViewModelTest {
         staged: Boolean? = null,
         mode: ViewerMode? = null,
         line: Int? = null,
-        markdownPreviewSource: Flow<Boolean> = emptyFlow(),
-        onMarkdownPreviewChanged: suspend (Boolean) -> Unit = {},
+        previewChoice: FilePreviewChoice? = null,
     ): FileViewerViewModel {
         val dispatcher = StandardTestDispatcher(testScheduler)
         return FileViewerViewModel(
@@ -41,8 +40,7 @@ class FileViewerViewModelTest {
             focusLine = line,
             gateway = gateway,
             scope = CoroutineScope(SupervisorJob() + dispatcher),
-            markdownPreviewSource = markdownPreviewSource,
-            onMarkdownPreviewChanged = onMarkdownPreviewChanged,
+            previewChoice = previewChoice,
             computeDispatcher = dispatcher,
         )
     }
@@ -174,57 +172,57 @@ class FileViewerViewModelTest {
 
     @Test
     fun `markdown source applies the persisted choice until the user toggles`() = runTest {
-        // The VM seam takes preview values; Navigation flips the Source pref.
-        val previewSource = MutableStateFlow(true)
+        val choice = RecordingPreviewChoice()
         val gateway = FakeFilesGateway().apply {
             diffFileResult = GitCommandResponse(success = true, stdout = "")
             readFileResult = FileReadResponse(success = true, content = b64("# Title"))
         }
-        val viewModel = buildViewModel(gateway, path = "README.md", markdownPreviewSource = previewSource)
+        val viewModel = buildViewModel(gateway, path = "README.md", previewChoice = choice)
         viewModel.start()
         advanceUntilIdle()
         assertTrue(viewModel.state.value.markdownPreview)
 
-        // A persisted Source choice applies while the user hasn't toggled.
-        previewSource.value = false
+        // A stored Source choice applies while the user hasn't toggled.
+        choice.store(true)
         advanceUntilIdle()
         assertEquals(false, viewModel.state.value.markdownPreview)
 
-        // First user tap wins; later source emissions are ignored. Both steps
+        // First user tap wins; later stored emissions are ignored. Both steps
         // must genuinely emit (MutableStateFlow conflates equal values).
         viewModel.setMarkdownPreview(true)
         advanceUntilIdle()
-        previewSource.value = true
+        choice.store(true)
         advanceUntilIdle()
-        previewSource.value = false
+        choice.store(false)
         advanceUntilIdle()
         assertTrue(viewModel.state.value.markdownPreview)
     }
 
     @Test
-    fun `setMarkdownPreview persists via the hook and skips redundant writes`() = runTest {
-        val persisted = mutableListOf<Boolean>()
+    fun `setMarkdownPreview persists via the shared choice and skips redundant writes`() = runTest {
+        val choice = RecordingPreviewChoice()
         val gateway = FakeFilesGateway().apply {
             diffFileResult = GitCommandResponse(success = true, stdout = "")
             readFileResult = FileReadResponse(success = true, content = b64("# Title"))
         }
-        val viewModel = buildViewModel(gateway, path = "README.md", onMarkdownPreviewChanged = { persisted += it })
+        val viewModel = buildViewModel(gateway, path = "README.md", previewChoice = choice)
         viewModel.start()
         advanceUntilIdle()
-        assertTrue(persisted.isEmpty())
+        assertTrue(choice.writes.isEmpty())
 
         viewModel.setMarkdownPreview(false)
         advanceUntilIdle()
-        assertEquals(listOf(false), persisted)
+        // The stored axis is Source: tapping the Source chip persists `true`.
+        assertEquals(listOf(true), choice.writes)
 
         // Same-value tap changes nothing and writes nothing.
         viewModel.setMarkdownPreview(false)
         advanceUntilIdle()
-        assertEquals(listOf(false), persisted)
+        assertEquals(listOf(true), choice.writes)
 
         viewModel.setMarkdownPreview(true)
         advanceUntilIdle()
-        assertEquals(listOf(false, true), persisted)
+        assertEquals(listOf(true, false), choice.writes)
     }
 
     @Test

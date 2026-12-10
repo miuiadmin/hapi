@@ -229,6 +229,8 @@ private fun ComposerToolbarLayoutSection(
         ),
         selected = layout.mode,
         onSelect = { mode -> onChange { it.copy(mode = mode) } },
+        // web: `columns={4}` is `grid-cols-2 sm:grid-cols-4` — two cells on a
+        // phone, four once the settings column is wide enough.
         columns = 4,
     )
     SettingsDivider()

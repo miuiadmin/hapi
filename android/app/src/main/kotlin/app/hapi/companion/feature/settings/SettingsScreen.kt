@@ -208,8 +208,9 @@ internal fun SettingsGeneralContent(
         description = stringResource(R.string.settings_category_general_summary),
     ) {
         SettingsSection(title = stringResource(R.string.settings_section_appearance)) {
-            // web: the display mode is a two-column grid of the modes, the chosen
-            // one in the link color (no dialog).
+            // web: the display mode is a four-column grid of the modes —
+            // `grid-cols-2 sm:grid-cols-4`, two to a phone row — the chosen one
+            // in the link color (no dialog).
             SettingsChoiceGroup(
                 label = stringResource(R.string.settings_theme),
                 options = ThemeMode.entries.map { mode ->
@@ -217,9 +218,11 @@ internal fun SettingsGeneralContent(
                 },
                 selected = theme.mode,
                 onSelect = onSetThemeMode,
+                columns = 4,
             )
             SettingsDivider()
-            // web `ColorThemePicker`: every theme with its light/dark swatch.
+            // web `ColorThemePicker`: every theme with its light/dark swatch, the
+            // same `grid-cols-2 sm:grid-cols-4` as the modes above.
             SettingsChoiceGroup(
                 label = stringResource(R.string.settings_color_theme),
                 options = ColorThemePreset.entries.map { preset ->
@@ -231,6 +234,7 @@ internal fun SettingsGeneralContent(
                 },
                 selected = theme.preset,
                 onSelect = onSetPreset,
+                columns = 4,
             )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 // Material You cannot run under the OLED scheme or a color

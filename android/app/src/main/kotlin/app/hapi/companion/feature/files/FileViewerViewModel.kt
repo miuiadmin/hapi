@@ -11,11 +11,10 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,9 +71,13 @@ data class FileViewerUiState(
     val staged: Boolean,
     val diff: DiffUiState = DiffUiState.Loading,
     val content: FileContentUiState = FileContentUiState.Loading,
-    /** Markdown files: render preview instead of source (web default: preview). */
+    /** Markdown files: render preview instead of source (web default: preview; persisted choice). */
     val markdownPreview: Boolean = true,
-    /** HTML files: render sandboxed preview instead of source (web default: preview). */
+    /**
+     * HTML files: render sandboxed preview instead of source (web default:
+     * preview; same persisted choice as [markdownPreview] — the web's one
+     * `markdownMode` toggle).
+     */
     val htmlPreview: Boolean = true,
     val sizeBytes: Long? = null,
     val modifiedAt: Long? = null,
@@ -112,10 +115,14 @@ class FileViewerViewModel(
     private val gateway: FilesGateway,
     private val scope: CoroutineScope,
     private val strings: FileViewerStrings = FileViewerStrings(),
-    /** Persisted preview/source choice (web localStorage `hapi.filePreview.markdownMode.v1`); applied until the user toggles. */
-    private val markdownPreviewSource: Flow<Boolean> = emptyFlow(),
-    /** Persistence hook invoked on user-driven preview/source toggles. */
-    private val onMarkdownPreviewChanged: suspend (Boolean) -> Unit = {},
+    /**
+     * Persisted preview/source choice (web localStorage
+     * `hapi.filePreview.markdownMode.v1`) — one value shared by markdown and
+     * HTML ([FilePreviewChoice]), applied until the user toggles either chip.
+     * The viewer screen binds the DataStore-backed instance at composition;
+     * null (JVM tests, previews) leaves the in-memory default (Preview).
+     */
+    previewChoice: FilePreviewChoice? = null,
     /**
      * Session workspace root (web `useSession` metadata.path), enabling the
      * markdown relative-link/image containment checks; null keeps those
@@ -141,12 +148,57 @@ class FileViewerViewModel(
 
     /** Explicit mode choice (initial `mode` arg or a chip tap) disables auto-fallback. */
     private var modeChosen = initialMode != null
-    /** Explicit preview/source tap stops the persisted choice from re-applying (sort-source twin). */
+    /**
+     * Explicit preview/source tap stops the persisted choice from re-applying
+     * (sort-source twin). One flag per format: markdown and HTML chips are
+     * separate affordances sharing one persisted value, so tapping the HTML
+     * chip must not freeze a markdown viewer that never showed a chip.
+     */
     private var markdownPreviewOverridden = false
+    private var htmlPreviewOverridden = false
+    /** The bound persisted choice; re-bindable, hence a flow rather than a val. */
+    private val boundPreviewChoice = MutableStateFlow(previewChoice)
     private var started = false
     private var contentRequested = false
     private var diffJob: Job? = null
     private var contentJob: Job? = null
+
+    /**
+     * Binds the persisted preview/source choice (the screen holds the
+     * DataStore-backed instance). Safe before or after [start]; a re-bind
+     * replaces the collection and applies the new value.
+     */
+    fun bindPreviewChoice(choice: FilePreviewChoice) {
+        boundPreviewChoice.value = choice
+    }
+
+    /**
+     * Persists the user's preview/source tap. Markdown and HTML write the same
+     * entry — the web's single `markdownMode`, so the next file of either
+     * format reopens on the choice the user last made.
+     */
+    private fun persistPreviewChoice(preview: Boolean) {
+        val choice = boundPreviewChoice.value ?: return
+        scope.launch { choice.setSource(!preview) }
+    }
+
+    /**
+     * Applies a stored choice to both preview flags, skipping any format the
+     * user already toggled in this viewer, and keeps the HTML document in step
+     * (a stored Preview must inline assets, a stored Source must drop them).
+     */
+    private fun applyStoredPreviewChoice(source: Boolean) {
+        val preview = !source
+        val current = stateFlow.value
+        val markdown = if (markdownPreviewOverridden) current.markdownPreview else preview
+        val html = if (htmlPreviewOverridden) current.htmlPreview else preview
+        if (markdown == current.markdownPreview && html == current.htmlPreview) return
+        stateFlow.update { it.copy(markdownPreview = markdown, htmlPreview = html) }
+        when {
+            html && !current.htmlPreview -> ensureHtmlDocument()
+            !html && current.htmlPreview -> dropHtmlDocument()
+        }
+    }
 
     fun start() {
         if (started) return
@@ -164,10 +216,10 @@ class FileViewerViewModel(
             ensureContentLoaded()
         }
         scope.launch {
-            markdownPreviewSource.collect { preview ->
-                if (!markdownPreviewOverridden && preview != stateFlow.value.markdownPreview) {
-                    stateFlow.update { it.copy(markdownPreview = preview) }
-                }
+            // collectLatest: a late/re-bound choice cancels the previous
+            // DataStore collection instead of stacking two.
+            boundPreviewChoice.collectLatest { choice ->
+                choice?.source?.collect { source -> applyStoredPreviewChoice(source) }
             }
         }
     }
@@ -279,20 +331,24 @@ class FileViewerViewModel(
         markdownPreviewOverridden = true
         if (stateFlow.value.markdownPreview == preview) return
         stateFlow.update { it.copy(markdownPreview = preview) }
-        scope.launch { onMarkdownPreviewChanged(preview) }
+        persistPreviewChoice(preview)
     }
 
-    /** HTML preview/source toggle (web `HtmlFilePreview`). */
+    /**
+     * HTML preview/source toggle (web `HtmlFilePreview`): applies, persists the
+     * same shared choice the markdown chip writes (web toggles both through one
+     * `markdownMode`), and arms/drops the inlined preview document.
+     */
     fun setHtmlPreview(preview: Boolean) {
+        htmlPreviewOverridden = true
         if (stateFlow.value.htmlPreview == preview) return
         stateFlow.update { it.copy(htmlPreview = preview) }
         if (preview) {
             ensureHtmlDocument()
         } else {
-            htmlJob?.cancel()
-            htmlRequested = false
-            mutableHtmlDocument.value = HtmlPreviewUiState.Inactive
+            dropHtmlDocument()
         }
+        persistPreviewChoice(preview)
     }
 
     // ------------------------------------------------------- html preview doc --
@@ -322,6 +378,13 @@ class FileViewerViewModel(
         if (htmlRequested) return
         htmlRequested = true
         loadHtmlDocument(content.text)
+    }
+
+    /** Source mode (or a stored Source choice): cancel the inline job and forget the document. */
+    private fun dropHtmlDocument() {
+        htmlJob?.cancel()
+        htmlRequested = false
+        mutableHtmlDocument.value = HtmlPreviewUiState.Inactive
     }
 
     private fun loadHtmlDocument(source: String) {

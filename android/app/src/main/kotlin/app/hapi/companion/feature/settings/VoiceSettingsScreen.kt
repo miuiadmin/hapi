@@ -892,6 +892,7 @@ fun SettingsVoiceAdvancedScreen(
         onAppendPresetDelivery = viewModel::appendPresetDeliveryToCharacter,
         onResetPersonalityLayers = viewModel::resetVoicePersonalityLayers,
         onSetGeminiAffectiveDialog = viewModel::setGeminiAffectiveDialog,
+        diagnostics = state.diagnostics,
         onBack = onBack,
     )
 }
@@ -910,6 +911,10 @@ fun SettingsVoiceAdvancedScreen(
  * P6e: the chimes and the diagnostic transcript log are gone — they were
  * persisted with no reader and no web counterpart, so nothing here pretends
  * to switch them.
+ *
+ * P6g: under the sounds sits the web's diagnostics card, read-only — the
+ * backend, the language, the prompt budget, the composed size in bytes and
+ * whether that budget trimmed the prompt. No control on it writes anything.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -926,6 +931,7 @@ internal fun SettingsVoiceAdvancedContent(
     onAppendPresetDelivery: () -> Unit = {},
     onResetPersonalityLayers: () -> Unit = {},
     onSetGeminiAffectiveDialog: (Boolean) -> Unit = {},
+    diagnostics: VoicePromptDiagnostics = VoicePromptDiagnostics(),
 ) {
     var identityOpen by rememberSaveable { mutableStateOf(false) }
     var characterOpen by rememberSaveable { mutableStateOf(false) }
@@ -1115,6 +1121,57 @@ internal fun SettingsVoiceAdvancedContent(
                     )
                 }
             }
+        }
+
+        // web `VoiceDiagnosticsControls`: what a session hands the backend, read-only — the
+        // backend and language in play, the prompt budget, the composed size in bytes, and
+        // whether that budget had to trim it. P6g: the composed prompt had no reader here, so
+        // an identity long enough to hit ElevenLabs' wire cap was trimmed without a word.
+        SettingsSection(
+            title = stringResource(R.string.settings_voice_diagnostics_title),
+            description = stringResource(R.string.settings_voice_diagnostics_hint),
+            modifier = Modifier.testTag("voice-diagnostics"),
+        ) {
+            val provider = diagnostics.backend?.let { VoiceCatalogs.backendLabel(it) }
+                ?: stringResource(R.string.settings_voice_diagnostics_none)
+            val language = findDictationLanguage(diagnostics.language)?.label
+                ?: stringResource(R.string.settings_dictation_language_auto)
+            val budget = diagnostics.wireBudgetBytes
+                ?.let { stringResource(R.string.settings_voice_diagnostics_budget_wire, it) }
+                ?: stringResource(R.string.settings_voice_diagnostics_budget_storage, diagnostics.storageBudgetChars)
+            SettingsRow(
+                label = stringResource(R.string.settings_voice_diagnostics_provider),
+                value = provider,
+                modifier = Modifier.testTag("voice-diagnostics-provider"),
+            )
+            SettingsDivider()
+            SettingsRow(
+                label = stringResource(R.string.settings_voice_diagnostics_language),
+                value = language,
+                modifier = Modifier.testTag("voice-diagnostics-language"),
+            )
+            SettingsDivider()
+            SettingsRow(
+                label = stringResource(R.string.settings_voice_diagnostics_budget),
+                value = budget,
+                modifier = Modifier.testTag("voice-diagnostics-budget"),
+            )
+            SettingsDivider()
+            SettingsRow(
+                label = stringResource(R.string.settings_voice_diagnostics_composed),
+                value = stringResource(R.string.settings_voice_diagnostics_composed_bytes, diagnostics.composedBytes),
+                modifier = Modifier.testTag("voice-diagnostics-composed"),
+            )
+            SettingsDivider()
+            // Only a backend with a wire cap trims; the row states either verdict.
+            SettingsRow(
+                label = stringResource(R.string.settings_voice_diagnostics_trimming),
+                value = stringResource(
+                    if (diagnostics.truncated) R.string.settings_voice_diagnostics_trimmed
+                    else R.string.settings_voice_diagnostics_intact,
+                ),
+                modifier = Modifier.testTag("voice-diagnostics-trimming"),
+            )
         }
     }
 }

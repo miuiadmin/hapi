@@ -593,16 +593,48 @@ internal data class SettingsChoice<T>(
 )
 
 /**
+ * The width a four-column group needs before it draws four cells instead of
+ * two: the web's `sm` breakpoint (`grid-cols-2 sm:grid-cols-4`, 640px of
+ * viewport). It is checked against the group's own width rather than the
+ * window's, so the detail pane of a two-pane tablet — a 720px column — decides
+ * it the same way the web's column does.
+ */
+internal val SettingsChoiceWideMinWidth = 640.dp
+
+/**
+ * How many cells a row of a [columns]-wide [SettingsChoiceGroup] holds in
+ * [availableWidth]: the web draws a four-column group as `grid-cols-2
+ * sm:grid-cols-4` — two cells on a phone, four once the column is wide enough
+ * — and every other count as stated (`grid-cols-3`, `grid-cols-5`,
+ * `grid-cols-6`).
+ */
+internal fun settingsChoiceColumns(columns: Int, availableWidth: Dp): Int = when {
+    columns != 4 -> columns
+    availableWidth >= SettingsChoiceWideMinWidth -> 4
+    else -> 2
+}
+
+/**
  * A one-of-N choice under its label (`SettingsChoiceGroup`): a grid [columns]
  * wide with 8px gaps, its cells at least 38px tall with 8px of padding and a
  * 1px border, the option at 14/20 medium. The chosen one takes the link
  * color for its border and text over the subtle background. Six columns
  * (the font sizes) make do with 12px text and hairline gaps.
  *
+ * A four-column group is the web's `grid-cols-2 sm:grid-cols-4`: it reads the
+ * width it is given ([BoxWithConstraints]) and draws two cells to a row on a
+ * phone, four once the column is 640px wide — see [settingsChoiceColumns].
+ * Whatever the count, the cells fill their row equally, a short last row keeps
+ * the columns (its empty places are plain spacers — no focus, no semantics),
+ * and the cells stay in the options' order.
+ *
  * TalkBack: the web's `role="radiogroup" aria-label={label}` is a
  * [selectableGroup] named after [label], its cells radio buttons in one
  * collection — so a cell is read as "chosen, n of m" and the arrow keys walk
- * the grid in reading order while Enter/Space picks.
+ * the grid in reading order while Enter/Space picks. The collection is the
+ * options' own list — one row of `options.size`, each cell numbered by its
+ * place in reading order — so the width that decides the visual count cannot
+ * stale the count a reader announces.
  */
 @Composable
 internal fun <T> SettingsChoiceGroup(
@@ -618,37 +650,65 @@ internal fun <T> SettingsChoiceGroup(
     val compact = columns == 6
     Column(modifier.padding(horizontal = if (compact) 4.dp else 12.dp, vertical = 12.dp)) {
         if (showLabel) SettingsFieldLabel(label, description)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .selectableGroup()
-                .semantics {
-                    // The group's name, and the count every cell is read against:
-                    // one collection of `options.size`, in reading order.
-                    contentDescription = label
-                    collectionInfo = CollectionInfo(rowCount = 1, columnCount = options.size)
-                },
-        ) {
-            options.chunked(columns).forEachIndexed { index, row ->
-                if (index > 0) Spacer(Modifier.height(if (compact) 1.dp else 8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 8.dp)) {
-                    row.forEachIndexed { column, option ->
-                        SettingsChoiceCell(
-                            text = option.label,
-                            note = option.description,
-                            swatch = option.swatch,
-                            dot = option.dot,
-                            selected = option.value == selected,
-                            onClick = { onSelect(option.value) },
-                            compact = compact,
-                            // The place in the whole grid, in reading order.
-                            index = index * columns + column,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    // The grid keeps its columns when the last row is short.
-                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            SettingsChoiceGrid(
+                label = label,
+                options = options,
+                selected = selected,
+                onSelect = onSelect,
+                columns = settingsChoiceColumns(columns, maxWidth),
+                compact = compact,
+            )
+        }
+    }
+}
+
+/**
+ * The cells of a [SettingsChoiceGroup], [columns] to a row: one [Row] per row
+ * of equal-weight cells, a short last row padded out with empty spacers so its
+ * cells keep the width the full rows have. The spacers carry neither focus nor
+ * semantics, so the last row adds no target nobody can pick.
+ */
+@Composable
+private fun <T> SettingsChoiceGrid(
+    label: String,
+    options: List<SettingsChoice<T>>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    columns: Int,
+    compact: Boolean,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .selectableGroup()
+            .semantics {
+                // The group's name, and the count every cell is read against:
+                // one collection of `options.size`, in reading order.
+                contentDescription = label
+                collectionInfo = CollectionInfo(rowCount = 1, columnCount = options.size)
+            },
+    ) {
+        options.chunked(columns).forEachIndexed { index, row ->
+            if (index > 0) Spacer(Modifier.height(if (compact) 1.dp else 8.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 8.dp)) {
+                row.forEachIndexed { column, option ->
+                    SettingsChoiceCell(
+                        text = option.label,
+                        note = option.description,
+                        swatch = option.swatch,
+                        dot = option.dot,
+                        selected = option.value == selected,
+                        onClick = { onSelect(option.value) },
+                        compact = compact,
+                        // The place in the whole grid, in reading order — the
+                        // same number however many columns the width allows.
+                        index = index * columns + column,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
+                // The grid keeps its columns when the last row is short.
+                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }

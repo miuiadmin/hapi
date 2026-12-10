@@ -24,8 +24,13 @@ import app.hapi.protocol.wire.VoiceCredentialEntry
 import app.hapi.protocol.wire.VoiceInfo
 import app.hapi.protocol.wire.VoiceTokenResponse
 import app.hapi.protocol.wire.VoicesResponse
+import app.hapi.protocol.voice.ELEVENLABS_WEBRTC_PROMPT_MAX_BYTES
+import app.hapi.protocol.voice.VOICE_CHARACTER_MAX_LENGTH
+import app.hapi.protocol.voice.VOICE_IDENTITY_MAX_LENGTH
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -280,5 +285,40 @@ class VoiceSettingsTest {
         }
         composeRule.onNodeWithTag("voice-elevenlabs-unavailable").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Voice backend").assertExists()
+    }
+
+    @Test
+    fun `the advanced diagnostics follow the effective backend, the language and the trim`(): Unit = runTest(UnconfinedTestDispatcher()) {
+        val voicePrefs = InMemoryVoicePrefs()
+        val dictPrefs = FakeVoiceDictationPrefs()
+        val vm = VoiceSettingsViewModel(
+            voicePrefs = voicePrefs,
+            dictationPrefs = dictPrefs,
+            voiceApi = FakeVoiceApi(),
+            dictationApi = FakeVoiceDictationApi(),
+            isOwner = true,
+            scope = backgroundScope,
+        )
+        vm.start()
+        // The hub's default backend here is Gemini Live: no wire cap, the auto language block.
+        val gemini = vm.state.value.diagnostics
+        assertEquals("gemini-live", gemini.backend)
+        assertEquals(null, gemini.wireBudgetBytes)
+        assertTrue(gemini.composedBytes > 0)
+        assertFalse(gemini.truncated)
+
+        // An explicit language changes the composition the card reports.
+        vm.setLanguage("ru")
+        assertEquals("ru", vm.state.value.diagnostics.language)
+        assertNotEquals(gemini.composedBytes, vm.state.value.diagnostics.composedBytes)
+
+        // ElevenLabs brings its wire cap; layers at the web's own limits overflow it.
+        vm.setBackend("elevenlabs")
+        assertEquals("elevenlabs", vm.state.value.diagnostics.backend)
+        assertEquals(ELEVENLABS_WEBRTC_PROMPT_MAX_BYTES, vm.state.value.diagnostics.wireBudgetBytes)
+        vm.setIdentity("x".repeat(VOICE_IDENTITY_MAX_LENGTH))
+        vm.setCharacter("y".repeat(VOICE_CHARACTER_MAX_LENGTH))
+        assertTrue(vm.state.value.diagnostics.truncated)
+        Unit
     }
 }

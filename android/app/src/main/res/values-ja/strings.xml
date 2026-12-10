@@ -1851,22 +1851,7 @@
     <string name="share_ok">OK</string>
     <string name="share_pair_first">共有コンテンツの送信先セッションを選ぶには、Hub をペアリングしてください。</string>
     <string name="share_subtitle">これを添付するセッションを選択してください。</string>
-    <string name="share_recent_sessions">最近使ったアクティブなセッション</string>
-    <string name="share_search_results">検索に一致するセッション</string>
     <string name="share_new_session">新規セッション</string>
-    <string name="share_loading">共有された内容を読み込み中…</string>
-    <string name="share_preview_text">共有されたテキスト</string>
-    <string name="share_preview_empty">（共有された内容はありません）</string>
-    <string name="share_preview_files_one">ファイル 1 件</string>
-    <string name="share_preview_files_many">ファイル %1$d 件</string>
-    <string name="share_no_active_sessions">アクティブなセッションはありません。下の \"新規セッション\" を選択してください。</string>
-    <string name="share_no_search_results">検索に一致するセッションはありません。</string>
-    <string name="share_search_for_more_one">ほかにアクティブなセッションが 1 件あります。検索して見つけてください。</string>
-    <string name="share_search_for_more_many">ほかにアクティブなセッションが %1$d 件あります。検索して見つけてください。</string>
-    <string name="share_not_found_title">共有された内容が見つかりません</string>
-    <string name="share_not_found_body">共有された内容は利用できなくなりました。共有元のアプリからもう一度共有してください。</string>
-    <string name="share_back_to_sessions">セッション一覧に戻る</string>
-    <string name="share_back">戻る</string>
 
     <!-- Remote terminal and agent terminal -->
     <string name="chat_open_terminal">ターミナル</string>

@@ -72,6 +72,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import app.hapi.companion.R
+import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.ui.components.DownloadGlyph
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiToastWords
@@ -123,6 +124,13 @@ fun FileViewerScreen(
         viewModel.start()
         onDispose { }
     }
+
+    // Persisted preview/source choice (web localStorage
+    // `hapi.filePreview.markdownMode.v1`, one entry for markdown and HTML):
+    // bound here because the DataStore lives on the app graph, while the
+    // ViewModel is built by the Navigation holder.
+    val previewChoice = LocalAppGraph.current.markdownPreviewPrefs
+    LaunchedEffect(viewModel, previewChoice) { viewModel.bindPreviewChoice(previewChoice) }
 
     val viewerState by viewModel.state.collectAsState()
     val htmlDocument by viewModel.htmlDocument.collectAsState()
