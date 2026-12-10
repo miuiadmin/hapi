@@ -101,10 +101,13 @@ const HUB_OWNED_METADATA_KEYS = [
     'jobsTransferredToSessionId',
     'jobKeyRedirects',
     'promptTitle',
-    'translateInput'
+    'translateInput',
+    'restartPendingAt'
 ] as const
 
-function preserveHubOwnedMetadata(incoming: unknown, current: unknown): unknown {
+// Exported for the unit test that pins object-typed keys (e.g. restartPendingAt)
+// to the stored value, not just scalars.
+export function preserveHubOwnedMetadata(incoming: unknown, current: unknown): unknown {
     if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return incoming
     const next = { ...(incoming as Record<string, unknown>) }
     const existing = current && typeof current === 'object' && !Array.isArray(current)

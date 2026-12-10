@@ -48,6 +48,7 @@ import { createVoiceRoutes } from './routes/voice'
 import { createHubSettingsRoutes } from './routes/hubSettings'
 import { createAgentModelConfigRoutes } from './routes/agentModelConfig'
 import { createModelCatalogRoutes } from './routes/modelCatalog'
+import { createMaintenanceRoutes } from './routes/maintenance'
 import { createModelCallRoutes, type ClientOf } from './routes/modelRelay'
 import { MODEL_RELAY_MAX_BODY_BYTES, MODEL_RELAY_RUNNER_PATH } from '@hapi/protocol/modelCatalog'
 import type { ModelRelayService } from '../relay/modelRelay'
@@ -635,6 +636,9 @@ export function createWebApp(options: {
     app.route('/api', createHubSettingsRoutes(configuration.dataDir, options.getSyncEngine, options.store))
     app.route('/api', createAgentModelConfigRoutes(configuration.dataDir, options.getSyncEngine))
     app.route('/api', createModelCatalogRoutes(options.getSyncEngine))
+    // Under /api like the rest, but in its own subtree: `/sessions/restart-all` at the top would be read as a session
+    // named `restart-all` by the `/sessions/:id` routes mounted before these.
+    app.route('/api/maintenance', createMaintenanceRoutes(options.getSyncEngine))
     app.route('/api', createUsageRoutes(options.store, options.getSyncEngine, configuration.dataDir))
     app.route('/api', createActivityRoutes(options.store))
     app.route('/api', createGitRoutes(options.getSyncEngine, { blobRendezvous }))

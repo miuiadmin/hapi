@@ -4,7 +4,7 @@ import { Store, type StoredSession } from '../../../store'
 import type { SyncEvent } from '../../../sync/syncEngine'
 import type { CliSocketWithData } from '../../socketTypes'
 import { appendAgentTerminalOutput, getAgentTerminalReplay } from '../../agentTerminalBuffer'
-import { registerSessionHandlers } from './sessionHandlers'
+import { preserveHubOwnedMetadata, registerSessionHandlers } from './sessionHandlers'
 
 class FakeSocket {
     readonly roomEvents: Array<{ room: string; event: string; data: unknown }> = []
@@ -724,8 +724,10 @@ it.each([
     it('preserves existing hub-owned clear and job-redirect metadata across CLI metadata updates', () => {
         const store = new Store(':memory:')
         const operation = { replacementSessionId: 'owned-target', state: 'completed', updatedAt: Date.now() }
+        const restartPendingAt = { at: 1_765_000_000_000, runId: 'restart-run-1', by: 'operator' }
         const session = store.sessions.getOrCreateSession('preserve-clear-link', {
             supersededBySessionId: 'owned-target',
+            restartPendingAt,
             opencodeClearOperation: operation,
             opencodeForkPending: true,
             jobsAcceptedFromSessionIds: ['old-session'],
@@ -757,6 +759,9 @@ it.each([
             jobsAcceptedFromSessionIds: ['old-session'],
             jobsTransferredToSessionId: 'merge-target',
             jobKeyRedirects: { 'old-session/beets': 'beets.oldsess1' },
+            // Object-typed marker: the CLI snapshot never carries it, so the
+            // stored batch must come back whole.
+            restartPendingAt,
             lifecycleState: 'archived',
         })
     })
@@ -1111,5 +1116,38 @@ describe('messages-consumed optional receipt callback', () => {
             reason: 'completed'
         })
         store.close()
+    })
+})
+
+describe('preserveHubOwnedMetadata object-typed keys', () => {
+    // CLI metadata snapshots never carry the hub-owned restart-all marker, so
+    // the stored object has to come back untouched — including its identity, so
+    // a batch runId cannot be swapped by a late snapshot.
+    it('keeps the stored restartPendingAt when the CLI payload omits it', () => {
+        const pending = { at: 1_765_000_000_000, runId: 'run-1', by: 'operator' }
+        const next = preserveHubOwnedMetadata(
+            { path: '/tmp/project', lifecycleState: 'running' },
+            { path: '/tmp/project', restartPendingAt: pending }
+        ) as Record<string, unknown>
+
+        expect(next.restartPendingAt).toEqual(pending)
+        expect(next.lifecycleState).toBe('running')
+        expect(next.path).toBe('/tmp/project')
+    })
+
+    it('rejects a CLI-forged restartPendingAt instead of letting it through', () => {
+        const pending = { at: 1_765_000_000_000, runId: 'run-1' }
+        const next = preserveHubOwnedMetadata(
+            { path: '/tmp/project', restartPendingAt: { at: 1, runId: 'forged', by: 'cli' } },
+            { path: '/tmp/project', restartPendingAt: pending }
+        ) as Record<string, unknown>
+        expect(next.restartPendingAt).toEqual(pending)
+
+        // No stored marker: the forged one must not create one.
+        const cleared = preserveHubOwnedMetadata(
+            { path: '/tmp/project', restartPendingAt: { at: 1, runId: 'forged' } },
+            { path: '/tmp/project' }
+        ) as Record<string, unknown>
+        expect(cleared).not.toHaveProperty('restartPendingAt')
     })
 })

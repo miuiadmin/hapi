@@ -583,6 +583,65 @@ type PrefetchedPage = {
 /** A page answered as its fingerprint list (`page.rowHashes`). */
 type ListResponse = MessagesResponse & { page: { rowHashes: NonNullable<MessagesResponse['page']['rowHashes']> } }
 
+/** What a restart of one session asks of the hub (`POST /api/sessions/:id/restart`). */
+export type SessionRestartRequest = {
+    /** Restart even if a turn is in flight: the turn is interrupted. */
+    includeBusy?: boolean
+    /** The permission mode the restarted process comes back in. */
+    permissionMode?: PermissionMode
+}
+
+/** What a restart of one session came to: restarted, or left alone with the hub's reason. */
+export type SessionRestartResponse = {
+    ok: boolean
+    outcome: 'restarted' | 'skipped' | 'failed'
+    reason?: string
+    code?: string
+    ms?: number
+    beforeHostPid?: number
+    afterHostPid?: number
+}
+
+/** One session of a restart-all run, as the run reports it. */
+export type SessionRestartRunResult = {
+    sessionId: string
+    machineId: string
+    flavor: string
+    status: 'queued' | 'ending' | 'resuming' | 'restarted' | 'skipped' | 'failed'
+    /** The hub's own words for a skip or a failure; its `code` is what the page can say in its language. */
+    reason?: string
+    code?: string
+    ms?: number
+    beforeHostPid?: number
+    afterHostPid?: number
+}
+
+/** A restart of many sessions, run in the hub's own process. `state === 'running'` is the one to keep watching. */
+export type SessionRestartRun = {
+    runId: string
+    state: 'running' | 'done' | 'cancelled' | 'timed_out'
+    total: number
+    done: number
+    startedAt: number
+    finishedAt?: number
+    results: SessionRestartRunResult[]
+}
+
+/** What a restart-all asks of the hub: everything it would restart, or only these machines / sessions. */
+export type SessionRestartAllRequest = {
+    machineIds?: string[]
+    sessionIds?: string[]
+    includeBusy?: boolean
+    /** Answer the plan and start nothing. */
+    dryRun?: boolean
+}
+
+/** The hub's answer to a restart-all that started: the run to watch. */
+export type SessionRestartRunStarted = {
+    runId: string
+    status: 'queued' | 'running'
+}
+
 export class ApiClient {
     readonly hubClock = new HubClock()
     private token: string
@@ -1951,6 +2010,59 @@ export class ApiClient {
         return await this.request<ForceStopResponse>(
             `/api/sessions/${encodeURIComponent(sessionId)}/force-stop`,
             { method: 'POST', body: JSON.stringify(options), timeoutMs: null }
+        )
+    }
+
+    /**
+     * Open one session again in place: the hub ends its process and starts
+     * another, which is the hub's own 90s budget per session and more than an
+     * ordinary write waits.
+     */
+    async restartSession(sessionId: string, body: SessionRestartRequest = {}): Promise<SessionRestartResponse> {
+        return await this.request<SessionRestartResponse>(
+            `/api/sessions/${encodeURIComponent(sessionId)}/restart`,
+            { method: 'POST', body: JSON.stringify(body), timeoutMs: null }
+        )
+    }
+
+    /**
+     * Restart many sessions in one run the hub carries out itself. The answer
+     * says the run was started, not that it is done: it is watched through
+     * `getSessionRestartRun`, which is the only way to see how it goes.
+     */
+    async runSessionRestartAll(body: SessionRestartAllRequest = {}): Promise<SessionRestartRunStarted> {
+        return await this.request<SessionRestartRunStarted>(
+            '/api/maintenance/sessions/restart-all',
+            { method: 'POST', body: JSON.stringify(body), timeoutMs: null }
+        )
+    }
+
+    /**
+     * The run of the moment in the caller's namespace: the one being watched, or
+     * null. The hub answers `no-store` — a run's progress is not a page to come
+     * back to — and the request asks for no copy of its own either.
+     */
+    async getCurrentSessionRestartRun(options?: { signal?: AbortSignal }): Promise<SessionRestartRun | null> {
+        const answer = await this.request<{ current: SessionRestartRun | null }>(
+            '/api/maintenance/sessions/restart-all',
+            { signal: options?.signal, cache: 'no-store' }
+        )
+        return answer.current ?? null
+    }
+
+    /** One run by id. A run the hub no longer keeps is a 404. */
+    async getSessionRestartRun(runId: string, options?: { signal?: AbortSignal }): Promise<SessionRestartRun> {
+        return await this.request<SessionRestartRun>(
+            `/api/maintenance/sessions/restart-all/${encodeURIComponent(runId)}`,
+            { signal: options?.signal, cache: 'no-store' }
+        )
+    }
+
+    /** Stops a run: what is in flight finishes, nothing further is started. */
+    async cancelSessionRestartRun(runId: string): Promise<{ cancelling: true }> {
+        return await this.request<{ cancelling: true }>(
+            `/api/maintenance/sessions/restart-all/${encodeURIComponent(runId)}/cancel`,
+            { method: 'POST', body: '{}', timeoutMs: null }
         )
     }
 

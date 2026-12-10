@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, type ReactNode } from 'react'
 import {
     Dialog,
     DialogContent,
@@ -29,6 +29,8 @@ type ConfirmDialogProps = {
     onBackgroundError?: (message: string) => void
     destructive?: boolean
     centerTitle?: boolean
+    /** Something to decide inside the dialog itself, under what it says. */
+    children?: ReactNode
 }
 
 export function ConfirmDialog(props: ConfirmDialogProps) {
@@ -107,6 +109,8 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
                         {description}
                     </DialogDescription>
                 </DialogHeader>
+
+                {props.children ? <div className="mt-3">{props.children}</div> : null}
 
                 {error ? (
                     <div className="mt-3 rounded-md bg-red-50 p-3 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400">

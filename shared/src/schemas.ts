@@ -364,6 +364,13 @@ export const MetadataSchema = z.object({
     startingMode: z.enum(['local', 'remote', 'pty']).nullish(),
     /** CLI binary mtime (ms) captured when a runner-started session process booted. */
     startedCliMtimeMs: z.number().optional(),
+    // Hub-owned marker for a restart-all batch in flight: `runId` groups the
+    // sessions of one batch, `by` records who asked for it. Presence means a
+    // replacement process is owed for this session, so resume/spawn paths must
+    // not start a second one. Must be declared here or SessionCache.refreshSession
+    // strips it as an unknown key, and listed in HUB_OWNED_METADATA_KEYS so CLI
+    // metadata snapshots cannot forge or erase it.
+    restartPendingAt: z.object({ at: z.number(), runId: z.string(), by: z.string().optional(), hostPid: z.number().optional(), startedCliMtimeMs: z.number().optional() }).optional(),
     capabilities: SessionCapabilitiesSchema.optional(),
     conversationHistoryPoints: z.record(z.string(), z.literal(true)).optional(),
     // Native locators for historical fork/rewind (e.g. Grok prompt indexes).

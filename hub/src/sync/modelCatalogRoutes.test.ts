@@ -1771,13 +1771,15 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         const stoppedFlag = engine as unknown as { stopped: boolean }
         stoppedFlag.stopped = false
         process.env.HAPI_DSH_IDLE_RECYCLE = 'off'
+        const before = sweep.mock.calls.length
         tick()
         await turn()
-        expect(sweep).not.toHaveBeenCalled()
+        expect(sweep.mock.calls.length).toBe(before)
         delete process.env.HAPI_DSH_IDLE_RECYCLE
         tick()
         await turn()
-        expect(sweep).toHaveBeenCalledTimes(1)
+        // Counted from here: another engine of this process may have ticked since the spy went on (it is the class's).
+        expect(sweep.mock.calls.length).toBe(before + 1)
         stoppedFlag.stopped = true
         sweep.mockRestore()
     }, SLOW)

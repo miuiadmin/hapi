@@ -50,8 +50,10 @@ import type { SlashCommand } from '@hapi/protocol/apiTypes'
 import { Hono, type Context } from 'hono'
 import { getConfiguration } from '../../configuration'
 import { bodyLimit } from 'hono/body-limit'
+import { z } from 'zod'
+import { PermissionModeSchema } from '@hapi/protocol/schemas'
 import type { SyncEngine, Session } from '../../sync/syncEngine'
-import { OPENCODE_REWIND_PENDING_MESSAGE } from '../../sync/syncEngine'
+import { OPENCODE_REWIND_PENDING_MESSAGE, SessionRestartRefused } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { loadScratchlistAttachmentLimitsFromEnv } from '../../config/scratchlistAttachmentLimits'
 import { validateScratchlistAttachmentsForWrite, scratchlistSessionBytesBeforeForPut } from '../../scratchlistAttachments/validate'
@@ -83,6 +85,31 @@ export {
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const UPLOAD_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+
+/** The body of a restart: strict, so a misspelt key is a 400 rather than a quiet default. */
+const SessionRestartRequestSchema = z.object({
+    includeBusy: z.boolean().optional(),
+    permissionMode: PermissionModeSchema.optional()
+}).strict()
+
+/**
+ * What a restart answers when something keeps it from happening. The status
+ * carries what the caller can do about it — wait (429), look at the hub (503),
+ * or let the session finish what holds it (409) — so the client does not read
+ * a bare 500 and retry blindly. Both the refusal's `code` and the outcome's
+ * `reason` are looked up: the engine says a gate's name either way.
+ */
+const RESTART_REFUSED_STATUS: Record<string, 409 | 429 | 503> = {
+    restart_too_soon: 429,
+    restart_disabled: 503,
+    machine_offline: 503,
+    opencode_rewind_pending: 409,
+    busy_turn: 409,
+    // A turn, a request or a job of the session's own: `restartBlockedBy` calls it `busy`.
+    busy: 409,
+    session_job_running: 409
+}
+
 // Leave room for the query, limit, and JSON envelope; the serialized session
 // scope itself remains bounded by MAX_CONTENT_SEARCH_SESSION_SCOPE_BYTES.
 const MAX_CONTENT_SEARCH_REQUEST_BYTES = MAX_CONTENT_SEARCH_SESSION_SCOPE_BYTES + 4 * 1024
@@ -1150,6 +1177,52 @@ export function createSessionsRoutes(
             }
             if (error instanceof Error && error.message === OPENCODE_REWIND_PENDING_MESSAGE) {
                 return c.json({ error: error.message, code: 'opencode_rewind_pending' }, 409)
+            }
+            throw error
+        }
+    })
+
+    /**
+     * Restart a session: its process is ended and the session opened again in
+     * a process of the build its machine's runner starts now. A restart of the
+     * session that holds a turn is taken only when the caller says so
+     * (`includeBusy`), and one that cannot be done is answered with the reason
+     * it could not — a session that is left as it is, not a failure.
+     */
+    app.post('/sessions/:id/restart', async (c) => {
+        const engine = requireSyncEngine(c, getSyncEngine)
+        if (engine instanceof Response) return engine
+        const sessionResult = requireSessionFromParam(c, engine)
+        if (sessionResult instanceof Response) return sessionResult
+
+        // No body at all is a restart with everything at its default: only a body that says something wrong is a 400.
+        const parsed = SessionRestartRequestSchema.safeParse(await c.req.json().catch(() => null) ?? {})
+        if (!parsed.success) return c.json({ error: 'Invalid restart options' }, 400)
+
+        c.header('Cache-Control', 'no-store')
+        try {
+            const result = await engine.restartSessionNow(sessionResult.sessionId, c.get('namespace'), {
+                ...(parsed.data.includeBusy === undefined ? {} : { includeBusy: parsed.data.includeBusy }),
+                ...(parsed.data.permissionMode === undefined ? {} : { permissionMode: parsed.data.permissionMode })
+            })
+            const receipt = {
+                ...(result.reason === undefined ? {} : { reason: result.reason }),
+                ...(result.code === undefined ? {} : { code: result.code }),
+                ms: result.ms,
+                ...(result.beforeHostPid === undefined ? {} : { beforeHostPid: result.beforeHostPid }),
+                ...(result.afterHostPid === undefined ? {} : { afterHostPid: result.afterHostPid })
+            }
+            if (result.outcome === 'failed') {
+                return c.json({ ok: false, outcome: 'failed', ...receipt }, 502)
+            }
+            const refused = RESTART_REFUSED_STATUS[result.code ?? ''] ?? RESTART_REFUSED_STATUS[result.reason ?? '']
+            if (refused !== undefined) {
+                return c.json({ ok: false, outcome: result.outcome, ...receipt }, refused)
+            }
+            return c.json({ ok: true, outcome: result.outcome, ...receipt }, 200)
+        } catch (error) {
+            if (error instanceof SessionRestartRefused) {
+                return c.json({ ok: false, code: error.code, error: error.message }, RESTART_REFUSED_STATUS[error.code] ?? 409)
             }
             throw error
         }

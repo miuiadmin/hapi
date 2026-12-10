@@ -86,3 +86,36 @@ describe('MetadataSchema claudeRewind', () => {
         expect(result.data?.host).toBe('test');
     });
 });
+
+describe('MetadataSchema restartPendingAt', () => {
+    // Hub-owned restart-all marker: declared here so the hub cache's
+    // MetadataSchema parse keeps it instead of stripping it as unknown.
+    it('keeps the restart-all pending marker on a session metadata round-trip', () => {
+        const result = MetadataSchema.safeParse({
+            path: '/tmp',
+            host: 'test',
+            restartPendingAt: { at: 1_765_000_000_000, runId: 'run-1', by: 'operator' },
+        });
+
+        expect(result.success).toBe(true);
+        expect(result.data?.restartPendingAt).toEqual({
+            at: 1_765_000_000_000,
+            runId: 'run-1',
+            by: 'operator',
+        });
+    });
+
+    it('accepts the marker without the optional requester and rejects a missing runId', () => {
+        expect(MetadataSchema.safeParse({
+            path: '/tmp',
+            host: 'test',
+            restartPendingAt: { at: 1, runId: 'run-2' },
+        }).success).toBe(true);
+
+        expect(MetadataSchema.safeParse({
+            path: '/tmp',
+            host: 'test',
+            restartPendingAt: { at: 1 },
+        }).success).toBe(false);
+    });
+});

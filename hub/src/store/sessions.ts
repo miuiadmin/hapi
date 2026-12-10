@@ -91,6 +91,9 @@ const SIMPLE_RESUME_TOKENS = [
 
 // Hub-owned metadata that must survive sparse CLI metadata replacements.
 // `null` remains the explicit-clear sentinel handled by carryForwardIfMissing.
+// Not `restartPendingAt`: the hub takes that mark off a row itself when the restart is done or given up
+// (`clearRestartPending`), and a field carried forward from the row before would put it back. The CLI's own
+// metadata updates are covered where they arrive (`HUB_OWNED_METADATA_KEYS`, socket handler).
 const HUB_OWNED_METADATA_FIELDS = [
     'codexArchivedFork',
     'codexResumePending',
