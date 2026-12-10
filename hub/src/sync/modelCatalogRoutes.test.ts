@@ -1481,7 +1481,7 @@ describe('the hub with a machine that has dsh routes of its own', () => {
             }, { requests: {}, completedRequests: {}, ...(opts.pty ? { startingMode: 'pty' } : {}) }, 'default')
             const row = engine.getSession(created.id)!
             expect(row.metadata?.startedCliMtimeMs).toBe(opts.startedCliMtimeMs)
-            store.sessions.updateSessionMetadata(row.id, { ...row.metadata!, dshSessionId: `dsh-${key}` }, row.metadataVersion, 'default')
+            store.sessions.updateSessionMetadata(row.id, { ...row.metadata!, dshSessionId: `dsh-${key}`, hostPid: 4242, hostStartMarker: 'Thu Dec 10 01:00:00 2026' }, row.metadataVersion, 'default')
             cache.sessionCache.refreshSession(row.id)
             const live = engine.getSession(row.id)!
             ;(live as { active: boolean; updatedAt: number; thinking: boolean; thinkingAt: number }).active = true
@@ -1561,5 +1561,80 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         now += 300_000
         expect(await engine.sweepIdleDshRecycles()).toBe(false)
         expect(stopped).toHaveLength(4)
+
+        machine.metadata!.capabilities = [...BESIDE, MACHINE_CAPABILITIES.StableProcessIdentity]
+        machine.metadata!.startedCliMtimeMs = 500
+        machine.metadata!.installedCliMtimeMs = 500
+        now += 300_000
+        // Every session left from above is of an earlier build again, and is opened again for this one first.
+        for (let round = 0; round < 12; round++) {
+            now += 15_000
+            if (!(await engine.sweepIdleDshRecycles())) break
+        }
+        const stoppedBefore = stopped.length
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+
+        // Not in the first minute after the hub's start: the sessions' processes are still coming back to it.
+        engine.idleDshRecycleConfig.notBefore = now + 1
+        const atStart = makeDsh('idle-at-start', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped).toHaveLength(stoppedBefore)
+        engine.idleDshRecycleConfig.notBefore = 0
+        // (It is looked at by the next sweep otherwise, being the longest idle: of the build now.)
+        engine.getSession(atStart.id)!.metadata!.startedCliMtimeMs = 500
+
+        // The runner answers "still alive" by the session's id although the process went (2026-12-10, live): asked by the
+        // number of the process the hub has on record, it says that one is gone — and the session is opened again.
+        const stillAlive = makeDsh('idle-still-alive', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        const rpc = gateway.rpcGateway as unknown as { stopRunnerSession: (machineId: string, target: string, opts?: unknown) => Promise<unknown> }
+        const answerBySession = rpc.stopRunnerSession
+        const asked: string[] = []
+        rpc.stopRunnerSession = (async (_machineId: string, target: string) => {
+            asked.push(target)
+            return target.startsWith('PID-') ? 'already_gone' : 'still_alive'
+        }) as never
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(asked).toEqual([stillAlive.id, 'PID-4242'])
+        expect(spawned).toContainEqual(expect.objectContaining({ sessionId: stillAlive.id, resumeSessionId: 'dsh-idle-still-alive' }))
+        rpc.stopRunnerSession = answerBySession
+
+        // A report of life that comes in after the process was ended (the last of its connection, handled before its going
+        // was) does not keep the row running with no process behind it: the session is opened again all the same.
+        const lateAlive = makeDsh('idle-late-alive', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        const sockets = engine as unknown as { messageService: { hasCliSocket(id: string): boolean } }
+        const hasCliSocket = sockets.messageService.hasCliSocket
+        let socketGone = false
+        sockets.messageService.hasCliSocket = (id) => id === lateAlive.id && !socketGone
+        rpc.stopRunnerSession = (async (_machineId: string, target: string) => {
+            stopped.push(target)
+            setTimeout(() => {
+                engine.handleSessionAlive({ sid: lateAlive.id, time: Date.now(), thinking: false })
+                socketGone = true
+            }, 5)
+            return 'stopped'
+        }) as never
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped).toContain(lateAlive.id)
+        sockets.messageService.hasCliSocket = hasCliSocket
+        rpc.stopRunnerSession = answerBySession
+        // Had the row been left running with no process, it would have been taken for one: no process is started for it then.
+        expect(spawned).toContainEqual(expect.objectContaining({ sessionId: lateAlive.id, resumeSessionId: 'dsh-idle-late-alive' }))
+
+        // A sweep is not waited on for ever: one whose work does not come back is let go of, and the next sweep goes on.
+        makeDsh('idle-never-answers', { startedCliMtimeMs: 200, idleMsAgo: 400_000 })
+        rpc.stopRunnerSession = (() => new Promise<never>(() => undefined)) as never
+        engine.idleDshRecycleConfig.sweepTimeoutMs = 60
+        now += 15_000
+        const startedAt = Date.now()
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(Date.now() - startedAt).toBeLessThan(5_000)
+        rpc.stopRunnerSession = answerBySession
+        engine.idleDshRecycleConfig.sweepTimeoutMs = 90_000
+        const after = makeDsh('idle-after-the-stuck-one', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(spawned).toContainEqual(expect.objectContaining({ sessionId: after.id, resumeSessionId: 'dsh-idle-after-the-stuck-one' }))
     }, SLOW)
 })

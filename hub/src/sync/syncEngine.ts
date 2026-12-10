@@ -360,6 +360,9 @@ type ForceStopUnderWay = {
     resumed: boolean
     /** The CLI reported the end of its session itself: that report ran the full end of the session. */
     reportedEnd: boolean
+    /** What the runner answered the ask by the session's id, and whether it was asked by the process's number too. */
+    lastStatus?: 'stopped' | 'already_gone' | 'still_alive' | 'unknown'
+    askedByPid?: boolean
 }
 type ForceStopMemory = {
     /** Coalesce concurrent force-stop requests: retries cannot end a session twice. */
@@ -619,17 +622,29 @@ export class SyncEngine {
      * the process ends; not kept across a restart of the hub.
      */
     private readonly plannedProcesses = new Set<string>()
-    /** dsh sessions whose process of an earlier build this hub's run already attempted to open again for the given target build key (once per build; see `earlierDshProcess`). */
+    /**
+     * dsh sessions whose process of an earlier build this hub's run already tried to open again for the build
+     * its machine's runner is of — once per build, whatever came of it (see `earlierDshProcess`).
+     */
     private readonly dshProcessesReplaced = new Map<string, string>()
-    /** Coalesces an active DSH recycle so a message or model pick waits for it instead of racing teardown. */
+    /** The opening again of a dsh session under way, from the sweep or from a message or a pick: a message or a pick for that session waits for it. */
     private readonly inFlightDshRecycles = new Map<string, Promise<boolean>>()
     private idleDshRecycleInFlight = false
     private lastIdleDshRecycleAt = 0
     private stopped = false
-    /** Tunable thresholds for background idle DSH rolling recycle. */
+    /**
+     * The sweep that opens long-idle dsh sessions of an earlier build again while nobody writes to them
+     * (`sweepIdleDshRecycles`): how long a session must have been idle, how long between two, how long one
+     * sweep may take before it is let go of (what it waits for is bounded on the other side, and a wait that
+     * somehow is not must not hold every later one back), and that none is made in the first minute after the
+     * hub's start — the sessions' processes are still coming back to it then, and one whose connection is in
+     * flight is not judged. The clock is the hub's.
+     */
     readonly idleDshRecycleConfig = {
         minIdleMs: 120_000,
         cooldownMs: 15_000,
+        sweepTimeoutMs: 90_000,
+        notBefore: Date.now() + 60_000,
         now: () => Date.now(),
     }
     /** The token of the last plan a session's process took, per session: a token minted for a push nothing took is withdrawn, unless a plan carrying it was taken in the same moment. */
@@ -4488,24 +4503,70 @@ export class SyncEngine {
         const live = this.sessionCache.getSession(sessionId)
         if (!live?.active || !this.dshProcessIsIdle(live)) return false
         if (this.historyActionsInFlight.has(sessionId) || this.archivedForkPending(sessionId, namespace) || this.openCodeRewindPending(sessionId)) return false
-        if (this.resolveLocalResumeTarget(sessionId, namespace).type !== 'success') return false
+        const meta = live.metadata
+        if (!meta || !meta.machineId || this.resolveLocalResumeTarget(sessionId, namespace).type !== 'success') return false
         // Once per runner build in this hub's run, whatever comes of it.
         this.dshProcessesReplaced.set(sessionId, this.targetDshRecycleKey(live))
         const state: ForceStopUnderWay = { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false }
         this.stops.stopping.set(sessionId, state)
         let ended = false
         try {
-            ended = await this.endSessionProcess(sessionId, namespace, live.metadata!, state)
+            console.info(`[dsh-recycle] session ${sessionId}: its process is of an earlier build; the runner of ${meta.machineId} is asked to end it`)
+            ended = await this.endSessionProcess(sessionId, namespace, meta, state)
+            if (!ended && !state.askedByPid) ended = await this.endProcessOfRecord(sessionId, meta, namespace, state)
             if (ended) {
                 state.processEnded = true
                 await this.settleEndedProcess(sessionId, state)
             }
+            console.info(`[dsh-recycle] session ${sessionId}: ${ended ? 'its process is ended' : `its process is not ended (the runner said ${state.lastStatus ?? 'nothing'})`}`)
         } catch (error) {
             console.warn(`[MODEL CATALOG] the process of dsh session ${sessionId} could not be ended to open it on the installed build (${error instanceof Error ? error.message : String(error)})`)
         } finally {
             if (this.stops.stopping.get(sessionId) === state) this.stops.stopping.delete(sessionId)
         }
-        return ended && this.sessionCache.getSession(sessionId)?.active !== true
+        if (!ended) return false
+        this.endWhatTheProcessLeft(sessionId)
+        return this.sessionCache.getSession(sessionId)?.active !== true
+    }
+
+    /**
+     * Asked to end the session, the runner would not say its process is gone —
+     * though it signalled it. Asked about the process the hub has on record —
+     * by its number, with the start marker that makes it that process and no
+     * other — the runner says whether that one went, and ends it if it is
+     * still there. (2026-12-10, live: a wrapper that went all the same was
+     * answered "still alive", and the session was left with no process.)
+     * Whether it is gone.
+     */
+    private async endProcessOfRecord(sessionId: string, meta: NonNullable<Session['metadata']>, namespace: string, state: ForceStopUnderWay): Promise<boolean> {
+        const machineId = meta.machineId
+        const hostPid = meta.hostPid
+        if (!machineId || typeof hostPid !== 'number' || hostPid <= 0) return false
+        try {
+            state.askedByPid = true
+            state.lastStatus = await this.rpcGateway.stopRunnerSession(machineId, `PID-${hostPid}`, {
+                timeoutMs: FORCE_STOP_STOP_TIMEOUT_MS,
+                namespace,
+                ...(meta.hostStartMarker ? { processStartMarker: meta.hostStartMarker } : {}),
+            })
+            return state.lastStatus === 'stopped' || state.lastStatus === 'already_gone'
+        } catch (error) {
+            console.warn(`[dsh-recycle] the runner could not be asked whether process ${hostPid} of dsh session ${sessionId} is gone (${error instanceof Error ? error.message : String(error)})`)
+            return false
+        }
+    }
+
+    /**
+     * The session's process was ended, and a report of life that came in
+     * after that (the last of its connection, handled before its going was)
+     * must not keep the row running with no process behind it until that
+     * times out: the row says the session is over, as it is. A process that
+     * is in fact connected is left alone.
+     */
+    private endWhatTheProcessLeft(sessionId: string): void {
+        if (this.sessionCache.getSession(sessionId)?.active === true && !this.messageService.hasCliSocket(sessionId)) {
+            this.handleSessionEnd({ sid: sessionId, time: Date.now(), reason: 'terminated' })
+        }
     }
 
     /**
@@ -4521,6 +4582,7 @@ export class SyncEngine {
             console.warn(`[MODEL CATALOG] dsh session ${session.id} was to be opened again on the installed build and did not come back (${resumed.code}); it takes a reopen`)
             return false
         }
+        console.info(`[dsh-recycle] session ${session.id}: opened again on the installed build`)
         return true
     }
 
@@ -4529,7 +4591,10 @@ export class SyncEngine {
         const existing = this.inFlightDshRecycles.get(session.id)
         if (existing) return existing
         const run = (async () => {
-            return await this.endEarlierDshProcess(session) && await this.resumeEndedSession(session)
+            const startedAt = Date.now()
+            const again = await this.endEarlierDshProcess(session) && await this.resumeEndedSession(session)
+            console.info(`[dsh-recycle] session ${session.id}: ${again ? 'runs again on the installed build' : 'keeps the process it has'} (${Date.now() - startedAt} ms)`)
+            return again
         })().finally(() => {
             if (this.inFlightDshRecycles.get(session.id) === run) {
                 this.inFlightDshRecycles.delete(session.id)
@@ -4543,34 +4608,74 @@ export class SyncEngine {
      * Background low-concurrency rolling recycle: when a runner upgrades,
      * quietly reopen one long-idle outdated DSH session per cooldown window so
      * existing conversations pick up the new wrapper build before the user
-     * even sends the next message.
+     * even sends the next message. Not in the first minute after the hub's
+     * start, and never waited on for longer than one sweep may take: what it
+     * waits for is bounded on the other side, and a wait that somehow is not
+     * must not hold every later sweep back. Whether a session was opened again.
      */
     async sweepIdleDshRecycles(): Promise<boolean> {
         if (this.idleDshRecycleInFlight) return false
         const now = this.idleDshRecycleConfig.now()
+        if (now < this.idleDshRecycleConfig.notBefore) return false
         if (now - this.lastIdleDshRecycleAt < this.idleDshRecycleConfig.cooldownMs) return false
         this.idleDshRecycleInFlight = true
         try {
-            const candidates = this.sessionCache.getSessions()
-                .filter((session) => {
-                    if (!session.active || session.metadata?.flavor !== 'dsh') return false
-                    if (!this.dshProcessIsIdle(session) || session.derivedToolWork === true) return false
-                    const lastWorkAt = Math.max(session.thinkingAt || 0, session.updatedAt || 0)
-                    if (now - lastWorkAt < this.idleDshRecycleConfig.minIdleMs) return false
-                    if (this.stops.stopping.has(session.id) || this.inFlightDshRecycles.has(session.id)) return false
-                    if (this.historyActionsInFlight.has(session.id) || this.archivedForkPending(session.id, session.namespace) || this.openCodeRewindPending(session.id)) return false
-                    return true
-                })
-                .sort((a, b) => Math.max(a.thinkingAt || 0, a.updatedAt || 0) - Math.max(b.thinkingAt || 0, b.updatedAt || 0))
-            for (const session of candidates) {
-                const eligible = await this.earlierDshProcess(session.id)
-                if (!eligible) continue
-                this.lastIdleDshRecycleAt = this.idleDshRecycleConfig.now()
-                return await this.reopenEarlierDshProcess(eligible)
-            }
-            return false
+            return await this.withinDeadline(
+                this.sweepIdleDshRecycleOnce(now),
+                // Longer than the one attempt it may make: that one says so itself when its time is up.
+                this.idleDshRecycleConfig.sweepTimeoutMs + 5_000,
+                'the look at idle dsh sessions of an earlier build'
+            )
         } finally {
             this.idleDshRecycleInFlight = false
+        }
+    }
+
+    private async sweepIdleDshRecycleOnce(now: number): Promise<boolean> {
+        const candidates = this.sessionCache.getSessions()
+            .filter((session) => {
+                if (!session.active || session.metadata?.flavor !== 'dsh') return false
+                if (!this.dshProcessIsIdle(session) || session.derivedToolWork === true) return false
+                const lastWorkAt = Math.max(session.thinkingAt || 0, session.updatedAt || 0)
+                if (now - lastWorkAt < this.idleDshRecycleConfig.minIdleMs) return false
+                if (this.stops.stopping.has(session.id) || this.inFlightDshRecycles.has(session.id)) return false
+                if (this.historyActionsInFlight.has(session.id) || this.archivedForkPending(session.id, session.namespace) || this.openCodeRewindPending(session.id)) return false
+                return true
+            })
+            .sort((a, b) => Math.max(a.thinkingAt || 0, a.updatedAt || 0) - Math.max(b.thinkingAt || 0, b.updatedAt || 0))
+        for (const session of candidates) {
+            const eligible = await this.earlierDshProcess(session.id)
+            if (!eligible) continue
+            this.lastIdleDshRecycleAt = this.idleDshRecycleConfig.now()
+            const again = this.reopenEarlierDshProcess(session)
+            return await this.withinDeadline(
+                again,
+                this.idleDshRecycleConfig.sweepTimeoutMs,
+                `opening dsh session ${session.id} again on the installed build`,
+                // Not waited for any more: nor by a message or a pick that comes for the session now.
+                () => { if (this.inFlightDshRecycles.get(session.id) === again) this.inFlightDshRecycles.delete(session.id) }
+            )
+        }
+        return false
+    }
+
+    /**
+     * What `work` came to; false when it is not done within `timeoutMs` — said
+     * (`what` names it), and what is left of it is not waited for any more.
+     */
+    private async withinDeadline(work: Promise<boolean>, timeoutMs: number, what: string, onTimeout?: () => void): Promise<boolean> {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timedOut = new Promise<false>((resolve) => {
+            timer = setTimeout(() => {
+                console.warn(`[dsh-recycle] ${what} is not done after ${timeoutMs} ms; it is not waited for any longer`)
+                onTimeout?.()
+                resolve(false)
+            }, timeoutMs)
+        })
+        try {
+            return await Promise.race([work.catch(() => false), timedOut])
+        } finally {
+            if (timer !== undefined) clearTimeout(timer)
         }
     }
 
@@ -4614,7 +4719,7 @@ export class SyncEngine {
         sessionId: string,
         namespace: string,
         meta: NonNullable<Session['metadata']>,
-        state: { askedAt: number }
+        state: ForceStopUnderWay
     ): Promise<boolean> {
         const machineId = meta.codexResumePending?.machineId ?? meta.machineId
         const startedByRunner = Boolean(meta.codexResumePending) || meta.startedBy === 'runner' || meta.startedFromRunner === true
@@ -4634,14 +4739,17 @@ export class SyncEngine {
             // Sent only to a Runner socket of that namespace: which socket answers to the machine's
             // name is registered by the socket itself.
             status = await this.rpcGateway.stopRunnerSession(machineId, sessionId, { timeoutMs: timeLeft(), namespace })
+            state.lastStatus = status
             // The runner may not know the session, and still know the process the hub has on record.
             // With its start marker the runner ends that process; without one it only says whether it is gone.
             if (status === 'unknown' && typeof meta.hostPid === 'number' && meta.hostPid > 0) {
+                state.askedByPid = true
                 status = await this.rpcGateway.stopRunnerSession(machineId, `PID-${meta.hostPid}`, {
                     timeoutMs: timeLeft(),
                     namespace,
                     ...(meta.hostStartMarker ? { processStartMarker: meta.hostStartMarker } : {})
                 })
+                state.lastStatus = status
             }
         } catch (error) {
             console.warn('[force-stop] the runner could not be asked to end the session', {
