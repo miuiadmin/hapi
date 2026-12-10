@@ -1,5 +1,7 @@
 package app.hapi.companion.feature.settings
 
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertCountEquals
@@ -36,6 +38,15 @@ class VoicePersonaAdvancedTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    /**
+     * The switches a reader meets, in page order: a settings switch row is one
+     * `switch` (the row) with the thumb inside it hidden from accessibility,
+     * which the semantics tree still holds — so the thumb is left out here.
+     */
+    private fun switches() = composeRule.onAllNodes(
+        isToggleable() and SemanticsMatcher.keyNotDefined(SemanticsProperties.HideFromAccessibility),
+    )
 
     private class Recording {
         var identity = ""
@@ -114,7 +125,7 @@ class VoicePersonaAdvancedTest {
 
         // Sounds for Gemini Live: the affective-dialog switch (third toggle on the page, after chimes and
         // diagnostics) and its hint; the other backends' notes are not shown.
-        val switches = composeRule.onAllNodes(isToggleable())
+        val switches = switches()
         assertEquals(3, switches.fetchSemanticsNodes().size)
         switches[2].performScrollTo().assertIsOn()
         switches[2].performClick()
@@ -154,7 +165,7 @@ class VoicePersonaAdvancedTest {
     @Test
     fun `a switch that is off reads off`() {
         setContent(VoiceSettings(geminiAffectiveDialog = false), backend = "gemini-live", recording = Recording())
-        composeRule.onAllNodes(isToggleable())[2].performScrollTo().assertIsOff()
+        switches()[2].performScrollTo().assertIsOff()
     }
 
     @Test
@@ -173,6 +184,6 @@ class VoicePersonaAdvancedTest {
         composeRule.onNodeWithTag("voice-sounds-select-backend").assertDoesNotExist()
         composeRule.onNodeWithTag("voice-affective-dialog").assertDoesNotExist()
         composeRule.onNodeWithTag("voice-sounds-qwen-hint").assertDoesNotExist()
-        composeRule.onAllNodes(isToggleable()).assertCountEquals(2)
+        switches().assertCountEquals(2)
     }
 }

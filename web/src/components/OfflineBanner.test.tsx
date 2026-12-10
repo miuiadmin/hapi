@@ -22,6 +22,16 @@ describe('OfflineBanner', () => {
         expect(screen.getByText(/currently offline/i)).toBeInTheDocument()
     })
 
+    it('is a status region, so the strip is announced rather than only seen', () => {
+        useOnlineStatusMock.mockReturnValue(false)
+
+        render(<I18nProvider><OfflineBanner isHubConnected={false} isReconnecting={false} /></I18nProvider>)
+
+        const status = screen.getByRole('status')
+        expect(status).toHaveTextContent(/currently offline/i)
+        expect(status).toHaveAttribute('aria-live', 'polite')
+    })
+
     it('ignores navigator.onLine when the hub is connected', () => {
         useOnlineStatusMock.mockReturnValue(false)
 

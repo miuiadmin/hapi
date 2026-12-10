@@ -153,8 +153,6 @@
     <string name="settings_display_preview_limit_description">列表预览保留的会话数量</string>
     <string name="settings_display_preview_limit_decrease">减少会话预览上限</string>
     <string name="settings_display_preview_limit_increase">增加会话预览上限</string>
-    <string name="settings_display_active_only">仅活跃会话</string>
-    <string name="settings_display_active_only_description">隐藏已结束的会话</string>
     <string name="settings_display_pin_in_progress">置顶进行中的会话</string>
     <string name="settings_display_pin_in_progress_description">将运行中的会话保持在顶部</string>
     <string name="settings_display_pin_in_progress_off">关闭</string>
@@ -1449,7 +1447,7 @@
     <string name="files_viewer_html_fullscreen">全屏</string>
     <string name="files_viewer_html_open_window">在新窗口打开</string>
     <string name="files_viewer_html_close">关闭</string>
-    <string name="files_viewer_diff">Diff</string>
+    <string name="files_viewer_diff">差异</string>
     <string name="files_viewer_file">文件</string>
     <string name="files_viewer_unstaged">未暂存</string>
     <string name="files_viewer_staged">已暂存</string>
@@ -1588,8 +1586,8 @@
     <string name="chat_context_usage">ctx %1$s · 剩余 %2$d%%</string>
     <string name="chat_context_usage_no_window">ctx %1$s</string>
     <string name="chat_context_details">上下文详情</string>
-    <string name="chat_status_online">online</string>
-    <string name="chat_status_offline">offline</string>
+    <string name="chat_status_online">在线</string>
+    <string name="chat_status_offline">离线</string>
     <string name="chat_status_restoring">正在恢复</string>
     <string name="chat_status_approval_required">需要审批</string>
     <string name="chat_status_awaiting_answer">等待回答</string>

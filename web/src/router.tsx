@@ -84,9 +84,10 @@ const SettingsUsagePage = lazyWithRetry(() => import('@/routes/settings/usage'))
 const SharePage = lazyWithRetry(() => import('@/routes/share'))
 
 function RouteFallback() {
+    const { t } = useTranslation()
     return (
         <div className="flex-1 flex items-center justify-center p-4" role="status">
-            <LoadingState label="Loading…" className="text-sm" />
+            <LoadingState label={t('loading')} className="text-sm" />
         </div>
     )
 }
@@ -465,6 +466,7 @@ function SessionsIndexPage() {
 
 function SessionDetailRoute() {
     const { api } = useAppContext()
+    const { t } = useTranslation()
     const pathname = useLocation({ select: location => location.pathname })
     const { sessionId } = useParams({ from: '/sessions/$sessionId' })
     const navigate = useNavigate()
@@ -545,7 +547,7 @@ function SessionDetailRoute() {
     if (mergedRedirectId) {
         return (
             <div className="flex-1 flex items-center justify-center p-4">
-                <LoadingState label="Opening session…" className="text-sm" />
+                <LoadingState label={t('session.opening')} className="text-sm" />
             </div>
         )
     }
@@ -553,7 +555,7 @@ function SessionDetailRoute() {
     if (sessionNotFound) {
         return (
             <div className="flex-1 flex items-center justify-center p-4">
-                <LoadingState label="Session not found. Returning to sessions…" className="text-sm" />
+                <LoadingState label={t('session.notFoundReturning')} className="text-sm" />
             </div>
         )
     }

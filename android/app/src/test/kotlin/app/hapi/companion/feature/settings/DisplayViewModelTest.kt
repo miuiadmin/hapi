@@ -25,9 +25,6 @@ class DisplayViewModelTest {
             viewModel.setSessionPreviewLimit(200) // out of range → clamped
             assertEquals(99, awaitItem().sessionPreviewLimit)
 
-            viewModel.setShowActiveSessionsOnly(true)
-            assertTrue(awaitItem().showActiveSessionsOnly)
-
             viewModel.setPinInProgressSessions(true)
             assertTrue(awaitItem().pinInProgressSessions)
 

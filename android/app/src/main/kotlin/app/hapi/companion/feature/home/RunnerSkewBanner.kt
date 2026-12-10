@@ -23,6 +23,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
@@ -224,6 +227,10 @@ fun RunnerSkewBanner(chrome: RunnerSkewChrome, modifier: Modifier = Modifier) {
             modifier = modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 2.dp)
+                .testTag("runner-skew-minimized")
+                // The chip appearing (or its host list changing) is said once,
+                // without interrupting what the reader is on.
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
                 .clickable(onClick = chrome::expand),
         ) {
             Text(
@@ -244,7 +251,7 @@ fun RunnerSkewBanner(chrome: RunnerSkewChrome, modifier: Modifier = Modifier) {
             contentColor = skewAmberText(),
             border = BorderStroke(2.dp, SkewAmber),
             shape = MaterialTheme.shapes.medium,
-            modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            modifier = modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("runner-skew-banner"),
         ) {
             Column(
                 // Web caps the expanded card at 40vh with internal scrolling;
@@ -259,7 +266,11 @@ fun RunnerSkewBanner(chrome: RunnerSkewChrome, modifier: Modifier = Modifier) {
                     Text(
                         text = stringResource(R.string.runner_skew_summary_title, state.rows.size),
                         style = MaterialTheme.typography.titleSmall,
-                        modifier = Modifier.weight(1f),
+                        // The line a version skew is heard as: polite, so a
+                        // banner that shows up mid-task does not cut a sentence.
+                        modifier = Modifier
+                            .weight(1f)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     TextButton(onClick = chrome::minimize) {
                         Text(stringResource(R.string.runner_skew_minimize))
@@ -282,7 +293,11 @@ fun RunnerSkewBanner(chrome: RunnerSkewChrome, modifier: Modifier = Modifier) {
                         text = stringResource(R.string.runner_skew_restart_failed) + detail,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(top = 4.dp),
+                        modifier = Modifier
+                            .padding(top = 4.dp)
+                            .testTag("runner-skew-restart-error")
+                            // An error: interrupts.
+                            .semantics { liveRegion = LiveRegionMode.Assertive },
                     )
                 }
             }

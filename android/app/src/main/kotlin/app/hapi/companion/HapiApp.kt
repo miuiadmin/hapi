@@ -8,6 +8,7 @@ import androidx.work.Configuration
 import app.hapi.companion.di.AppGraph
 import app.hapi.companion.di.HapiWorkerFactory
 import app.hapi.companion.fcm.NotificationChannels
+import kotlinx.coroutines.launch
 
 /**
  * Owns the process-singleton [AppGraph]. Compose reads it through
@@ -25,6 +26,12 @@ import app.hapi.companion.fcm.NotificationChannels
  * initialization (manifest removes the default initializer) with
  * [HapiWorkerFactory] — the push workers need [AppGraph], which this class
  * guarantees exists first even when WorkManager cold-starts the process.
+ *
+ * P6b: the channels' names follow the app language, so once at cold start (in
+ * the system language, before the stored choice has been read) and again on
+ * every change to [AppGraph.appLanguage] — the same choice MainActivity applies
+ * through per-app locales, which never retargets this application context below
+ * API 33.
  */
 class HapiApp : Application(), Configuration.Provider {
 
@@ -36,6 +43,9 @@ class HapiApp : Application(), Configuration.Provider {
         appGraph = AppGraph(this)
         appGraph.start()
         NotificationChannels.ensureCreated(this)
+        appGraph.scope.launch {
+            appGraph.appLanguage.collect { language -> NotificationChannels.ensureCreated(this@HapiApp, language) }
+        }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 appGraph.setForeground(true)

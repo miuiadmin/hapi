@@ -16,6 +16,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.data.sse.ConnectionFailure
@@ -47,6 +50,10 @@ internal fun OfflineBanner(modifier: Modifier = Modifier) {
     BannerSurface(
         color = OfflineSurface,
         contentColor = Color.White,
+        // Web `role="status"`: the strip appears by itself, so it is said
+        // aloud instead of waiting to be found (polite — the reader finishes
+        // what it is on first).
+        announcement = LiveRegionMode.Polite,
         modifier = modifier.testTag("offline-banner"),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -64,7 +71,14 @@ internal fun OfflineBanner(modifier: Modifier = Modifier) {
  */
 @Composable
 internal fun ReconnectingBanner(notice: GlobalConnectionNotice.Reconnecting, modifier: Modifier = Modifier) {
-    BannerSurface(color = ConnectionAmber, contentColor = Color.White, modifier = modifier) {
+    BannerSurface(
+        color = ConnectionAmber,
+        contentColor = Color.White,
+        // Web `role="status"`, or `role="alert"` where a failure caused the
+        // reconnect: a dropped connection with a reason interrupts.
+        announcement = if (notice.failure != null) LiveRegionMode.Assertive else LiveRegionMode.Polite,
+        modifier = modifier.testTag("reconnecting-banner"),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
             CircularProgressIndicator(
                 color = Color.White,
@@ -102,11 +116,13 @@ internal fun connectionFailureReasonText(failure: ConnectionFailure): String {
 
 /** Neutral "Syncing…" strip — the web `SyncingBanner.tsx` look. */
 @Composable
-private fun SyncingBanner(modifier: Modifier = Modifier) {
+internal fun SyncingBanner(modifier: Modifier = Modifier) {
     BannerSurface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = modifier,
+        // Web `role="status"`: a sync starting (or ending) is announced.
+        announcement = LiveRegionMode.Polite,
+        modifier = modifier.testTag("syncing-banner"),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
             CircularProgressIndicator(
@@ -129,9 +145,18 @@ private fun BannerSurface(
     color: Color,
     contentColor: Color,
     modifier: Modifier = Modifier,
+    announcement: LiveRegionMode,
     content: @Composable () -> Unit,
 ) {
-    Surface(color = color, contentColor = contentColor, modifier = modifier.fillMaxWidth()) { content() }
+    Surface(
+        color = color,
+        contentColor = contentColor,
+        // Merged so the spinner, the sentence and the reason in parentheses are
+        // read as the one message they look like.
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) { liveRegion = announcement },
+    ) { content() }
 }
 
 /** Reason labels mirror the web locale keys (`reconnecting.reason.*`). */

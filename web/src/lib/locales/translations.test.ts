@@ -125,11 +125,9 @@ describe('Russian locale coverage', () => {
     const english: Dict = en
     const russian: Dict = ru
     const keys = Object.keys(english)
-    // These old headings have no callers. Everything else, including dynamic keys, must avoid English fallback.
-    const unused = new Set(['sessions.view.density', 'sessions.view.eagerLoadingGroup'])
 
-    it('defines every English key except the unused view headings, without blank values', () => {
-        expect(keys.filter((key) => !unused.has(key) && !Object.hasOwn(russian, key)), 'missing Russian keys').toEqual([])
+    it('defines every English key, without blank values', () => {
+        expect(keys.filter((key) => !Object.hasOwn(russian, key)), 'missing Russian keys').toEqual([])
         expect(Object.keys(russian).filter((key) => !russian[key].trim()), 'blank Russian values').toEqual([])
     })
 
@@ -721,6 +719,96 @@ describe('generated media error and retry copy', () => {
         for (const [locale, dict] of dictionaries) {
             expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
             expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+        }
+    })
+})
+
+type LocaleDict = Record<string, string>
+
+const shippedLocales: [string, LocaleDict][] = [['ja', ja], ['zh-CN', zhCN], ['ru', ru]]
+
+// A locale that misses a key silently falls back to English, so nothing else in
+// the suite notices a gap: these families are re-asserted on purpose whenever
+// English grows a key.
+const requiredFamilies = ['settings.', 'sessions.view.', 'dialog.', 'newSession.']
+
+describe('dictionary parity with English', () => {
+    const english: LocaleDict = en
+
+    it('ships every required key family in ja, zh-CN and ru', () => {
+        for (const family of requiredFamilies) {
+            const keys = Object.keys(english).filter((key) => key.startsWith(family))
+            expect(keys.length, `en should define ${family} keys`).toBeGreaterThan(5)
+            for (const [locale, dict] of shippedLocales) {
+                const missing = keys.filter((key) => !Object.hasOwn(dict, key))
+                expect(missing, `${locale} is missing ${family} keys`).toEqual([])
+                const blank = keys.filter((key) => !(dict[key] ?? '').trim())
+                expect(blank, `${locale} ships blank ${family} values`).toEqual([])
+            }
+        }
+    })
+
+    it('ships every English key of the whole dictionary, with matching placeholders', () => {
+        const keys = Object.keys(english)
+        for (const [locale, dict] of shippedLocales) {
+            expect(keys.filter((key) => !Object.hasOwn(dict, key)), `${locale} is missing keys`).toEqual([])
+            const mismatched = keys.filter((key) => placeholderNames(dict[key] ?? '').join(',') !== placeholderNames(english[key]).join(','))
+            expect(mismatched, `${locale} changes interpolation arguments`).toEqual([])
+        }
+    })
+})
+
+describe('the gap-filling translations are written in the target language', () => {
+    const english: LocaleDict = en
+    // Keys a translator cannot leave in English; product names and PR chips are
+    // deliberately absent here because they legitimately stay identical.
+    const sampleKeys = [
+        'settings.general.githubPrAwareness',
+        'settings.general.githubPrAwareness.desc',
+        'settings.general.autoTitlePerTurn',
+        'settings.general.disablePeerTools',
+        'settings.general.developerMode.telemetry',
+        'settings.display.baselineMode.desc',
+        'sessions.view.compactRows',
+        'sessions.view.eagerLoading',
+        'sessions.view.activeOnly',
+        'sessions.view.working',
+        'sessions.group.rename',
+        'sessions.timeFilter.previousMonth',
+        'sessions.timeFilter.dayWithActivity',
+        'sessions.filter.scratchlist',
+        'dialog.renameGroup.title',
+        'dialog.renameGroup.hint',
+        'dialog.linkPr.title',
+        'dialog.linkPr.invalid',
+        'session.menu.linkPr',
+        'session.status.goal.entered',
+        'session.status.goal.exited',
+        'queuedMessages.deliverNow',
+        'queuedMessages.deliverNowUnavailable',
+        'forkPreview.title',
+        'forkPreview.deletedBelow',
+        'forkPreview.confirm',
+        'newSession.agyModel.authRequired',
+        'newSession.agyModel.noModels',
+        'session.opening',
+        'session.notFoundReturning',
+        'login.telegram.openAppHint',
+        'reconnecting.authRefreshFailed',
+    ]
+    const scripts: Record<string, RegExp> = {
+        // Japanese headings are often kanji-only ("連携"), so Han counts too.
+        ja: /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u,
+        'zh-CN': /\p{Script=Han}/u,
+        ru: /\p{Script=Cyrillic}/u,
+    }
+
+    it.each(sampleKeys)('translates %s rather than copying the English copy', (key) => {
+        expect(english[key], `en should define ${key}`).toBeTruthy()
+        for (const [locale, dict] of shippedLocales) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+            expect(dict[key], `${locale} should be written in its own script`).toMatch(scripts[locale])
         }
     })
 })

@@ -147,8 +147,6 @@
     <string name="settings_display_preview_limit_description">Sessions kept in the list preview</string>
     <string name="settings_display_preview_limit_decrease">Decrease preview limit</string>
     <string name="settings_display_preview_limit_increase">Increase preview limit</string>
-    <string name="settings_display_active_only">Active sessions only</string>
-    <string name="settings_display_active_only_description">Hide finished sessions</string>
     <string name="settings_display_pin_in_progress">Pin in-progress sessions</string>
     <string name="settings_display_pin_in_progress_description">Keep running sessions on top</string>
     <string name="settings_display_pin_in_progress_off">Off</string>

@@ -45,7 +45,6 @@ class DisplayThemeColorsTest {
                 SettingsDisplayContent(
                     settings = DisplaySettings(),
                     onSetSessionPreviewLimit = {},
-                    onSetShowActiveSessionsOnly = {},
                     onSetPinInProgressSessions = {},
                     onSetSessionListStatusMode = {},
                     onSetFontScale = {},

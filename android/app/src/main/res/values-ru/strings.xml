@@ -146,8 +146,6 @@
     <string name="settings_display_preview_limit_description">Сколько сессий хранит предпросмотр списка</string>
     <string name="settings_display_preview_limit_decrease">Уменьшить лимит предпросмотра</string>
     <string name="settings_display_preview_limit_increase">Увеличить лимит предпросмотра</string>
-    <string name="settings_display_active_only">Только активные сессии</string>
-    <string name="settings_display_active_only_description">Скрывать завершённые сессии</string>
     <string name="settings_display_pin_in_progress">Закреплять выполняемые сессии</string>
     <string name="settings_display_pin_in_progress_description">Держать запущенные сессии наверху</string>
     <string name="settings_display_pin_in_progress_off">Выкл.</string>
@@ -2241,30 +2239,30 @@
     <string name="tasks_cancel_unconfirmed">Отмена ещё не подтверждена</string>
 
     <!-- The hub's switches on the General page (batch 53; web `settings.general.githubPrAwareness*`, `.inputTranslation*`, `.peerTools*`, `.developerMode*`, `.sessionSummary.description`, `.sessionTitles.description`). -->
-    <string name="settings_github_pr_awareness">GitHub PR awareness</string>
-    <string name="settings_github_pr_awareness_desc">Show PR chips and let sessions attach to GitHub pull requests. Off by default.</string>
-    <string name="settings_github_pr_awareness_env_pinned">Pinned by HAPI_GITHUB_PR_AWARENESS</string>
+    <string name="settings_github_pr_awareness">Интеграция с пул-реквестами GitHub</string>
+    <string name="settings_github_pr_awareness_desc">Показывает метки PR и позволяет привязывать пул-реквесты GitHub к сессиям. По умолчанию отключено.</string>
+    <string name="settings_github_pr_awareness_env_pinned">Задано переменной HAPI_GITHUB_PR_AWARENESS</string>
     <string name="settings_section_input_translation">Перевод ввода</string>
     <string name="settings_translate_input_by_default">По умолчанию переводить мои сообщения на английский</string>
     <string name="settings_translate_input_by_default_desc">Действует во всех сессиях, где вы не задали это вручную. Для отдельной сессии используйте кнопку EN над полем ввода или меню ⋮.</string>
-    <string name="settings_peer_tools_description">Control whether agents can browse or contact other sessions on this hub.</string>
+    <string name="settings_peer_tools_description">Управляйте доступом агентов к просмотру других сессий и связи с ними на этом хабе.</string>
     <string name="settings_peer_tools_bots_only">Ботам всё равно разрешить</string>
     <string name="settings_peer_tools_bots_only_desc">Только главный диалог бота получает эти четыре инструмента; остальные сессии остаются без них.</string>
-    <string name="settings_section_developer_mode">Developer mode</string>
-    <string name="settings_developer_mode_description">Opt-in diagnostics for performance analysis and troubleshooting. Nothing is collected while it stays off.</string>
-    <string name="settings_telemetry">Share diagnostic telemetry</string>
-    <string name="settings_telemetry_desc">Off by default. When enabled, this device and the hub record performance timings (API latency, P95/P99), errors and session navigation metadata, and upload them to your hub for analysis. Message content and titles are never collected; credentials are stripped before upload. Levels: 1 metadata / 2 detailed / 3 debug (auto-off after 24h).</string>
-    <string name="settings_telemetry_env_pinned">The level is pinned by the HAPI_TELEMETRY_LEVEL environment variable on the hub.</string>
+    <string name="settings_section_developer_mode">Режим разработчика</string>
+    <string name="settings_developer_mode_description">Диагностика производительности и устранение неполадок по вашему выбору. Пока режим выключен, данные не собираются.</string>
+    <string name="settings_telemetry">Отправлять диагностическую телеметрию</string>
+    <string name="settings_telemetry_desc">По умолчанию выключено. При включении это устройство и хаб регистрируют показатели производительности (задержки API, P95/P99), ошибки и метаданные переходов между сессиями и отправляют их на ваш хаб для анализа. Текст сообщений и заголовки не собираются; учётные данные удаляются перед отправкой. Уровни: 1 — метаданные, 2 — подробные данные, 3 — отладка (отключается через 24 ч).</string>
+    <string name="settings_telemetry_env_pinned">Уровень задан переменной окружения HAPI_TELEMETRY_LEVEL на хабе.</string>
     <string name="settings_summaries_description">Выберите, будут ли поддерживаемые агенты формировать сводки статуса и отображаться ли они в чате.</string>
-    <string name="settings_titles_description">Control how agent sessions get their titles.</string>
+    <string name="settings_titles_description">Управляйте тем, как агенты задают заголовки сессий.</string>
 
     <!-- The agents block of the General page: the hub's spawn defaults (batch 54; web `settings.general.agents.*`, `settings.general.peerSpawn.*`). -->
-    <string name="settings_section_agents">Agents</string>
-    <string name="settings_agents_description">Hub-wide defaults for New Session create and peer spawn (MCP spawn_peer / hapi spawn-peer).</string>
-    <string name="settings_spawn_agent">Default agent</string>
-    <string name="settings_spawn_permission_mode">Default permission mode</string>
-    <string name="settings_spawn_model">Default model</string>
-    <string name="settings_spawn_model_desc">Default model id for the selected agent (per-flavor; blur to save). Used by New Session and peer spawn when model is omitted.</string>
+    <string name="settings_section_agents">Агенты</string>
+    <string name="settings_agents_description">Настройки по умолчанию на хабе для новых сессий, в том числе запущенных через MCP spawn_peer или hapi spawn-peer.</string>
+    <string name="settings_spawn_agent">Агент по умолчанию</string>
+    <string name="settings_spawn_permission_mode">Режим разрешений по умолчанию</string>
+    <string name="settings_spawn_model">Модель по умолчанию</string>
+    <string name="settings_spawn_model_desc">Идентификатор модели по умолчанию для выбранного агента (зависит от агента; сохраняется при выходе из поля). Используется, если для новой сессии или запуска из другой сессии не указана модель.</string>
     <!-- Почему модель из списка hub'а нельзя использовать там, где идёт сеанс (web `modelCatalog.reason.*`), и строка выбора, которого в списке больше нет (web `newSession.claudeModel.notListed`). -->
     <string name="model_catalog_reason_bad_key">Неверный ключ</string>
     <string name="model_catalog_reason_unreachable">Эта машина не может подключиться</string>

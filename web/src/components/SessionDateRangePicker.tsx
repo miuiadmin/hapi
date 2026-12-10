@@ -21,7 +21,7 @@ export function SessionDateRangePicker(props: {
     anchorRef?: RefObject<HTMLElement | null>
     horizontalCenterRef?: RefObject<HTMLElement | null>
 }) {
-    const { t } = useTranslation()
+    const { t, locale } = useTranslation()
     const initialDate = parseLocalDate(props.start) ?? new Date()
     const [visibleMonth, setVisibleMonth] = useState(() => new Date(initialDate.getFullYear(), initialDate.getMonth(), 1))
     const pickerRef = useRef<HTMLDivElement>(null)
@@ -29,8 +29,10 @@ export function SessionDateRangePicker(props: {
     const today = formatDateValue(new Date())
     const firstWeekday = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth(), 1).getDay()
     const daysInMonth = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() + 1, 0).getDate()
+    // Format with the language the app is showing, not the browser's locale:
+    // an English UI must not print Japanese weekday glyphs (and vice versa).
     const weekdays = Array.from({ length: 7 }, (_, day) => (
-        new Intl.DateTimeFormat(undefined, { weekday: 'narrow' }).format(new Date(2026, 5, 7 + day))
+        new Intl.DateTimeFormat(locale, { weekday: 'narrow' }).format(new Date(2026, 5, 7 + day))
     ))
 
     const selectDate = (value: string) => {
@@ -151,7 +153,7 @@ export function SessionDateRangePicker(props: {
                     <span aria-hidden="true">‹</span>
                 </button>
                 <div className="text-sm font-medium">
-                    {visibleMonth.toLocaleDateString(undefined, { year: 'numeric', month: 'long' })}
+                    {new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long' }).format(visibleMonth)}
                 </div>
                 <button
                     type="button"
@@ -174,7 +176,7 @@ export function SessionDateRangePicker(props: {
                     const isEndpoint = value === props.start || value === props.end
                     const isInRange = Boolean(props.start && props.end && value > props.start && value < props.end)
                     const hasSessionActivity = props.sessionActivityDates.has(value)
-                    const dateLabel = date.toLocaleDateString()
+                    const dateLabel = new Intl.DateTimeFormat(locale).format(date)
                     const activityLabel = hasSessionActivity
                         ? t('sessions.timeFilter.dayWithActivity', { date: dateLabel })
                         : dateLabel

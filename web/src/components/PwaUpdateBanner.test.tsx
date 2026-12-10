@@ -101,6 +101,21 @@ describe('PwaUpdateBanner', () => {
         expect(screen.getByTestId('pwa-update-banner')).toHaveClass('top-12')
     })
 
+    it('announces the update as a status without putting the button inside it', () => {
+        usePwaUpdateMock.mockReturnValue({
+            needRefresh: true,
+            reload: vi.fn(),
+        })
+
+        renderBanner()
+
+        const status = screen.getByRole('status')
+        expect(status).toHaveTextContent('New version available')
+        expect(status).toHaveAttribute('aria-live', 'polite')
+        // The Reload button is the reader's own move, outside the live region.
+        expect(status.contains(screen.getByRole('button', { name: 'Reload' }))).toBe(false)
+    })
+
     it('offsets below voice error banners when shown inside the voice provider', () => {
         usePwaUpdateMock.mockReturnValue({
             needRefresh: true,

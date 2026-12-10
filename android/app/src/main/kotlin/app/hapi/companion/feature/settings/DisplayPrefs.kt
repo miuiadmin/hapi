@@ -118,9 +118,15 @@ data class SessionHeaderMetadata(
 data class DisplaySettings(
     /** Sessions kept in the list preview (web `hapi-session-preview-limit`, default 8). */
     val sessionPreviewLimit: Int = DEFAULT_SESSION_PREVIEW_LIMIT,
-    /** Legacy local storage only. The real list and Display switch share the modern status preference. */
-    val showActiveSessionsOnly: Boolean = false,
-    /** Show a separate In progress section at the top (`off | jobs | all`, default `off`). */
+    /**
+     * Show a separate In progress section at the top (`off | jobs | all`, default `off`).
+     *
+     * The active-only lens is **not** here: Web removed the Display switch and
+     * keeps the filter in the session list's own menu (P6b), so Android reads
+     * `SessionListOrderPrefs`' status. [SHOW_ACTIVE_ONLY_KEY] stays declared
+     * because backup import and the first list read still fold the old key into
+     * that status.
+     */
     val pinInProgressMode: PinInProgressMode = PinInProgressMode.OFF,
     /** Keep unread sessions visible beyond the preview limit in expanded groups (web default `true`). */
     val keepUnreadSessionsVisible: Boolean = true,
@@ -206,7 +212,6 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
                 sessionPreviewLimit = SessionPreviewLimit.coerce(
                     prefs[SESSION_PREVIEW_LIMIT_KEY] ?: DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
                 ),
-                showActiveSessionsOnly = prefs[SHOW_ACTIVE_ONLY_KEY] ?: false,
                 pinInProgressMode = pinMode,
                 keepUnreadSessionsVisible = prefs[KEEP_UNREAD_KEY] ?: true,
                 compactRows = prefs[COMPACT_ROWS_KEY] ?: false,
@@ -234,7 +239,6 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
 
         internal fun write(prefs: MutablePreferences, next: DisplaySettings) {
             prefs[SESSION_PREVIEW_LIMIT_KEY] = SessionPreviewLimit.coerce(next.sessionPreviewLimit)
-            prefs[SHOW_ACTIVE_ONLY_KEY] = next.showActiveSessionsOnly
             prefs[PIN_IN_PROGRESS_MODE_KEY] = next.pinInProgressMode.storageKey
             prefs[PIN_IN_PROGRESS_KEY] = next.pinInProgressSessions
             prefs[KEEP_UNREAD_KEY] = next.keepUnreadSessionsVisible
@@ -259,6 +263,14 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         }
 
         val SESSION_PREVIEW_LIMIT_KEY: Preferences.Key<Int> = intPreferencesKey("session_preview_limit")
+        /**
+         * The removed Display "Active sessions only" switch's key (web
+         * `hapi-show-active-sessions-only`). Nothing writes it any more — the
+         * filter lives in the session list's menu — but a pre-P6b install still
+         * has it stored, and [app.hapi.companion.feature.sessions.SessionListOrderPrefs]
+         * folds it into the modern status on read (and drops it on the next
+         * write), exactly like the Web's legacy fallback.
+         */
         val SHOW_ACTIVE_ONLY_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("show_active_sessions_only")
         val PIN_IN_PROGRESS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("pin_in_progress_sessions")
         val PIN_IN_PROGRESS_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("pin_in_progress_mode")

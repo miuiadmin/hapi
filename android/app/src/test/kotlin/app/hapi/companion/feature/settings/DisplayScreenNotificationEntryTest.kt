@@ -48,7 +48,6 @@ class DisplayScreenNotificationEntryTest {
                 SettingsDisplayContent(
                     settings = DisplaySettings(appBadgeEnabled = enabled.value),
                     onSetSessionPreviewLimit = {},
-                    onSetShowActiveSessionsOnly = {},
                     onSetPinInProgressSessions = {},
                     onSetSessionListStatusMode = {},
                     onSetFontScale = {},

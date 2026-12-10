@@ -22,7 +22,6 @@ class DisplayPrefsTest {
         val settings = DisplaySettings()
 
         assertEquals(8, settings.sessionPreviewLimit)
-        assertFalse(settings.showActiveSessionsOnly)
         assertFalse(settings.pinInProgressSessions)
         assertEquals(SessionListStatusMode.STANDARD, settings.sessionListStatusMode)
         assertEquals(AppFontScale.M, settings.fontScale)
@@ -109,9 +108,9 @@ class DisplayPrefsTest {
 
         assertEquals(initial, prefs.settings.first())
 
-        prefs.update { it.copy(showActiveSessionsOnly = true) }
+        prefs.update { it.copy(compactRows = true) }
         assertEquals(3, prefs.settings.value.sessionPreviewLimit)
-        assertTrue(prefs.settings.value.showActiveSessionsOnly)
+        assertTrue(prefs.settings.value.compactRows)
         // Untouched fields keep their defaults through the transform.
         assertFalse(prefs.settings.value.headerMetadata.createdAt)
     }

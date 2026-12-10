@@ -1288,6 +1288,10 @@ fun HapiNavigation() {
                 val state by viewModel.state.collectAsState()
                 val prefill by viewModel.prefill.collectAsState()
                 val notice by graph.pairingNotice.collectAsState()
+                // Pre-pairing language switch (web `LoginPrompt`'s LanguageSwitcher, P6b): committed
+                // through the same store Settings writes, so MainActivity's per-app locale chain
+                // recreates the activity and the pairing pages come back translated.
+                val pairingLanguage by graph.appLanguage.collectAsState()
 
                 // Consume the deep link into the shared pairing ViewModel.
                 LaunchedEffect(pendingBind) {
@@ -1315,6 +1319,8 @@ fun HapiNavigation() {
                     state = state,
                     prefill = prefill,
                     notice = notice ?: pendingShare?.let { stringResource(R.string.share_pair_first) },
+                    language = pairingLanguage,
+                    onSetLanguage = { chosen -> graph.scope.launch { graph.languagePrefs.setLanguage(chosen) } },
                     onDismissNotice = {
                         if (notice != null) graph.pairingNotice.value = null
                         else pendingShare?.let { batch -> navigationScope.launch { graph.runShareAction { graph.shareInbox.discard(batch.id) } } }
@@ -2107,7 +2113,7 @@ private fun SettingsDisplayRoute(graph: AppGraph, hubGraph: HubGraph, onBack: ()
 
 private class DisplayViewModelHolder(graph: AppGraph) : ViewModel() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val viewModel = DisplayViewModel(graph.displayPrefs, scope, listOrder = graph.sessionListOrderPrefs)
+    val viewModel = DisplayViewModel(graph.displayPrefs, scope)
 
     override fun onCleared() {
         scope.cancel()

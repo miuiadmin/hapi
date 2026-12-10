@@ -163,8 +163,6 @@
     <string name="settings_display_preview_limit_description">一覧のプレビューに表示するセッションの件数</string>
     <string name="settings_display_preview_limit_decrease">プレビューの表示上限を減らす</string>
     <string name="settings_display_preview_limit_increase">プレビューの表示上限を増やす</string>
-    <string name="settings_display_active_only">アクティブなセッションのみ</string>
-    <string name="settings_display_active_only_description">終了したセッションを非表示にする</string>
     <string name="settings_display_pin_in_progress">実行中のセッションを固定する</string>
     <string name="settings_display_pin_in_progress_description">実行中のセッションを一覧の先頭に表示する</string>
     <string name="settings_display_status_mode">ステータスの表示形式</string>
@@ -2218,22 +2216,22 @@
     <string name="tasks_cancel_unconfirmed">キャンセル未確認</string>
 
     <!-- The hub's switches on the General page (batch 53; web `settings.general.githubPrAwareness*`, `.inputTranslation*`, `.peerTools*`, `.developerMode*`, `.sessionSummary.description`, `.sessionTitles.description`). -->
-    <string name="settings_github_pr_awareness">GitHub PR awareness</string>
-    <string name="settings_github_pr_awareness_desc">Show PR chips and let sessions attach to GitHub pull requests. Off by default.</string>
-    <string name="settings_github_pr_awareness_env_pinned">Pinned by HAPI_GITHUB_PR_AWARENESS</string>
+    <string name="settings_github_pr_awareness">GitHub PR 連携</string>
+    <string name="settings_github_pr_awareness_desc">PR チップを表示し、セッションを GitHub のプルリクエストに紐付けられるようにします。デフォルトはオフです。</string>
+    <string name="settings_github_pr_awareness_env_pinned">HAPI_GITHUB_PR_AWARENESS によって固定されています</string>
     <string name="settings_section_input_translation">入力の翻訳</string>
     <string name="settings_translate_input_by_default">メッセージをデフォルトで英語に翻訳</string>
     <string name="settings_translate_input_by_default_desc">個別に設定していないすべてのセッションに適用されます。各セッションは入力欄上の EN ボタンまたは ⋮ メニューで切り替えられます。</string>
-    <string name="settings_peer_tools_description">Control whether agents can browse or contact other sessions on this hub.</string>
+    <string name="settings_peer_tools_description">このハブ上のほかのセッションをエージェントが閲覧・連絡できるかどうかを設定します。</string>
     <string name="settings_peer_tools_bots_only">ボットには許可</string>
     <string name="settings_peer_tools_bots_only_desc">ボットのメイン会話だけが 4 つのピアツールを使えます。他の会話は今までどおり使えません。</string>
-    <string name="settings_section_developer_mode">Developer mode</string>
-    <string name="settings_developer_mode_description">Opt-in diagnostics for performance analysis and troubleshooting. Nothing is collected while it stays off.</string>
-    <string name="settings_telemetry">Share diagnostic telemetry</string>
-    <string name="settings_telemetry_desc">Off by default. When enabled, this device and the hub record performance timings (API latency, P95/P99), errors and session navigation metadata, and upload them to your hub for analysis. Message content and titles are never collected; credentials are stripped before upload. Levels: 1 metadata / 2 detailed / 3 debug (auto-off after 24h).</string>
-    <string name="settings_telemetry_env_pinned">The level is pinned by the HAPI_TELEMETRY_LEVEL environment variable on the hub.</string>
+    <string name="settings_section_developer_mode">開発者モード</string>
+    <string name="settings_developer_mode_description">パフォーマンス分析とトラブルシューティングのためのオプトイン診断。オフの間は何も収集しません。</string>
+    <string name="settings_telemetry">診断テレメトリを共有</string>
+    <string name="settings_telemetry_desc">デフォルトはオフです。有効にすると、このデバイスとハブはパフォーマンスの計測値（API のレイテンシ、P95/P99）、エラー、セッション遷移のメタデータを記録し、分析のためにハブへ送信します。メッセージの内容とタイトルは決して収集されず、認証情報は送信前に取り除かれます。レベル：1 メタデータ / 2 詳細 / 3 デバッグ（24 時間後に自動でオフ）。</string>
+    <string name="settings_telemetry_env_pinned">レベルはハブの HAPI_TELEMETRY_LEVEL 環境変数によって固定されています。</string>
     <string name="settings_summaries_description">対応するエージェントがステータスサマリーを出力するか、チャットに表示するかを選択します。</string>
-    <string name="settings_titles_description">Control how agent sessions get their titles.</string>
+    <string name="settings_titles_description">エージェントのセッションにタイトルを付ける方法を設定します。</string>
 
     <!-- The agents block of the General page: the hub's spawn defaults (batch 54; web `settings.general.agents.*`, `settings.general.peerSpawn.*`). -->
     <string name="settings_section_agents">Agent</string>

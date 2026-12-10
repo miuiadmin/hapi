@@ -30,7 +30,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -133,7 +133,11 @@ internal fun UsageQuotaAutoRefreshSection(
         SettingsRow(
             label = stringResource(R.string.quota_auto_refresh_label),
             description = description,
-            modifier = toggle.semantics { liveRegion = LiveRegionMode.Polite },
+            // The row is the switch: one target that merges its descendants, so
+            // TalkBack reads the name, the note (or the failure) and the state
+            // together and a tap anywhere on the row flips it. The note is a
+            // live region — a save or a failure is said as it happens.
+            modifier = toggle.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
             trailing = {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -151,8 +155,9 @@ internal fun UsageQuotaAutoRefreshSection(
                     if (checked != null) HapiSwitch(
                         checked = checked,
                         onCheckedChange = null,
-                        // The row owns the action. Keep the last confirmed thumb position while disabled.
-                        modifier = Modifier.clearAndSetSemantics {}.alpha(if (canChange) 1f else 0.5f),
+                        // The row owns the name and the action: keep the last confirmed
+                        // thumb position while disabled, and say nothing twice.
+                        modifier = Modifier.semantics { hideFromAccessibility() }.alpha(if (canChange) 1f else 0.5f),
                     )
                 }
             },

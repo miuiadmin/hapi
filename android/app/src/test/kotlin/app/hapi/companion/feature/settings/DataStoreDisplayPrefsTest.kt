@@ -50,7 +50,6 @@ class DataStoreDisplayPrefsTest {
         val file = storeFile("roundtrip")
         val expected = DisplaySettings(
             sessionPreviewLimit = 42,
-            showActiveSessionsOnly = true,
             pinInProgressMode = PinInProgressMode.ALL,
             keepUnreadSessionsVisible = false,
             compactRows = true,
@@ -118,7 +117,6 @@ class DataStoreDisplayPrefsTest {
             assertTrue(settings.headerMetadata.createdAt)
             assertTrue(settings.headerMetadata.worktree)
             assertFalse(settings.headerMetadata.updatedAt)
-            assertFalse(settings.showActiveSessionsOnly)
         } finally {
             scope.coroutineContext[Job]?.cancelAndJoin()
         }

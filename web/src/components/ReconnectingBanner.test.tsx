@@ -10,6 +10,23 @@ describe('ReconnectingBanner', () => {
         expect(screen.getByText(/reconnecting/i)).toBeInTheDocument()
     })
 
+    it('is an alert when a failure caused the reconnect, so it is not missed', () => {
+        render(<I18nProvider><ReconnectingBanner isReconnecting reason="transport-error" /></I18nProvider>)
+
+        const alert = screen.getByRole('alert')
+        expect(alert).toHaveTextContent(/reconnecting/i)
+        expect(alert).toHaveAttribute('aria-live', 'assertive')
+    })
+
+    it('is a polite status when the reconnect has no reason to report', () => {
+        render(<I18nProvider><ReconnectingBanner isReconnecting /></I18nProvider>)
+
+        const status = screen.getByRole('status')
+        expect(status).toHaveTextContent(/reconnecting/i)
+        expect(status).toHaveAttribute('aria-live', 'polite')
+        expect(screen.queryByRole('alert')).toBeNull()
+    })
+
     it('stays hidden while connected', () => {
         render(<I18nProvider><ReconnectingBanner isReconnecting={false} /></I18nProvider>)
 

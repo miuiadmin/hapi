@@ -1,12 +1,8 @@
 package app.hapi.companion.feature.settings
 
-import app.hapi.companion.feature.sessions.SessionListOrderStore
-import app.hapi.companion.feature.sessions.SessionListStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -19,20 +15,13 @@ import kotlinx.coroutines.launch
 class DisplayViewModel(
     private val prefs: DisplayPrefs,
     private val scope: CoroutineScope,
-    private val listOrder: SessionListOrderStore? = null,
 ) {
 
-    val settings: StateFlow<DisplaySettings> = combine(prefs.settings, listOrder?.status ?: flowOf(null)) { display, status ->
-        if (status == null) display else display.copy(showActiveSessionsOnly = status == SessionListStatus.Active)
-    }.stateIn(scope, SharingStarted.Eagerly, DisplaySettings())
+    val settings: StateFlow<DisplaySettings> = prefs.settings
+        .stateIn(scope, SharingStarted.Eagerly, DisplaySettings())
 
     fun setSessionPreviewLimit(limit: Int) {
         write { it.copy(sessionPreviewLimit = SessionPreviewLimit.coerce(limit)) }
-    }
-
-    fun setShowActiveSessionsOnly(enabled: Boolean) {
-        if (listOrder == null) write { it.copy(showActiveSessionsOnly = enabled) }
-        else scope.launch { listOrder.setStatus(if (enabled) SessionListStatus.Active else SessionListStatus.All) }
     }
 
     fun setAppBadgeEnabled(enabled: Boolean) {

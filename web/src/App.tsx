@@ -829,7 +829,7 @@ function AppInner() {
                     {authError ?? t('login.error.authFailed')}
                 </div>
                 <div className="text-xs text-[var(--app-hint)]">
-                    Open this page from Telegram using the bot's "Open App" button (not "Open in browser").
+                    {t('login.telegram.openAppHint')}
                 </div>
             </div>,
         )
@@ -842,7 +842,7 @@ function AppInner() {
                 <ReconnectingBanner
                     isReconnecting={activeConnectionBanner !== null}
                     message={activeConnectionBanner === 'auth-refresh'
-                        ? 'Sign-in refresh failed. Chat updates may be delayed; retrying automatically.'
+                        ? t('reconnecting.authRefreshFailed')
                         : undefined}
                     reason={activeConnectionBanner === 'auth-refresh'
                         ? (connectionError?.diagnostic ?? (connectionError?.status ? `HTTP ${connectionError.status}` : null))

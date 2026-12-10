@@ -187,13 +187,11 @@ private fun SettingsDisplayPreview() {
             SettingsDisplayContent(
                 settings = DisplaySettings(
                     sessionPreviewLimit = 12,
-                    showActiveSessionsOnly = true,
                     sessionListStatusMode = SessionListStatusMode.DETAILED,
                     headerMetadata = SessionHeaderMetadata(createdAt = true),
                     fontScale = AppFontScale.L,
                 ),
                 onSetSessionPreviewLimit = {},
-                onSetShowActiveSessionsOnly = {},
                 onSetPinInProgressSessions = {},
                 onSetSessionListStatusMode = {},
                 onSetFontScale = {},

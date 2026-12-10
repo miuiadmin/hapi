@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
@@ -29,6 +30,12 @@ import app.hapi.companion.ui.theme.hapiTokens
  * when off and the accent when on, with a 20px thumb of the canvas color,
  * a soft shadow and a 20px travel. Material's minimum touch target still
  * applies around it.
+ *
+ * TalkBack: the thumb is a `switch` whose state it reads. On its own line it
+ * names itself from [contentDescription] (the web's `aria-label` on the
+ * checkbox); inside a row that carries the name — `SettingsSwitchRow` — the
+ * caller hides it with `hideFromAccessibility()` so the row is the one target
+ * and the name is said once, with the state.
  */
 @Composable
 fun HapiSwitch(
@@ -36,6 +43,7 @@ fun HapiSwitch(
     onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    contentDescription: String? = null,
 ) {
     val tokens = MaterialTheme.hapiTokens
     val on = checked && enabled
@@ -58,6 +66,7 @@ fun HapiSwitch(
             )
             .semantics {
                 toggleableState = if (checked) ToggleableState.On else ToggleableState.Off
+                if (contentDescription != null) this.contentDescription = contentDescription
             },
     ) {
         Box(

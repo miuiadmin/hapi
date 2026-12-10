@@ -25,7 +25,10 @@ export function PwaUpdateBanner({ topClassName, inStatusStack = false }: { topCl
             className={`${placement} bg-[var(--app-secondary-bg)] border border-[var(--app-border)] rounded-lg p-4 shadow-lg`}
         >
             <div className="flex items-center justify-between gap-3">
-                <div className="flex-1 min-w-0">
+                {/* The words are the status; the Reload button stays outside the
+                    live region so the reader does not re-read the card on every
+                    focus. */}
+                <div role="status" aria-live="polite" className="flex-1 min-w-0">
                     <p className="text-sm font-medium text-[var(--app-fg)]">
                         {t('pwa.update.title')}
                     </p>

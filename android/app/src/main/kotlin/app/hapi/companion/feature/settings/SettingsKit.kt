@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -48,9 +50,14 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CollectionInfo
+import androidx.compose.ui.semantics.CollectionItemInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.collectionInfo
+import androidx.compose.ui.semantics.collectionItemInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -532,7 +539,15 @@ internal fun SettingsLinkRow(
     )
 }
 
-/** A row with the web's switch at its end (`SettingsSwitch`). */
+/**
+ * A row with the web's switch at its end (`SettingsSwitch`). The web wraps the
+ * checkbox in its `<label>`, so the name and the control are one target and a
+ * tap anywhere on the label flips it; here the whole row is that target — one
+ * `toggleable` node that merges its descendants, which TalkBack reads as
+ * "name (and the note under it), switch, on/off" and activates on a tap. The
+ * thumb at the end keeps its look but is hidden from accessibility: the row
+ * already says everything it would say.
+ */
 @Composable
 internal fun SettingsSwitchRow(
     label: String,
@@ -544,10 +559,22 @@ internal fun SettingsSwitchRow(
 ) {
     SettingsRow(
         label = label,
-        modifier = modifier,
+        modifier = modifier.toggleable(
+            value = checked,
+            enabled = enabled,
+            role = Role.Switch,
+            onValueChange = onCheckedChange,
+        ),
         description = description,
         enabled = enabled,
-        trailing = { HapiSwitch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled) },
+        trailing = {
+            HapiSwitch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                enabled = enabled,
+                modifier = Modifier.semantics { hideFromAccessibility() },
+            )
+        },
     )
 }
 
@@ -571,6 +598,11 @@ internal data class SettingsChoice<T>(
  * 1px border, the option at 14/20 medium. The chosen one takes the link
  * color for its border and text over the subtle background. Six columns
  * (the font sizes) make do with 12px text and hairline gaps.
+ *
+ * TalkBack: the web's `role="radiogroup" aria-label={label}` is a
+ * [selectableGroup] named after [label], its cells radio buttons in one
+ * collection — so a cell is read as "chosen, n of m" and the arrow keys walk
+ * the grid in reading order while Enter/Space picks.
  */
 @Composable
 internal fun <T> SettingsChoiceGroup(
@@ -586,23 +618,37 @@ internal fun <T> SettingsChoiceGroup(
     val compact = columns == 6
     Column(modifier.padding(horizontal = if (compact) 4.dp else 12.dp, vertical = 12.dp)) {
         if (showLabel) SettingsFieldLabel(label, description)
-        options.chunked(columns).forEachIndexed { index, row ->
-            if (index > 0) Spacer(Modifier.height(if (compact) 1.dp else 8.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 8.dp)) {
-                row.forEach { option ->
-                    SettingsChoiceCell(
-                        text = option.label,
-                        note = option.description,
-                        swatch = option.swatch,
-                        dot = option.dot,
-                        selected = option.value == selected,
-                        onClick = { onSelect(option.value) },
-                        compact = compact,
-                        modifier = Modifier.weight(1f),
-                    )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .selectableGroup()
+                .semantics {
+                    // The group's name, and the count every cell is read against:
+                    // one collection of `options.size`, in reading order.
+                    contentDescription = label
+                    collectionInfo = CollectionInfo(rowCount = 1, columnCount = options.size)
+                },
+        ) {
+            options.chunked(columns).forEachIndexed { index, row ->
+                if (index > 0) Spacer(Modifier.height(if (compact) 1.dp else 8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compact) 1.dp else 8.dp)) {
+                    row.forEachIndexed { column, option ->
+                        SettingsChoiceCell(
+                            text = option.label,
+                            note = option.description,
+                            swatch = option.swatch,
+                            dot = option.dot,
+                            selected = option.value == selected,
+                            onClick = { onSelect(option.value) },
+                            compact = compact,
+                            // The place in the whole grid, in reading order.
+                            index = index * columns + column,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    // The grid keeps its columns when the last row is short.
+                    repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                 }
-                // The grid keeps its columns when the last row is short.
-                repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
@@ -618,6 +664,8 @@ private fun SettingsChoiceCell(
     note: String? = null,
     swatch: ChoiceSwatch? = null,
     dot: Color? = null,
+    /** This cell's place in the group, from 0 — what TalkBack numbers it by. */
+    index: Int = 0,
 ) {
     val tokens = MaterialTheme.hapiTokens
     val shape = RoundedCornerShape(8.dp)
@@ -632,7 +680,10 @@ private fun SettingsChoiceCell(
             // The border is 1px of the web's cell, inside its padding.
             .padding(1.dp)
             .padding(horizontal = if (compact) 0.dp else 8.dp, vertical = 8.dp)
-            .semantics(mergeDescendants = true) {},
+            .semantics(mergeDescendants = true) {
+                // The group counts its cells: "n of m" as the web's radiogroup does.
+                collectionItemInfo = CollectionItemInfo(rowIndex = 0, rowSpan = 1, columnIndex = index, columnSpan = 1)
+            },
         horizontalAlignment = if (swatch != null || dot != null) Alignment.Start else Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {

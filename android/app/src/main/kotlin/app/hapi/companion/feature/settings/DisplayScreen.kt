@@ -56,9 +56,13 @@ import kotlinx.coroutines.launch
 /**
  * Display subpage of the settings hub (P2): the web `/settings/display` page
  * scoped to this roadmap slice — session-list preferences (preview limit,
- * active-only, pin-in-progress, status mode), the eleven session-header
- * metadata switches, the font-scale tiers, and per-appearance custom colors.
- * Appearance mode, presets, and Material You stay on the General subpage.
+ * pin-in-progress, status mode), the eleven session-header metadata switches,
+ * the font-scale tiers, and per-appearance custom colors. Appearance mode,
+ * presets, and Material You stay on the General subpage.
+ *
+ * The "Active sessions only" switch is gone (P6b, as on Web): the lens lives
+ * in the session list's own menu, and the old preference key is only read as
+ * backup/migration input.
  */
 @Composable
 fun SettingsDisplayScreen(
@@ -75,7 +79,6 @@ fun SettingsDisplayScreen(
     SettingsDisplayContent(
         settings = settings,
         onSetSessionPreviewLimit = viewModel::setSessionPreviewLimit,
-        onSetShowActiveSessionsOnly = viewModel::setShowActiveSessionsOnly,
         onSetPinInProgressSessions = viewModel::setPinInProgressSessions,
         onSetPinInProgressMode = viewModel::setPinInProgressMode,
         onSetKeepUnreadSessionsVisible = viewModel::setKeepUnreadSessionsVisible,
@@ -118,7 +121,6 @@ fun SettingsDisplayScreen(
 internal fun SettingsDisplayContent(
     settings: DisplaySettings,
     onSetSessionPreviewLimit: (Int) -> Unit,
-    onSetShowActiveSessionsOnly: (Boolean) -> Unit,
     onSetPinInProgressSessions: (Boolean) -> Unit,
     onSetSessionListStatusMode: (SessionListStatusMode) -> Unit,
     onSetFontScale: (AppFontScale) -> Unit,
@@ -152,13 +154,6 @@ internal fun SettingsDisplayContent(
                 description = stringResource(R.string.settings_display_preview_limit_description),
                 value = settings.sessionPreviewLimit,
                 onValueChange = onSetSessionPreviewLimit,
-            )
-            SettingsDivider()
-            SwitchRow(
-                label = stringResource(R.string.settings_display_active_only),
-                description = stringResource(R.string.settings_display_active_only_description),
-                checked = settings.showActiveSessionsOnly,
-                onCheckedChange = onSetShowActiveSessionsOnly,
             )
             SettingsDivider()
             SettingsSwitchRow(
