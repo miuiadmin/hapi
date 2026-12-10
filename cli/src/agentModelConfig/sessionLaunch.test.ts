@@ -695,6 +695,26 @@ describe('catalog DSH overlay: the fixed route of a machine whose own routes ano
         expect(raw).not.toContain('deepseek-v4-flash')
     })
 
+    it('defines a name the session was last run on by the protocol the pointed fixed route speaks, not one written here', () => {
+        const providersOf = (yaml: string) => (parseYaml(yaml) as Array<{ id: string; config: { providers?: Record<string, Record<string, unknown>> } }>)
+            .find((entry) => entry.id === 'llm-pi-ai')?.config.providers!
+        // The machine's own route speaks the Anthropic protocol: the name is defined under it, at the address that protocol asks for.
+        const anthropic = providersOf(buildCatalogDshOverlayYaml([], undefined,
+            { original: { ...original, api: 'anthropic-messages' }, baseURL: 'https://gw.example.com/v1', models: [] },
+            undefined, [{ provider: 'hapi-0ldname1', modelId: 'glm-5.4' }]))!
+        expect(anthropic['hapi-0ldname1']).toEqual({
+            api: 'anthropic-messages',
+            baseURL: 'https://gw.example.com',
+            apiKeyEnv: 'HAPI_DSH_KEY_FIXED',
+            models: [{ id: 'glm-5.4', maxTokens: 131072 }],
+        })
+        // An own route that speaks another protocol: that one, and its address as written.
+        const openai = providersOf(buildCatalogDshOverlayYaml([], undefined,
+            { original: { ...original, api: 'openai-completions' }, baseURL: 'https://gw.example.com/v1', models: [] },
+            undefined, [{ provider: 'hapi-0ldname2', modelId: 'glm-5.4' }]))!
+        expect(openai['hapi-0ldname2']).toMatchObject({ api: 'openai-completions', baseURL: 'https://gw.example.com/v1' })
+    })
+
     it('still writes the `llm-pi-ai` row for a machine whose dsh the hub fills, and none at all for one with a fixed route', () => {
         const ids = (yaml: string) => (parseYaml(yaml) as Array<{ id: string }>).map((entry) => entry.id)
         // A machine with no dsh setup of its own, with no route to give it yet: an empty row.

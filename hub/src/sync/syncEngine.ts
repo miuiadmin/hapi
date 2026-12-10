@@ -336,15 +336,11 @@ const FORCE_STOP_SOCKET_LEAVE_TIMEOUT_MS = 1_500
 const FORCE_STOP_SETTLE_MS = 200
 /** When to look once more for an archive the CLI wrote on its way out. */
 const FORCE_STOP_UNARCHIVE_RECHECK_MS = [5_000, 12_000]
+/** How long the sweep waits before asking again about a session whose machine's build and own key have not changed. */
+const IDLE_DSH_RECYCLE_LOOK_MS = 60_000
 /** How long a stop the hub could only record stays armed: it is sent again when the session reports running. */
 const PENDING_ABORT_TTL_MS = 10 * 60_000
 const STOP_POLL_MS = 50
-/** The part of the user's home a directory is in, as far as what macOS asks permission for is concerned: `~/Documents`, `~/Desktop`, … */
-function homeAreaOf(path: string | undefined | null): string | null {
-    if (typeof path !== 'string' || !path.startsWith('/')) return null
-    const segments = path.split('/').filter(Boolean).slice(0, 3)
-    return segments.length > 0 ? `/${segments.join('/')}` : null
-}
 
 export type ForceStopResult = {
     outcome: ForceStopOutcome
@@ -642,6 +638,8 @@ export class SyncEngine {
     /** How many times opening a session again failed (runner would not end its process, or it did not come back), and when it may be tried again: a failure is not tried again at once, and each one waits longer (see `noteDshRecycleFailure`). */
     private readonly dshRecycleAttempts = new Map<string, number>()
     private readonly dshRecycleRetryAt = new Map<string, number>()
+    /** When each session was last looked at by the sweep, and for what — so a machine's build or a session's own key that has not changed is not asked again each round. */
+    private readonly dshRecycleLookedAt = new Map<string, { key: string; at: number }>()
     /**
      * The sweep that opens long-idle dsh sessions of an earlier build again while nobody writes to them
      * (`sweepIdleDshRecycles`): how long a session must have been idle, how long between two, how long one
@@ -4481,18 +4479,36 @@ export class SyncEngine {
         const machineId = session.metadata!.machineId!
         const machine = this.getMachineByNamespace(machineId, session.namespace)
         if (machine?.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.StableProcessIdentity) === true) return true
-        const area = homeAreaOf(session.metadata?.path)
-        if (area === null) return false
         const targetMtime = typeof machine?.metadata?.startedCliMtimeMs === 'number' && Number.isFinite(machine.metadata.startedCliMtimeMs)
             ? machine.metadata.startedCliMtimeMs
             : null
+        // The permission is the code identity's, for the machine: a process of the installed build that came up anywhere
+        // on it has answered it. (Reading the gate per folder — the first three segments of the home — left a session
+        // locked in one folder while the answer had been given in another; 2026-12-10 audit.)
         return this.sessionCache.getSessions().some((other) => {
             if (other.id === session.id || other.active !== true) return false
             if (other.metadata?.machineId !== machineId || other.metadata?.flavor !== 'dsh') return false
-            if (other.metadata?.capabilities?.modelCatalogRoutes !== true || homeAreaOf(other.metadata?.path) !== area) return false
+            if (other.metadata?.capabilities?.modelCatalogRoutes !== true) return false
             if (targetMtime !== null) return other.metadata?.startedCliMtimeMs === targetMtime
             return true
         })
+    }
+
+    /**
+     * Whether the session's process may be ended here and now for a build that came after it: nothing of the session's
+     * own is under way (a turn, a request to answer, a job, a history action, a stop its owner asked for, a row put
+     * away), it did not fail to come back just before (see `noteDshRecycleFailure`), and the runner can open it again.
+     * The list of a session is the one of the process a pick would run it on only when this holds: what is listed is
+     * what a pick can put the session on.
+     */
+    private dshProcessMayBeEndedNow(session: Session): boolean {
+        if (!session.active || !this.dshProcessIsIdle(session)) return false
+        if (this.stops.stopping.has(session.id) || this.stops.requests.has(session.id)) return false
+        if (session.metadata?.lifecycleState === 'archived') return false
+        if (this.historyActionsInFlight.has(session.id) || this.archivedForkPending(session.id, session.namespace) || this.openCodeRewindPending(session.id)) return false
+        const now = this.idleDshRecycleConfig?.now() ?? Date.now()
+        if ((this.dshRecycleRetryAt.get(session.id) ?? 0) > now) return false
+        return this.resolveLocalResumeTarget(session.id, session.namespace).type === 'success'
     }
 
     /** Nothing under way in the session that ending its process would cut: no turn, no request to answer, no job of its own running. */
@@ -4514,16 +4530,11 @@ export class SyncEngine {
         const sessionId = session.id
         const namespace = session.namespace
         const live = this.sessionCache.getSession(sessionId)
-        if (!live?.active || !this.dshProcessIsIdle(live)) return false
-        // A session its owner is stopping (or has just stopped), and one put away, are theirs: not ended and opened again under them.
-        if (this.stops.stopping.has(sessionId) || this.stops.requests.has(sessionId)) return false
-        if (live.metadata?.lifecycleState === 'archived') return false
-        if (this.historyActionsInFlight.has(sessionId) || this.archivedForkPending(sessionId, namespace) || this.openCodeRewindPending(sessionId)) return false
-        // One that did not come back last time waits — longer after each failure.
-        const now = this.idleDshRecycleConfig?.now() ?? Date.now()
-        if ((this.dshRecycleRetryAt.get(sessionId) ?? 0) > now) return false
+        // Its owner may have stopped it, put it away or started something in it since the caller looked: the same
+        // conditions as the list and the pick ask (see `dshProcessMayBeEndedNow`).
+        if (!live || !this.dshProcessMayBeEndedNow(live)) return false
         const meta = live.metadata
-        if (!meta || !meta.machineId || this.resolveLocalResumeTarget(sessionId, namespace).type !== 'success') return false
+        if (!meta || !meta.machineId) return false
         // Once per runner build in this hub's run — and the mark is taken back when the attempt does not come off (see below).
         this.dshProcessesReplaced.set(sessionId, this.targetDshRecycleKey(live))
         const state: ForceStopUnderWay = { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false }
@@ -4699,18 +4710,29 @@ export class SyncEngine {
         for (const sessionId of this.dshIdleSince.keys()) {
             if (!seen.has(sessionId)) this.dshIdleSince.delete(sessionId)
         }
+        for (const sessionId of this.dshRecycleLookedAt.keys()) {
+            if (!seen.has(sessionId)) this.dshRecycleLookedAt.delete(sessionId)
+        }
         const candidates = dshSessions
             .filter((session) => {
                 if (!this.dshProcessIsIdle(session) || session.derivedToolWork === true) return false
                 // Idle for that long by what the row says of itself, and by what the sweep has seen: one round at least.
                 if (now - this.lastDshWorkAt(session, now) < this.idleDshRecycleConfig.minIdleMs) return false
                 if (this.stops.stopping.has(session.id) || this.inFlightDshRecycles.has(session.id)) return false
+                // One that did not come back lately waits (see `noteDshRecycleFailure`), and is not looked at again before.
+                if ((this.dshRecycleRetryAt.get(session.id) ?? 0) > now) return false
                 if (this.historyActionsInFlight.has(session.id) || this.archivedForkPending(session.id, session.namespace) || this.openCodeRewindPending(session.id)) return false
                 return true
             })
             .sort((a, b) => this.lastDshWorkAt(a, now) - this.lastDshWorkAt(b, now))
         for (const session of candidates) {
+            // Asking is what costs: the catalog is read, the machine's runner asked, the permission gate weighed. A session
+            // whose answer cannot have changed — same build installed, same key for it — is not asked again for a minute.
+            const look = this.dshRecycleLookKey(session)
+            const looked = this.dshRecycleLookedAt.get(session.id)
+            if (looked && looked.key === look && now - looked.at < IDLE_DSH_RECYCLE_LOOK_MS) continue
             const eligible = await this.earlierDshProcess(session.id)
+            this.dshRecycleLookedAt.set(session.id, { key: look, at: now })
             if (!eligible) continue
             this.lastIdleDshRecycleAt = this.idleDshRecycleConfig.now()
             const again = this.reopenEarlierDshProcess(session)
@@ -4723,6 +4745,17 @@ export class SyncEngine {
             )
         }
         return false
+    }
+
+    /**
+     * What the sweep's answer about a session hangs on: the build the machine's runner starts (and the one installed), and
+     * the session's own key for it (see `targetDshRecycleKey`). Change any of them and the session is looked at again at once.
+     */
+    private dshRecycleLookKey(session: Session): string {
+        const machine = this.getMachineByNamespace(session.metadata!.machineId!, session.namespace)
+        const runnerMtime = machine?.metadata?.startedCliMtimeMs ?? null
+        const installedMtime = machine?.metadata?.installedCliMtimeMs ?? null
+        return `${String(runnerMtime)}|${String(installedMtime)}|${this.targetDshRecycleKey(session)}`
     }
 
     /** When a dsh session last did something, as far as the sweep can tell: the later of what its row says and of when it was first seen with nothing going on. */
@@ -7290,6 +7323,9 @@ export class SyncEngine {
         // writes its own routes back beside the catalog's: the session is opened again on the installed build first —
         // that process is short of models and the next one is not — and the pick is for the process that comes.
         if (config.model !== undefined && config.model !== null && session && this.dshProcessIsIdle(session) && await this.earlierDshProcess(sessionId)) {
+            // A recycle that started while this pick was being planned is the one that ends the process: the pick waits
+            // for it and is then put on the process that came, rather than being dropped with the plan it was made for.
+            const joined = this.inFlightDshRecycles.has(sessionId)
             const forTheNext = await this.planCatalogModelSwitch(sessionId, session, config, true)
             // Registered as the sweep's is: a message or another pick waits for the process that comes instead of racing the teardown.
             const again = await this.reopenEarlierDshProcess(session, () => {
@@ -7299,7 +7335,8 @@ export class SyncEngine {
                 if (forTheNext) this.noteModelSwitch(sessionId, forTheNext)
                 this.releaseSessionModelCatalog(sessionId, config)
             })
-            if (again) return
+            if (again && !joined) return
+            if (again) session = this.sessionCache.getSession(sessionId) ?? session
         }
         // A model picked from the hub's catalog names a gateway. The session's
         // agent is told to run on it first; a pick this machine cannot use is refused.
@@ -10504,13 +10541,18 @@ export class SyncEngine {
             // way — has the list of the process that comes. One it would keep (on a machine where a new process may wait for a
             // permission someone has to give by hand, or one it has tried already) keeps the list of the one that runs: a model
             // listed is one a pick can put the session on.
-            const replaced = session.active === true && session.agentState?.startingMode !== 'pty'
-                && this.dshProcessIsIdle(session) && await this.earlierDshProcess(sessionId) !== null
+            // A recycle on its way for this session is not raced: the list asked for now is the one the process that
+            // comes will have, not the one of a process being ended.
+            const onItsWay = this.inFlightDshRecycles.get(sessionId)
+            if (onItsWay) await onItsWay.catch(() => false)
+            const current = this.sessionCache.getSession(sessionId) ?? session
+            const replaced = current.active === true && current.agentState?.startingMode !== 'pty'
+                && this.dshProcessMayBeEndedNow(current) && await this.earlierDshProcess(sessionId) !== null
             const fromCatalog = await this.modelCatalog.listDshModels(machineId, {
-                model: session.model,
-                modelSourceId: session.metadata?.modelSourceId,
-                canRelay: replaced || session.metadata?.capabilities?.modelRelay === true,
-                canBeside: replaced || session.metadata?.capabilities?.modelCatalogRoutes === true,
+                model: current.model,
+                modelSourceId: current.metadata?.modelSourceId,
+                canRelay: replaced || current.metadata?.capabilities?.modelRelay === true,
+                canBeside: replaced || current.metadata?.capabilities?.modelCatalogRoutes === true,
             })
             if (fromCatalog) {
                 // The live process alone knows which model the session is on right now and which reasoning efforts it offers.

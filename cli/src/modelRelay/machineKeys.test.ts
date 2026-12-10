@@ -46,6 +46,22 @@ describe('heldKeysOf', () => {
         ])
     })
 
+    it('holds the fixed route\'s key under the protocol the machine\'s own route speaks as well, so a call to it finds it', () => {
+        const setup: MachineSetup = {
+            dsh: managedDsh({ ownLlmConfig: { api: 'openai-completions', baseURL: 'https://api.deepseek.com/anthropic' } }),
+        }
+        expect(heldKeysOf(setup)).toEqual([
+            { agent: 'dsh', protocol: 'anthropic-messages', baseUrl: 'https://api.deepseek.com/anthropic', value: 'sk-dsh-fixed-route' },
+            { agent: 'dsh', protocol: 'openai-completions', baseUrl: 'https://api.deepseek.com/anthropic', value: 'sk-dsh-fixed-route' },
+        ])
+        // Either protocol finds it: the address is the one written, whichever is asked.
+        const held = heldKeysOf(setup)
+        expect(keyFor(held, 'dsh', 'openai-completions', 'https://api.deepseek.com/anthropic')?.value).toBe('sk-dsh-fixed-route')
+        expect(keyFor(held, 'dsh', 'anthropic-messages', 'https://api.deepseek.com/anthropic')?.value).toBe('sk-dsh-fixed-route')
+        // An own route that speaks the Anthropic protocol says nothing new: one entry, not two.
+        expect(heldKeysOf({ dsh: managedDsh({ ownLlmConfig: { api: 'anthropic-messages' } }) })).toHaveLength(1)
+    })
+
     it('holds nothing for an agent the catalog leaves alone, or for a key without an address', () => {
         // Set up in a way the catalog cannot hand out (a key was read, but the setup is not one to repeat): not a key holder.
         expect(heldKeysOf({ claude: managedClaude({ status: 'legacy' }) })).toEqual([])

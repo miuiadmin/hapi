@@ -1180,7 +1180,8 @@ describe('model catalog plans', () => {
         expect(ModelLaunchPlanSchema.safeParse(beside.launch).success).toBe(true)
         // A session that names the gateway by a name it had keeps that name, as before, with the other one after it.
         expect(ofGx(forSession('["hapi-52525252","gpt-x"]', true)).map((route) => route.route)).toEqual(['hapi-52525252', 'hapi-53535353'])
-        // A process of an earlier build takes no such plan: the name the session gives, only.
-        expect(ofGx(forSession('["hapi-51515151","gpt-x"]', false)).map((route) => route.route)).toEqual(['hapi-51515151'])
+        // A process of an earlier build takes no plan that writes the machine's own routes back: the name the session
+        // gives, and the names it may have been opened on before (dsh opens it by the last one it ran on).
+        expect(ofGx(forSession('["hapi-51515151","gpt-x"]', false)).map((route) => route.route)).toEqual(['hapi-51515151', 'hapi-52525252', 'hapi-53535353'])
     })
 })

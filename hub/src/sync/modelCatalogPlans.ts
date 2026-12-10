@@ -799,20 +799,23 @@ export function buildModelLaunchPlan(input: CatalogPlanInput): CatalogPlan {
                 mounted.set(catalogRouteName(source.id), catalogRoute(catalog, source, machineId, currentModelId))
                 sources.add(source.id)
             }
-            // Every name a mounted gateway had before, mounted under that name too. dsh looks the provider of a
-            // session's model up by the name it had when the session last ran on it, and that name may be one the
-            // hub's record of the session's model has left already: a pick applied while no process could take it
-            // yet (the process of an earlier build is ended and the next one started on the pick) leaves the hub
-            // saying the gateway's name of now while the session dsh opens still says the one it ran on — without
-            // it the session would not open ("no adapter registered for provider"). After the session's own and
-            // the gateways' routes of now, so that a list names each gateway by the name the session gives it.
-            for (const route of [...mounted.values()]) {
-                const source = catalog.sources.find((candidate) => candidate.id === route.sourceId)
-                for (const former of source?.dshFormerIds ?? []) {
-                    const name = catalogRouteName(former)
-                    if (mounted.has(name)) continue
-                    mounted.set(name, catalogRoute(catalog, source!, machineId, currentModelId, name))
-                }
+        }
+        // Every name a mounted gateway had before, mounted under that name too — on a machine the hub fills as well, where the
+        // session's own route is the one that carries the name its dsh session was last on: dsh looks the provider of a
+        // session's model up by the name it had when the session last ran on it, and that name may be one the hub's record
+        // of the session's model has left already — without it the session would not open ("no adapter registered for provider").
+        // session's model up by the name it had when the session last ran on it, and that name may be one the
+        // hub's record of the session's model has left already: a pick applied while no process could take it
+        // yet (the process of an earlier build is ended and the next one started on the pick) leaves the hub
+        // saying the gateway's name of now while the session dsh opens still says the one it ran on — without
+        // it the session would not open ("no adapter registered for provider"). After the session's own and
+        // the gateways' routes of now, so that a list names each gateway by the name the session gives it.
+        for (const route of [...mounted.values()]) {
+            const source = catalog.sources.find((candidate) => candidate.id === route.sourceId)
+            for (const former of source?.dshFormerIds ?? []) {
+                const name = catalogRouteName(former)
+                if (mounted.has(name)) continue
+                mounted.set(name, catalogRoute(catalog, source!, machineId, currentModelId, name))
             }
         }
         routes = withinPlanLimit(

@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DSH_DEFAULT_PROTOCOL, DshProtocolSchema, dshRouteAddress, normalizeGatewayUrl, type DshProtocol } from '@hapi/protocol/modelCatalog'
+import { DSH_DEFAULT_PROTOCOL, DSH_PROTOCOLS, DshProtocolSchema, dshRouteAddress, normalizeGatewayUrl, type DshProtocol } from '@hapi/protocol/modelCatalog'
 import { readMachineSetup, type CollectModelSetupDeps, type MachineSetup } from '@/agentModelConfig/collect'
 import { envWithoutSecrets, resolveDshHome, resolveDshLaunch } from '@/agentModelConfig/dshConfig'
 import { managedDshOverlayPath } from '@/agentModelConfig/dshEnv'
@@ -48,9 +48,17 @@ export function heldKeysOf(setup: MachineSetup): HeldKey[] {
         take({ agent: 'claude', protocol: 'anthropic-messages', baseUrl: normalizeGatewayUrl(claude.baseUrl), value: claude.key })
     }
     const dsh = setup.dsh
-    // dsh's fixed route speaks the Anthropic protocol to its gateway.
+    // dsh's fixed route speaks the machine's own route protocol to its gateway — the Anthropic one unless that row says
+    // otherwise — and its key is kept under that protocol as well, so a call to it finds the key whichever of the two it
+    // is asked with (the gateway's record is never changed by it: the address as written is the one kept).
     if (dsh && (dsh.status === 'managed' || dsh.status === 'routes') && dsh.baseUrl && dsh.key) {
+        const ownApi = typeof dsh.ownLlmConfig?.api === 'string' && (DSH_PROTOCOLS as readonly string[]).includes(dsh.ownLlmConfig.api)
+            ? dsh.ownLlmConfig.api as DshProtocol
+            : null
         take({ agent: 'dsh', protocol: DSH_DEFAULT_PROTOCOL, baseUrl: normalizeGatewayUrl(dsh.baseUrl), value: dsh.key })
+        if (ownApi !== null && ownApi !== DSH_DEFAULT_PROTOCOL) {
+            take({ agent: 'dsh', protocol: ownApi, baseUrl: normalizeGatewayUrl(dsh.baseUrl), value: dsh.key })
+        }
     }
     for (const route of dsh?.routes ?? []) {
         const protocol = DshProtocolSchema.safeParse(route.api)

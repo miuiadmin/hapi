@@ -8,6 +8,7 @@ import {
     CollectModelSetupV2ResponseSchema,
     CollectModelSetupV3ResponseSchema,
     DSH_DEFAULT_PROTOCOL,
+    dshRouteAddress,
     DSH_PROTOCOLS,
     MODEL_CALL_PREFIX,
     MODEL_CATALOG_READ_VERSION,
@@ -456,5 +457,22 @@ describe('model catalog contract', () => {
         expect(isSecretConfigEntry('apiKeyEnv', 'GW_DSH_KEY')).toBe(false)
         expect(isSecretConfigEntry('apiKey', 'k')).toBe(true)
         expect(MODEL_CATALOG_READ_VERSION).toBe(3)
+    })
+})
+
+describe('dshRouteAddress', () => {
+    it('takes the version segment off an Anthropic-compatible address only, which the SDK adds itself', () => {
+        // The tool that wrote it configures every protocol alike; the Anthropic SDK asks for `/v1/messages` itself.
+        expect(dshRouteAddress('https://gw.example.com/v1', 'anthropic-messages')).toBe('https://gw.example.com')
+        expect(dshRouteAddress('https://gw.example.com/v1/', 'anthropic-messages')).toBe('https://gw.example.com')
+        expect(dshRouteAddress('https://gw.example.com', 'anthropic-messages')).toBe('https://gw.example.com')
+        // The protocol a route does not name is the machine's own: the Anthropic one.
+        expect(dshRouteAddress('https://gw.example.com/v1', undefined)).toBe('https://gw.example.com')
+        // Every other protocol's SDK adds its own path after the address as written: a version segment on it is the
+        // gateway's own (an OpenAI-compatible base ends in `/v1`, a Google one in `/v1beta`) and stays.
+        for (const protocol of ['openai-responses', 'openai-completions', 'google-generative-ai'] as const) {
+            expect(dshRouteAddress('https://gw.example.com/v1', protocol)).toBe('https://gw.example.com/v1')
+            expect(dshRouteAddress('https://gw.example.com/v1beta', protocol)).toBe('https://gw.example.com/v1beta')
+        }
     })
 })

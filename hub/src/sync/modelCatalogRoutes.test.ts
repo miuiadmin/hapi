@@ -1173,10 +1173,12 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect(pushed.launch.dsh.ownRoutes).toHaveLength(7)
         expect(engine.getSession(current.id)?.metadata?.modelSourceId).toBe(gxId)
 
-        // A session whose process is of an earlier build: its list is what the process it is opened again on has (below), and a plan
-        // its runner-started process could not be replaced for carries none of the machine's own routes — the row is left alone, as before.
+        // A session whose process is of an earlier build, and that the runner cannot open again here (no resume target in
+        // this harness): the hub cannot put it on another process, so its list is the one its process has — a model is
+        // listed only where a pick can put the session on it — and a plan its process could not be replaced for carries
+        // none of the machine's own routes; the row is left alone, as before.
         const earlier = session(engine, 'routes-earlier', 'm-work', { modelCatalogLaunch: true, modelRelay: true })
-        expect((await engine.listDshModelsForSession(earlier.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(true)
+        expect((await engine.listDshModelsForSession(earlier.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(false)
         await engine.applySessionConfig(earlier.id, { model: dshModelValue(gxRoute, 'gpt-x') })
         const kept = calls.configured.at(-1)!.extra as { launch: { dsh: { routes: Array<{ route: string }>; ownRoutes?: unknown[] } } }
         expect(kept.launch.dsh.ownRoutes).toBeUndefined()
@@ -1296,11 +1298,14 @@ describe('the hub with a machine that has dsh routes of its own', () => {
 
         // A machine whose runner is a new code identity with every build (no certificate behind it): a process it starts may
         // wait for a permission someone has to give by hand, so nothing is ended — until a process of the installed build has
-        // come up in the same part of the user's home, which says whatever is asked there was answered.
+        // come up anywhere on that machine, which says whatever macOS asked was answered (the permission is the code
+        // identity's, for the machine, not one folder's — 2026-12-10 audit).
         machines.machineCache.getMachine('m-work')!.metadata!.capabilities = [...BESIDE]
-        // No process of the installed build is up in that part of the user's home (the one that ran there is gone).
+        // No process of the installed build is up on that machine (the one that ran there is gone).
         ;(engine.getSession(current.id) as { active: boolean }).active = false
         const unsigned = await earlier('routes-earlier-unsigned')
+        // ... and its folder says nothing of it: a session in another part of the home is unlocked by it all the same.
+        ;(engine.getSession(unsigned.id) as { metadata: { path?: string } }).metadata.path = '/Users/owner/Desktop/project'
         // Its list stays the one its running process can be given — the other gateway's model is not on it — since that is
         // the process a pick goes to.
         expect((await engine.listDshModelsForSession(unsigned.id)).availableModels!.some((row) => row.sourceId === gxId)).toBe(false)
@@ -1315,6 +1320,23 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect(stopped).toEqual([idle.id, writing.id, unsigned.id])
         expect(own(unsigned.id)[2]).toBe('active')
         expect(dsId).not.toBe(homeId)
+
+        // A pick that comes while a recycle is on its way for the session waits for it, and is still put on the process that
+        // came: it is not dropped with the plan it was made for (2026-12-10 audit: a sweep could take the run between the
+        // pick's look and its end, and the pick was then lost).
+        const joined = await earlier('routes-earlier-joined')
+        ;(engine.getSession(joined.id) as { active: boolean }).active = true
+        const internals = engine as unknown as { inFlightDshRecycles: Map<string, Promise<boolean>> }
+        let release: ((came: boolean) => void) | undefined
+        const onItsWay = new Promise<boolean>((resolve) => { release = resolve })
+        internals.inFlightDshRecycles.set(joined.id, onItsWay)
+        const pick = engine.applySessionConfig(joined.id, { model: dshModelValue(gxRoute, 'gpt-x') })
+        release!(true)
+        await pick
+        internals.inFlightDshRecycles.delete(joined.id)
+        const appliedAfter = calls.configured.at(-1) as unknown as { config: { model: string } }
+        expect(appliedAfter.config.model).toBe(dshModelValue(gxRoute, 'gpt-x'))
+        expect(own(joined.id)).toEqual([dshModelValue(gxRoute, 'gpt-x'), gxId, 'active', '-'])
 
         // The other gateway under a name it had before (2026-12-10, live: a session opened again on a pick answered "no adapter
         // registered for provider" and its process went): dsh opens a session on the name it last ran on, and the hub's record of

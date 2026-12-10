@@ -5,6 +5,9 @@ import { dirname, join } from 'node:path'
 import type { Readable } from 'node:stream'
 import {
     CLAUDE_LAUNCH_ENV_KEY_SET,
+    DSH_DEFAULT_PROTOCOL,
+    DSH_PROTOCOLS,
+    dshRouteAddress,
     findInlineSecret,
     type SessionLaunchPlan,
 } from '@hapi/protocol/modelCatalog'
@@ -390,11 +393,16 @@ export function buildCatalogDshOverlayYaml(
                 models: [entry ? dshPiAiEntryOf(entry) : withOutputCap({ id: alias.modelId })],
             }
         } else if (fixed?.baseURL) {
+            // The pointed fixed route is the machine's own route: it speaks whatever protocol that route speaks (every
+            // gateway under it is of that protocol too), and its address is the one that protocol asks for.
+            const fixedApi = typeof fixed.original.api === 'string' && (DSH_PROTOCOLS as readonly string[]).includes(fixed.original.api)
+                ? fixed.original.api
+                : DSH_DEFAULT_PROTOCOL
             providers[alias.provider] = {
-                api: 'openai-completions',
-                baseURL: fixed.baseURL,
+                api: fixedApi,
+                baseURL: dshRouteAddress(fixed.baseURL, fixedApi),
                 apiKeyEnv: CATALOG_FIXED_ROUTE_KEY_ENV,
-                models: withOutputCap({ id: alias.modelId }) as Record<string, unknown>,
+                models: [withOutputCap({ id: alias.modelId }) as Record<string, unknown>],
             }
         } else if (own) {
             // The machine's own route, which the plan carries anyway: the session opens on the name it has, and the wrapper
