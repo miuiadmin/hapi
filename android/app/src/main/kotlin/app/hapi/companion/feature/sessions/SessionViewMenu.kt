@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
@@ -27,6 +28,8 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.round
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.FueCalloutCard
+import app.hapi.companion.ui.components.FueCalloutTexts
 import app.hapi.companion.ui.components.HapiDateRangePickerPopup
 import app.hapi.companion.ui.components.HapiMenuDateRow
 import app.hapi.companion.feature.passkey.findActivity
@@ -82,8 +85,25 @@ internal fun SessionViewMenu(
     todayEpochDay: Long = LocalDate.now(java.time.ZoneId.systemDefault()).toEpochDay(),
     onSetWorkingOnly: ((Boolean) -> Unit)? = null,
     onSetScratchlistOnly: ((Boolean) -> Unit)? = null,
+    /**
+     * The menu's one-time explainer (web `useFue('session-list-view-menu')` and
+     * its `FueCallout`): shown at the top of the menu until the operator
+     * dismisses it, and never again. Null — an acknowledged menu, or a host
+     * with no first-sighting store — leaves the menu as it was.
+     */
+    fueCallout: FueCalloutTexts? = null,
 ) {
     val order = state.order
+    if (fueCallout != null) {
+        // The web portals its callout over the trigger; here it heads the menu it
+        // explains, where the operator is looking when the menu first opens.
+        FueCalloutCard(
+            texts = fueCallout,
+            tag = "fue-callout-session-list-view-menu",
+            modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp),
+        )
+        HapiMenuSeparator()
+    }
     HapiMenuHeading(stringResource(R.string.sessions_view_sort))
     HapiMenuItem(
         text = { Text(stringResource(R.string.sessions_view_sort_last_message)) },

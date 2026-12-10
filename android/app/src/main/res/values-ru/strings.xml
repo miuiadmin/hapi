@@ -287,7 +287,9 @@
 
     <string name="settings_section_insights">Аналитика</string>
     <string name="settings_usage_summary">Использование токенов по агентам и моделям</string>
+    <string name="settings_hub_usage_live">%1$s токенов · %2$s</string>
     <string name="settings_storage_summary">Размер базы данных хаба на диске</string>
+    <string name="settings_hub_storage_live">%1$s на диске</string>
 
     <string name="settings_section_about">О программе</string>
     <string name="settings_category_about_summary">Сайт, версия и резервная копия настроек</string>
@@ -329,6 +331,7 @@
     <string name="settings_shortcuts_conflict">Уже назначено для «%1$s».</string>
     <string name="settings_voice_title">Голос</string>
     <string name="settings_voice_summary">Голосовой ассистент, диктовка, голоса и ключи</string>
+    <string name="settings_hub_voice_live">Бэкенд: %1$s</string>
     <string name="settings_voice_description">Выберите диктовку или полный голосовой ассистент.</string>
     <string name="settings_voice_input_mode">Режим голоса</string>
     <string name="settings_voice_input_mode_hint">Диктовка только вставляет текст в редактор; она никогда не отправляет автоматически.</string>
@@ -1759,6 +1762,7 @@
     <!-- Machines settings (web /settings/machines twin) -->
     <string name="settings_machines">Машины</string>
     <string name="settings_machines_summary">Дайте своим машинам собственные имена. Отображаются только машины, которые сейчас онлайн.</string>
+    <plurals name="settings_hub_machines_live"><item quantity="one">%1$d машина онлайн</item><item quantity="few">%1$d машины онлайн</item><item quantity="many">%1$d машин онлайн</item><item quantity="other">%1$d машин онлайн</item></plurals>
     <string name="machines_your">Ваши машины</string>
     <string name="machines_empty">Нет машин онлайн.</string>
     <string name="machines_rename">Переименовать %1$s</string>

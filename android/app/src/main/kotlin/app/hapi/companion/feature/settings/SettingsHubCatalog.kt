@@ -3,6 +3,17 @@ package app.hapi.companion.feature.settings
 import androidx.annotation.StringRes
 import app.hapi.companion.R
 import app.hapi.companion.Routes
+import app.hapi.protocol.wire.Machine
+import app.hapi.protocol.wire.ModelCatalogStatusResponse
+import app.hapi.protocol.wire.SqliteStorageUsageResponse
+import app.hapi.protocol.wire.UsageSummaryResponse
+import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 /**
  * Inputs to hub-row visibility gates. Today only the owner gate
@@ -41,6 +52,12 @@ class SettingsHubEntry(
  * What the dynamic hub summaries read: each the name of its setting as the
  * page shows it, resolved by the screen (strings need composition). A null
  * field means "not known here" — the row keeps its static description.
+ *
+ * The last five are the categories whose pages hold live data (web
+ * `SettingsNav.tsx` `summaries`' voice/machines/models/storage/usage rows):
+ * their lines are composed by the screen from [SettingsHubLiveData], and are
+ * null until that data exists (no backend picked yet, the store empty, an
+ * owner-only query not answered).
  */
 data class SettingsHubSummaries(
     /** General: the current app language, named in its own language. */
@@ -52,9 +69,103 @@ data class SettingsHubSummaries(
     val enterBehavior: String? = null,
     /** About: `v1.2.3`. */
     val versionName: String? = null,
+    /** Voice: the backend in use (`Backend: Gemini Live`). */
+    val voice: String? = null,
+    /** Machines: how many are online (`3 machines online`). */
+    val machines: String? = null,
+    /** Models: `5 models shown · 2 gateways`. */
+    val models: String? = null,
+    /** Storage: `85.2 KB on disk`. */
+    val storage: String? = null,
+    /** Usage: `4.6M tokens · 7 days`. */
+    val usage: String? = null,
 ) {
     val display: String? get() = appearance?.let { ap -> fontScalePercent?.let { "$ap · $it%" } }
     val about: String? get() = versionName?.let { "v$it" }
+}
+
+/**
+ * The raw values behind the five live summaries, read from the pages' own
+ * sources: Voice from its prefs, Machines from the machine store, and Models,
+ * Storage and Usage from the queries those pages run (`getModelCatalog`,
+ * `getSqliteStorageUsage`, `getUsageSummary`). A null field means the page
+ * has nothing to say yet — the hub row then keeps its static description.
+ */
+data class SettingsHubLiveData(
+    /** Voice `prefs.backend`, e.g. `gemini-live`. */
+    val voiceBackend: String? = null,
+    /** How many machines the store lists as online now. */
+    val machineCount: Int? = null,
+    /** How many catalog models are checked for the picker. */
+    val modelsShown: Int? = null,
+    /** How many gateways the catalog reads from. */
+    val gatewayCount: Int? = null,
+    /** The hub database's bytes on disk. */
+    val storageBytes: Long? = null,
+    /** Tokens used over the range the usage page opens on (7 days). */
+    val totalTokens: Long? = null,
+)
+
+/** Reads those five values off the pages' data; every field degrades to null on its own. */
+fun settingsHubLiveData(
+    voice: VoiceSettings,
+    machines: List<Machine>,
+    models: ModelCatalogStatusResponse?,
+    storage: SqliteStorageUsageResponse?,
+    usage: UsageSummaryResponse?,
+): SettingsHubLiveData = SettingsHubLiveData(
+    voiceBackend = voice.backend?.takeIf { it.isNotBlank() },
+    machineCount = machines.size.takeIf { it > 0 },
+    // A catalog with no gateways has not been read yet; its zero models are not news.
+    modelsShown = models?.catalog?.takeIf { it.sources.isNotEmpty() }?.models?.count { it.shownInPicker },
+    gatewayCount = models?.catalog?.sources?.takeIf { it.isNotEmpty() }?.size,
+    storageBytes = storage?.totalBytes,
+    totalTokens = usage?.totals?.totalTokens,
+)
+
+/** What the owner-only hub pages answered: kept here so a later entry can show it without asking again. */
+data class SettingsHubQueryData(
+    val models: ModelCatalogStatusResponse? = null,
+    val storage: SqliteStorageUsageResponse? = null,
+    val usage: UsageSummaryResponse? = null,
+)
+
+/**
+ * The three owner-only queries behind the hub's live summaries, run as the
+ * pages run them: one request each, only for the owner namespace (the rows
+ * are hidden otherwise, so a non-owner asks nothing), and a failed request
+ * keeps the last snapshot rather than blanking the line — the storage and
+ * usage pages' stale policy (`StorageViewModel`: the old figure stays up
+ * while the reason is reported there, never here).
+ */
+class SettingsHubSummaryLoader(
+    private val isOwner: Boolean,
+    private val fetchModels: suspend () -> ModelCatalogStatusResponse,
+    private val fetchStorage: suspend () -> SqliteStorageUsageResponse,
+    private val fetchUsage: suspend () -> UsageSummaryResponse,
+) {
+    private val mutableData = MutableStateFlow(SettingsHubQueryData())
+    val data: StateFlow<SettingsHubQueryData> = mutableData.asStateFlow()
+
+    /** Runs every owner-only query once, in parallel; safe to call again (a refresh keeps stale values on failure). */
+    suspend fun load() {
+        if (!isOwner) return
+        coroutineScope {
+            launch { fetchInto(fetchModels) { value -> mutableData.update { it.copy(models = value) } } }
+            launch { fetchInto(fetchStorage) { value -> mutableData.update { it.copy(storage = value) } } }
+            launch { fetchInto(fetchUsage) { value -> mutableData.update { it.copy(usage = value) } } }
+        }
+    }
+
+    private suspend fun <T> fetchInto(fetch: suspend () -> T, apply: (T) -> Unit) {
+        try {
+            apply(fetch())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Stale: the previous snapshot stays, as on the pages a weak network keeps drawing.
+        }
+    }
 }
 
 /**
@@ -102,18 +213,21 @@ object SettingsHubCatalog {
             route = Routes.SETTINGS_VOICE,
             titleRes = R.string.settings_voice_title,
             descriptionRes = R.string.settings_voice_summary,
+            summary = { it.voice },
         ),
         // Web order: machines follow voice; the page is a top-level category.
         SettingsHubEntry(
             route = Routes.SETTINGS_MACHINES,
             titleRes = R.string.settings_machines,
             descriptionRes = R.string.settings_machines_summary,
+            summary = { it.machines },
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_MODELS,
             titleRes = R.string.settings_models_title,
             descriptionRes = R.string.settings_models_summary,
             isVisible = { state -> state.isOwner },
+            summary = { it.models },
         ),
         // Web order: storage before usage (`categories.ts`).
         SettingsHubEntry(
@@ -121,12 +235,14 @@ object SettingsHubCatalog {
             titleRes = R.string.settings_storage,
             descriptionRes = R.string.settings_storage_summary,
             isVisible = { state -> state.isOwner },
+            summary = { it.storage },
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_USAGE,
             titleRes = R.string.settings_usage,
             descriptionRes = R.string.settings_usage_summary,
             isVisible = { state -> state.isOwner },
+            summary = { it.usage },
         ),
         SettingsHubEntry(
             route = Routes.SETTINGS_ABOUT,

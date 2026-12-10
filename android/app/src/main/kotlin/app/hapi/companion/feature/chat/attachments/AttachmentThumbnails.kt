@@ -7,6 +7,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -41,6 +42,47 @@ fun rememberPreviewImage(previewUrl: String?, maxDimension: Int = 512): State<Pr
             if (bitmap != null) PreviewImage.Ready(bitmap) else PreviewImage.Unavailable
         }
     }
+
+/**
+ * Fetch-then-decode thumbnail for an attachment whose inline preview the
+ * message page left out (`hasPreview`): the bytes are asked for once the row
+ * composes — a LazyColumn only composes what is near the viewport, which is
+ * the laziness web gets from its `IntersectionObserver` — and decoded with the
+ * same downsample cap as [rememberPreviewImage], so a full-size camera photo
+ * cannot take the heap with it. No bytes (404, an older hub, offline) decode
+ * to [PreviewImage.Unavailable], which the bubble renders as its chip.
+ */
+@Composable
+fun rememberLazyPreviewImage(
+    messageId: String,
+    attachmentId: String,
+    fetch: (suspend (messageId: String, attachmentId: String) -> ByteArray?)?,
+    maxDimension: Int = 512,
+): State<PreviewImage> = produceState<PreviewImage>(
+    initialValue = PreviewImage.Loading,
+    messageId,
+    attachmentId,
+    fetch,
+) {
+    if (fetch == null) {
+        value = PreviewImage.Unavailable
+        return@produceState
+    }
+    val bytes = try {
+        fetch(messageId, attachmentId)
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: Exception) {
+        null
+    }
+    if (bytes == null || bytes.isEmpty()) {
+        value = PreviewImage.Unavailable
+        return@produceState
+    }
+    value = withContext(Dispatchers.Default) {
+        decodeDownsampled(bytes, maxDimension)?.let { PreviewImage.Ready(it) } ?: PreviewImage.Unavailable
+    }
+}
 
 /**
  * Synchronous decode for composer chip thumbs — [ComposerAttachmentUi.previewBytes]

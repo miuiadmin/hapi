@@ -300,6 +300,14 @@ data class ChatAttachment(
     val size: Double,
     val path: String,
     val previewUrl: String? = null,
+    /**
+     * The hub has an inline preview for this attachment that the message page
+     * left out (its base64 was too large to ride along — web
+     * `stripLargeInlineImagePreviews`): [previewUrl] is then null and the
+     * bytes are fetched lazily from
+     * `GET /api/sessions/:id/messages/:messageId/attachments/:id/preview`.
+     */
+    val hasPreview: Boolean = false,
 )
 
 /** `NormalizedMessage` — one wire message after decode, before reduction. */

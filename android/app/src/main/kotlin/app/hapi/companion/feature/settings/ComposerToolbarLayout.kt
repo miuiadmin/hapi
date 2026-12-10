@@ -11,6 +11,15 @@ import kotlinx.serialization.Serializable
 enum class ComposerToolbarItemId(val storageKey: String) {
     ATTACHMENT("attachment"),
     SETTINGS("settings"),
+
+    /**
+     * Expand the composer into the full-screen editor, and back (web
+     * `ComposerExpandButton`, `ComposerButtons.tsx:291-316`; the strip it
+     * grows into is `HappyComposer.tsx:2653-2668`). A layout stored before
+     * this item existed gets it appended by [ComposerToolbarLayout.normalize],
+     * the way the web's own normalize appends an item it has never seen.
+     */
+    EXPAND("expand"),
     SCRATCHLIST("scratchlist"),
     SCHEDULE("schedule"),
     ABORT("abort");
@@ -115,9 +124,15 @@ data class ComposerToolbarLayout(
     )
 
     companion object {
+        /**
+         * The web's order, minus the items this client has no button for:
+         * attachment, session settings, expand, then the two that arrived
+         * later — scratchlist and schedule — and abort last.
+         */
         val DEFAULT_LEFT = listOf(
             ComposerToolbarItemId.ATTACHMENT,
             ComposerToolbarItemId.SETTINGS,
+            ComposerToolbarItemId.EXPAND,
             ComposerToolbarItemId.SCRATCHLIST,
             ComposerToolbarItemId.SCHEDULE,
             ComposerToolbarItemId.ABORT,

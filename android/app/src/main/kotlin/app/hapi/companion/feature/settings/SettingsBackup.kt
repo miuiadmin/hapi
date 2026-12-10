@@ -9,7 +9,9 @@ import app.hapi.companion.feature.chat.composer.DataStoreDictationPrefs
 import app.hapi.companion.feature.directorybrowser.DataStoreDirectoryBrowserPrefs
 import app.hapi.companion.feature.files.DirectorySortPrefs
 import app.hapi.companion.feature.files.MarkdownPreviewPrefs
+import app.hapi.companion.feature.sessions.DataStoreFuePrefs
 import app.hapi.companion.feature.sessions.DataStoreSessionExportFormatStore
+import app.hapi.companion.feature.sessions.FueFeature
 import app.hapi.companion.feature.sessions.SessionGroupDisplayPrefs
 import app.hapi.companion.feature.sessions.SessionListOrderPrefs
 import app.hapi.companion.feature.sessions.sessionListStatusFromSettings
@@ -112,6 +114,9 @@ internal class SettingsBackupGateway(
             put(SESSION_ACTIVE_FIRST, order.activeFirst.toString())
             put(SESSION_STATUS, SessionListOrderPrefs.readStatus(prefs).storageKey)
             put(SESSION_UNREAD_ONLY, SessionListOrderPrefs.readUnreadOnly(prefs).toString())
+            // Acknowledged first-sighting badges (web `useFue` writes '1'): only the
+            // acknowledged ones are present, as on the web.
+            for (feature in DataStoreFuePrefs.read(prefs)) put(fueKey(feature), "1")
             put(DIRECTORY_SORT, SettingsBackupValueCodecs.directorySort(DirectorySortPrefs.read(prefs)))
             put(SHOW_HIDDEN, if (prefs[DataStoreDirectoryBrowserPrefs.SHOW_HIDDEN_KEY] == true) "1" else "0")
             if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
@@ -211,12 +216,24 @@ internal class SettingsBackupGateway(
             prefs.setOrRemove(DataStoreDictationPrefs.LANGUAGE_KEY, dictationLanguage)
             DataStoreVoicePrefs.writeTransferable(prefs, voice)
             prefs.setOrRemove(DataStoreChatShortcutsPrefs.SHORTCUTS_KEY, shortcutsJson)
+            DataStoreFuePrefs.write(
+                prefs,
+                buildSet {
+                    for (feature in FueFeature.entries) if (settings[fueKey(feature)] == "1") add(feature)
+                },
+            )
             DataStoreSessionGroupDisplayPrefs.write(prefs, hubUrl, groups)
             SettingsBackupPassthrough.write(prefs, residual)
         }
     }
 
     private companion object {
+        /** The Web settings key of one first-sighting acknowledgement (`hapi.fue.v1.<feature>`). */
+        fun fueKey(feature: FueFeature): WebSettingsKey = when (feature) {
+            FueFeature.SESSION_LIST_VIEW_MENU -> FUE_SESSION_LIST_VIEW_MENU
+            FueFeature.SESSION_LIST_SEARCH_SCOPE -> FUE_SESSION_LIST_SEARCH_SCOPE
+        }
+
         fun <T : Any> MutablePreferences.setOrRemove(key: Preferences.Key<T>, value: T?) {
             if (value == null) remove(key) else this[key] = value
         }

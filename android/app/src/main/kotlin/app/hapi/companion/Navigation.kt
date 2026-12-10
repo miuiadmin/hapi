@@ -646,6 +646,7 @@ fun HapiNavigation() {
                         connectionChrome = hubGraph.connectionChrome,
                         runnerSkewChrome = hubGraph.runnerSkewChrome,
                         sessionExport = hubGraph.sessionExportSupport,
+                        fuePrefs = graph.fuePrefs,
                     )
                     SessionListForkHost(listModel) { openChatFromHub(hubGraph, it) }
                 }
@@ -1529,6 +1530,7 @@ fun HapiNavigation() {
                         // Same active-hub support as the phone list: the wide
                         // sidebar's menu is the same web action menu.
                         sessionExport = wideHubGraph.sessionExportSupport,
+                        fuePrefs = graph.fuePrefs,
                     )
                     SessionListForkHost(sidebarVm) { sessionId ->
                         openChatFromHub(wideHubGraph, sessionId) {

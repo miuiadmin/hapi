@@ -27,6 +27,8 @@ import app.hapi.companion.feature.sessions.DataStoreSessionExportFormatStore
 import app.hapi.companion.feature.sessions.SessionExportFormatStore
 import app.hapi.companion.feature.settings.AppLanguage
 import app.hapi.companion.feature.settings.ChatPrefs
+import app.hapi.companion.feature.sessions.DataStoreFuePrefs
+import app.hapi.companion.feature.sessions.FuePrefs
 import app.hapi.companion.feature.settings.CodeWrapPrefs
 import app.hapi.companion.feature.settings.DataStoreChatPrefs
 import app.hapi.companion.feature.settings.DataStoreDisplayPrefs
@@ -218,6 +220,14 @@ class AppGraph(context: Context) {
 
     /** Code-block word-wrap toggle (web useCodeWrap / localStorage 'hapi-code-wrap' twin); default off. */
     val codeWrapPrefs: CodeWrapPrefs = CodeWrapPrefs(appContext.hapiDataStore)
+
+    /**
+     * First-sighting acknowledgements (web `useFue`, localStorage
+     * `hapi.fue.v1.<feature>` twins) — the session list's sort & filter menu
+     * and search scope endcap. App-wide like those keys, and carried by the
+     * settings backup so a dismissed explainer stays dismissed.
+     */
+    val fuePrefs: FuePrefs = DataStoreFuePrefs(appContext.hapiDataStore)
 
     /**
      * Files-screen sort choice (web localStorage `hapi-directory-sort` twin),

@@ -56,6 +56,8 @@
     "hapi-voice-gemini": "Kore",
     "hapi-voice-qwen": "Tina",
     "hapi-voice-id": "old-voice",
-    "hapi-voice-personality": "{\"preset\":\"warm\",\"identity\":\"Guide\",\"character\":\"Patient\",\"responseLength\":\"brief\",\"elevenLabs\":{\"stability\":0.62,\"use_speaker_boost\":true},\"gemini\":{\"affective_dialog\":false}}"
+    "hapi-voice-personality": "{\"preset\":\"warm\",\"identity\":\"Guide\",\"character\":\"Patient\",\"responseLength\":\"brief\",\"elevenLabs\":{\"stability\":0.62,\"use_speaker_boost\":true},\"gemini\":{\"affective_dialog\":false}}",
+    "hapi.fue.v1.session-list-view-menu": "1",
+    "hapi.fue.v1.session-list-search-scope": "1"
   }
 }

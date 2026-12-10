@@ -71,17 +71,18 @@ class ComposerSpecimenTest {
         // The card starts at the canvas margin (16); the row pads it by 8.
         assertEquals(24.dp, box("composer-attach").left)
         assertEquals(60.dp, box("composer-settings").left)
-        // The web has a sixth button here (its full-screen editor); the rest
-        // follow 36px apart all the same.
-        assertEquals(96.dp, box("composer-scratchlist").left)
-        assertEquals(132.dp, box("composer-schedule").left)
-        assertEquals(168.dp, box("composer-abort").left)
+        // P6i brought the web's sixth button — the full-screen editor — so the
+        // rest follow it, still 36px apart.
+        assertEquals(96.dp, box("composer-expand").left)
+        assertEquals(132.dp, box("composer-scratchlist").left)
+        assertEquals(168.dp, box("composer-schedule").left)
+        assertEquals(204.dp, box("composer-abort").left)
         // 32 wide each; the tool buttons' targets run the row's 40px height.
         for (tag in TOOL_BUTTONS) {
             val rect = box(tag)
             assertEquals(32.dp, rect.right - rect.left, "$tag width")
         }
-        for (tag in listOf("composer-attach", "composer-settings", "composer-schedule", "composer-abort", "composer-dictate")) {
+        for (tag in listOf("composer-attach", "composer-settings", "composer-expand", "composer-schedule", "composer-abort", "composer-dictate")) {
             assertEquals(40.dp, box(tag).bottom - box(tag).top, "$tag touch height")
         }
         // The scratchlist switch's box is its 32px circle; every circle starts
@@ -99,7 +100,14 @@ class ComposerSpecimenTest {
     }
 
     private companion object {
-        val TOOL_BUTTONS = listOf("composer-attach", "composer-settings", "composer-scratchlist", "composer-schedule", "composer-abort")
+        val TOOL_BUTTONS = listOf(
+            "composer-attach",
+            "composer-settings",
+            "composer-expand",
+            "composer-scratchlist",
+            "composer-schedule",
+            "composer-abort",
+        )
     }
 
     private fun capture(name: String, theme: SpecimenTheme, content: @Composable () -> Unit) {

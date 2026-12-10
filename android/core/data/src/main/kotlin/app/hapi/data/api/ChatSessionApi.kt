@@ -185,6 +185,23 @@ interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi, Mod
         throw UnsupportedOperationException("switchSession not wired")
     }
 
+    /**
+     * `GET /api/sessions/:id/messages/:messageId/attachments/:attachmentId/preview`
+     * — the bytes of an inline image preview the message page left out (a
+     * stored row marks it `hasPreview` and carries no `previewUrl`; web
+     * `fetchMessageAttachmentPreviewBlob`). 404 when the hub has no such
+     * preview, which the bubble renders as its filename chip.
+     *
+     * Stand-ins that do not serve it answer [UnsupportedOperationException] —
+     * the [branchConversation] precedent — and every caller treats that as
+     * "no preview", exactly like a 404.
+     */
+    suspend fun messageAttachmentPreview(
+        sessionId: String,
+        messageId: String,
+        attachmentId: String,
+    ): MessageAttachmentPreview = throw UnsupportedOperationException("messageAttachmentPreview not wired")
+
     /** `GET /api/features` — hub feature discovery (input translation availability). */
     suspend fun getFeatures(): FeaturesResponse
 

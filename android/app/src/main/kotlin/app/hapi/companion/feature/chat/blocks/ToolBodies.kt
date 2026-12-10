@@ -81,6 +81,7 @@ import app.hapi.protocol.chat.prettyPrintJson
 import app.hapi.protocol.chat.workflowPhaseStatus
 import app.hapi.protocol.chat.getInputString
 import app.hapi.protocol.chat.getInputStringAny
+import app.hapi.protocol.chat.truncate
 import app.hapi.protocol.git.DiffFile
 import app.hapi.protocol.git.UnifiedDiffParser
 import app.hapi.protocol.wire.HapiJson
@@ -118,6 +119,9 @@ import kotlinx.serialization.json.JsonPrimitive
  *   routes them: the inline card's body is that view and nothing else; the
  *   inspector shows it under "Input", then the Result section (the outcome
  *   view for a workflow, the goal view for a goal call, the generic one else);
+ * - the agent family (`CodexAgent` and its nine snake twins) → the prompt in
+ *   full, the call's own fields as chips, and the web's one-line outcome (see
+ *   `CodexAgentView`); the recorded JSON stays behind "Source";
  * - anything else → pretty-printed JSON input, then the generic result.
  */
 @Composable
@@ -306,6 +310,11 @@ private fun ToolInputSection(tool: ChatToolCall, basePath: String?) {
             QuestionsReadOnly(input)
         }
 
+        // The agent family (web `ToolCard/views/_all.tsx` `CodexAgentView`):
+        // the whole prompt, then the call's own key fields as chips. The raw
+        // JSON stays behind the body's "Source" fold, as the web's dialog does.
+        name in CODEX_AGENT_TOOLS -> AgentToolInput(name, input)
+
         else -> GenericJsonInput(input)
     }
 }
@@ -375,6 +384,363 @@ private fun QuestionsReadOnly(input: JsonElement?) {
     }
 }
 
+// ------------------------------------------------------------ agent tools --
+// Ports of `web/src/components/ToolCard/views/_all.tsx` `CodexAgentView` and
+// the parsers behind it (`components/ToolCard/codexAgents.ts`). The card shows
+// the call's prompt in full — never a summary of it — then one chip per field
+// the tool actually sends, and its result as the web's one-line outcome. The
+// words on those chips are the web's hardcoded English there ("Agent",
+// "Status", "Work", …), as the workflow view's are.
+
+/** Agent-family tool names: the web registry's `CodexAgent` and its nine snake twins. */
+internal val CODEX_AGENT_TOOLS: Set<String> = setOf(
+    "CodexAgent",
+    "spawn_agent",
+    "send_input",
+    "send_message",
+    "resume_agent",
+    "followup_task",
+    "wait_agent",
+    "close_agent",
+    "interrupt_agent",
+    "list_agents",
+)
+
+internal fun isCodexAgentTool(toolName: String): Boolean = toolPresentationName(toolName) in CODEX_AGENT_TOOLS
+
+/** Web `getCodexAgentPrompt`: `message`/`prompt`, else the text of a list-shaped `items`. */
+internal fun codexAgentPrompt(input: JsonElement?): String? {
+    getInputStringAny(input, listOf("message", "prompt"))?.let { return it }
+    val items = (input as? JsonObject)?.get("items") as? JsonArray ?: return null
+    val parts = items.mapNotNull { item ->
+        ((item as? JsonObject)?.get("text") as? JsonPrimitive)
+            ?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+    }
+    return if (parts.isEmpty()) null else parts.joinToString("\n\n")
+}
+
+/** A non-blank string value (web `asNonEmptyString`). */
+private fun agentText(value: JsonElement?): String? =
+    ((value as? JsonPrimitive)?.takeIf { it.isString }?.content)?.takeIf { it.isNotBlank() }
+
+/** A JSON number as its label (`1500`, `1.5`); strings and booleans are not numbers, as in JS. */
+private fun agentNumber(value: JsonElement?): String? {
+    val primitive = value as? JsonPrimitive ?: return null
+    if (primitive.isString || primitive is JsonNull) return null
+    val number = primitive.content.toDoubleOrNull() ?: return null
+    return if (number % 1.0 == 0.0) number.toLong().toString() else number.toString()
+}
+
+/** Web `getCodexAgentTargets`: the non-empty `targets` entries, else the single id fields. */
+private fun codexAgentTargets(obj: JsonObject): List<String> {
+    val list = (obj["targets"] as? JsonArray).orEmpty()
+        .mapNotNull { entry -> (entry as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() } }
+    if (list.isNotEmpty()) return list
+    // The id keys can name the same agent twice (`target` and `agent_id`); one chip says it once.
+    return listOf("target", "id", "agent_id", "agentId").mapNotNull { key -> agentText(obj[key]) }.distinct()
+}
+
+private val AGENT_STATUS_STATES = setOf(
+    "completed", "errored", "failed", "error", "canceled", "cancelled", "killed",
+    "running", "pending", "pending_init", "interrupted", "shutdown", "not_found",
+)
+private val AGENT_CAMEL_BOUNDARY = Regex("([a-z0-9])([A-Z])")
+private val AGENT_STATE_SEPARATORS = Regex("[\\s-]+")
+
+/** Web `normalizeStatusState`: camel/kebab/space spellings onto the known states, `cancelled`/`errored` folded. */
+private fun normalizeAgentState(raw: String): String? {
+    val state = raw.trim()
+        .replace(AGENT_CAMEL_BOUNDARY, "$1_$2")
+        .lowercase()
+        .replace(AGENT_STATE_SEPARATORS, "_")
+    if (state !in AGENT_STATUS_STATES) return null
+    return when (state) {
+        "cancelled" -> "canceled"
+        "errored" -> "error"
+        else -> state
+    }
+}
+
+/** Web `extractStatusState`: a state word, a state-shaped key of an object, its `status`/`state`, else `completed`. */
+private fun agentState(value: JsonElement?): String = when (value) {
+    is JsonObject -> {
+        val named = AGENT_STATUS_STATES.firstOrNull { it in value.keys }
+        if (named != null) {
+            normalizeAgentState(named) ?: named
+        } else {
+            val status = agentText(value["status"]) ?: agentText(value["state"])
+            status?.let { normalizeAgentState(it) ?: it } ?: "completed"
+        }
+    }
+    is JsonPrimitive -> if (value.isString) normalizeAgentState(value.content) ?: "completed" else "completed"
+    else -> "completed"
+}
+
+private val TERMINAL_AGENT_STATUSES = setOf("completed", "failed", "error", "canceled", "cancelled")
+private val AGENT_COMMAND_COMPLETED = Regex("^Command completed\\b", RegexOption.IGNORE_CASE)
+private val AGENT_TOOL_COMPLETED = Regex("^Tool completed\\b", RegexOption.IGNORE_CASE)
+private val AGENT_OUTPUT_READY = Regex("^Completed\\s*:\\s*", RegexOption.IGNORE_CASE)
+private val AGENT_BARE_COMPLETED = Regex("^Completed$", RegexOption.IGNORE_CASE)
+private val AGENT_WHITESPACE = Regex("\\s+")
+
+/** Web `normalizeNonTerminalCodexAgentActivity`: a finished step reads as still running until the agent is done. */
+private fun normalizeAgentActivity(activity: String): String = when {
+    AGENT_COMMAND_COMPLETED.containsMatchIn(activity) ->
+        activity.replaceFirst(AGENT_COMMAND_COMPLETED, "Command finished")
+    AGENT_TOOL_COMPLETED.containsMatchIn(activity) ->
+        activity.replaceFirst(AGENT_TOOL_COMPLETED, "Tool finished")
+    AGENT_OUTPUT_READY.containsMatchIn(activity) ->
+        activity.replaceFirst(AGENT_OUTPUT_READY, "Output ready: ")
+    AGENT_BARE_COMPLETED.containsMatchIn(activity) -> "Running"
+    else -> activity
+}
+
+/** Web `getCodexAgentActivity`: what the agent is doing, its finished-step wording kept while it runs. */
+private fun codexAgentActivity(obj: JsonObject): String? {
+    val activity = getInputStringAny(obj, listOf("activity", "statusText", "status_text", "agentStatus")) ?: return null
+    val status = getInputStringAny(obj, listOf("agentStatus", "status", "state"))?.trim()?.lowercase()
+    return if (status in TERMINAL_AGENT_STATUSES) activity else normalizeAgentActivity(activity)
+}
+
+/**
+ * The "Work" chip (web `getCodexAgentSummary` without its prompt fallback):
+ * an explicit summary/title/description, compacted and capped at the web's
+ * 80 characters. The prompt itself is drawn in full above, so repeating its
+ * first line here would only duplicate it.
+ */
+private fun codexAgentWork(obj: JsonObject): String? {
+    val explicit = getInputStringAny(obj, listOf("summary", "title", "description")) ?: return null
+    return truncate(explicit.replace(AGENT_WHITESPACE, " ").trim(), 80)
+}
+
+/** One chip of an agent call; [label] is the web's (English) field name. */
+private enum class AgentField(val label: String) {
+    AGENT("Agent"),
+    STATUS("Status"),
+    WORK("Work"),
+    TYPE("Type"),
+    MODEL("Model"),
+    REASONING("Reasoning"),
+    FORK_CONTEXT("Fork context"),
+    TIMEOUT("Timeout"),
+    PATH_PREFIX("Path prefix"),
+    TARGETS("Target"),
+}
+
+private val SPAWN_FIELDS = listOf(
+    AgentField.AGENT, AgentField.STATUS, AgentField.WORK, AgentField.TYPE, AgentField.MODEL,
+    AgentField.REASONING, AgentField.FORK_CONTEXT, AgentField.TIMEOUT, AgentField.PATH_PREFIX,
+    AgentField.TARGETS,
+)
+
+/**
+ * Which fields each name shows, in chip order — the web's row set filtered to
+ * the fields that tool actually carries (a `wait_agent` has a timeout and
+ * targets, a `close_agent` has no model, `list_agents` no input of its own).
+ */
+private val AGENT_FIELDS: Map<String, List<AgentField>> = mapOf(
+    "CodexAgent" to SPAWN_FIELDS,
+    "spawn_agent" to SPAWN_FIELDS,
+    "resume_agent" to listOf(AgentField.AGENT, AgentField.STATUS, AgentField.WORK, AgentField.MODEL, AgentField.REASONING, AgentField.TARGETS),
+    "send_input" to listOf(AgentField.TARGETS, AgentField.STATUS, AgentField.WORK, AgentField.MODEL),
+    "send_message" to listOf(AgentField.TARGETS, AgentField.STATUS, AgentField.WORK, AgentField.MODEL),
+    "followup_task" to listOf(AgentField.TARGETS, AgentField.STATUS, AgentField.WORK, AgentField.MODEL),
+    "wait_agent" to listOf(AgentField.TARGETS, AgentField.STATUS, AgentField.WORK, AgentField.TIMEOUT),
+    "close_agent" to listOf(AgentField.TARGETS, AgentField.AGENT, AgentField.STATUS, AgentField.WORK),
+    "interrupt_agent" to listOf(AgentField.TARGETS, AgentField.AGENT, AgentField.STATUS, AgentField.WORK),
+    "list_agents" to emptyList(),
+)
+
+/** The chips an agent call shows: `label to value`, per the tool's field map (web `getCodexAgentFieldRows`). */
+internal fun codexAgentFieldRows(toolName: String, input: JsonElement?): List<Pair<String, String>> {
+    val name = toolPresentationName(toolName)
+    val order = AGENT_FIELDS[name] ?: return emptyList()
+    val obj = input as? JsonObject ?: return emptyList()
+    val targets = codexAgentTargets(obj)
+    val agentValue = agentText(obj["agentId"]) ?: agentText(obj["agent_id"])
+    val values = mapOf(
+        AgentField.AGENT to agentValue,
+        AgentField.STATUS to codexAgentActivity(obj),
+        AgentField.WORK to codexAgentWork(obj),
+        AgentField.TYPE to getInputStringAny(obj, listOf("agent_type", "subagent_type", "type")),
+        AgentField.MODEL to getInputStringAny(obj, listOf("model")),
+        AgentField.REASONING to getInputStringAny(obj, listOf("reasoning_effort", "reasoningEffort")),
+        AgentField.FORK_CONTEXT to (obj["fork_context"] as? JsonPrimitive)
+            ?.takeIf { !it.isString }?.booleanOrNull?.let { if (it) "true" else "false" },
+        AgentField.TIMEOUT to agentNumber(obj["timeout_ms"])?.let { "$it ms" },
+        AgentField.PATH_PREFIX to agentText(obj["path_prefix"]),
+        // The same agent named as both id and target is one chip, not two.
+        AgentField.TARGETS to targets
+            .takeIf { it.isNotEmpty() && (agentValue == null || it != listOf(agentValue)) }
+            ?.joinToString(", "),
+    )
+    val rows = mutableListOf<Pair<String, String>>()
+    for (field in order) {
+        val value = values[field] ?: continue
+        val label = if (field == AgentField.TARGETS) {
+            when {
+                targets.size > 1 -> "Targets"
+                // A resume names the agent it brings back, not a message target.
+                name == "resume_agent" -> "Agent"
+                else -> "Target"
+            }
+        } else {
+            field.label
+        }
+        if ((label to value) in rows) continue
+        rows += label to value
+    }
+    return rows
+}
+
+/** A tool result (or input) that is an object, or a string holding one (web `parseMaybeJsonObject`). */
+internal fun codexAgentObject(value: JsonElement?): JsonObject? {
+    if (value is JsonObject) return value
+    val text = (value as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim() ?: return null
+    if (!text.startsWith("{") || !text.endsWith("}")) return null
+    return runCatching { HapiJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+}
+
+/** Web `parseCodexSpawnAgentResult` + `summarizeCodexAgentResult('spawn_agent')`. */
+private fun spawnAgentSummary(result: JsonElement?): String? {
+    val obj = codexAgentObject(result) ?: return null
+    val agentId = agentText(obj["agent_id"]) ?: agentText(obj["agentId"]) ?: agentText(obj["id"])
+    val nickname = agentText(obj["nickname"]) ?: agentText(obj["name"])
+    val taskName = agentText(obj["task_name"]) ?: agentText(obj["taskName"])
+    if (agentId == null && nickname == null && taskName == null) return null
+    val reference = taskName ?: agentId
+    val label = if (nickname != null && reference != null) "$nickname ($reference)" else nickname ?: reference
+    return label?.let { "Launched $it" } ?: "Agent launched"
+}
+
+/** Web `parseCodexWaitAgentResult` + its summary: the completed/non-completed split, and a timeout. */
+private fun waitAgentSummary(result: JsonElement?): String? {
+    val obj = codexAgentObject(result) ?: return null
+    val states = (obj["status"] as? JsonObject)?.values?.map(::agentState).orEmpty()
+    val timedOut = ((obj["timed_out"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull)
+        ?: ((obj["timedOut"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull)
+    val message = agentText(obj["message"])
+    if (states.isEmpty() && timedOut == null && message == null) return null
+    if (states.isEmpty()) {
+        return when {
+            timedOut == true -> "Timed out"
+            message != null -> message
+            else -> "No agent status yet"
+        }
+    }
+    val completed = states.count { it == "completed" }
+    val failed = states.count { it != "completed" }
+    val parts = buildList {
+        if (completed > 0) add("$completed completed")
+        if (failed > 0) add("$failed non-completed")
+        if (timedOut == true) add("timed out")
+    }
+    return if (parts.isEmpty()) "No agent status yet" else parts.joinToString(", ")
+}
+
+/** Web `parseCodexCloseAgentResult` + its summary: the state the agent was in when it was closed/interrupted. */
+private fun closeAgentSummary(toolName: String, result: JsonElement?): String? {
+    val obj = codexAgentObject(result) ?: return null
+    val previous = when {
+        obj.containsKey("previous_status") -> obj["previous_status"]
+        obj.containsKey("previousStatus") -> obj["previousStatus"]
+        else -> null
+    }
+    if (previous == null || previous is JsonNull) return null
+    return (if (toolName == "interrupt_agent") "Interrupted" else "Closed") + " (${agentState(previous)})"
+}
+
+/** Web `parseCodexListAgentsResult` + its summary: how many are live, and how many run. */
+private fun listAgentsSummary(result: JsonElement?): String? {
+    val obj = codexAgentObject(result) ?: return null
+    val agents = obj["agents"] as? JsonArray ?: return null
+    val states = agents.mapNotNull { entry ->
+        val agent = entry as? JsonObject ?: return@mapNotNull null
+        val id = agentText(agent["agent_name"]) ?: agentText(agent["agentName"])
+            ?: agentText(agent["agent_id"]) ?: agentText(agent["agentId"])
+        if (id == null) null else agentState(agent["agent_status"] ?: agent["agentStatus"] ?: agent["status"])
+    }
+    if (states.isEmpty()) return "No live agents"
+    val running = states.count { it == "running" }
+    return if (running > 0) {
+        "${states.size} live, $running running"
+    } else {
+        "${states.size} live agent" + if (states.size == 1) "" else "s"
+    }
+}
+
+/** Web `summarizeCodexAgentResult`: one line per agent tool, null where the tool has no such line. */
+internal fun codexAgentResultSummary(toolName: String, result: JsonElement?): String? {
+    val name = toolPresentationName(toolName)
+    return when (name) {
+        "spawn_agent" -> spawnAgentSummary(result)
+        "wait_agent" -> waitAgentSummary(result)
+        "close_agent", "interrupt_agent" -> closeAgentSummary(name, result)
+        "list_agents" -> listAgentsSummary(result)
+        else -> null
+    }
+}
+
+/**
+ * An agent call's input (web `CodexAgentView`'s body): "Prompt" over the whole
+ * prompt as text — the full message, never truncated — then the call's key
+ * fields as chips. A call with neither falls back to its JSON.
+ */
+@Composable
+private fun AgentToolInput(toolName: String, input: JsonElement?) {
+    val prompt = remember(input) { codexAgentPrompt(input) }
+    val rows = remember(toolName, input) { codexAgentFieldRows(toolName, input) }
+    if (prompt == null && rows.isEmpty()) {
+        GenericJsonInput(input)
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (prompt != null) {
+            SectionLabel("Prompt")
+            ToolTextContent(code = prompt, language = null)
+        }
+        if (rows.isNotEmpty()) {
+            FlowRow(
+                modifier = Modifier.testTag("tool-agent-fields"),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                rows.forEach { (label, value) -> AgentFieldChip(label, value) }
+            }
+        }
+    }
+}
+
+/** Web `CodexAgentView`'s chip: `Label:` in the foreground, the value in mono, one line, truncated. */
+@Composable
+private fun AgentFieldChip(label: String, value: String) {
+    val tokens = MaterialTheme.hapiTokens
+    Row(
+        modifier = Modifier
+            .heightIn(min = 20.dp)
+            .border(1.dp, tokens.border, CircleShape)
+            .background(tokens.subtleBg, CircleShape)
+            .padding(horizontal = 8.dp, vertical = 1.dp)
+            .testTag("tool-agent-field"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "$label:",
+            style = MaterialTheme.typography.labelSmall.copy(lineHeight = 20.sp),
+            color = tokens.fg,
+            maxLines = 1,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = HapiTypography.monoFamily, lineHeight = 20.sp),
+            color = MaterialTheme.hapi.hint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(start = 4.dp).widthIn(max = 180.dp),
+        )
+    }
+}
+
 // ----------------------------------------------------------------- result --
 
 /** How a tool result renders: parsed diff > extracted text > pretty JSON. */
@@ -417,6 +783,21 @@ private fun ToolResultBody(tool: ChatToolCall) {
         return
     }
     val isError = tool.state == "error"
+    // The agent family reports one line of outcome (web `summarizeCodexAgentResult`
+    // / `CodexAgentResultView`); its raw payload stays behind "Source". A failed
+    // call keeps the error rendering below, which never hides the reason.
+    val agentSummary = if (isError) null else {
+        remember(tool.name, result) { codexAgentResultSummary(toolPresentationName(tool.name), result) }
+    }
+    if (agentSummary != null) {
+        Text(
+            text = agentSummary,
+            style = HapiTypography.rowSubtitle,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.padding(top = 4.dp).testTag("tool-agent-result"),
+        )
+        return
+    }
     val rendering by produceState<ResultRendering?>(null, tool) {
         val prepared = withContext(Dispatchers.Default) { resultRendering(tool) }
         withContext(Dispatchers.Main.immediate) { value = prepared }

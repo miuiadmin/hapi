@@ -28,6 +28,7 @@ import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.TextAttribute
 import android.widget.EditText
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -89,6 +90,17 @@ internal fun AtomicMentionInput(
     focusRequest: Long,
     modifier: Modifier = Modifier,
     placeholder: String = "",
+    /**
+     * Lines the field grows through before it scrolls its own text. Six is the
+     * composer card's ceiling; the expanded editor takes the window's
+     * (`HappyComposer`'s `h-full flex-1 overflow-y-auto` textarea) by passing
+     * [Int.MAX_VALUE] with [fillHeight].
+     */
+    maxLines: Int = 6,
+    /** Take the room the caller gave (the expanded editor): the field fills it and scrolls. */
+    fillHeight: Boolean = false,
+    /** Escape while the field has the key: return true when it was spent (closes the expanded strip). */
+    onEscape: (() -> Boolean)? = null,
     decoration: @Composable () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -150,7 +162,7 @@ internal fun AtomicMentionInput(
             }) {
         if (live.mirror.isEmpty()) decoration()
         androidx.compose.ui.viewinterop.AndroidView(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().then(if (fillHeight) Modifier.fillMaxHeight() else Modifier),
             factory = { ctx ->
                 AtomicMentionEditText(ctx).also { field ->
                     handle.field = field
@@ -162,6 +174,8 @@ internal fun AtomicMentionInput(
             },
             update = { field ->
                 field.isEnabled = enabled
+                if (field.maxLines != maxLines) field.maxLines = maxLines
+                field.onEscape = onEscape
                 field.onSend = { if (canSend) latestSend() }
                 field.onPasteAttachment = onPasteAttachment
                 field.setEnterBehavior(sendOnEnter)
@@ -175,6 +189,7 @@ internal fun AtomicMentionInput(
                 field.flushForSend()
                 field.onValueChange = {}
                 field.onAdopted = {}
+                field.onEscape = null
                 field.onFocusChangeListener = null
                 if (handle.field == field) handle.field = null
             },
@@ -241,6 +256,8 @@ internal class AtomicMentionEditText(context: Context) : EditText(context) {
     var onAdopted: (ComposerInputValue) -> Unit = {}
     var onSend: () -> Unit = {}
     var onPasteAttachment: (() -> Boolean)? = null
+    /** Escape pressed on a hardware keyboard; true when the host spent it. */
+    var onEscape: (() -> Boolean)? = null
 
     private var document = ComposerInputValue(ComposerSegments.fromSerialized(""), generation = Long.MIN_VALUE)
     private var lastExternal: ComposerInputValue? = null
@@ -544,6 +561,12 @@ internal class AtomicMentionEditText(context: Context) : EditText(context) {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = transaction {
         if (!isEnabled) return@transaction false
+        // Escape belongs to whoever put this field on screen — the expanded
+        // composer closes on it, as the web's `keydown` handler does.
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE && onEscape?.invoke() == true) {
+            consumedKeyDown += keyCode
+            return@transaction true
+        }
         val command = (event.isCtrlPressed || event.isMetaPressed) && !event.isAltPressed
         val menu = when {
             keyCode == KeyEvent.KEYCODE_COPY || command && keyCode == KeyEvent.KEYCODE_C -> android.R.id.copy

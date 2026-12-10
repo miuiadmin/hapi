@@ -214,6 +214,17 @@ class GeneratedImage(
     val mimeType: String?,
 )
 
+/**
+ * A message attachment's inline preview bytes
+ * (`GET /api/sessions/:id/messages/:messageId/attachments/:attachmentId/preview`):
+ * the hub serves the image the message page left out, typed as an image.
+ */
+class MessageAttachmentPreview(
+    val bytes: ByteArray,
+    /** `Content-Type` response header, e.g. `image/jpeg`. */
+    val mimeType: String?,
+)
+
 /** Raw scratchlist-attachment payload (`GET /api/sessions/:id/scratchlist/attachments/:attachmentId`). */
 class ScratchlistAttachmentFile(
     val bytes: ByteArray,
@@ -711,6 +722,29 @@ class HapiApi internal constructor(
         )
     } catch (error: ApiError) {
         if (error.status == 404) null else throw error
+    }
+
+    /**
+     * `GET /api/sessions/:id/messages/:messageId/attachments/:attachmentId/preview`
+     * — the inline image preview a message page left out (`hasPreview`). Raw
+     * bytes on [imageClient]: the hub serves them `private, immutable`, so a
+     * repeat look is a disk hit and never a second round-trip.
+     */
+    override suspend fun messageAttachmentPreview(
+        sessionId: String,
+        messageId: String,
+        attachmentId: String,
+    ): MessageAttachmentPreview {
+        val target = url("api", "sessions", sessionId, "messages", messageId, "attachments", attachmentId, "preview").build()
+        return imageClient.newCall(Request.Builder().url(target).build()).await().use { response ->
+            if (!response.isSuccessful) {
+                throw ApiError.from(response.code, response.body?.string().orEmpty())
+            }
+            MessageAttachmentPreview(
+                bytes = response.body?.bytes() ?: ByteArray(0),
+                mimeType = response.header("Content-Type"),
+            )
+        }
     }
 
     /**

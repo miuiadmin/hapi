@@ -18,7 +18,9 @@ import app.hapi.companion.feature.files.DirectorySortDirection
 import app.hapi.companion.feature.files.DirectorySortField
 import app.hapi.companion.feature.files.DirectorySortPrefs
 import app.hapi.companion.feature.files.MarkdownPreviewPrefs
+import app.hapi.companion.feature.sessions.DataStoreFuePrefs
 import app.hapi.companion.feature.sessions.DataStoreSessionExportFormatStore
+import app.hapi.companion.feature.sessions.FueFeature
 import app.hapi.companion.feature.sessions.GroupDisplaySettings
 import app.hapi.companion.feature.sessions.SessionListOrderPrefs
 import app.hapi.companion.feature.sessions.SessionListStatus
@@ -88,6 +90,7 @@ class SettingsBackupTest {
         val directorySort = DirectorySortPrefs(data)
         val browser = DataStoreDirectoryBrowserPrefs(data)
         val terminal = DataStoreTerminalFontPrefs(data)
+        val fue = DataStoreFuePrefs(data)
 
         fun gateway(store: DataStore<Preferences> = data) = SettingsBackupGateway(HUB, store) { "2026-12-06T20:00:00Z" }
     }
@@ -130,9 +133,14 @@ class SettingsBackupTest {
     fun `Web full fixture applies, old aliases lose, and export remains a v1 file`() = runTest {
         withStores { s ->
             val fixture = fixture()
-            assertEquals(54, fixture.settings.size)
+            assertEquals(56, fixture.settings.size)
             assertEquals(fixture.settings.keys, WebSettingsKey.entries.map { it.storageKey }.toSet())
             assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(fixture)).language)
+            // P6i: the Web's own `hapi.fue.v1.*` keys are first-sighting acknowledgements.
+            assertEquals(
+                setOf(FueFeature.SESSION_LIST_VIEW_MENU, FueFeature.SESSION_LIST_SEARCH_SCOPE),
+                s.fue.acknowledged.first(),
+            )
             assertEquals(ThemeMode.OLED, s.theme.settings.first().mode)
             assertEquals(ColorThemePreset.NORD, s.theme.settings.first().preset)
             assertEquals("#a0b1c2", s.theme.themeColors.first()[ThemeColorAppearance.LIGHT]?.get(ThemeColorKey.BACKGROUND)?.hex)
@@ -180,6 +188,8 @@ class SettingsBackupTest {
             assertEquals("compact", androidExport.settings["hapi-tool-card-display-mode"])
             assertEquals("modern-voice", androidExport.settings["hapi-voice-elevenlabs"])
             assertEquals("custom:#abcdef", androidExport.settings["hapi-user-message-bg"])
+            assertEquals("1", androidExport.settings["hapi.fue.v1.session-list-view-menu"])
+            assertEquals("1", androidExport.settings["hapi.fue.v1.session-list-search-scope"])
             val legacy = setOf("hapi-show-active-sessions-only", "hapi-tool-grouping-mode", "hapi-terminal-tool-display-mode", "hapi-voice-id")
             assertEquals(fixture.settings.keys - legacy, androidExport.settings.keys)
             for (key in WebSettingsKey.entries.filter { it.webOnly }) {

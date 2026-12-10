@@ -66,6 +66,15 @@ internal enum class WebSettingsKey(val storageKey: String, val webOnly: Boolean 
     QWEN_VOICE("hapi-voice-qwen"),
     LEGACY_ELEVENLABS_VOICE("hapi-voice-id"),
     VOICE_PERSONALITY("hapi-voice-personality"),
+
+    /**
+     * First-sighting acknowledgements (P6i, web `useFue`): the web's own
+     * localStorage keys, so a backup built on one client carries a dismissed
+     * explainer to the other instead of showing it again — and a Web export
+     * imports as "acknowledged" here. Native now, so not `webOnly`.
+     */
+    FUE_SESSION_LIST_VIEW_MENU("hapi.fue.v1.session-list-view-menu"),
+    FUE_SESSION_LIST_SEARCH_SCOPE("hapi.fue.v1.session-list-search-scope"),
 }
 
 internal fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)

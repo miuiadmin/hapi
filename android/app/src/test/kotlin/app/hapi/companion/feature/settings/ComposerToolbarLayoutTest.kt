@@ -18,12 +18,66 @@ class ComposerToolbarLayoutTest {
             listOf(
                 ComposerToolbarItemId.SETTINGS,
                 ComposerToolbarItemId.ATTACHMENT,
+                ComposerToolbarItemId.EXPAND,
                 ComposerToolbarItemId.SCRATCHLIST,
             ),
             layout.left,
         )
         assertEquals(listOf(ComposerToolbarItemId.ABORT), layout.right)
         assertEquals(listOf(ComposerToolbarItemId.SCHEDULE), layout.hidden)
+    }
+
+    @Test
+    fun `the default row has expand between settings and scratchlist`() {
+        assertEquals(
+            listOf(
+                ComposerToolbarItemId.ATTACHMENT,
+                ComposerToolbarItemId.SETTINGS,
+                ComposerToolbarItemId.EXPAND,
+                ComposerToolbarItemId.SCRATCHLIST,
+                ComposerToolbarItemId.SCHEDULE,
+                ComposerToolbarItemId.ABORT,
+            ),
+            ComposerToolbarLayout.DEFAULT.visibleLeftItems(),
+        )
+        assertEquals("expand", ComposerToolbarItemId.EXPAND.storageKey)
+        assertEquals(ComposerToolbarItemId.EXPAND, ComposerToolbarItemId.fromStorageKey("expand"))
+    }
+
+    @Test
+    fun `a layout stored before expand existed gets the item appended`() {
+        // What the client wrote before P6i: no `expand` anywhere.
+        val legacy = """{"mode":"left","left":["attachment","settings","scratchlist","schedule","abort"],"right":[],"hidden":[]}"""
+        val layout = ComposerToolbarLayout.decodeJson(legacy)
+        assertEquals(
+            listOf(
+                ComposerToolbarItemId.ATTACHMENT,
+                ComposerToolbarItemId.SETTINGS,
+                ComposerToolbarItemId.SCRATCHLIST,
+                ComposerToolbarItemId.SCHEDULE,
+                ComposerToolbarItemId.ABORT,
+                // Appended, as the Web's normalize appends an item its stored layout lacks.
+                ComposerToolbarItemId.EXPAND,
+            ),
+            layout.left,
+        )
+        assertEquals(ComposerToolbarGroup.LEFT, layout.groupOf(ComposerToolbarItemId.EXPAND))
+        // And it round-trips as part of the layout from then on, so a Web/client
+        // hand-off keeps it where the operator moved it.
+        val moved = layout.moveItem(ComposerToolbarItemId.EXPAND, ComposerToolbarGroup.RIGHT)
+        assertEquals(moved, ComposerToolbarLayout.decodeJson(moved.encodeJson()))
+        assertEquals(listOf(ComposerToolbarItemId.EXPAND), moved.right)
+    }
+
+    @Test
+    fun `an expanded-layout backup keeps the expand item native`() {
+        // The Web's stored layout: `expand` sits third, as its default row has it.
+        val web = """{"mode":"left","left":["attachment","settings","expand","scratchlist","schedule","abort"],"right":[],"hidden":[]}"""
+        val layout = ComposerToolbarLayout.decodeJson(web)
+        assertEquals(ComposerToolbarItemId.EXPAND, layout.left[2])
+        // Nothing about it is left over as an opaque Web-only item any more.
+        assertEquals(null, SettingsBackupValueCodecs.toolbarResidual(web))
+        assertEquals(layout, SettingsBackupValueCodecs.decodeToolbar(web))
     }
 
     @Test

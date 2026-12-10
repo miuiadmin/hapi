@@ -55,6 +55,13 @@ data class ChatInteractions(
     val ensureFullMessage: (blockId: String) -> Unit = {},
     /** Hub setting `sessionSummaryInChat`: true renders compact status summary footer; false strips it. */
     val showSessionSummaryInChat: Boolean = false,
+    /**
+     * Inline preview bytes of one message attachment the message page left out
+     * (`hasPreview`, web `fetchMessageAttachmentPreviewBlob`), or null when
+     * there are none to show. Null here renders no lazy thumbnails at all
+     * (previews, inspection hosts) — the filename chip stays.
+     */
+    val attachmentPreviewBytes: (suspend (messageId: String, attachmentId: String) -> ByteArray?)? = null,
 )
 
 /** Dynamic local: override churn invalidates readers only, not the whole tree. */

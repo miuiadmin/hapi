@@ -6,9 +6,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -17,16 +19,22 @@ import androidx.compose.ui.res.stringResource
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.companion.feature.sessions.CreateBotDialog
+import app.hapi.companion.feature.sessions.FueFeature
+import app.hapi.companion.feature.sessions.FuePrefs
+import app.hapi.companion.feature.sessions.FueStatus
 import app.hapi.companion.feature.sessions.MarkAllReadDialog
 import app.hapi.companion.feature.sessions.SessionExportSupport
-import app.hapi.companion.feature.sessions.SessionViewMenu
 import app.hapi.companion.feature.sessions.SessionListScreen
 import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.feature.sessions.SessionViewMenu
+import app.hapi.companion.feature.sessions.status
 import app.hapi.data.store.BotListState
+import app.hapi.companion.ui.components.FueCalloutTexts
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
+import kotlinx.coroutines.launch
 
 
 /** Session list with a full-width search mode and the sort and filter menu under the header's button. */
@@ -52,6 +60,12 @@ fun HomeScreen(
     runnerSkewChrome: RunnerSkewChrome? = null,
     /** Browse workspace roots; hidden when the parent route has none. */
     onBrowse: (() -> Unit)? = null,
+    /**
+     * First-sighting acknowledgements (web `useFue`: the sort & filter menu and
+     * the search scope endcap). Null — tests and previews without an app graph
+     * — simply draws no badges.
+     */
+    fuePrefs: FuePrefs? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val botListState by viewModel.botListState.collectAsState()
@@ -69,6 +83,36 @@ fun HomeScreen(
     var showSignOutConfirm by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
     var showMarkAllReadConfirm by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
     var createBotOpen by rememberSaveable(activeHubUrl) { mutableStateOf(false) }
+    // Which of the two affordances are still to be introduced (web `useFue`'s
+    // status), and the one being introduced right now: its dot stops pulsing
+    // and its explainer shows until the operator dismisses it — then the store
+    // remembers, for good.
+    var fueAcknowledged by remember { mutableStateOf(emptySet<FueFeature>()) }
+    var fueEngaging by rememberSaveable(activeHubUrl) { mutableStateOf<String?>(null) }
+    val fueScope = rememberCoroutineScope()
+    LaunchedEffect(fuePrefs) {
+        fuePrefs?.acknowledged?.collect { fueAcknowledged = it }
+    }
+    val acknowledgeFue: (FueFeature) -> Unit = { feature ->
+        fueEngaging = null
+        if (fuePrefs != null) fueScope.launch { fuePrefs.acknowledge(feature) }
+    }
+    val fueEngaged = fueEngaging?.let(FueFeature::fromStorageKey)
+    // The sort & filter menu's own explainer (web `FueCallout`): while its badge
+    // is unseen or being introduced — opened once — and never after.
+    val viewMenuFue = if (
+        fuePrefs != null && FueFeature.SESSION_LIST_VIEW_MENU.status(fueAcknowledged, fueEngaged) != FueStatus.ACKNOWLEDGED
+    ) {
+        FueCalloutTexts(
+            title = stringResource(R.string.sessions_view_fue_title),
+            body = stringResource(R.string.sessions_view_fue_body),
+            dismissLabel = stringResource(R.string.fue_got_it),
+            closeLabel = stringResource(R.string.fue_close_aria_label),
+            onDismiss = { acknowledgeFue(FueFeature.SESSION_LIST_VIEW_MENU) },
+        )
+    } else {
+        null
+    }
 
     Scaffold(
         topBar = {
@@ -104,6 +148,12 @@ fun HomeScreen(
                 onBrowse = onBrowse,
                 onNewBot = if (botsSupported) { { createBotOpen = true } } else null,
                 machine = machineLine,
+                // First-sighting badges on the sort & filter button and, inside the
+                // search field, on the scope endcap (web `useFue`).
+                fueAcknowledged = fueAcknowledged,
+                fueEngaging = fueEngaged,
+                onFueEngage = { feature -> fueEngaging = feature.storageKey },
+                onFueAcknowledge = acknowledgeFue,
                 viewMenuOpen = viewMenuOpen,
                 // A touch outside the menu, or outside the date picker it opens, closes it.
                 onViewMenuDismiss = { viewMenuOpen = false },
@@ -127,6 +177,7 @@ fun HomeScreen(
                         onReset = viewModel::resetView,
                         onSetWorkingOnly = viewModel::setWorkingOnly,
                         onSetScratchlistOnly = viewModel::setScratchlistOnly,
+                        fueCallout = viewMenuFue,
                     )
                 },
             )

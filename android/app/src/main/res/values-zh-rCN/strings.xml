@@ -293,7 +293,9 @@
 
     <string name="settings_section_insights">洞察</string>
     <string name="settings_usage_summary">各代理与模型的 Token 用量</string>
+    <string name="settings_hub_usage_live">已用 %1$s tokens · %2$s</string>
     <string name="settings_storage_summary">Hub 数据库磁盘占用</string>
+    <string name="settings_hub_storage_live">占用 %1$s</string>
 
     <string name="settings_section_about">关于</string>
     <string name="settings_category_about_summary">官网、版本与设置备份</string>
@@ -335,6 +337,7 @@
     <string name="settings_shortcuts_conflict">已被“%1$s”占用。</string>
     <string name="settings_voice_title">语音</string>
     <string name="settings_voice_summary">语音助手、语音输入、音色与密钥</string>
+    <string name="settings_hub_voice_live">后端：%1$s</string>
     <string name="settings_voice_description">选择语音输入或完整语音助手。</string>
     <string name="settings_voice_input_mode">语音模式</string>
     <string name="settings_voice_input_mode_hint">语音输入只会把文字插入编辑框，不会自动发送。</string>
@@ -1738,6 +1741,7 @@
     <!-- Machines settings (web /settings/machines twin) -->
     <string name="settings_machines">设备</string>
     <string name="settings_machines_summary">给设备起自己的名字。这里只列出当前在线的设备。</string>
+    <plurals name="settings_hub_machines_live"><item quantity="other">%1$d 台设备在线</item></plurals>
     <string name="machines_your">我的设备</string>
     <string name="machines_empty">没有在线设备。</string>
     <string name="machines_rename">重命名 %1$s</string>

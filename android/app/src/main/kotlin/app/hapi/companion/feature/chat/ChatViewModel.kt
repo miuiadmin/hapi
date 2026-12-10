@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.chat
 
 import androidx.annotation.MainThread
+import app.hapi.companion.feature.chat.attachments.AttachmentPolicy
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
 import app.hapi.companion.feature.chat.attachments.ComposerAttachments
 import app.hapi.companion.feature.chat.attachments.ScratchlistPromoter
@@ -2823,6 +2824,15 @@ class ChatViewModel(
     /** Rewind fallback ("fork here") dialog: the boundary local id, or null. */
     private val rewindFallbackLocalId = MutableStateFlow<String?>(null)
 
+    /**
+     * The boundary local id whose fork-preview flow is the rewind's "fork here"
+     * fallback (web `SessionChat.onRewindForkFallback` re-enters `openFork`).
+     * The preview and its confirm are the fallback's, so a hub that refuses the
+     * token-ed fork with the same 409 the fallback answers is forked without a
+     * token once instead of reopening the fallback dialog (a loop).
+     */
+    private val fallbackForkTarget = MutableStateFlow<String?>(null)
+
     /** What the hub said of a fork or a rewind it refused, for the dialog that asked. */
     private val historyRefusal = MutableStateFlow<DialogRefusal?>(null)
 
@@ -4671,6 +4681,51 @@ class ChatViewModel(
     }
 
     /**
+     * Bytes of one message attachment's inline preview, or null when the hub
+     * has none (404), does not serve previews (an older hub), or the line
+     * dropped the call: the bubble keeps its filename chip. Asked on demand
+     * for the rows whose message page left the preview out (`hasPreview`, web
+     * `fetchMessageAttachmentPreviewBlob`).
+     */
+    suspend fun attachmentPreviewBytes(messageId: String, attachmentId: String): ByteArray? = try {
+        withContext(workerContext) {
+            api.messageAttachmentPreview(sessionId, messageId, attachmentId).bytes
+        }.takeIf { it.isNotEmpty() }
+    } catch (cancellation: CancellationException) {
+        throw cancellation
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Web `rehydrateAttachmentPreviews`: message pages leave large inline image
+     * previews out (the hub marks those attachments `hasPreview`) so a pasted
+     * screenshot is not re-downloaded with every page refetch. The CLI still
+     * materialises the file on the runner from `previewUrl`, so anything that
+     * re-sends a stored row — the failed row's retry — has to put the preview
+     * back first, or the resent message would drop the image.
+     *
+     * Best effort, one fetch per stripped attachment: what cannot be fetched
+     * back goes out as it is, as it would without a preview.
+     */
+    private suspend fun rehydrateAttachmentPreviews(
+        messageId: String,
+        attachments: List<AttachmentMetadata>?,
+    ): List<AttachmentMetadata>? {
+        if (attachments == null) return null
+        val stripped = attachments.filter { it.hasPreview && it.previewUrl == null }
+        if (stripped.isEmpty()) return attachments
+        val previews = stripped.mapNotNull { attachment ->
+            val bytes = attachmentPreviewBytes(messageId, attachment.id) ?: return@mapNotNull null
+            attachment.id to AttachmentPolicy.dataUrl(attachment.mimeType, bytes)
+        }.toMap()
+        if (previews.isEmpty()) return attachments
+        return attachments.map { attachment ->
+            previews[attachment.id]?.let { attachment.copy(previewUrl = it) } ?: attachment
+        }
+    }
+
+    /**
      * Tap-to-retry on a failed optimistic row: the send goes out again with
      * the same localId, behind what is on its hands (web `retryMessage`).
      */
@@ -4688,6 +4743,11 @@ class ChatViewModel(
                 .firstOrNull { it.localId == localId && it.status == MessageStatus.Failed }
                 ?: return@launch
             val payload = sendPayloadOf(row) ?: return@launch
+            // What the row's files lost on their way to this page is fetched
+            // back before the retry leaves (web `hydrateRetry`) — before the
+            // outbox entry is written, so a process that comes after the
+            // restart still finds the whole request.
+            val attachments = rehydrateAttachmentPreviews(row.id, payload.attachments)
             // Its entry takes its place at the end of the line, behind what was typed since
             // (web `putSendBehindTheLine`): that is where the wire posts it, and where a
             // process that comes after a restart finds it.
@@ -4702,7 +4762,7 @@ class ChatViewModel(
                         // A retry cannot prove the original turn is still live —
                         // steer degrades to queue (web `getRetryDeliveryMode`).
                         deliveryMode = "queue",
-                        attachments = payload.attachments,
+                        attachments = attachments,
                         scheduledAt = row.wire.scheduledAt,
                     ),
                     createdAt = now(),
@@ -6226,6 +6286,7 @@ class ChatViewModel(
     fun requestForkCurrent() {
         if (!historyRequestsAllowed()) return
         historyPreviewStale.value = false
+        fallbackForkTarget.value = null
         fetchForkPreview("current", null)
     }
 
@@ -6234,6 +6295,7 @@ class ChatViewModel(
     fun requestForkAtMessage(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
         historyPreviewStale.value = false
+        fallbackForkTarget.value = null
         fetchForkPreview("message", messageLocalId)
     }
 
@@ -6242,6 +6304,7 @@ class ChatViewModel(
     fun requestRewind(messageLocalId: String) {
         if (!historyRequestsAllowed()) return
         historyPreviewStale.value = false
+        fallbackForkTarget.value = null
         fetchForkPreview("rewind", messageLocalId)
     }
 
@@ -6328,6 +6391,7 @@ class ChatViewModel(
         historyPreviewStale.value = false
         historyPreviewError.value = null
         historyDialog.value = null
+        fallbackForkTarget.value = null
         historyRefusal.value = null
     }
 
@@ -6341,6 +6405,7 @@ class ChatViewModel(
         historyPreviewError.value = null
         historyDialog.value = null
         rewindFallbackLocalId.value = null
+        fallbackForkTarget.value = null
         historyRefusal.value = null
     }
 
@@ -6369,7 +6434,8 @@ class ChatViewModel(
                         messageLocalId = messageLocalId,
                         latestCompleted = latestCompleted,
                         boundary = preview.response.boundary,
-                        fromFallback = false,
+                        // A preview the rewind's "fork here" opened is the fallback's confirm.
+                        fromFallback = fallbackForkTarget.value != null,
                         fromPreview = preview,
                     )
                 }
@@ -6387,7 +6453,13 @@ class ChatViewModel(
                     val latestCompleted = if (detail?.thinking == true && supportsCompleted) true else null
                     runHistoryFork(messageLocalId = null, latestCompleted = latestCompleted, boundary = null, fromFallback = false)
                 }
-                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(action.messageLocalId, latestCompleted = null, boundary = null, fromFallback = false)
+                is PendingHistoryAction.ForkAtMessage -> runHistoryFork(
+                    action.messageLocalId,
+                    latestCompleted = null,
+                    boundary = null,
+                    // The legacy confirm an older hub's 404 stands in for, on the fallback's path.
+                    fromFallback = action.messageLocalId == fallbackForkTarget.value,
+                )
                 is PendingHistoryAction.Rewind -> runHistoryRewind(action.messageLocalId, boundary = null)
             }
         }
@@ -6397,19 +6469,30 @@ class ChatViewModel(
     @MainThread
     fun dismissRewindFallback() {
         rewindFallbackLocalId.value = null
+        fallbackForkTarget.value = null
         historyRefusal.value = null
     }
 
     /**
      * Confirms the rewind fallback: fork at the boundary the hub reported as
      * fork-safe (`ambiguous_native_boundary_fork_safe`) instead of rewinding.
-     * A refusal is said in that dialog, which stays.
+     *
+     * The web re-enters the ordinary fork-at-message flow from here
+     * (`SessionChat.onRewindForkFallback` → `openFork`), so this asks the hub
+     * for that boundary's preview and its token first and forks with it on the
+     * confirmation. An older hub without `/fork-preview` answers 404 and the
+     * legacy confirm dialog stands in, exactly as it does for any other
+     * boundary; a hub that refuses that fork with the same 409 is forked once
+     * more without a token (see [runHistoryFork]).
      */
     fun confirmRewindFallback() {
         val messageLocalId = rewindFallbackLocalId.value ?: return
-        if (!historyActionPending.compareAndSet(expect = false, update = true)) return
+        if (historyActionPending.value || historyPreviewLoading.value) return
+        rewindFallbackLocalId.value = null
         historyRefusal.value = null
-        scope.launch { runHistoryFork(messageLocalId, latestCompleted = null, boundary = null, fromFallback = true) }
+        historyPreviewStale.value = false
+        fallbackForkTarget.value = messageLocalId
+        fetchForkPreview("message", messageLocalId)
     }
 
     private fun historyRequestsAllowed(): Boolean {
@@ -6427,6 +6510,12 @@ class ChatViewModel(
      * [ChatEvent.SessionSuperseded] (no window seed: the child loads its own
      * authoritative transcript; drafts stay with the parent, which still
      * exists). A refusal is said in the dialog that asked, which stays open.
+     *
+     * [fromFallback] marks the rewind's "fork here" flow. A hub that has no
+     * boundary tokens refuses that fork with the very 409 the fallback exists
+     * for; it is then forked once more the way the older client did — no
+     * token, no fresh preview — instead of reopening the fallback dialog,
+     * which would only lead back here.
      */
     private suspend fun runHistoryFork(
         messageLocalId: String?,
@@ -6458,6 +6547,16 @@ class ChatViewModel(
                 // rule as the preview 404 — close the flow and hide the entry.
                 clearAllHistoryDialogs()
                 dshHistoricalForkSuppressed.value = true
+                return
+            }
+            if (fromFallback && boundary != null && error is ApiError && error.code == REWIND_FALLBACK_CODE) {
+                // The fallback was offered because this boundary cannot be
+                // rewound but can be forked; a hub that refuses the fork the
+                // same way knows no boundary token, so fork once more exactly
+                // as the token-less client did. What it says stays in the
+                // dialog that asked (fromFallback = false, so no fallback
+                // dialog is opened again).
+                runHistoryFork(messageLocalId, latestCompleted, boundary = null, fromFallback = false)
                 return
             }
             historyRefused(error, fromFallback)
@@ -6513,7 +6612,7 @@ class ChatViewModel(
     /** The hub refused: said in the dialog that asked, which stays; the fallback's when the fallback asked. */
     private fun historyRefused(error: Exception, fromFallback: Boolean) {
         val dialogUp = if (fromFallback) {
-            rewindFallbackLocalId.value != null
+            rewindFallbackLocalId.value != null || fallbackForkTarget.value != null
         } else {
             historyPreview.value != null || historyDialog.value != null
         }

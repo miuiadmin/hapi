@@ -65,7 +65,14 @@ internal object SettingsBackupValueCodecs {
 
     private val toolbarGroups = listOf("left", "right", "hidden")
     private val nativeToolbarItems = ComposerToolbarItemId.entries.map { it.storageKey }.toSet()
-    private val webOnlyToolbarItems = setOf("expand", "fast", "model", "effort", "terminal", "switch", "voiceMic")
+
+    /**
+     * Web-only toolbar items, kept opaque in the residual. `expand` left this
+     * set in P6i: the client has that button now, so the item is native and
+     * rides in the layout itself (`ComposerToolbarItemId.EXPAND`), which also
+     * means a Web layout with `expand` in it imports without losing the item.
+     */
+    private val webOnlyToolbarItems = setOf("fast", "model", "effort", "terminal", "switch", "voiceMic")
 
     private fun toolbarItems(obj: JsonObject, group: String): List<String> = (obj[group] as? JsonArray).orEmpty()
         .mapNotNull { item -> (item as? JsonPrimitive)?.takeIf { it.isString }?.content }

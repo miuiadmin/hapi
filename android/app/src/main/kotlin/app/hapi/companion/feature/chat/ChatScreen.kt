@@ -744,6 +744,7 @@ internal fun ChatScreen(
             sendAwaitingCancel = viewModel.sendAwaitingCancel,
             ensureFullMessage = viewModel::ensureFullMessageForBlock,
             showSessionSummaryInChat = showSessionSummaryInChat,
+            attachmentPreviewBytes = viewModel::attachmentPreviewBytes,
         )
     }
 

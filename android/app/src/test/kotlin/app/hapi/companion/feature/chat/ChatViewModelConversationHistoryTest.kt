@@ -58,6 +58,8 @@ private class HistoryApi : FakeMessagesApi() {
     var previewGate: CompletableDeferred<Unit>? = null
     var forkResult: ForkConversationResponse = ForkConversationResponse(sessionId = "sess-fork")
     var forkFailure: Exception? = null
+    /** One failure per call, in order, before [forkFailure] (which applies to every call). */
+    val forkFailures: ArrayDeque<Exception?> = ArrayDeque()
     var forkGate: CompletableDeferred<Unit>? = null
     var rewindFailure: Exception? = null
 
@@ -85,6 +87,7 @@ private class HistoryApi : FakeMessagesApi() {
         forkBoundaries.value = forkBoundaries.value + boundary
         forkLatestCompletedFlags.value = forkLatestCompletedFlags.value + latestCompleted
         forkGate?.await()
+        forkFailures.removeFirstOrNull()?.let { throw it }
         forkFailure?.let { throw it }
         return forkResult
     }
@@ -376,46 +379,181 @@ class ChatViewModelConversationHistoryTest {
         h.viewModel.stop()
     }
 
+    /** The hub's refusal that offers "fork here" instead of rewinding. */
+    private fun forkSafeRefusal(): ApiError = ApiError(
+        status = 409,
+        code = REWIND_FALLBACK_CODE,
+        body = """{"error":"Boundary ambiguous","code":"ambiguous_native_boundary_fork_safe"}""",
+    )
+
+    /** A message-mode boundary token, as the hub mints it for a fork preview. */
+    private fun messageBoundary(
+        localId: String = "u-local-1",
+        epoch: Int = 4,
+        tailSeq: Int = 2,
+    ): app.hapi.protocol.wire.ForkBoundary = app.hapi.protocol.wire.ForkBoundary(
+        mode = "message",
+        messageLocalId = localId,
+        epoch = epoch,
+        tailSeq = tailSeq,
+    )
+
+    private fun messagePreview(
+        localId: String = "u-local-1",
+        boundary: app.hapi.protocol.wire.ForkBoundary = messageBoundary(localId),
+    ): app.hapi.protocol.wire.ForkPreviewResponse = app.hapi.protocol.wire.ForkPreviewResponse(
+        mode = "message",
+        boundary = boundary,
+        keptTail = emptyList(),
+        excluded = listOf(userRow("u1", localId, 1_000)),
+        counts = app.hapi.protocol.wire.ForkPreviewCounts(kept = 0, excluded = 1),
+    )
+
+    /**
+     * Rewinds, takes the fork-safe refusal, and leaves the "fork here" dialog
+     * open. No preview is scripted before this: the rewind's own preview 404s
+     * into the legacy confirm (an older hub), which is what the fallback is
+     * reached from here.
+     */
+    private suspend fun Harness.openRewindFallback() {
+        viewModel.requestRewind("u-local-1")
+        viewModel.conversationHistory.first { it.dialog != null }
+        viewModel.confirmHistoryAction()
+        val fallback = viewModel.conversationHistory.first { it.rewindFallbackLocalId != null && !it.opPending }
+        assertEquals("u-local-1", fallback.rewindFallbackLocalId)
+    }
+
     @Test
-    fun `fork-safe rewind refusal opens the fork here fallback`() = runTest {
+    fun `fork-safe rewind refusal opens the fork here fallback and dismissing it forks nothing`() = runTest {
         val api = HistoryApi()
-        api.rewindFailure = ApiError(
-            status = 409,
-            code = REWIND_FALLBACK_CODE,
-            body = """{"error":"Boundary ambiguous","code":"ambiguous_native_boundary_fork_safe"}""",
-        )
+        api.rewindFailure = forkSafeRefusal()
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+
+        h.openRewindFallback()
+        assertNull(h.viewModel.conversationHistory.value.dialog)
+
+        // Dismissing the fallback closes it without forking.
+        h.viewModel.dismissRewindFallback()
+        assertNull(h.viewModel.conversationHistory.first { it.rewindFallbackLocalId == null }.rewindFallbackLocalId)
+        assertTrue(api.forkCalls.value.isEmpty())
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `the fallback asks for the boundary preview first and forks with its token`() = runTest {
+        val api = HistoryApi()
+        api.rewindFailure = forkSafeRefusal()
+        val boundary = messageBoundary()
         val h = historyHarness(this, api, historyDetail())
         h.startWithTurn()
         val events = mutableListOf<ChatEvent>()
         h.recordEvents(events)
 
-        h.viewModel.requestRewind("u-local-1")
-        h.viewModel.conversationHistory.first { it.dialog != null }
-        h.viewModel.confirmHistoryAction()
-        val fallback = h.viewModel.conversationHistory.first { it.rewindFallbackLocalId != null }
-        assertNull(fallback.dialog)
-        assertEquals("u-local-1", fallback.rewindFallbackLocalId)
-
-        // Confirming the fallback forks at the same boundary (and closes the
-        // fallback dialog on settle either way).
+        h.openRewindFallback()
+        // The hub answers the fallback's boundary preview (the rewind's own 404'd above).
+        api.previewResponses.addLast(Result.success(messagePreview(boundary = boundary)))
+        // "Fork here" re-enters the ordinary fork-at-message flow (web
+        // `SessionChat.onRewindForkFallback` → `openFork`).
         h.viewModel.confirmRewindFallback()
+        val preview = h.viewModel.conversationHistory.first { it.preview != null }
+        assertEquals("message", preview.preview?.intent)
+        assertEquals("u-local-1", preview.preview?.messageLocalId)
+        assertNull(preview.rewindFallbackLocalId)
+        // The rewind's own preview was the 404 that left the legacy dialog (the fallback's came after).
+        assertEquals(
+            listOf("rewind" to "u-local-1", "message" to "u-local-1"),
+            api.previewCalls.value,
+        )
+        assertTrue(api.forkCalls.value.isEmpty(), "nothing is forked before the preview is confirmed")
+
+        h.viewModel.confirmHistoryAction()
         withTimeout(1_000) { api.forkCalls.first { it.isNotEmpty() } }
         assertEquals(listOf(SESSION_ID to "u-local-1"), api.forkCalls.value)
-        h.viewModel.conversationHistory.first { it.rewindFallbackLocalId == null && !it.opPending }
+        assertEquals(listOf<app.hapi.protocol.wire.ForkBoundary?>(boundary), api.forkBoundaries.value)
+        h.viewModel.conversationHistory.first { it.preview == null && !it.opPending }
         assertEquals(
             "sess-fork",
             events.filterIsInstance<ChatEvent.SessionSuperseded>().singleOrNull()?.sessionId,
         )
+        h.viewModel.stop()
+    }
 
-        // Dismissing the fallback closes it without forking.
-        api.forkCalls.value = emptyList()
-        h.viewModel.requestRewind("u-local-1")
-        h.viewModel.conversationHistory.first { it.dialog != null }
+    @Test
+    fun `a hub that refuses the fallback's token-ed fork again is forked once without a token`() = runTest {
+        val api = HistoryApi()
+        api.rewindFailure = forkSafeRefusal()
+        val boundary = messageBoundary()
+        // The second refusal is the same one: this hub knows no boundary tokens.
+        api.forkFailures.addLast(forkSafeRefusal())
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+        val events = mutableListOf<ChatEvent>()
+        h.recordEvents(events)
+
+        h.openRewindFallback()
+        api.previewResponses.addLast(Result.success(messagePreview(boundary = boundary)))
+        h.viewModel.confirmRewindFallback()
+        h.viewModel.conversationHistory.first { it.preview != null }
         h.viewModel.confirmHistoryAction()
-        h.viewModel.conversationHistory.first { it.rewindFallbackLocalId != null }
-        h.viewModel.dismissRewindFallback()
-        assertNull(h.viewModel.conversationHistory.first { it.rewindFallbackLocalId == null }.rewindFallbackLocalId)
-        assertTrue(api.forkCalls.value.isEmpty())
+        withTimeout(1_000) { api.forkCalls.first { it.size == 2 } }
+
+        // The token-ed fork, then the token-less one the older client sent — never
+        // a third: no fallback dialog comes back, so the flow cannot loop.
+        assertEquals(listOf(SESSION_ID to "u-local-1", SESSION_ID to "u-local-1"), api.forkCalls.value)
+        assertEquals(listOf<app.hapi.protocol.wire.ForkBoundary?>(boundary, null), api.forkBoundaries.value)
+        h.viewModel.conversationHistory.first { it.preview == null && !it.opPending }
+        assertNull(h.viewModel.conversationHistory.value.rewindFallbackLocalId)
+        assertEquals(
+            "sess-fork",
+            events.filterIsInstance<ChatEvent.SessionSuperseded>().singleOrNull()?.sessionId,
+        )
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `a second refusal that is not the fork-safe one is said in the preview that asked`() = runTest {
+        val api = HistoryApi()
+        api.rewindFailure = forkSafeRefusal()
+        api.forkFailures.addLast(forkSafeRefusal())
+        api.forkFailures.addLast(
+            ApiError(status = 409, code = "Session is busy", body = """{"error":"Session is busy"}"""),
+        )
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+
+        h.openRewindFallback()
+        api.previewResponses.addLast(Result.success(messagePreview()))
+        h.viewModel.confirmRewindFallback()
+        h.viewModel.conversationHistory.first { it.preview != null }
+        h.viewModel.confirmHistoryAction()
+        val settled = h.viewModel.conversationHistory.first { it.refusal != null && !it.opPending }
+
+        assertEquals(2, api.forkCalls.value.size)
+        assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("Session is busy"), settled.refusal)
+        assertTrue(settled.preview != null, "said in the dialog that asked, which stays")
+        assertNull(settled.rewindFallbackLocalId, "the fallback dialog never comes back")
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `an older hub without the preview route forks the fallback from the legacy confirm`() = runTest {
+        val api = HistoryApi()
+        api.rewindFailure = forkSafeRefusal()
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+
+        h.openRewindFallback()
+        // No `/fork-preview` (404): the legacy confirm stands in, as for any other boundary.
+        h.viewModel.confirmRewindFallback()
+        val legacy = h.viewModel.conversationHistory.first { it.dialog != null }
+        assertEquals(PendingHistoryAction.ForkAtMessage("u-local-1"), legacy.dialog)
+        assertNull(legacy.rewindFallbackLocalId)
+
+        h.viewModel.confirmHistoryAction()
+        withTimeout(1_000) { api.forkCalls.first { it.isNotEmpty() } }
+        assertEquals(listOf(SESSION_ID to "u-local-1"), api.forkCalls.value)
+        assertEquals(listOf<app.hapi.protocol.wire.ForkBoundary?>(null), api.forkBoundaries.value)
         h.viewModel.stop()
     }
 
@@ -479,23 +617,46 @@ class ChatViewModelConversationHistoryTest {
     }
 
     @Test
-    fun `rewind fallback fork failure keeps the fallback dialog open with its refusal`() = runTest {
+    fun `a previewed fallback fork the hub refuses is said in the preview with its refusal`() = runTest {
         val api = HistoryApi()
-        api.rewindFailure = ApiError(status = 409, code = REWIND_FALLBACK_CODE, body = """{"code":"$REWIND_FALLBACK_CODE"}""")
+        api.rewindFailure = forkSafeRefusal()
         api.forkFailure = ApiError(status = 500, body = """{"error":"runner unreachable"}""")
         val h = historyHarness(this, api, historyDetail())
         h.startWithTurn()
         val events = mutableListOf<ChatEvent>()
         h.recordEvents(events)
 
-        h.viewModel.requestRewind("u-local-1")
+        h.openRewindFallback()
+        api.previewResponses.addLast(Result.success(messagePreview()))
+        h.viewModel.confirmRewindFallback()
+        h.viewModel.conversationHistory.first { it.preview != null }
+        h.viewModel.confirmHistoryAction()
+        val settled = h.viewModel.conversationHistory.first { it.refusal != null && !it.opPending }
+
+        assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("runner unreachable"), settled.refusal)
+        assertTrue(settled.preview != null, "the dialog that asked stays open")
+        assertNull(settled.rewindFallbackLocalId)
+        assertTrue(events.filterIsInstance<ChatEvent.Notice>().isEmpty())
+        h.viewModel.stop()
+    }
+
+    @Test
+    fun `an older hub's fallback fork refusal is said in the legacy confirm that asked`() = runTest {
+        val api = HistoryApi()
+        api.rewindFailure = forkSafeRefusal()
+        api.forkFailure = ApiError(status = 500, body = """{"error":"runner unreachable"}""")
+        val h = historyHarness(this, api, historyDetail())
+        h.startWithTurn()
+        val events = mutableListOf<ChatEvent>()
+        h.recordEvents(events)
+
+        h.openRewindFallback()
+        h.viewModel.confirmRewindFallback()
         h.viewModel.conversationHistory.first { it.dialog != null }
         h.viewModel.confirmHistoryAction()
-        h.viewModel.conversationHistory.first { it.rewindFallbackLocalId == "u-local-1" && !it.opPending }
-
-        h.viewModel.confirmRewindFallback()
         val settled = h.viewModel.conversationHistory.first { it.refusal != null && !it.opPending }
-        assertEquals("u-local-1", settled.rewindFallbackLocalId)
+
+        assertEquals(PendingHistoryAction.ForkAtMessage("u-local-1"), settled.dialog)
         assertEquals(app.hapi.companion.feature.sessions.DialogRefusal.Said("runner unreachable"), settled.refusal)
         assertTrue(events.filterIsInstance<ChatEvent.Notice>().isEmpty())
         h.viewModel.stop()

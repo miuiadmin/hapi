@@ -66,9 +66,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.feature.sessions.FueFeature
+import app.hapi.companion.feature.sessions.FueStatus
+import app.hapi.companion.feature.sessions.status
 import app.hapi.companion.feature.sessions.HomeConnectionStatus
 import app.hapi.companion.feature.sessions.SessionSearchMatchMode
 import app.hapi.companion.feature.sessions.SessionSearchMode
+import app.hapi.companion.ui.components.FueCalloutPopup
+import app.hapi.companion.ui.components.FueCalloutTexts
+import app.hapi.companion.ui.components.FueDot
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.ui.components.HapiIcons
@@ -136,6 +142,17 @@ internal fun HomeTopBar(
      * workspace directory browser. Null hides it until a route exists for it.
      */
     onBrowse: (() -> Unit)? = null,
+    /**
+     * First-sighting badges (web `useFue`, `Fue.tsx`): the session-list
+     * affordances the operator has still to be introduced to, the one they are
+     * being introduced to at this moment (its dot has stopped pulsing and its
+     * explainer is showing), and the two things to tell the store. Nothing of
+     * this shows for an acknowledged feature.
+     */
+    fueAcknowledged: Set<FueFeature> = emptySet(),
+    fueEngaging: FueFeature? = null,
+    onFueEngage: (FueFeature) -> Unit = {},
+    onFueAcknowledge: (FueFeature) -> Unit = {},
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -178,6 +195,10 @@ internal fun HomeTopBar(
                 searchMatchMode = searchMatchMode,
                 onSearchMatchModeChange = onSearchMatchModeChange,
                 contentSearchAvailable = contentSearchAvailable,
+                fueAcknowledged = fueAcknowledged,
+                fueEngaging = fueEngaging,
+                onFueEngage = onFueEngage,
+                onFueAcknowledge = onFueAcknowledge,
             )
         } else {
             // The web header (`SessionList.tsx`): a row of glyph buttons — search
@@ -216,15 +237,26 @@ internal fun HomeTopBar(
                     val filterState = stringResource(
                         if (hasActiveFilters) R.string.sessions_filters_active else R.string.sessions_filter_all,
                     )
+                    // Web `useFue('session-list-view-menu')`: while the operator has
+                    // never opened this menu, the trigger carries the badge — and only
+                    // while nothing is filtered, because the "filters are on" dot owns
+                    // that corner (`!customized && fue.status !== 'acknowledged'`).
+                    val menuFue = FueFeature.SESSION_LIST_VIEW_MENU.status(fueAcknowledged, fueEngaging)
+                    val menuFueUnseen = menuFue != FueStatus.ACKNOWLEDGED
                     val filterButton: @Composable () -> Unit = {
                         // Web's trigger: the link color, and a 6px dot of it 4px in
                         // from the top-right corner, while any choice differs from its default.
                         val link = MaterialTheme.hapiTokens.link
                         HeaderGlyph(
-                            onClick = onOpenFilters,
+                            onClick = {
+                                if (menuFueUnseen) onFueEngage(FueFeature.SESSION_LIST_VIEW_MENU)
+                                onOpenFilters()
+                            },
                             size = 36.dp,
                             tint = if (hasActiveFilters) link else MaterialTheme.hapi.hint,
                             dot = hasActiveFilters,
+                            fue = menuFueUnseen && !hasActiveFilters,
+                            fuePulsing = menuFue == FueStatus.UNSEEN,
                             modifier = Modifier.testTag("home-filter-button").semantics { stateDescription = filterState },
                             glyph = {
                                 // web `SortFilterIcon`: three lines and an arrow.
@@ -366,6 +398,9 @@ private fun HeaderGlyph(
     modifier: Modifier = Modifier,
     tint: Color = MaterialTheme.hapi.hint,
     dot: Boolean = false,
+    /** The first-sighting badge (web `FueDot`); it yields the corner to [dot]. */
+    fue: Boolean = false,
+    fuePulsing: Boolean = true,
 ) {
     // The caller's semantics (a state description, say) belong to the clickable
     // node itself, which merges the glyph's description.
@@ -390,6 +425,12 @@ private fun HeaderGlyph(
                     .size(6.dp)
                     .background(MaterialTheme.hapiTokens.link, CircleShape),
             )
+        } else if (fue) {
+            FueDot(
+                label = stringResource(R.string.fue_new_feature_dot),
+                pulsing = fuePulsing,
+                modifier = Modifier.align(Alignment.TopEnd).padding(2.dp),
+            )
         }
     }
 }
@@ -405,6 +446,11 @@ private fun HomeSearchField(
     searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
     onSearchMatchModeChange: ((SessionSearchMatchMode) -> Unit)? = null,
     contentSearchAvailable: Boolean = false,
+    /** Web `useFue('session-list-search-scope')`: the endcap's badge and its one explainer. */
+    fueAcknowledged: Set<FueFeature> = emptySet(),
+    fueEngaging: FueFeature? = null,
+    onFueEngage: (FueFeature) -> Unit = {},
+    onFueAcknowledge: (FueFeature) -> Unit = {},
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -441,7 +487,14 @@ private fun HomeSearchField(
 
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         if (contentSearchAvailable) {
-            SearchScopeLeadingButton(searchMode, onSearchModeChange)
+            SearchScopeLeadingButton(
+                searchMode = searchMode,
+                onSearchModeChange = onSearchModeChange,
+                fueAcknowledged = fueAcknowledged,
+                fueEngaging = fueEngaging,
+                onFueEngage = onFueEngage,
+                onFueAcknowledge = onFueAcknowledge,
+            )
         } else {
             Icon(
                 HapiIcons.Search,
@@ -507,6 +560,10 @@ private fun HomeSearchField(
 private fun SearchScopeLeadingButton(
     searchMode: SessionSearchMode,
     onSearchModeChange: (SessionSearchMode) -> Unit,
+    fueAcknowledged: Set<FueFeature> = emptySet(),
+    fueEngaging: FueFeature? = null,
+    onFueEngage: (FueFeature) -> Unit = {},
+    onFueAcknowledge: (FueFeature) -> Unit = {},
 ) {
     val other = if (searchMode == SessionSearchMode.CONTENT) SessionSearchMode.METADATA else SessionSearchMode.CONTENT
     val otherName = stringResource(
@@ -523,29 +580,63 @@ private fun SearchScopeLeadingButton(
     val content = scopeDescription + ". " + switchLabel
     val tokens = MaterialTheme.hapiTokens
     val contentMode = searchMode == SessionSearchMode.CONTENT
-    IconButton(
-        onClick = { onSearchModeChange(other) },
-        modifier = Modifier
-            .size(48.dp)
-            .then(
-                // Content mode: the web's pressed-in look — the link color on
-                // the subtle fill (`bg-subtle text-link`).
-                if (contentMode) Modifier.background(tokens.subtleBg) else Modifier,
-            )
-            .testTag("home-search-scope")
-            .semantics {
-                // The whole scope hint, as the web's single aria-label: what
-                // this pool covers, then that tapping switches to the other.
-                this.contentDescription = content
-                selected = contentMode
-            },
-    ) {
-        Icon(
-            if (contentMode) HapiIcons.ScopeContent else HapiIcons.ScopeMetadata,
-            contentDescription = null,
-            tint = if (contentMode) tokens.link else MaterialTheme.hapi.hint,
-            modifier = Modifier.size(20.dp),
+    // Web `useFue('session-list-search-scope')`: the badge until the endcap is
+    // first tapped, the explainer from that tap until it is dismissed.
+    val scopeFue = FueFeature.SESSION_LIST_SEARCH_SCOPE.status(fueAcknowledged, fueEngaging)
+    val fueUnseen = scopeFue != FueStatus.ACKNOWLEDGED
+    val callout = if (scopeFue == FueStatus.ENGAGING) {
+        FueCalloutTexts(
+            title = stringResource(R.string.sessions_search_scope_fue_title),
+            body = stringResource(R.string.sessions_search_scope_fue_body),
+            dismissLabel = stringResource(R.string.fue_got_it),
+            closeLabel = stringResource(R.string.fue_close_aria_label),
+            onDismiss = { onFueAcknowledge(FueFeature.SESSION_LIST_SEARCH_SCOPE) },
         )
+    } else {
+        null
+    }
+    val button: @Composable () -> Unit = {
+        Box {
+            IconButton(
+                onClick = {
+                    if (fueUnseen) onFueEngage(FueFeature.SESSION_LIST_SEARCH_SCOPE)
+                    onSearchModeChange(other)
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .then(
+                        // Content mode: the web's pressed-in look — the link color on
+                        // the subtle fill (`bg-subtle text-link`).
+                        if (contentMode) Modifier.background(tokens.subtleBg) else Modifier,
+                    )
+                    .testTag("home-search-scope")
+                    .semantics {
+                        // The whole scope hint, as the web's single aria-label: what
+                        // this pool covers, then that tapping switches to the other.
+                        this.contentDescription = content
+                        selected = contentMode
+                    },
+            ) {
+                Icon(
+                    if (contentMode) HapiIcons.ScopeContent else HapiIcons.ScopeMetadata,
+                    contentDescription = null,
+                    tint = if (contentMode) tokens.link else MaterialTheme.hapi.hint,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            if (fueUnseen) {
+                FueDot(
+                    label = stringResource(R.string.fue_new_feature_dot),
+                    pulsing = scopeFue == FueStatus.UNSEEN,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                )
+            }
+        }
+    }
+    if (callout != null) {
+        FueCalloutPopup(texts = callout, tag = "fue-callout-search-scope", content = button)
+    } else {
+        button()
     }
 }
 

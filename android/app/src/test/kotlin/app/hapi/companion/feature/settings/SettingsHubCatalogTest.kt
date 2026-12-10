@@ -76,6 +76,11 @@ class SettingsHubCatalogTest {
             fontScalePercent = 130,
             enterBehavior = "Send message",
             versionName = "1.2.3",
+            voice = "Backend: Gemini Live",
+            machines = "3 machines online",
+            models = "5 models shown · 2 gateways",
+            storage = "85.2 KB on disk",
+            usage = "4.6M tokens · 7 days",
         )
         val summaryOf = { route: String ->
             SettingsHubCatalog.entries.first { it.route == route }.summary?.invoke(summaries)
@@ -85,11 +90,27 @@ class SettingsHubCatalogTest {
         assertEquals("Dark · 130%", summaryOf(Routes.SETTINGS_DISPLAY))
         assertEquals("Send message", summaryOf(Routes.SETTINGS_CHAT))
         assertEquals("v1.2.3", summaryOf(Routes.SETTINGS_ABOUT))
+        assertEquals("Backend: Gemini Live", summaryOf(Routes.SETTINGS_VOICE))
+        assertEquals("3 machines online", summaryOf(Routes.SETTINGS_MACHINES))
+        assertEquals("5 models shown · 2 gateways", summaryOf(Routes.SETTINGS_MODELS))
+        assertEquals("85.2 KB on disk", summaryOf(Routes.SETTINGS_STORAGE))
+        assertEquals("4.6M tokens · 7 days", summaryOf(Routes.SETTINGS_USAGE))
         // Categories without a live value keep their static description.
-        assertEquals(null, summaryOf(Routes.SETTINGS_VOICE))
-        assertEquals(null, summaryOf(Routes.SETTINGS_MACHINES))
+        assertEquals(null, summaryOf(Routes.SETTINGS_PASSKEYS))
+        assertEquals(null, summaryOf(Routes.SETTINGS_SHORTCUTS))
         assertEquals(null, SettingsHubSummaries().display)
         assertEquals(null, SettingsHubSummaries(appearance = "Light").display)
+        // No data at all: every live row falls through to its description.
+        val empty = SettingsHubSummaries()
+        for (route in listOf(
+            Routes.SETTINGS_VOICE,
+            Routes.SETTINGS_MACHINES,
+            Routes.SETTINGS_MODELS,
+            Routes.SETTINGS_STORAGE,
+            Routes.SETTINGS_USAGE,
+        )) {
+            assertEquals(null, SettingsHubCatalog.entries.first { it.route == route }.summary?.invoke(empty))
+        }
     }
 
     @Test

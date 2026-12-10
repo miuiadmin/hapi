@@ -259,10 +259,13 @@
 
     <string name="settings_section_insights">インサイト</string>
     <string name="settings_usage_summary">エージェントとモデルごとのトークン使用量</string>
+    <string name="settings_hub_usage_live">%1$s トークン · %2$s</string>
     <string name="settings_storage_summary">Hub データベースのディスク上のサイズ</string>
+    <string name="settings_hub_storage_live">%1$s 使用中</string>
 
     <string name="settings_machines">マシン</string>
     <string name="settings_machines_summary">マシンに任意の名前を付けられます。現在オンラインのマシンのみ表示されます。</string>
+    <plurals name="settings_hub_machines_live"><item quantity="other">%1$d 台オンライン</item></plurals>
     <string name="machines_your">お使いのマシン</string>
     <string name="machines_empty">オンラインのマシンはありません。</string>
     <string name="machines_rename">%1$s の名前を変更</string>
@@ -309,6 +312,7 @@
     <string name="settings_shortcuts_conflict">すでに「%1$s」に割り当てられています。</string>
     <string name="settings_voice_title">音声</string>
     <string name="settings_voice_summary">音声アシスタント、音声入力、ボイス設定</string>
+    <string name="settings_hub_voice_live">バックエンド：%1$s</string>
     <string name="settings_voice_description">音声入力（ディクテーション）か、フル機能の音声アシスタントかを選択します。</string>
     <string name="settings_voice_input_mode">音声モード</string>
     <string name="settings_voice_input_mode_hint">ディクテーションは入力欄にテキストを挿入するだけで、自動的に送信されることはありません。</string>

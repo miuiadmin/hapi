@@ -80,6 +80,7 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.feature.chat.attachments.PreviewImage
 import app.hapi.companion.feature.chat.attachments.rememberFullPreviewImage
+import app.hapi.companion.feature.chat.attachments.rememberLazyPreviewImage
 import app.hapi.companion.feature.chat.attachments.rememberPreviewImage
 import app.hapi.companion.ui.components.HapiImageGlyph
 import app.hapi.companion.ui.components.HapiPaperclipGlyph
@@ -270,7 +271,7 @@ private fun BubbleBody(block: UserTextBlock, presentation: UserTextPresentation)
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.End,
         ) {
-            attachments.forEach { AttachmentView(it) }
+            attachments.forEach { AttachmentView(it, messageId = block.id) }
         }
     }
 }
@@ -494,12 +495,26 @@ private fun FailedSendLine(block: UserTextBlock) {
  * thumbnail (web `MessageAttachments` split) that opens the shared zoomable
  * viewer on tap; everything else — plus decode failures — falls back to the
  * filename chip.
+ *
+ * An image whose inline preview the message page left out (`hasPreview`, its
+ * base64 too large to ride along) fetches its bytes lazily once the row
+ * composes and shows the same thumbnail — web `LazyImageAttachment` — with the
+ * chip in place until it arrives, and for good when the hub has none (404, an
+ * older hub, offline).
  */
 @Composable
-private fun AttachmentView(attachment: ChatAttachment) {
+private fun AttachmentView(attachment: ChatAttachment, messageId: String) {
     val isImage = attachment.mimeType.startsWith("image/")
-    if (!isImage || attachment.previewUrl == null) {
+    if (!isImage) {
         AttachmentChip(attachment)
+        return
+    }
+    if (attachment.previewUrl == null) {
+        if (!attachment.hasPreview) {
+            AttachmentChip(attachment)
+            return
+        }
+        AttachmentPreviewThumbnail(attachment, messageId)
         return
     }
     val preview by rememberPreviewImage(attachment.previewUrl)
@@ -577,6 +592,49 @@ private fun DirectiveChip(value: String, modifier: Modifier = Modifier) {
                 maxLines = 1,
             )
         }
+    }
+}
+
+/**
+ * The lazily fetched twin of an inline preview (`rememberLazyPreviewImage`):
+ * same thumbnail, same viewer, the chip while the bytes are on their way and
+ * when there are none to be had.
+ */
+@Composable
+private fun AttachmentPreviewThumbnail(attachment: ChatAttachment, messageId: String) {
+    val preview by rememberLazyPreviewImage(
+        messageId = messageId,
+        attachmentId = attachment.id,
+        fetch = LocalChatInteractions.current?.attachmentPreviewBytes,
+    )
+    when (val state = preview) {
+        is PreviewImage.Ready -> {
+            var viewerOpen by remember { mutableStateOf(false) }
+            Image(
+                bitmap = state.bitmap,
+                contentDescription = attachment.filename,
+                contentScale = ContentScale.Fit,
+                alignment = Alignment.CenterEnd,
+                modifier = Modifier
+                    .heightIn(max = 180.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { viewerOpen = true },
+            )
+            if (viewerOpen) {
+                ZoomableImageViewerDialog(
+                    images = listOf(ZoomableImage(ZoomableImageContent.Decoded(state.bitmap), attachment.filename)),
+                    onDismiss = { viewerOpen = false },
+                )
+            }
+        }
+        // Sized placeholder while the bytes are fetched keeps the bubble from jumping.
+        PreviewImage.Loading -> Surface(
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.4f),
+            shape = RoundedCornerShape(10.dp),
+        ) {
+            Spacer(modifier = Modifier.size(width = 120.dp, height = 90.dp))
+        }
+        PreviewImage.Unavailable -> AttachmentChip(attachment)
     }
 }
 

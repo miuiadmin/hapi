@@ -25,6 +25,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -48,6 +51,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +65,11 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
@@ -109,8 +119,12 @@ import kotlinx.coroutines.delay
 import app.hapi.companion.feature.chat.tasks.TaskPickerBridge
 import app.hapi.companion.feature.chat.tasks.TaskDraftsHolder
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.core.view.WindowInsetsCompat
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 
 
 
@@ -284,362 +298,487 @@ internal fun ChatComposer(
         inputHandle.adopt(currentInput?.invoke())
     }
     val composerSurface = MaterialTheme.hapi.composerSurface
+    // Web `isExpanded` (`HappyComposer.tsx:2652`): the strip becomes a full-screen
+    // editor over the conversation — its status line on top, the editor filling
+    // what is left, the toolbar under it. The toolbar's own expand button
+    // (`ComposerToolbarItemId.EXPAND`, web `ComposerExpandButton`) is what turns it
+    // on and off; back and Escape close it too, as on the web.
+    var isExpanded by rememberSaveable { mutableStateOf(false) }
+    val keyboard = LocalSoftwareKeyboardController.current
 
-    // Opaque strip, deliberately not a Surface: Surface clips its content, which
-    // cut the card's and popups' soft shadows into a hard top edge.
-    Box(modifier = modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
-        // web: the card sits in `pt-2 pb-3 px-3`.
-        Column(modifier = Modifier.padding(top = 8.dp, bottom = 12.dp)) {
-            if (slashSuggestions.isNotEmpty()) {
-                SlashCommandDropdown(
-                    suggestions = slashSuggestions,
-                    onSelect = { inputHandle.adopt(onSlashCommandSelected(it)) },
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
-            }
-            if (schedulePickerOpen) {
-                ScheduleTimePicker(
-                    pendingSchedule = pendingSchedule,
-                    onSchedule = {
-                        schedulePickerOpen = false
-                        onScheduleSelected(it)
-                    },
-                    // The task forms are taller than the presets. The strip is measured without a height to keep, so
-                    // the panel is capped by the window itself: what is left above the header, the status line, the
-                    // card and the keyboard; it scrolls inside that (the web's sheet has its 85dvh and scrolls too).
-                    // Not under 240: the send's taller tab is 219 and must keep its button — in a window too short to
-                    // leave that much (a test's is 289) the panel has it and the header above goes without.
-                    modifier = Modifier.heightIn(max = panelMaxHeight.coerceAtLeast(240.dp)).padding(bottom = 6.dp),
-                    tasks = tasks,
-                    drafts = taskDrafts,
-                    onClose = { schedulePickerOpen = false },
-                )
-            } else if (slashSuggestions.isEmpty() && skillSuggestions.isNotEmpty()) {
-                SkillSuggestionDropdown(
-                    suggestions = skillSuggestions,
-                    onSelect = { inputHandle.adopt(onSkillSelected(it)) },
-                    modifier = Modifier.padding(bottom = 6.dp),
-                )
-            } else if (slashSuggestions.isEmpty() && mentionSuggestions.isNotEmpty()) {
-                MentionDropdown(
-                    suggestions = mentionSuggestions,
-                    onSelect = { inputHandle.adopt(onMentionSelected(it)) },
-                    modifier = Modifier.padding(bottom = 6.dp),
-                )
-            }
-            // Scratchlist mode banner (web drawer header twin): while Send
-            // parks instead of delivering, an amber hint rides above the card.
-            if (state.routesToScratchlist) {
-                ScratchlistModeHint(modifier = Modifier.padding(bottom = 6.dp))
-            }
-            // web `StatusBar`: the line above the card.
-            ComposerStatusBar(
-                connected = connected,
-                status = status,
-                onContextClick = onContextClick,
-                onPermissionClick = onPermissionClick,
-            )
-            aboveCard?.invoke()
-            // The web composer card: `rounded-[20px] bg-[var(--app-secondary-bg)]`,
-            // flat — no border, no shadow.
-            // web `sendError ? 'ring-1 ring-red-500' : ''`: while the line about a send it could
-            // not make stands over it, the card has a 1px red ring — outside its edge, taking no
-            // room, as a box-shadow ring does.
-            Surface(
-                color = composerSurface,
-                shape = ComposerCardShape,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (onCardHeightChanged != null) Modifier.onSizeChanged { onCardHeightChanged(it.height) } else Modifier)
-                    .then(
-                        if (LocalComposerSendError.current) Modifier.sendErrorRing(ComposerCornerRadius)
-                        else Modifier,
-                    ),
+    // A tap on "expand" is a request to type: the editor takes focus once it is
+    // up. The platform view is created during layout, so the ask waits two
+    // frames (the list's own precedent, `SessionListScreen`).
+    LaunchedEffect(isExpanded) {
+        if (!isExpanded) return@LaunchedEffect
+        withFrameNanos { }
+        withFrameNanos { }
+        requestComposerFocus(inputHandle, keyboard)
+    }
+
+    /**
+     * The strip itself — the suggestion rows, the status line and the card with its
+     * editor, toolbar and primary action — drawn in place on the conversation, or
+     * filling the window while [expanded]. The same card, the same editor and the
+     * same buttons in both presentations: only the room they are given changes
+     * (web's `shellClassName` / `innerClassName` / `editorClassName`).
+     */
+    @Composable
+    fun ComposerStrip(expanded: Boolean) {
+        // Opaque strip, deliberately not a Surface: Surface clips its content, which
+        // cut the card's and popups' soft shadows into a hard top edge.
+        Box(
+            modifier = (if (expanded) Modifier.fillMaxSize() else modifier.fillMaxWidth())
+                .background(MaterialTheme.colorScheme.background),
+        ) {
+            // web: the card sits in `pt-2 pb-3 px-3`.
+            Column(
+                modifier = if (expanded) {
+                    // Web's expanded shell: the strip owns the window, its padding
+                    // inside the safe area (the dialog around it supplies that).
+                    Modifier.fillMaxSize().padding(top = 8.dp, bottom = 12.dp)
+                } else {
+                    Modifier.padding(top = 8.dp, bottom = 12.dp)
+                },
             ) {
-                Column(Modifier.animateContentSize()) {
-                    if (state.isImportingShare) {
-                        Text(
-                            stringResource(R.string.share_importing),
-                            style = HapiTypography.caption,
-                            color = MaterialTheme.hapi.textSecondary,
-                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
-                        )
-                    }
-                    if (attachments.isNotEmpty()) {
-                        // Long-press-drag reorders chips live (web twin:
-                        // SortableComposerAttachments.tsx). pointerInput sits
-                        // AFTER padding in the chain so pointer positions share
-                        // the content-origin coordinate space with
-                        // visibleItemsInfo offsets; keyed on Unit + updated
-                        // callbacks so upload-status list churn never cancels
-                        // a drag mid-gesture.
-                        val listState = rememberLazyListState()
-                        var draggingId by remember { mutableStateOf<String?>(null) }
-                        val currentOnMove by rememberUpdatedState(onAttachmentMove)
-                        val haptics = LocalHapticFeedback.current
-
-                        fun itemUnder(x: Float) =
-                            listState.layoutInfo.visibleItemsInfo.firstOrNull {
-                                x >= it.offset && x < it.offset + it.size
-                            }
-
-                        LazyRow(
-                            state = listState,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 2.dp)
-                                .pointerInput(Unit) {
-                                    detectDragGesturesAfterLongPress(
-                                        onDragStart = { offset ->
-                                            val picked = itemUnder(offset.x)?.key as? String
-                                            if (picked != null) {
-                                                draggingId = picked
-                                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            }
-                                        },
-                                        onDrag = { change, _ ->
-                                            change.consume()
-                                            val active = draggingId
-                                                ?: return@detectDragGesturesAfterLongPress
-                                            val activeItem = listState.layoutInfo.visibleItemsInfo
-                                                .firstOrNull { it.key == active }
-                                                ?: return@detectDragGesturesAfterLongPress
-                                            val target = itemUnder(change.position.x)
-                                                ?: return@detectDragGesturesAfterLongPress
-                                            // Swap on crossing; keyed items keep
-                                            // identity across swaps (no animateItem).
-                                            if (target.index != activeItem.index) {
-                                                currentOnMove(activeItem.index, target.index)
-                                            }
-                                        },
-                                        onDragEnd = { draggingId = null },
-                                        onDragCancel = { draggingId = null },
-                                    )
-                                },
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            items(attachments, key = { it.id }) { attachment ->
-                                ComposerAttachmentChip(
-                                    attachment = attachment,
-                                    dragging = attachment.id == draggingId,
-                                    onRetry = { onAttachmentRetry(attachment.id) },
-                                    onRemove = { onAttachmentRemove(attachment.id) },
-                                )
-                            }
-                        }
-                    }
-                    if (pendingSchedule != null) {
-                        ScheduleCapsule(
-                            pending = pendingSchedule,
-                            onClear = {
-                                schedulePickerOpen = false
-                                onClearSchedule()
-                            },
-                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
-                        )
-                    }
-                    if (recording != null) {
-                        RecordingChip(
-                            startedAtMs = recording.startedAtMs,
-                            onCancel = onDictationCancel,
-                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
-                        )
-                        if (recording.partial.isNotEmpty()) {
-                            // Streaming (interim) preview — web shows the live
-                            // partialTranscript above the input (slice C-③).
+                if (slashSuggestions.isNotEmpty()) {
+                    SlashCommandDropdown(
+                        suggestions = slashSuggestions,
+                        onSelect = { inputHandle.adopt(onSlashCommandSelected(it)) },
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+                if (schedulePickerOpen) {
+                    ScheduleTimePicker(
+                        pendingSchedule = pendingSchedule,
+                        onSchedule = {
+                            schedulePickerOpen = false
+                            onScheduleSelected(it)
+                        },
+                        // The task forms are taller than the presets. The strip is measured without a height to keep, so
+                        // the panel is capped by the window itself: what is left above the header, the status line, the
+                        // card and the keyboard; it scrolls inside that (the web's sheet has its 85dvh and scrolls too).
+                        // Not under 240: the send's taller tab is 219 and must keep its button — in a window too short to
+                        // leave that much (a test's is 289) the panel has it and the header above goes without.
+                        modifier = Modifier.heightIn(max = panelMaxHeight.coerceAtLeast(240.dp)).padding(bottom = 6.dp),
+                        tasks = tasks,
+                        drafts = taskDrafts,
+                        onClose = { schedulePickerOpen = false },
+                    )
+                } else if (slashSuggestions.isEmpty() && skillSuggestions.isNotEmpty()) {
+                    SkillSuggestionDropdown(
+                        suggestions = skillSuggestions,
+                        onSelect = { inputHandle.adopt(onSkillSelected(it)) },
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                } else if (slashSuggestions.isEmpty() && mentionSuggestions.isNotEmpty()) {
+                    MentionDropdown(
+                        suggestions = mentionSuggestions,
+                        onSelect = { inputHandle.adopt(onMentionSelected(it)) },
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+                // Scratchlist mode banner (web drawer header twin): while Send
+                // parks instead of delivering, an amber hint rides above the card.
+                if (state.routesToScratchlist) {
+                    ScratchlistModeHint(modifier = Modifier.padding(bottom = 6.dp))
+                }
+                // web `StatusBar`: the line above the card.
+                ComposerStatusBar(
+                    connected = connected,
+                    status = status,
+                    onContextClick = onContextClick,
+                    onPermissionClick = onPermissionClick,
+                )
+                aboveCard?.invoke()
+                // The web composer card: `rounded-[20px] bg-[var(--app-secondary-bg)]`,
+                // flat — no border, no shadow.
+                // web `sendError ? 'ring-1 ring-red-500' : ''`: while the line about a send it could
+                // not make stands over it, the card has a 1px red ring — outside its edge, taking no
+                // room, as a box-shadow ring does.
+                Surface(
+                    color = composerSurface,
+                    shape = ComposerCardShape,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        // Expanded, the card takes what the status line and the strip's
+                        // own padding leave: web `flex-1 min-h-0` on the shell's inner box.
+                        .then(if (expanded) Modifier.weight(1f) else Modifier)
+                        .then(if (onCardHeightChanged != null) Modifier.onSizeChanged { onCardHeightChanged(it.height) } else Modifier)
+                        .then(
+                            if (LocalComposerSendError.current) Modifier.sendErrorRing(ComposerCornerRadius)
+                            else Modifier,
+                        ),
+                ) {
+                    Column(if (expanded) Modifier.fillMaxSize() else Modifier.animateContentSize()) {
+                        if (state.isImportingShare) {
                             Text(
-                                text = recording.partial,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, end = 16.dp, top = 2.dp),
+                                stringResource(R.string.share_importing),
+                                style = HapiTypography.caption,
+                                color = MaterialTheme.hapi.textSecondary,
+                                modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
                             )
                         }
-                    }
-                    // The web composer card: a column of the text area and the
-                    // toolbar, with the primary action as a block that fills the
-                    // card's height on the right.
-                    Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            // One field instance: Enter-key behavior (stack Chat
-                            // settings, web `hapi-composer-enter-behavior`): newline
-                            // keeps the stock multiline field (Enter inserts a line
-                            // break); send swaps the IME action so Enter submits
-                            // through the same gate as the primary button (an IME
-                            // Send action offers no newline entry, hence the newline
-                            // default).
-                            val enterBehavior = LocalChatSettings.current.enterBehavior
-                            val sendOnEnter = enterBehavior == ComposerEnterBehavior.SEND
-                            val placeholder = stringResource(R.string.chat_composer_placeholder)
-                            AtomicMentionInput(
-                                value = inputValue,
-                                onValueChange = onTextChange,
-                                handle = inputHandle,
-                                enabled = !state.isImportingShare,
-                                sendOnEnter = sendOnEnter,
-                                canSend = gate.action == ComposerPrimaryAction.Send && gate.canSubmit,
-                                onSend = { submit() },
-                                onPasteAttachment = onPasteFromClipboard,
-                                focusRequest = state.focusRequest,
-                                placeholder = placeholder,
-                                // web: `px-4 py-3`, the text at 16/24, a 48px minimum.
+                        if (attachments.isNotEmpty()) {
+                            // Long-press-drag reorders chips live (web twin:
+                            // SortableComposerAttachments.tsx). pointerInput sits
+                            // AFTER padding in the chain so pointer positions share
+                            // the content-origin coordinate space with
+                            // visibleItemsInfo offsets; keyed on Unit + updated
+                            // callbacks so upload-status list churn never cancels
+                            // a drag mid-gesture.
+                            val listState = rememberLazyListState()
+                            var draggingId by remember { mutableStateOf<String?>(null) }
+                            val currentOnMove by rememberUpdatedState(onAttachmentMove)
+                            val haptics = LocalHapticFeedback.current
+
+                            fun itemUnder(x: Float) =
+                                listState.layoutInfo.visibleItemsInfo.firstOrNull {
+                                    x >= it.offset && x < it.offset + it.size
+                                }
+
+                            LazyRow(
+                                state = listState,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .defaultMinSize(minHeight = 48.dp)
-                                    .testTag("chat-composer-input")
-                                    .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
-                                decoration = {
-                                    // The web placeholder is smaller than the typed text.
-                                    Text(
-                                        text = placeholder,
-                                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 9.6.sp, lineHeight = 22.sp),
-                                        color = MaterialTheme.hapi.hint,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 2.dp)
+                                    .pointerInput(Unit) {
+                                        detectDragGesturesAfterLongPress(
+                                            onDragStart = { offset ->
+                                                val picked = itemUnder(offset.x)?.key as? String
+                                                if (picked != null) {
+                                                    draggingId = picked
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                }
+                                            },
+                                            onDrag = { change, _ ->
+                                                change.consume()
+                                                val active = draggingId
+                                                    ?: return@detectDragGesturesAfterLongPress
+                                                val activeItem = listState.layoutInfo.visibleItemsInfo
+                                                    .firstOrNull { it.key == active }
+                                                    ?: return@detectDragGesturesAfterLongPress
+                                                val target = itemUnder(change.position.x)
+                                                    ?: return@detectDragGesturesAfterLongPress
+                                                // Swap on crossing; keyed items keep
+                                                // identity across swaps (no animateItem).
+                                                if (target.index != activeItem.index) {
+                                                    currentOnMove(activeItem.index, target.index)
+                                                }
+                                            },
+                                            onDragEnd = { draggingId = null },
+                                            onDragCancel = { draggingId = null },
+                                        )
+                                    },
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                items(attachments, key = { it.id }) { attachment ->
+                                    ComposerAttachmentChip(
+                                        attachment = attachment,
+                                        dragging = attachment.id == draggingId,
+                                        onRetry = { onAttachmentRetry(attachment.id) },
+                                        onRemove = { onAttachmentRemove(attachment.id) },
                                     )
+                                }
+                            }
+                        }
+                        if (pendingSchedule != null) {
+                            ScheduleCapsule(
+                                pending = pendingSchedule,
+                                onClear = {
+                                    schedulePickerOpen = false
+                                    onClearSchedule()
                                 },
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
                             )
-                            // web: the toolbar row is `h-10 px-2 pb-2` — 32px round
-                            // buttons 4px apart — in two parts: the item list
-                            // (`#composer-toolbar-items`, from the start) and, at
-                            // the row's end, the dictation button (`DictationButton`).
-                            // Measured on the web (412px): the 32px buttons sit at
-                            // the top of the row, 8px above the card's bottom edge.
-                            val toolbarLayout = LocalChatSettings.current.composerToolbarLayout
-                            val toolbarArrangement = when (toolbarLayout.mode) {
-                                ComposerToolbarLayoutMode.LEFT -> Arrangement.spacedBy(4.dp, Alignment.Start)
-                                ComposerToolbarLayoutMode.CENTER -> Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
-                                ComposerToolbarLayoutMode.RIGHT -> Arrangement.spacedBy(4.dp, Alignment.End)
-                                ComposerToolbarLayoutMode.SPLIT -> Arrangement.spacedBy(4.dp, Alignment.Start)
-                            }
-                            @Composable
-                            fun RenderToolbarItem(item: ComposerToolbarItemId) {
-                                when (item) {
-                                    ComposerToolbarItemId.ATTACHMENT -> if (onAddAttachment != null) {
-                                        ComposerToolButton(
-                                            iconRes = 0,
-                                            icon = HapiIcons.Attachment,
-                                            contentDescription = stringResource(R.string.chat_composer_add_attachment),
-                                            onClick = onAddAttachment,
-                                            enabled = !hasSchedule,
-                                            touchHeight = 40.dp,
-                                            tag = "composer-attach",
-                                        )
-                                    }
-                                    ComposerToolbarItemId.SETTINGS -> if (onOpenSettings != null) {
-                                        ComposerToolButton(
-                                            iconRes = 0,
-                                            icon = HapiIcons.Settings,
-                                            contentDescription = stringResource(R.string.chat_open_settings),
-                                            onClick = onOpenSettings,
-                                            touchHeight = 40.dp,
-                                            tag = "composer-settings",
-                                        )
-                                    }
-                                    ComposerToolbarItemId.SCRATCHLIST -> if (onToggleScratchlist != null) {
-                                        ScratchlistToggleButton(
-                                            active = state.routesToScratchlist,
-                                            count = scratchlistCount,
-                                            onClick = onToggleScratchlist,
-                                            modifier = Modifier.testTag("composer-scratchlist"),
-                                        )
-                                    }
-                                    ComposerToolbarItemId.SCHEDULE -> {
-                                        val scheduled = hasSchedule
-                                        ComposerToolButton(
-                                            iconRes = 0,
-                                            icon = HapiIcons.Schedule,
-                                            contentDescription = stringResource(R.string.chat_schedule_send),
-                                            onClick = { schedulePickerOpen = !schedulePickerOpen },
-                                            enabled = !state.isSending && attachments.isEmpty(),
-                                            container = if (scheduled) HapiPalette.blue500 else null,
-                                            tint = if (scheduled) Color.White else null,
-                                            touchHeight = 40.dp,
-                                            tag = "composer-schedule",
-                                        )
-                                    }
-                                    ComposerToolbarItemId.ABORT -> ComposerToolButton(
-                                        iconRes = 0,
-                                        icon = if (state.aborting) HapiIcons.AbortSpinner else HapiIcons.Abort,
-                                        contentDescription = stringResource(R.string.chat_composer_abort),
-                                        onClick = onAbort,
-                                        enabled = state.canSteer && !state.isSending && !state.isImportingShare &&
-                                            !state.aborting,
-                                        touchHeight = 40.dp,
-                                        tag = "composer-abort",
-                                        spinning = state.aborting,
-                                    )
-                                }
-                            }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(40.dp)
-                                    .padding(start = 8.dp, end = 8.dp),
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.weight(1f),
-                                    verticalAlignment = Alignment.Top,
-                                    horizontalArrangement = toolbarArrangement,
-                                ) {
-                                    toolbarLayout.visibleLeftItems().forEach { RenderToolbarItem(it) }
-                                    if (toolbarLayout.mode == ComposerToolbarLayoutMode.SPLIT) {
-                                        Spacer(Modifier.weight(1f))
-                                        toolbarLayout.visibleRightItems().forEach { RenderToolbarItem(it) }
-                                    }
-                                }
-                                if (dictation != null) {
-                                    MicButton(state = dictation, onToggle = onDictationToggle)
-                                }
-                            }
                         }
-                        // Web `ComposerButtons.tsx`: `isDictation && isConnected &&
-                        // dictationCanDirectSend` draws a 32px round Send beside the
-                        // primary (`ml-1 self-center h-8 w-8 rounded-full bg-black` —
-                        // its 4px margin sits between the two here, where the primary
-                        // is the one at the row's end).
-                        if (dictationCanDirectSend) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(end = 4.dp)
-                                    .align(Alignment.CenterVertically),
-                            ) {
-                                ComposerToolButton(
-                                    iconRes = 0,
-                                    icon = HapiIcons.Send,
-                                    contentDescription = stringResource(R.string.chat_composer_send),
-                                    onClick = { dictateSend() },
-                                    enabled = !state.isSending && !state.isImportingShare,
-                                    iconSize = 16.dp,
-                                    container = MaterialTheme.hapiTokens.button,
-                                    tint = MaterialTheme.hapiTokens.buttonText,
-                                    tag = "composer-dictation-send",
+                        if (recording != null) {
+                            RecordingChip(
+                                startedAtMs = recording.startedAtMs,
+                                onCancel = onDictationCancel,
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 10.dp),
+                            )
+                            if (recording.partial.isNotEmpty()) {
+                                // Streaming (interim) preview — web shows the live
+                                // partialTranscript above the input (slice C-③).
+                                Text(
+                                    text = recording.partial,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 16.dp, top = 2.dp),
                                 )
                             }
                         }
-                        PrimaryActionButton(
-                            state = state,
-                            gate = gate,
-                            dictation = dictation,
-                            onDictationToggle = onDictationToggle,
-                            onSend = { submit() },
-                            onSendSteer = { submit(steer = true) },
-                            onAbort = onAbort,
-                        )
+                        // The web composer card: a column of the text area and the
+                        // toolbar, with the primary action as a block that fills the
+                        // card's height on the right.
+                        Row(
+                            modifier = Modifier.fillMaxWidth()
+                                // Collapsed, the row is as tall as the taller of the editor
+                                // and the primary block (`height(IntrinsicSize.Min)`); expanded
+                                // it takes the card's height (web `flex-1` on both).
+                                .then(if (expanded) Modifier.weight(1f) else Modifier.height(IntrinsicSize.Min)),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .then(if (expanded) Modifier.fillMaxHeight() else Modifier),
+                            ) {
+                                // One field instance: Enter-key behavior (stack Chat
+                                // settings, web `hapi-composer-enter-behavior`): newline
+                                // keeps the stock multiline field (Enter inserts a line
+                                // break); send swaps the IME action so Enter submits
+                                // through the same gate as the primary button (an IME
+                                // Send action offers no newline entry, hence the newline
+                                // default).
+                                val enterBehavior = LocalChatSettings.current.enterBehavior
+                                val sendOnEnter = enterBehavior == ComposerEnterBehavior.SEND
+                                val placeholder = stringResource(R.string.chat_composer_placeholder)
+                                AtomicMentionInput(
+                                    value = inputValue,
+                                    onValueChange = onTextChange,
+                                    handle = inputHandle,
+                                    enabled = !state.isImportingShare,
+                                    sendOnEnter = sendOnEnter,
+                                    canSend = gate.action == ComposerPrimaryAction.Send && gate.canSubmit,
+                                    onSend = { submit() },
+                                    onPasteAttachment = onPasteFromClipboard,
+                                    focusRequest = state.focusRequest,
+                                    placeholder = placeholder,
+                                    // Expanded, the editor keeps the window's height and scrolls
+                                    // its own text (web `h-full flex-1 overflow-y-auto`); the
+                                    // field stops at six lines otherwise.
+                                    maxLines = if (expanded) Int.MAX_VALUE else DEFAULT_COMPOSER_MAX_LINES,
+                                    fillHeight = expanded,
+                                    onEscape = if (expanded) ({ isExpanded = false; true }) else null,
+                                    // web: `px-4 py-3`, the text at 16/24, a 48px minimum.
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(if (expanded) Modifier.weight(1f) else Modifier.defaultMinSize(minHeight = 48.dp))
+                                        .testTag("chat-composer-input")
+                                        .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+                                    decoration = {
+                                        // The web placeholder is smaller than the typed text.
+                                        Text(
+                                            text = placeholder,
+                                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 9.6.sp, lineHeight = 22.sp),
+                                            color = MaterialTheme.hapi.hint,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
+                                )
+                                // web: the toolbar row is `h-10 px-2 pb-2` — 32px round
+                                // buttons 4px apart — in two parts: the item list
+                                // (`#composer-toolbar-items`, from the start) and, at
+                                // the row's end, the dictation button (`DictationButton`).
+                                // Measured on the web (412px): the 32px buttons sit at
+                                // the top of the row, 8px above the card's bottom edge.
+                                val toolbarLayout = LocalChatSettings.current.composerToolbarLayout
+                                val toolbarArrangement = when (toolbarLayout.mode) {
+                                    ComposerToolbarLayoutMode.LEFT -> Arrangement.spacedBy(4.dp, Alignment.Start)
+                                    ComposerToolbarLayoutMode.CENTER -> Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                                    ComposerToolbarLayoutMode.RIGHT -> Arrangement.spacedBy(4.dp, Alignment.End)
+                                    ComposerToolbarLayoutMode.SPLIT -> Arrangement.spacedBy(4.dp, Alignment.Start)
+                                }
+                                @Composable
+                                fun RenderToolbarItem(item: ComposerToolbarItemId) {
+                                    when (item) {
+                                        ComposerToolbarItemId.ATTACHMENT -> if (onAddAttachment != null) {
+                                            ComposerToolButton(
+                                                iconRes = 0,
+                                                icon = HapiIcons.Attachment,
+                                                contentDescription = stringResource(R.string.chat_composer_add_attachment),
+                                                onClick = onAddAttachment,
+                                                enabled = !hasSchedule,
+                                                touchHeight = 40.dp,
+                                                tag = "composer-attach",
+                                            )
+                                        }
+                                        ComposerToolbarItemId.SETTINGS -> if (onOpenSettings != null) {
+                                            ComposerToolButton(
+                                                iconRes = 0,
+                                                icon = HapiIcons.Settings,
+                                                contentDescription = stringResource(R.string.chat_open_settings),
+                                                onClick = onOpenSettings,
+                                                touchHeight = 40.dp,
+                                                tag = "composer-settings",
+                                            )
+                                        }
+                                        // Web `ComposerExpandButton`: the same button both ways,
+                                        // its glyph and its description saying which way.
+                                        ComposerToolbarItemId.EXPAND -> ComposerToolButton(
+                                            iconRes = 0,
+                                            icon = if (expanded) HapiIcons.ComposerCollapse else HapiIcons.ComposerExpand,
+                                            contentDescription = stringResource(
+                                                if (expanded) R.string.chat_composer_collapse else R.string.chat_composer_expand,
+                                            ),
+                                            onClick = { isExpanded = !isExpanded },
+                                            touchHeight = 40.dp,
+                                            tag = "composer-expand",
+                                        )
+                                        ComposerToolbarItemId.SCRATCHLIST -> if (onToggleScratchlist != null) {
+                                            ScratchlistToggleButton(
+                                                active = state.routesToScratchlist,
+                                                count = scratchlistCount,
+                                                onClick = onToggleScratchlist,
+                                                modifier = Modifier.testTag("composer-scratchlist"),
+                                            )
+                                        }
+                                        ComposerToolbarItemId.SCHEDULE -> {
+                                            val scheduled = hasSchedule
+                                            ComposerToolButton(
+                                                iconRes = 0,
+                                                icon = HapiIcons.Schedule,
+                                                contentDescription = stringResource(R.string.chat_schedule_send),
+                                                onClick = { schedulePickerOpen = !schedulePickerOpen },
+                                                enabled = !state.isSending && attachments.isEmpty(),
+                                                container = if (scheduled) HapiPalette.blue500 else null,
+                                                tint = if (scheduled) Color.White else null,
+                                                touchHeight = 40.dp,
+                                                tag = "composer-schedule",
+                                            )
+                                        }
+                                        ComposerToolbarItemId.ABORT -> ComposerToolButton(
+                                            iconRes = 0,
+                                            icon = if (state.aborting) HapiIcons.AbortSpinner else HapiIcons.Abort,
+                                            contentDescription = stringResource(R.string.chat_composer_abort),
+                                            onClick = onAbort,
+                                            enabled = state.canSteer && !state.isSending && !state.isImportingShare &&
+                                                !state.aborting,
+                                            touchHeight = 40.dp,
+                                            tag = "composer-abort",
+                                            spinning = state.aborting,
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(40.dp)
+                                        .padding(start = 8.dp, end = 8.dp),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = toolbarArrangement,
+                                    ) {
+                                        toolbarLayout.visibleLeftItems().forEach { RenderToolbarItem(it) }
+                                        if (toolbarLayout.mode == ComposerToolbarLayoutMode.SPLIT) {
+                                            Spacer(Modifier.weight(1f))
+                                            toolbarLayout.visibleRightItems().forEach { RenderToolbarItem(it) }
+                                        }
+                                    }
+                                    if (dictation != null) {
+                                        MicButton(state = dictation, onToggle = onDictationToggle)
+                                    }
+                                }
+                            }
+                            // Web `ComposerButtons.tsx`: `isDictation && isConnected &&
+                            // dictationCanDirectSend` draws a 32px round Send beside the
+                            // primary (`ml-1 self-center h-8 w-8 rounded-full bg-black` —
+                            // its 4px margin sits between the two here, where the primary
+                            // is the one at the row's end).
+                            if (dictationCanDirectSend) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(end = 4.dp)
+                                        .align(Alignment.CenterVertically),
+                                ) {
+                                    ComposerToolButton(
+                                        iconRes = 0,
+                                        icon = HapiIcons.Send,
+                                        contentDescription = stringResource(R.string.chat_composer_send),
+                                        onClick = { dictateSend() },
+                                        enabled = !state.isSending && !state.isImportingShare,
+                                        iconSize = 16.dp,
+                                        container = MaterialTheme.hapiTokens.button,
+                                        tint = MaterialTheme.hapiTokens.buttonText,
+                                        tag = "composer-dictation-send",
+                                    )
+                                }
+                            }
+                            PrimaryActionButton(
+                                state = state,
+                                gate = gate,
+                                dictation = dictation,
+                                onDictationToggle = onDictationToggle,
+                                onSend = { submit() },
+                                onSendSteer = { submit(steer = true) },
+                                onAbort = onAbort,
+                            )
+                        }
                     }
                 }
             }
         }
     }
+
+    if (isExpanded) {
+        // A window of its own: the composer is hosted in the chat page's bottom bar,
+        // and only a window can cover the conversation the way the web's
+        // `max-sm:fixed max-sm:inset-x-0 max-sm:top-0` shell does. The system's back
+        // gesture cancels it (`onDismissRequest`); Escape closes it here, and again
+        // in the editor itself, where a hardware keyboard's keys arrive first.
+        Dialog(
+            onDismissRequest = { isExpanded = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnClickOutside = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown && event.key == Key.Escape) {
+                                isExpanded = false
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .testTag("chat-composer-expanded"),
+                ) {
+                    ComposerStrip(expanded = true)
+                }
+            }
+        }
+    } else {
+        ComposerStrip(expanded = false)
+    }
 }
 
 private val ComposerCornerRadius = 20.dp
 private val ComposerCardShape = RoundedCornerShape(ComposerCornerRadius)
+
+/** The collapsed editor's ceiling: six lines, then it scrolls inside itself. */
+private const val DEFAULT_COMPOSER_MAX_LINES = 6
+
+/**
+ * Puts the caret in the composer's editor and asks for the keyboard — what the
+ * expanded strip does on the frame it opens (`ComposerExpandButton` on the web
+ * leaves the textarea focused: it *is* the same textarea there). Silent when no
+ * editor is composed yet, or when the platform has no keyboard to show.
+ */
+private fun requestComposerFocus(
+    handle: AtomicMentionInputHandle,
+    keyboard: SoftwareKeyboardController?,
+) {
+    val field = handle.field ?: return
+    if (!field.isEnabled) return
+    field.requestFocus()
+    keyboard?.show()
+}
 
 // ------------------------------------------------------------- send gate --
 

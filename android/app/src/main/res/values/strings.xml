@@ -287,7 +287,9 @@
 
     <string name="settings_section_insights">Insights</string>
     <string name="settings_usage_summary">Token usage across agents and models</string>
+    <string name="settings_hub_usage_live">%1$s tokens · %2$s</string>
     <string name="settings_storage_summary">Hub database size on disk</string>
+    <string name="settings_hub_storage_live">%1$s on disk</string>
 
     <string name="settings_section_about">About</string>
     <string name="settings_category_about_summary">Website, version, and settings backup</string>
@@ -329,6 +331,7 @@
     <string name="settings_shortcuts_conflict">Already assigned to “%1$s”.</string>
     <string name="settings_voice_title">Voice</string>
     <string name="settings_voice_summary">Voice assistant, dictation, voices, and keys</string>
+    <string name="settings_hub_voice_live">Backend: %1$s</string>
     <string name="settings_voice_description">Choose dictation or the full voice assistant.</string>
     <string name="settings_voice_input_mode">Voice mode</string>
     <string name="settings_voice_input_mode_hint">Dictation only inserts text into the composer; it never sends automatically.</string>
@@ -1757,6 +1760,7 @@
     <!-- Machines settings (web /settings/machines twin) -->
     <string name="settings_machines">Machines</string>
     <string name="settings_machines_summary">Give your machines names of your own. Only machines that are currently online are listed.</string>
+    <plurals name="settings_hub_machines_live"><item quantity="one">%1$d machine online</item><item quantity="other">%1$d machines online</item></plurals>
     <string name="machines_your">Your machines</string>
     <string name="machines_empty">No machines online.</string>
     <string name="machines_rename">Rename %1$s</string>

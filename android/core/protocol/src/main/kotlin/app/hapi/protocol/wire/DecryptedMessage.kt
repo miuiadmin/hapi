@@ -161,4 +161,11 @@ data class AttachmentMetadata(
     val size: Long,
     val path: String,
     val previewUrl: String? = null,
+    /**
+     * The hub holds a preview whose inline base64 it left off this message
+     * page (`stripLargeInlineImagePreviews`) — a stored row read back for a
+     * retry carries the mark and no [previewUrl]. Never encoded when false
+     * (`HapiJson` skips defaults).
+     */
+    val hasPreview: Boolean = false,
 )
