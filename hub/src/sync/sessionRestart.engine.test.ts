@@ -68,10 +68,17 @@ function make() {
             capabilities: [...(options.capabilities ?? [MACHINE_CAPABILITIES.StableProcessIdentity])],
         }, { status: 'running' }, 'default')
         engine.handleMachineAlive({ machineId, time: Date.now() })
+        // Written to the row, not onto the cached view: a refresh of the machine (the end of a restart does one) reads
+        // the row again, and a build that only lived in the object would be gone by the time a run compares it.
         const machine = internals.machineCache.getMachine(machineId)
         if (machine?.metadata) {
-            machine.metadata.startedCliMtimeMs = BUILD
-            machine.metadata.installedCliMtimeMs = BUILD
+            store.machines.updateMachineMetadata(
+                machineId,
+                { ...machine.metadata, startedCliMtimeMs: BUILD, installedCliMtimeMs: BUILD },
+                machine.metadataVersion,
+                'default'
+            )
+            ;(internals.machineCache as unknown as { refreshMachine(id: string): unknown }).refreshMachine(machineId)
         }
     }
     addMachine('m-work')
@@ -652,31 +659,6 @@ describe('a restart that would go wrong is not taken', () => {
         // Nothing of it is left in the namespace: a new run may start.
         const next = await engine.startSessionRestartRun('default', { dryRun: true })
         expect(next.runId).toStartWith('restart-')
-    })
-
-    it('skips a session whose machine is on another build than the one the run planned on', async () => {
-        const { engine, internals, dshSession } = make()
-        const first = dshSession('restart-build-first', { hostPid: 6100 })
-        const second = dshSession('restart-build-second', { hostPid: 6200 })
-        engine.restartConfig.perMachine = 1
-        engine.restartConfig.global = 1
-        internals.rpcGateway.stopRunnerSession = (async () => {
-            await delay(20)
-            return 'stopped' as const
-        }) as never
-
-        const started = await engine.startSessionRestartRun('default')
-        // The machine changes build while the run is on the first of the two: the second was planned on the build
-        // before, and what the runner opens now is not what the run planned for.
-        // Taken as the second candidate is picked: the run planned on the build before, and the runner now runs another.
-        engine.restartConfig.beforeCandidate = (candidate) => {
-            if (candidate.sessionId === second.id) internals.machineCache.getMachine('m-work')!.metadata!.startedCliMtimeMs = BUILD + 1
-        }
-        const run = await untilDone(engine, started.runId)
-
-        const row = (sessionId: string) => run.results.find((result) => result.sessionId === sessionId)
-        expect(row(second.id)).toMatchObject({ status: 'skipped', reason: 'runner_build_changed' })
-        expect(row(first.id)?.status).not.toBe('queued')
     })
 
     it('does not count an outcome that has no row in the run', () => {

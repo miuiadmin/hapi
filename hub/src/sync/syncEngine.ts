@@ -117,6 +117,7 @@ import { EventPublisher, type SyncEventListener } from './eventPublisher'
 import { MachineCache, type Machine } from './machineCache'
 import {
     planRestartSessions,
+    runBuildChanged,
     type MachineView,
     type RestartCandidate,
     type RestartPlan,
@@ -5557,8 +5558,10 @@ export class SyncEngine {
                         this.restartConfig.beforeCandidate?.(candidate)
                         // The build the machine's runner was of when this was planned (or, for a row planned without
                         // one, now): a machine that changed under the run opens what the run did not plan for.
-                        const changedBuild = candidate.buildAtStart !== undefined
-                            && this.getMachineByNamespace(candidate.machineId, run.namespace)?.metadata?.startedCliMtimeMs !== candidate.buildAtStart
+                        const changedBuild = runBuildChanged(
+                            candidate,
+                            this.getMachineByNamespace(candidate.machineId, run.namespace)?.metadata?.startedCliMtimeMs
+                        )
                         if (changedBuild) {
                             console.info(`[restart-all] run=${run.runId} session ${candidate.sessionId}: the runner of ${candidate.machineId} is of another build than the one this run planned on; it is left alone`)
                             this.settleRestartResult(run, run.results.find((row) => row.sessionId === candidate.sessionId), {

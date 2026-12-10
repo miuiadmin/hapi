@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import {
     DEFAULT_RESTART_MAX,
     planRestartSessions,
+    runBuildChanged,
     type MachineView,
     type RestartPlan,
     type RestartPlanInput,
@@ -280,6 +281,17 @@ describe('planRestartSessions — builds', () => {
         // A machine that says nothing of its build leaves the run nothing to compare: no field, no skip.
         const silent = plan({ machines: [machine({ startedCliMtimeMs: null, installedCliMtimeMs: null })] })
         expect(silent.candidates[0]?.buildAtStart).toBeUndefined()
+    })
+})
+
+describe('runBuildChanged', () => {
+    it('is true only for a candidate that planned on a build the runner no longer runs', () => {
+        expect(runBuildChanged({ buildAtStart: 200 }, 201)).toBe(true)
+        expect(runBuildChanged({ buildAtStart: 200 }, 200)).toBe(false)
+        // A machine that could not say its build when the plan was made: there is nothing to compare with.
+        expect(runBuildChanged({}, 201)).toBe(false)
+        // A runner that cannot say its build now: a missing answer does not stop the run.
+        expect(runBuildChanged({ buildAtStart: 200 }, undefined)).toBe(false)
     })
 })
 

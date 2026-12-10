@@ -387,3 +387,14 @@ export function planRestartSessions(input: RestartPlanInput): RestartPlan {
         truncated,
     }
 }
+
+/**
+ * Whether a machine changed build under a run: the run planned on one build and the runner runs another now.
+ *
+ * A candidate planned without a build (a machine that could not say one) is not compared with anything — there would
+ * be nothing to compare against, so the run goes ahead as planned. One with a build is compared with what the runner
+ * says now; a difference means the session would come back on a build the run did not plan for.
+ */
+export function runBuildChanged(candidate: { buildAtStart?: number }, machineBuild: number | null | undefined): boolean {
+    return candidate.buildAtStart !== undefined && typeof machineBuild === 'number' && machineBuild !== candidate.buildAtStart
+}
