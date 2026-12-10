@@ -5578,12 +5578,22 @@ export class SyncEngine {
                         })
                             .then(
                                 (outcome) => this.settleRestartResult(run, result, outcome),
-                                (error: unknown) => this.settleRestartResult(run, result, {
-                                    outcome: 'failed',
-                                    code: (error as { code?: unknown } | null)?.code !== undefined ? String((error as { code?: unknown }).code) : 'restart_failed',
-                                    reason: error instanceof Error ? error.message : String(error),
-                                    ms: 0,
-                                })
+                                (error: unknown) => {
+                                    const code = (error as { code?: unknown } | null)?.code
+                                    // A refusal the caller could have known about is not a failure of the run: the session
+                                    // was restarted a moment ago (`restart_too_soon`) and is left alone, as a skipped row
+                                    // says, rather than reported as something that went wrong.
+                                    if (code === 'restart_too_soon') {
+                                        this.settleRestartResult(run, result, { outcome: 'skipped', reason: 'restart_too_soon', ms: 0 })
+                                        return
+                                    }
+                                    this.settleRestartResult(run, result, {
+                                        outcome: 'failed',
+                                        code: code !== undefined ? String(code) : 'restart_failed',
+                                        reason: error instanceof Error ? error.message : String(error),
+                                        ms: 0,
+                                    })
+                                }
                             )
                             .finally(() => {
                                 onMachine.set(candidate.machineId, (onMachine.get(candidate.machineId) ?? 1) - 1)
