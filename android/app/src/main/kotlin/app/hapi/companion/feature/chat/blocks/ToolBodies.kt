@@ -98,6 +98,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import androidx.compose.material3.Surface
+import app.hapi.companion.feature.chat.TextBudget
+import app.hapi.companion.feature.chat.ToolPageBudget
 
 /**
  * Expanded tool-card body: input rendering per tool kind + the result section
@@ -319,14 +322,231 @@ private fun ToolInputSection(tool: ChatToolCall, basePath: String?) {
     }
 }
 
+// ------------------------------------------------- line diff (Edit / MultiEdit) --
+// Web `EditView.tsx` + `DiffView.tsx`: an edit is shown as a line diff of what
+// it replaces against what it writes — `+N` / `−N` in the header and one row
+// per line, painted with the diff tokens — not as two whole snippets. The
+// rows come from [diffLines], a plain LCS over lines like the `diff`
+// package's `diffLines`; a whole diff larger than the tool page budget is
+// shown a page at a time ([diffPage] over `ToolPageBudget`), as the web's
+// dialog pages its own body.
+
+/** What became of one line: kept, added, or removed. */
+internal enum class DiffLineKind { Same, Added, Removed }
+
+/** One row of a line diff. */
+internal data class DiffLine(val kind: DiffLineKind, val text: String)
+
+/** `+N` / `−N` for a diff header (web `DiffView`'s stat badges). */
+internal data class DiffStats(val additions: Int, val deletions: Int)
+
+internal fun diffStats(rows: List<DiffLine>): DiffStats = DiffStats(
+    additions = rows.count { it.kind == DiffLineKind.Added },
+    deletions = rows.count { it.kind == DiffLineKind.Removed },
+)
+
+/** Web `splitDiffLines`: the document's lines, without the empty tail a final newline leaves. */
+internal fun splitDiffLines(text: String): List<String> {
+    if (text.isEmpty()) return emptyList()
+    val lines = text.split('\n').toMutableList()
+    if (lines.isNotEmpty() && lines.last().isEmpty()) lines.removeAt(lines.lastIndex)
+    return lines.map { it.removeSuffix("\r") }
+}
+
+/** Above this many cells the LCS table is not worth its memory; the middle becomes a replacement. */
+private const val DIFF_MAX_CELLS = 1_000_000L
+
+/**
+ * Web `diffLines(old, new)`: the longest common subsequence of the two
+ * documents' lines, in order. The unchanged head and tail are matched off
+ * first, so an edit touching one hunk of a long file only tables that hunk;
+ * a middle too large to table is reported as its removal and its addition.
+ */
+internal fun diffLines(old: String, new: String): List<DiffLine> {
+    val before = splitDiffLines(old)
+    val after = splitDiffLines(new)
+    var prefix = 0
+    while (prefix < before.size && prefix < after.size && before[prefix] == after[prefix]) prefix++
+    var suffix = 0
+    while (suffix < before.size - prefix && suffix < after.size - prefix &&
+        before[before.size - 1 - suffix] == after[after.size - 1 - suffix]
+    ) {
+        suffix++
+    }
+    val rows = ArrayList<DiffLine>(before.size + after.size)
+    for (index in 0 until prefix) rows += DiffLine(DiffLineKind.Same, before[index])
+    rows += diffMiddle(
+        before.subList(prefix, before.size - suffix),
+        after.subList(prefix, after.size - suffix),
+    )
+    for (index in before.size - suffix until before.size) rows += DiffLine(DiffLineKind.Same, before[index])
+    return rows
+}
+
+private fun diffMiddle(before: List<String>, after: List<String>): List<DiffLine> {
+    if (before.isEmpty()) return after.map { DiffLine(DiffLineKind.Added, it) }
+    if (after.isEmpty()) return before.map { DiffLine(DiffLineKind.Removed, it) }
+    if (before.size.toLong() * after.size.toLong() > DIFF_MAX_CELLS) {
+        return before.map { DiffLine(DiffLineKind.Removed, it) } + after.map { DiffLine(DiffLineKind.Added, it) }
+    }
+    val n = before.size
+    val m = after.size
+    val width = m + 1
+    // `table[i][j]` = the LCS length of before[i..] and after[j..].
+    val table = IntArray((n + 1) * width)
+    for (i in n - 1 downTo 0) {
+        for (j in m - 1 downTo 0) {
+            table[i * width + j] = if (before[i] == after[j]) {
+                table[(i + 1) * width + j + 1] + 1
+            } else {
+                maxOf(table[(i + 1) * width + j], table[i * width + j + 1])
+            }
+        }
+    }
+    val rows = ArrayList<DiffLine>(n + m)
+    var i = 0
+    var j = 0
+    while (i < n && j < m) {
+        when {
+            before[i] == after[j] -> {
+                rows += DiffLine(DiffLineKind.Same, before[i])
+                i++
+                j++
+            }
+            table[(i + 1) * width + j] >= table[i * width + j + 1] -> {
+                rows += DiffLine(DiffLineKind.Removed, before[i])
+                i++
+            }
+            else -> {
+                rows += DiffLine(DiffLineKind.Added, after[j])
+                j++
+            }
+        }
+    }
+    while (i < n) rows += DiffLine(DiffLineKind.Removed, before[i++])
+    while (j < m) rows += DiffLine(DiffLineKind.Added, after[j++])
+    return rows
+}
+
+/** One page of diff rows and where the next page starts. */
+internal data class DiffPage(val rows: List<DiffLine>, val end: Int)
+
+/** The rows from [start] that fit [budget] (`ToolPageBudget`), counted the way the tool text is. */
+internal fun diffPage(rows: List<DiffLine>, start: Int = 0, budget: TextBudget = ToolPageBudget): DiffPage {
+    val from = start.coerceIn(0, rows.size)
+    var end = from
+    var characters = 0
+    while (end < rows.size && end - from < budget.lines) {
+        val length = rows[end].text.length + 2
+        if (end > from && characters + length > budget.characters) break
+        characters += length
+        end++
+    }
+    return DiffPage(rows.subList(from, end), end)
+}
+
+/** Every page up to [pages] of [rows], in order. */
+internal fun diffPages(rows: List<DiffLine>, pages: Int, budget: TextBudget = ToolPageBudget): List<DiffLine> {
+    val shown = ArrayList<DiffLine>(rows.size)
+    var start = 0
+    repeat(pages.coerceAtLeast(1)) {
+        val page = diffPage(rows, start, budget)
+        shown += page.rows
+        start = page.end
+    }
+    return shown
+}
+
 @Composable
 private fun BeforeAfter(old: String, new: String, language: String?) {
+    val rows = remember(old, new) { diffLines(old, new) }
+    InlineDiff(rows)
+}
+
+@Composable
+private fun InlineDiff(rows: List<DiffLine>) {
+    val tokens = MaterialTheme.hapiTokens
+    val stats = remember(rows) { diffStats(rows) }
+    var pages by remember(rows) { mutableStateOf(1) }
+    val shown = remember(rows, pages) { diffPages(rows, pages) }
+    val pageEnd = remember(rows, pages) { diffPage(rows, shown.size).end }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        val emptyLabel = stringResource(R.string.chat_empty_snippet)
-        SectionLabel(stringResource(R.string.chat_before))
-        ToolTextContent(code = old.ifEmpty { emptyLabel }, language = language)
-        SectionLabel(stringResource(R.string.chat_after))
-        ToolTextContent(code = new.ifEmpty { emptyLabel }, language = language)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.testTag("tool-diff-stats"),
+        ) {
+            DiffStat(stats.additions, added = true)
+            DiffStat(stats.deletions, added = false)
+        }
+        Column(modifier = Modifier.fillMaxWidth().testTag("tool-diff")) {
+            if (shown.isEmpty()) {
+                val emptyLabel = stringResource(R.string.chat_empty_snippet)
+                Text(emptyLabel, style = HapiTypography.code, color = MaterialTheme.hapi.hint)
+            }
+            shown.forEach { line -> DiffRow(line) }
+        }
+        if (pageEnd < rows.size) {
+            TextButton(
+                onClick = { pages += 1 },
+                modifier = Modifier.heightIn(min = 48.dp).testTag("tool-diff-more"),
+            ) {
+                Text(stringResource(R.string.chat_diff_more_lines, rows.size - pageEnd), style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
+}
+
+/** Web `DiffView`'s stat badge: `+12` / `-3`, rounded, on the token's own ground. */
+@Composable
+private fun DiffStat(value: Int, added: Boolean) {
+    val tokens = MaterialTheme.hapiTokens
+    Surface(
+        color = if (added) tokens.diffAddedBg else tokens.diffRemovedBg,
+        contentColor = if (added) tokens.diffAddedText else tokens.diffRemovedText,
+        shape = RoundedCornerShape(999.dp),
+    ) {
+        Text(
+            text = (if (added) "+" else "-") + value,
+            style = HapiTypography.caption.copy(fontWeight = FontWeight.Medium, fontSize = 10.sp, lineHeight = 10.sp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp).testTag(
+                if (added) "tool-diff-added" else "tool-diff-removed",
+            ),
+        )
+    }
+}
+
+/** One diff line: its own ground, its sign, then the line itself in the code face. */
+@Composable
+private fun DiffRow(line: DiffLine) {
+    val tokens = MaterialTheme.hapiTokens
+    val background = when (line.kind) {
+        DiffLineKind.Added -> tokens.diffAddedBg
+        DiffLineKind.Removed -> tokens.diffRemovedBg
+        DiffLineKind.Same -> Color.Transparent
+    }
+    val ink = when (line.kind) {
+        DiffLineKind.Added -> tokens.diffAddedText
+        DiffLineKind.Removed -> tokens.diffRemovedText
+        DiffLineKind.Same -> MaterialTheme.hapi.hint
+    }
+    val sign = when (line.kind) {
+        DiffLineKind.Added -> "+"
+        DiffLineKind.Removed -> "-"
+        DiffLineKind.Same -> " "
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(background)
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    ) {
+        Text(
+            text = sign,
+            style = HapiTypography.code.copy(color = ink),
+            modifier = Modifier.widthIn(min = 10.dp),
+        )
+        Text(text = line.text.ifEmpty { " " }, style = HapiTypography.code.copy(color = ink))
     }
 }
 

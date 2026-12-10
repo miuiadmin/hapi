@@ -305,6 +305,13 @@ internal fun ChatScreen(
     val asyncTarget = destination as? LocateTarget.Destination.AsyncQuestion
     val locationVersion = location?.version ?: 0
     val targetMessageId = location.messageAnchorId
+    // The word a search jump carried, with its first hit in the located message
+    // (web `searchTarget`): what the located card paints and scrolls to.
+    val targetSearch = when (val resolved = location) {
+        is LocateTarget.Resolving -> resolved.search
+        is LocateTarget.Applied -> resolved.search
+        else -> null
+    }
     val locatingMessage = targetMessageId != null && location !is LocateTarget.Applied
     val locateFailure = location as? LocateTarget.Failed
     val composerState by viewModel.composer.collectAsState()
@@ -1283,6 +1290,7 @@ internal fun ChatScreen(
                             },
                             waitingRow = threadWaiting,
                             targetMessageId = targetMessageId,
+                            targetSearch = targetSearch,
                             targetVersion = locationVersion,
                             targetScrollPending = (destination as? LocateTarget.Destination.Message)?.blockId != null,
                             onTargetConsumed = { viewModel.consumeLocateTarget(locationVersion) },

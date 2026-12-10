@@ -41,6 +41,7 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,6 +55,9 @@ import coil.compose.AsyncImagePainter
 
 /** Web `BACKDROP_CLICK_MAX_MOVEMENT` (4 px ≈ 4 dp) for backdrop tap-to-close. */
 private val BackdropClickMaxMovement = 4.dp
+
+/** The metadata line's tag (web `data-image-preview-info`): the pixel/byte pair beside the name. */
+const val IMAGE_VIEWER_METADATA_TAG = "image-viewer-metadata"
 
 /** Transient gesture bookkeeping (the web component's pointer refs). */
 private class DragGesture(val pointerId: Long, val start: Offset, val origin: Offset)
@@ -85,11 +89,69 @@ sealed interface ZoomableImageContent {
     data class Decoded(val bitmap: ImageBitmap) : ZoomableImageContent
 }
 
+/**
+ * One gallery entry: what to show, what to call it, and what is known about the
+ * picture before it loads.
+ *
+ * Web `ImagePreview` reads the title bar's metadata off the trigger's data
+ * attributes (`data-image-preview-file-size`, `ImagePreview.tsx:344`) and the
+ * pixel size off the `<img>`'s `naturalWidth`/`naturalHeight` once it has
+ * loaded (`:488-497`). Native has no DOM, so the caller hands over what it
+ * knows — [sizeBytes] — and the viewer itself fills the pixel pair in from the
+ * painter's intrinsic size (see [ZoomableImageViewerDialog]); a value nobody
+ * knows stays null and the line leaves it out rather than printing a zero.
+ */
 @Immutable
 data class ZoomableImage(
     val content: ZoomableImageContent,
     val fileName: String,
+    val sizeBytes: Long? = null,
 )
+
+/**
+ * The metadata line under the viewer's file name (web `imageMetadata`,
+ * `ImagePreview.tsx:320-325`): the pixel size, then the byte size, middle dot
+ * between — and only the halves that are known. Nothing known is `null`, which
+ * draws no line at all (web `{imageMetadata ? … : null}`).
+ */
+fun imageMetadataLine(dimensions: String?, size: String?): String? =
+    listOfNotNull(dimensions?.takeIf { it.isNotBlank() }, size?.takeIf { it.isNotBlank() })
+        .joinToString(" · ")
+        .ifEmpty { null }
+
+/**
+ * `1920 × 1080 px` for a pixel size; null when either side is unknown or not a
+ * positive count (a painter that failed to report a size leaves the line out).
+ * Web writes the same product in the same order, unit included.
+ */
+fun imageDimensionsText(widthPx: Int?, heightPx: Int?): String? {
+    if (widthPx == null || heightPx == null || widthPx <= 0 || heightPx <= 0) return null
+    return "$widthPx × $heightPx px"
+}
+
+/**
+ * `1.2 KB` / `640 B` / `2 MB` — web `formatFileSize` (`lib/file-metadata.ts`),
+ * which the image viewer and the files list share. The wires' own formatter lives
+ * in `feature/files/FilesUi.kt`; this copy keeps the shared UI layer free of a
+ * feature dependency, and the two are held to the same output by test.
+ */
+fun imageFileSizeText(bytes: Long?): String? {
+    if (bytes == null || bytes < 0) return null
+    if (bytes < 1024) return "$bytes B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var value = bytes.toDouble()
+    var unit = -1
+    while (value >= 1024 && unit < units.size - 1) {
+        value /= 1024
+        unit += 1
+    }
+    val formatted = if (value >= 10) {
+        kotlin.math.round(value).toLong().toString()
+    } else {
+        String.format(java.util.Locale.US, "%.1f", value).removeSuffix(".0")
+    }
+    return "$formatted ${units[unit]}"
+}
 
 /**
  * Full-screen zoomable image viewer, the Android take on web
@@ -102,6 +164,11 @@ data class ZoomableImage(
  * `galleryId`; that registry has no Android equivalent, so callers pass the
  * [images] list and [initialIndex] explicitly (single-image call sites pass
  * one entry and get no paging chrome, matching the 1-image web gallery).
+ *
+ * The title bar also says what the picture is — `1920 × 1080 px · 1.2 MB`
+ * (web `ImagePreview.tsx:320-325`, `:404-418`): [ZoomableImage.sizeBytes] from
+ * the caller, the pixel pair measured here once the bitmap lands
+ * ([imageDimensionsText]), and nothing at all when neither is known.
  */
 @Composable
 fun ZoomableImageViewerDialog(
@@ -115,7 +182,11 @@ fun ZoomableImageViewerDialog(
     var offset by remember { mutableStateOf(Offset.Zero) }
     var intrinsic by remember { mutableStateOf<Size?>(null) }
 
-    val current = images[index]
+    // A gallery collected from a live document can grow while it is open; the
+    // shown entry is clamped rather than trusted, so an append never throws and
+    // a shrink lands on the last picture instead of an empty frame.
+    val shown = index.coerceIn(0, images.lastIndex)
+    val current = images[shown]
     LaunchedEffect(current) {
         intrinsic = when (val content = current.content) {
             is ZoomableImageContent.Decoded ->
@@ -123,6 +194,24 @@ fun ZoomableImageViewerDialog(
             is ZoomableImageContent.Loaded -> null
         }
     }
+    // Web `ImagePreview` measures the `<img>` once it loads and prints
+    // `naturalWidth × naturalHeight` beside the file size; native measures the
+    // painter ([intrinsic], which the gestures already need) and backfills the
+    // same pair, so a size nobody supplied still appears after the first frame
+    // and a failed load simply has none.
+    val loadedPx = remember(intrinsic) {
+        intrinsic?.takeIf { it.width > 0f && it.height > 0f }
+            ?.let { size ->
+                imageDimensionsText(
+                    widthPx = size.width.toInt(),
+                    heightPx = size.height.toInt(),
+                )
+            }
+    }
+    val metadata = imageMetadataLine(
+        dimensions = loadedPx,
+        size = imageFileSizeText(current.sizeBytes),
+    )
 
     fun resetView() {
         scale = 1f
@@ -151,11 +240,12 @@ fun ZoomableImageViewerDialog(
         ) {
             ZoomableTitleBar(
                 fileName = current.fileName,
-                index = index,
+                metadata = metadata,
+                index = shown,
                 count = images.size,
                 scale = scale,
-                onPrev = { showImage(index - 1) },
-                onNext = { showImage(index + 1) },
+                onPrev = { showImage(shown - 1) },
+                onNext = { showImage(shown + 1) },
                 onZoomOut = { scale = ImageViewerMath.zoomBy(scale, -ImageViewerMath.SCALE_STEP) },
                 onZoomIn = { scale = ImageViewerMath.zoomBy(scale, ImageViewerMath.SCALE_STEP) },
                 onReset = { resetView() },
@@ -383,6 +473,7 @@ private fun LoadedImage(
 @Composable
 private fun ZoomableTitleBar(
     fileName: String,
+    metadata: String?,
     index: Int,
     count: Int,
     scale: Float,
@@ -411,6 +502,19 @@ private fun ZoomableTitleBar(
                 .weight(1f)
                 .padding(horizontal = 8.dp),
         )
+        // Web puts the pair in `imageMetadata` beside the name (`:404-418`),
+        // hidden only on a phone-width viewport where the name takes the row.
+        if (metadata != null) {
+            Text(
+                text = metadata,
+                color = Color.White.copy(alpha = 0.6f),
+                fontSize = 12.sp,
+                maxLines = 1,
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .testTag(IMAGE_VIEWER_METADATA_TAG),
+            )
+        }
         if (count > 1) {
             IconButton(onClick = onPrev, enabled = index > 0) {
                 Icon(

@@ -56,6 +56,83 @@ import app.hapi.protocol.chat.NotifySummaryParser
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import app.hapi.companion.feature.chat.SearchMatchTarget
+import app.hapi.companion.feature.chat.searchMatchRanges
+
+// ── the transcript's tail, and a search jump's word ─────────────────────────
+
+/**
+ * Block ids the agent is still writing — the transcript's live tail (web
+ * `reasoning.tsx` `status.type === 'running'`). The transcript names the
+ * assistant's trailing reasoning part here while its turn is on; nothing is
+ * listed once the turn ends.
+ */
+internal val LocalStreamingBlocks = staticCompositionLocalOf<Set<String>> { emptySet() }
+
+/**
+ * The word a search jump carried and where it first hits the located message
+ * (web `HappyThread` `searchTarget`). Provided for that one card only; every
+ * other block reads null and draws its text as it always does.
+ */
+internal val LocalSearchMatch = staticCompositionLocalOf<SearchMatchTarget?> { null }
+
+/**
+ * Where the painted word landed, in root coordinates: the transcript scrolls
+ * the match into view (`scrollIntoView` there). Null when nobody listens.
+ */
+internal val LocalSearchWordAnchor = staticCompositionLocalOf<((yInRoot: Float) -> Unit)?> { null }
+
+/** The text with the search runs, and the first run (what a reader is scrolled to). */
+internal data class HighlightedText(val text: AnnotatedString, val first: IntRange)
+
+/**
+ * Web `HappyThread`'s match highlight: every occurrence of [query] painted on
+ * the search background. Occurrences inside [excluded] — text drawn by the
+ * code renderer, which cannot carry a span here — are left alone, so a hit
+ * that only lands in a code fence paints nothing and the located card's own
+ * outline says where it is.
+ */
+internal fun highlightSearchMatches(
+    source: AnnotatedString,
+    query: String,
+    excluded: List<IntRange>,
+    background: Color,
+    foreground: Color?,
+): HighlightedText? {
+    val ranges = searchMatchRanges(source.text, query, excluded)
+    if (ranges.isEmpty()) return null
+    val style = SpanStyle(background = background, color = foreground ?: Color.Unspecified)
+    val painted = buildAnnotatedString {
+        append(source)
+        ranges.forEach { range -> addStyle(style, range.first, range.last + 1) }
+    }
+    return HighlightedText(painted, ranges.first())
+}
+
+/** Web `ShimmerDot`: the pulse beside "Reasoning" while its part is still being written. */
+@Composable
+internal fun StreamingPulseDot(modifier: Modifier = Modifier, tint: Color) {
+    val transition = rememberInfiniteTransition(label = "reasoning-pulse")
+    val alpha by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.2f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 900), RepeatMode.Reverse),
+        label = "reasoning-pulse-alpha",
+    )
+    Box(modifier.size(6.dp).clip(CircleShape).background(tint.copy(alpha = alpha)).testTag("reasoning-streaming"))
+}
 
 /** Assistant prose: full-width markdown (strips/renders AGENT_NOTIFY_SUMMARY per hub setting). */
 @Composable
@@ -68,7 +145,12 @@ fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
     val footerSummary = if (showSummary) split?.summary else null
     Column(modifier = modifier.fillMaxWidth()) {
         if (displayMarkdown.isNotEmpty() || footerSummary == null) {
-            Markdown(text = displayMarkdown, modifier = Modifier.fillMaxWidth())
+            // The assistant's prose is the reader's to select and copy in part
+            // (web `markdown-text`, an ordinary selectable body): links keep
+            // their own taps inside it, and nothing outside it is wrapped.
+            SelectionContainer(modifier = Modifier.testTag("agent-text-selectable")) {
+                Markdown(text = displayMarkdown, modifier = Modifier.fillMaxWidth())
+            }
         }
         footerSummary?.let { summary ->
             NotifySummaryFooter(summary = summary)
@@ -160,8 +242,13 @@ internal fun NotifySummaryFooter(summary: NotifySummary, modifier: Modifier = Mo
  * at 12px from the rule and 14 from the sides, in the foreground color like
  * any other Markdown, in a box at most 60% of the window high that scrolls
  * inside. The initial fold follows the Chat settings `reasoningCollapsed`
- * preference. (The web adds a pulsing dot there while the part streams;
- * Android's block does not know yet whether it is streaming.)
+ * preference.
+ *
+ * A part the agent is still writing is the web's live card: it opens itself
+ * while it streams, wears the pulsing dot beside its title, and keeps its
+ * own tail in view as the text grows. A reader who folds it by hand keeps it
+ * folded — streaming never forces it open again — and once the turn ends the
+ * card goes quiet: no dot, no auto-open, no inner follow.
  */
 @Composable
 fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Modifier) {
@@ -170,7 +257,20 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
     // (stack Chat settings `reasoningCollapsed`; Android ships collapsed).
     val chatSettings = LocalChatSettings.current
     val interactions = LocalChatInteractions.current
+    val streaming = block.id in LocalStreamingBlocks.current
     var expanded by rememberSaveable(block.id) { mutableStateOf(chatSettings.reasoningCollapsed.not()) }
+    // The reader's own fold, remembered for this block: while it is set the
+    // live card stays shut (`reasoningCollapsed` in the web's effect).
+    var foldedByReader by rememberSaveable(block.id) { mutableStateOf(false) }
+    // Whether the card follows its tail: on when it opens itself, off once
+    // the reader drags it away from the bottom.
+    var followsTail by remember(block.id) { mutableStateOf(true) }
+    LaunchedEffect(streaming, foldedByReader) {
+        // web: `if (!isStreaming) return; const nextOpen = !reasoningCollapsed; setIsOpen(nextOpen)`.
+        if (!streaming || foldedByReader) return@LaunchedEffect
+        expanded = true
+        followsTail = true
+    }
     LaunchedEffect(block.id, expanded) {
         if (expanded) interactions?.ensureFullMessage?.invoke(block.id)
     }
@@ -181,6 +281,19 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
     // web: `max-h-[60vh]` — three fifths of the window.
     val bodyMaxHeight = with(LocalDensity.current) {
         LocalWindowInfo.current.containerSize.height.toDp() * 0.6f
+    }
+    val bodyScroll = rememberScrollState()
+    // A finger on the card is the reader taking the inside over: the follow
+    // stops until they put it back at the bottom.
+    LaunchedEffect(bodyScroll, streaming, expanded) {
+        bodyScroll.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) followsTail = false
+        }
+    }
+    // web `useLayoutEffect`: a live card holds its tail while the text grows.
+    LaunchedEffect(streaming, expanded, block.text, followsTail) {
+        if (!streaming || !expanded || !followsTail) return@LaunchedEffect
+        bodyScroll.scrollTo(bodyScroll.maxValue)
     }
 
     // web: `aui-reasoning-group my-3 rounded-2xl bg-[var(--app-reasoning-bg)]`.
@@ -198,7 +311,12 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(role = Role.Button) { expanded = !expanded }
+                .clickable(role = Role.Button) {
+                    val next = !expanded
+                    expanded = next
+                    foldedByReader = !next
+                    if (next) followsTail = true
+                }
                 .semantics { stateDescription = stateLabel }
                 .padding(horizontal = 14.dp, vertical = 10.dp)
                 .testTag("reasoning-toggle"),
@@ -215,6 +333,10 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
                 color = hint,
             )
+            // web: `{isStreaming && <span className="ml-1 …"><ShimmerDot /></span>}`.
+            if (streaming) {
+                StreamingPulseDot(modifier = Modifier.padding(start = 4.dp), tint = hint)
+            }
         }
         if (expanded) {
             // web `aui-reasoning-scroll`: `border-t px-3.5 py-3` — the rule
@@ -224,7 +346,7 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = bodyMaxHeight)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(bodyScroll),
             ) {
                 Column(
                     modifier = Modifier

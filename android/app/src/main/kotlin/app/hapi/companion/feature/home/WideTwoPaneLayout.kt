@@ -47,12 +47,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.Routes
+import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.protocol.wire.Machine
 
 const val WIDE_WORKSPACE_MIN_WIDTH_DP = 840
 const val WIDE_FILES_PANEL_MIN_WIDTH_DP = 1200
@@ -217,6 +219,48 @@ const val WIDE_FILES_PANEL_RESIZER_TAG = "wide-files-panel-resizer"
 
 /** The file open in the wide workspace's third column (`null` shows the browser). */
 data class WideFilesPanelPreview(val sessionId: String, val path: String, val staged: Boolean?)
+
+/**
+ * True when this hub has something to browse: a machine that announced a
+ * workspace root. Web `HomePage`/`SessionsIndexPage` offer "Browse directories"
+ * under exactly that condition; the phone list, the wide sidebar, the empty
+ * wide pane and the sheet's shortcut all ask it here, so the entry can never
+ * appear in one place and not another.
+ */
+fun canBrowseDirectories(machines: List<Machine>): Boolean =
+    machines.any { RemoteDirectoryPath.workspaceRoots(it).isNotEmpty() }
+
+/** What a back press in the wide third column does. */
+enum class WidePanelBack {
+    /** Back to the column's own browser (the file was picked there). */
+    BROWSER,
+
+    /** Out of the column entirely, to the chat that cited the file. */
+    CLOSE_PANEL,
+}
+
+/**
+ * Where back goes from the file standing in the third column.
+ *
+ * A file picked in the column's own browser backs out to that browser, as web
+ * `SessionDetailRoute`'s `file` ⇄ `files` pair does. A file the *chat* opened
+ * has no browser step behind it: the reader went chat → file, so back returns
+ * to the chat (and the column closes), never to a browser they never visited.
+ */
+fun widePanelBackFrom(fromChatReference: Boolean): WidePanelBack =
+    if (fromChatReference) WidePanelBack.CLOSE_PANEL else WidePanelBack.BROWSER
+
+/** A chat citation opening into the wide third column instead of a full-pane route. */
+data class WideChatFileOpen(val sessionId: String, val preview: WideFilesPanelPreview)
+
+/**
+ * The `onOpenFile` decision of the chat (web `router.tsx:633-672`): with the
+ * wide workspace's third column available, a citation opens *in that column*
+ * — the chat stays where it is, no full-screen route is pushed — and otherwise
+ * it keeps its own page. Null means "push the file route".
+ */
+fun wideChatFileOpen(wideFilesPanel: Boolean, sessionId: String, path: String): WideChatFileOpen? =
+    if (!wideFilesPanel) null else WideChatFileOpen(sessionId, WideFilesPanelPreview(sessionId, path, null))
 
 /**
  * The wide workspace: session sidebar, the routed page, and — when a session's
@@ -412,10 +456,22 @@ fun WideFilesPanelBody(
     }
 }
 
+/**
+ * The empty right-hand pane of the wide workspace on `/sessions` (web
+ * `SessionsIndexPage`, `router.tsx:505-532`): rather than leaving half the
+ * screen blank beside the rail, say what the pane is for and offer the two ways
+ * out of it — a new session, and the directory browser when this hub has a
+ * machine to browse.
+ *
+ * [onBrowse] is the same gate the phone list and the wide sidebar use
+ * ([canBrowseDirectories]) handed in already resolved: null draws no button,
+ * exactly as the web's `/browse` link only exists on that page.
+ */
 @Composable
 fun WideEmptySessionPane(
     onNewSession: () -> Unit,
     modifier: Modifier = Modifier,
+    onBrowse: (() -> Unit)? = null,
 ) {
     val tokens = MaterialTheme.hapiTokens
     Box(
@@ -458,11 +514,24 @@ fun WideEmptySessionPane(
                 color = MaterialTheme.hapi.hint,
                 textAlign = TextAlign.Center,
             )
-            HapiButton(
-                label = stringResource(R.string.sessions_wide_new_session),
-                onClick = onNewSession,
-                variant = HapiButtonVariant.Filled,
-            )
+            // Web: the two buttons share one row, `gap-2`.
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                HapiButton(
+                    label = stringResource(R.string.sessions_wide_new_session),
+                    onClick = onNewSession,
+                    variant = HapiButtonVariant.Filled,
+                )
+                if (onBrowse != null) {
+                    HapiButton(
+                        label = stringResource(R.string.sessions_wide_browse),
+                        onClick = onBrowse,
+                        variant = HapiButtonVariant.Outline,
+                    )
+                }
+            }
         }
     }
 }

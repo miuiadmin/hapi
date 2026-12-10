@@ -98,8 +98,16 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import androidx.compose.runtime.CompositionLocalProvider
+import app.hapi.companion.feature.chat.blocks.LocalSearchMatch
+import app.hapi.companion.feature.chat.blocks.LocalSearchWordAnchor
+import app.hapi.companion.feature.chat.blocks.LocalStreamingBlocks
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val HISTORY_KEY = "chat-history-control"
+
+/** Where a search jump's word lands in the window: a third down from the top (web `scrollIntoView`). */
+private const val SEARCH_WORD_ANCHOR_FRACTION = 0.32f
 
 private data class TranscriptItem(val block: VisibleChatBlock) {
     val id: String get() = block.stableId
@@ -232,6 +240,8 @@ internal fun ChatTranscript(
     waitingRow: ThreadWaitingRow? = null,
     onOpenWaitingActions: (() -> Unit)? = null,
     targetMessageId: String? = null,
+    /** The word that jump carried and where it first hits the located message (web `searchTarget`). */
+    targetSearch: SearchMatchTarget? = null,
     targetVersion: Int = 0,
     targetScrollPending: Boolean = true,
     onTargetConsumed: () -> Unit = {},
@@ -261,6 +271,14 @@ internal fun ChatTranscript(
         mutableStateOf<LocateBounds?>(null)
     }
     var viewportTop by remember(listState) { mutableStateOf<Float?>(null) }
+    // Where the highlighted word landed, in root coordinates (web `scrollIntoView`).
+    var wordAnchorY by remember(state.sessionId, targetMessageId, targetVersion) { mutableStateOf<Float?>(null) }
+    // The assistant's live tail: its trailing reasoning part, while the turn is on
+    // (`reasoning.tsx` `isStreaming`). Nothing is live once the turn ends.
+    val streamingBlocks = remember(state.blocks, state.header.thinking) {
+        if (!state.header.thinking) emptySet()
+        else state.blocks.lastOrNull()?.takeIf { it is AgentReasoningBlock }?.let { setOf(it.stableId) } ?: emptySet()
+    }
     val heights = remember(state.sessionId) { mutableMapOf<String, Int>() }
     // The history row's own height, as last laid out (the 1px anchor while it draws nothing).
     var historyHeight by remember(state.sessionId) { mutableIntStateOf(0) }
@@ -523,6 +541,18 @@ internal fun ChatTranscript(
         val initial = measurements.first()
         if (!targetPending || targetCancelled || isDragged) return@LaunchedEffect
         if (abs(initial.scrollBy) >= 1f) locateScroll { listState.scrollBy(initial.scrollBy) }
+        // Web `searchTarget`'s `scrollIntoView`: the word the search found is
+        // what the reader came for, so the card's own centring is followed by
+        // one correction that puts the painted word in the upper third.
+        if (targetSearch?.active == true) {
+            val wordY = withTimeoutOrNull(1_000) { snapshotFlow { wordAnchorY }.filterNotNull().first() }
+            val top = viewportTop
+            if (wordY != null && top != null && !targetCancelled && !isDragged) {
+                val viewportHeight = listState.layoutInfo.viewportSize.height
+                val delta = wordY - (top + viewportHeight * SEARCH_WORD_ANCHOR_FRACTION)
+                if (abs(delta) >= 1f) locateScroll { listState.scrollBy(delta) }
+            }
+        }
         if (targetCancelled || isDragged) return@LaunchedEffect
         targetHandled = true
         onTargetConsumed()
@@ -545,6 +575,9 @@ internal fun ChatTranscript(
     }
 
     Box(modifier.fillMaxSize()) {
+        // Only the assistant's trailing reasoning part is live; every other
+        // card reads an empty set and draws itself as it always does.
+        CompositionLocalProvider(LocalStreamingBlocks provides streamingBlocks) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().testTag("chat-transcript").drawWithContent {
@@ -598,6 +631,13 @@ internal fun ChatTranscript(
                 }
             }
             itemsIndexed(rows, key = { _, row -> row.key }, contentType = { _, row -> row.block.contentKind }) { index, row ->
+                // The located row is the only one a search word paints and the
+                // only one that reports where its painted word landed.
+                val rowSearch = targetSearch?.takeIf { targetRow?.key == row.key }
+                CompositionLocalProvider(
+                    LocalSearchMatch provides rowSearch,
+                    LocalSearchWordAnchor provides if (rowSearch == null) null else { y: Float -> wordAnchorY = y },
+                ) {
                 rowState.SaveableStateProvider(row.key) {
                     // The web stacks the parts of one message with nothing between
                     // them — a tool part brings its own 4px (`py-1`) — and puts
@@ -730,6 +770,7 @@ internal fun ChatTranscript(
                         }
                     }
                 }
+                }
             }
             pending?.let { waiting ->
                 item(key = waiting.presentationKey, contentType = waiting.block.contentKind) {
@@ -757,6 +798,7 @@ internal fun ChatTranscript(
                     }
                 }
             }
+        }
         }
         // Web: the count pill shows whenever something is unseen
         // (`NewMessagesIndicator`); the plain button shows only while nothing

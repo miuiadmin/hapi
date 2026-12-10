@@ -61,6 +61,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** Sessions whose metadata carries no machine id group under this filter id. */
@@ -105,6 +106,12 @@ data class SessionRowUi(
      * [ContentHitUi.messageQuery].
      */
     val contentHit: ContentHitUi? = null,
+    /**
+     * A reopen is in flight for this row (web `restoring`): its trailing time
+     * gives way to a spinner, its menu's Reopen waits, and its directory
+     * group stays open so the spinner is seen.
+     */
+    val reopening: Boolean = false,
 ) {
     val id: String get() = summary.id
     val presence: SessionPresence get() = SessionPresence.of(summary)
@@ -401,6 +408,28 @@ private data class SelectionSnapshot(
     val searchMode: SessionSearchMode = SessionSearchMode.METADATA,
     val contentSearch: ContentSearchState = ContentSearchState.Idle,
     val searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
+    /**
+     * Folds made while a lens forces the groups open (web
+     * `filterCollapseOverrides`): temporary by design — they are dropped when
+     * the lens goes off, so the saved folds come back.
+     */
+    val filterOverrides: Map<String, Boolean> = emptyMap(),
+)
+
+/** The display-side inputs beside the selection (folds, group settings, lenses). */
+private data class DisplaySnapshot(
+    val overrides: Map<String, Boolean>,
+    val groupDisplay: GroupDisplaySettings,
+    val activeSessionsOnly: Boolean,
+    val filterOverrides: Map<String, Boolean>,
+)
+
+/** The sheet's own conditions: the two lenses that filter rows after the list is built. */
+private data class SheetSnapshot(
+    val workingOnly: Boolean,
+    val scratchlistOnly: Boolean,
+    val scratchlistStatus: ScratchlistStatus,
+    val reopeningIds: Set<String>,
 )
 
 /** Search-box inputs that travel together (scope, match mode, text, content state). */
@@ -569,6 +598,13 @@ class SessionListViewModel(
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
     private val unreadOnly = MutableStateFlow(false)
+    /**
+     * Reopens in flight, by the id the reopen was started with (web
+     * `reopeningSessionIds`). A second tap on the same row finds its id here
+     * and sends nothing; the entry is removed with that same id at the end,
+     * whatever id the hub answers with.
+     */
+    private val reopeningIds = MutableStateFlow<Set<String>>(emptySet())
     private val workingOnly = MutableStateFlow(false)
     private val scratchlistOnly = MutableStateFlow(false)
     private val scratchlistStatus = MutableStateFlow<ScratchlistStatus>(ScratchlistStatus.Idle)
@@ -592,6 +628,14 @@ class SessionListViewModel(
     /** Counts the minutes while any job runs: a job turns stale with no event to tell, so what floats is worked out again on each tick. */
     private val clockTick = MutableStateFlow(0L)
     private val collapseOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+
+    /**
+     * Group folds made while a lens (unread-only, Archived) forces the groups
+     * open — web `filterCollapseOverrides`. Never written to the store: the
+     * lenses are temporary reads of the list, so their folds go with them and
+     * the saved folds are what the list shows again.
+     */
+    private val filterCollapseOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     private val groupDisplay = MutableStateFlow(GroupDisplaySettings())
     private val isRefreshing = MutableStateFlow(false)
     private val isOffline = MutableStateFlow(false)
@@ -964,6 +1008,26 @@ class SessionListViewModel(
                 if (stored != null) unreadOnly.value = stored
             }
         }
+        // The machine pick (web `hapi-session-list-machine-filter`): restored
+        // before the first list is built, so a list the operator narrowed
+        // last time opens narrowed instead of flashing All. A pick no machine
+        // answers falls back to All in the invalidator below.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            orderStore.machineFilter.distinctUntilChanged().collect { stored ->
+                if (stored != null) machineFilter.value = stored
+            }
+        }
+        // A lens's temporary folds belong to that lens: the moment neither
+        // lens is on, the saved folds are what the headers read again.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            combine(statusFilter, unreadOnly) { status, unread -> status to unread }
+                .distinctUntilChanged()
+                .collect { (status, unread) ->
+                    if (!isFilterForcingGroupsOpen(status, unread) && filterCollapseOverrides.value.isNotEmpty()) {
+                        filterCollapseOverrides.value = emptyMap()
+                    }
+                }
+        }
         // Display settings drive the list's three list preferences; tests and
         // previews construct without them and keep the defaults.
         // Undispatched, so that a first value is there before anything else
@@ -1023,9 +1087,16 @@ class SessionListViewModel(
             combine(sessionStore.sessions, machineFilter) { _, filter -> filter }.collect { selected ->
                 // Validate against the current snapshot, not an older combined
                 // emission that may have queued before the user selected a row.
-                val ids = sessionStore.sessions.value.map { it.metadata?.machineId ?: UNKNOWN_MACHINE_ID }.toSet()
+                // An empty snapshot is "not loaded yet", never "the machine is
+                // gone": a pick restored from the store must survive until
+                // there is a list to answer it.
+                val sessions = sessionStore.sessions.value
+                if (sessions.isEmpty()) return@collect
+                val ids = sessions.map { it.metadata?.machineId ?: UNKNOWN_MACHINE_ID }.toSet()
                 if (selected != null && (ids.size < 2 || selected !in ids)) {
-                    machineFilter.compareAndSet(selected, null)
+                    // A stale pick falls back to All — and stays that way: the
+                    // store is told, so the next launch does not try it again.
+                    setMachineFilter(null)
                 }
             }
         }
@@ -1089,27 +1160,30 @@ class SessionListViewModel(
                 SearchSelection(filter, query, selected, mode, content, match)
             },
             combine(
-                combine(collapseOverrides, groupDisplay) { overrides, display -> overrides to display },
+                combine(collapseOverrides, groupDisplay, filterCollapseOverrides) { overrides, display, filter ->
+                    DisplaySnapshot(overrides, display, activeSessionsOnly = false, filterOverrides = filter)
+                },
                 showActiveSessionsOnly,
-            ) { (overrides, display), displayActiveOnly ->
-                Triple(overrides, display, displayActiveOnly)
+            ) { display, displayActiveOnly ->
+                display.copy(activeSessionsOnly = displayActiveOnly)
             },
             combine(statusFilter, unreadOnly) { status, unread ->
                 status to unread
             },
-        ) { search, (overrides, display, displayActiveOnly), (status, unread) ->
+        ) { search, display, (status, unread) ->
             SelectionSnapshot(
                 search.machineFilter,
                 search.query,
                 search.selectedSessionId,
-                overrides,
-                display,
-                displayActiveOnly,
+                display.overrides,
+                display.groupDisplay,
+                display.activeSessionsOnly,
                 status,
                 unread,
                 search.searchMode,
                 search.contentSearch,
                 search.searchMatchMode,
+                display.filterOverrides,
             )
         },
         // Chrome quad carries the transient date-range lens alongside the
@@ -1149,12 +1223,11 @@ class SessionListViewModel(
         }.combine(smoothIndicators) { lenses, smooth ->
             lenses.copy(smoothIndicators = smooth)
         }.combine(
-            combine(workingOnly, scratchlistOnly, scratchlistStatus) { working, scratchOnly, scratchStates ->
-                Triple(working, scratchOnly, scratchStates)
+            combine(workingOnly, scratchlistOnly, scratchlistStatus, reopeningIds) { working, scratchOnly, scratchStates, reopening ->
+                SheetSnapshot(working, scratchOnly, scratchStates, reopening)
             },
-        ) { lenses, (working, scratchOnly, scratchStates) ->
-            lenses to Triple(working, scratchOnly, scratchStates)
-        }.combine(clockTick) { pair, _ -> pair },
+        ) { lenses, sheet -> lenses to sheet }
+            .combine(clockTick) { pair, _ -> pair },
         // The persisted order and the bots list ride together as the fifth
         // source: the group menu's archive-all counts exclude the home chats
         // of bots that still live somewhere, and the bots list moves on its
@@ -1162,8 +1235,10 @@ class SessionListViewModel(
         // snapshotted, and a refresh alone re-derives the counts without
         // waiting for a session to move.
         combine(orderStore.order, botListState) { order, bots -> order to bots },
-    ) { (sessions, machines, lastSeen), selection, chrome, (lenses, extraFilters), (order, bots) ->
-        val (workingOnlyFlag, scratchOnlyFlag, scratchStates) = extraFilters
+    ) { (sessions, machines, lastSeen), selection, chrome, (lenses, sheet), (order, bots) ->
+        val workingOnlyFlag = sheet.workingOnly
+        val scratchOnlyFlag = sheet.scratchlistOnly
+        val scratchStates = sheet.scratchlistStatus
         val botOwnedIds = liveBotHomeSessionIds(bots)
         val archivableCounts = buildArchivableGroupCounts(sessions, botOwnedIds)
         buildUiState(
@@ -1198,6 +1273,8 @@ class SessionListViewModel(
             searchMatchMode = selection.searchMatchMode,
             contentSearch = selection.contentSearch,
             smoothIndicators = lenses.smoothIndicators,
+            filterOverrides = selection.filterOverrides,
+            reopeningIds = sheet.reopeningIds,
         ).copy(
             lastRefreshedAt = chrome.lastRefreshedAt,
             connectionStatus = chrome.connectionStatus,
@@ -1308,8 +1385,15 @@ class SessionListViewModel(
         }
     }
 
+    /**
+     * The machine chip (web `setMachineFilter`): narrows the list and — P6k —
+     * persists the pick, so a reopened app lists the same machine (the web's
+     * localStorage key). Null is All, stored as the absent key.
+     */
     fun setMachineFilter(machineId: String?) {
-        machineFilter.value = machineId
+        val next = machineId?.takeIf { it.isNotBlank() }
+        machineFilter.value = next
+        scope.launch { runCatching { orderStore.setMachineFilter(next) } }
     }
 
     /** Re-evaluate local dates on timezone broadcasts and foreground resume, even offline. */
@@ -1376,6 +1460,11 @@ class SessionListViewModel(
         val section = uiState.value.sections.firstOrNull {
             it.kind == SessionSectionKind.DIRECTORY && it.key == key
         } ?: return
+        // A lens that forces the groups open (unread-only, Archived) owns its
+        // own folds: they are what the header renders under that lens, and
+        // they go with it — the saved folds are never written from here while
+        // one is on, so leaving the lens restores what the operator had.
+        val filterActive = isFilterForcingGroupsOpen(statusFilter.value, unreadOnly.value)
         val next = !isGroupCollapsed(
             key = key,
             rows = section.rows,
@@ -1385,7 +1474,13 @@ class SessionListViewModel(
             // header renders from.
             searching = uiState.value.searchQuery.isNotBlank(),
             overrides = collapseOverrides.value,
+            filterActive = filterActive,
+            filterOverrides = filterCollapseOverrides.value,
         )
+        if (filterActive) {
+            filterCollapseOverrides.value = filterCollapseOverrides.value + (key to next)
+            return
+        }
         collapseOverrides.value = collapseOverrides.value + (key to next)
         val prefs = groupCollapsePrefs ?: return
         scope.launch { runCatching { prefs.setOverride(hubKey, key, next) } }
@@ -1542,7 +1637,12 @@ class SessionListViewModel(
     /** Reset the list's filter conditions without changing the search or the order. */
     fun clearFilters() {
         clearFilterState()
-        scope.launch { runCatching { orderStore.replaceFilters(status = null, unreadOnly = false) } }
+        scope.launch {
+            runCatching {
+                orderStore.replaceFilters(status = null, unreadOnly = false)
+                orderStore.setMachineFilter(null)
+            }
+        }
     }
 
     private fun clearFilterState() {
@@ -1568,7 +1668,10 @@ class SessionListViewModel(
         scope.launch {
             orderStore.setSort(SessionListOrder.Default.sort)
             orderStore.setActiveFirst(SessionListOrder.Default.activeFirst)
-            runCatching { orderStore.replaceFilters(status = null, unreadOnly = false) }
+            runCatching {
+                orderStore.replaceFilters(status = null, unreadOnly = false)
+                orderStore.setMachineFilter(null)
+            }
         }
     }
 
@@ -2100,6 +2203,9 @@ class SessionListViewModel(
      * and other failures surface on [errors] via [formatReopenError].
      */
     fun reopenSession(sessionId: String) {
+        // A second tap while the hub is still answering is not a second
+        // request (web `isSessionReopening`): the row spins, its menu waits.
+        if (!reopeningIds.compareAndSetToAdd(sessionId)) return
         scope.launch {
             try {
                 _reopened.tryEmit(sessionStore.reopenSession(sessionId).sessionId)
@@ -2107,7 +2213,20 @@ class SessionListViewModel(
                 throw cancellation
             } catch (error: Exception) {
                 _errors.tryEmit(SessionListError.ReopenFailed(sessionId, formatReopenError(error), hubNeverAnswered(error)))
+            } finally {
+                // The id the reopen was started with, not the one the hub may
+                // answer with: a superseding id was never a key here.
+                reopeningIds.update { it - sessionId }
             }
+        }
+    }
+
+    /** Adds [sessionId] unless it is already in flight; false when it was (the caller sends nothing). */
+    private fun MutableStateFlow<Set<String>>.compareAndSetToAdd(sessionId: String): Boolean {
+        while (true) {
+            val current = value
+            if (sessionId in current) return false
+            if (compareAndSet(current, current + sessionId)) return true
         }
     }
 
@@ -2145,6 +2264,8 @@ class SessionListViewModel(
         searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
         contentSearch: ContentSearchState = ContentSearchState.Idle,
         smoothIndicators: Boolean = true,
+        filterOverrides: Map<String, Boolean> = emptyMap(),
+        reopeningIds: Set<String> = emptySet(),
     ): SessionListUiState {
         val names = machines.mapNotNull { machine ->
             val metadata = machine.metadata ?: return@mapNotNull null
@@ -2347,6 +2468,7 @@ class SessionListViewModel(
                         truncated = result.match.truncated,
                     )
                 },
+                reopening = reopeningIds.isNotEmpty() && summary.id in reopeningIds,
             )
         }
 
@@ -2363,6 +2485,9 @@ class SessionListViewModel(
                 groupDisplay = groupDisplay,
                 machineLabels = machineLabels,
                 order = order,
+                filterActive = isFilterForcingGroupsOpen(statusFilter, unreadOnly),
+                filterOverrides = filterOverrides,
+                openingSessionIds = reopeningIds,
                 nowMs = nowMs,
             ),
             groupPinnedKeys = groupDisplay.pinned,
@@ -2404,6 +2529,9 @@ class SessionListViewModel(
      * [isSearching] is "any text query is active" (either scope) — it keeps
      * groups open while filtering, like the web's `ephemeralFilter`.
      * [searchOrdered] additionally says the rows carry relevance order.
+     * [filterActive] is a lens that forces the groups open (unread-only,
+     * Archived), [filterOverrides] the folds made while it was on, and
+     * [openingSessionIds] the reopens the hub is still answering.
      */
     private fun buildSessionSections(
         rows: List<SessionRowUi>,
@@ -2416,6 +2544,9 @@ class SessionListViewModel(
         groupDisplay: GroupDisplaySettings = GroupDisplaySettings(),
         machineLabels: Map<String, String> = emptyMap(),
         order: SessionListOrder = SessionListOrder.Default,
+        filterActive: Boolean = false,
+        filterOverrides: Map<String, Boolean> = emptyMap(),
+        openingSessionIds: Set<String> = emptySet(),
         nowMs: () -> Long,
     ): List<SessionSectionUi> {
         if (grouped) {
@@ -2429,6 +2560,9 @@ class SessionListViewModel(
                 groupDisplay = groupDisplay,
                 machineLabels = machineLabels,
                 order = order,
+                filterActive = filterActive,
+                filterOverrides = filterOverrides,
+                openingSessionIds = openingSessionIds,
                 nowMs = nowMs,
             )
         }
@@ -2489,6 +2623,9 @@ class SessionListViewModel(
         groupDisplay: GroupDisplaySettings,
         machineLabels: Map<String, String>,
         order: SessionListOrder,
+        filterActive: Boolean,
+        filterOverrides: Map<String, Boolean>,
+        openingSessionIds: Set<String>,
         nowMs: () -> Long,
     ): List<SessionSectionUi> {
         val globalPinned = rows.filter { it.summary.globalPinned == true }
@@ -2543,6 +2680,9 @@ class SessionListViewModel(
                             selectedSessionId = selectedSessionId,
                             searching = isSearching,
                             overrides = collapseOverrides,
+                            filterActive = filterActive,
+                            filterOverrides = filterOverrides,
+                            openingSessionIds = openingSessionIds,
                         ),
                     ),
                 )
@@ -2597,17 +2737,45 @@ class SessionListViewModel(
 
     companion object {
         /**
-         * Web collapse default (`SessionList.tsx` `isGroupCollapsed` tail): a
-         * quiet group — no active, no pinned, not holding the open session —
-         * starts collapsed; anything live starts expanded.
+         * A lens that would hide what it was turned on for if the groups kept
+         * their default fold (web `isGroupCollapsed`'s archived/unread terms):
+         * Archived-only leaves every group without an active row — so all of
+         * them would fold — and unread-only folds unread rows into quiet
+         * groups. Both force the groups open; neither is persisted.
          */
-        fun defaultGroupCollapsed(rows: List<SessionRowUi>, selectedSessionId: String?): Boolean =
-            rows.none { it.summary.active || it.summary.pinned == true } && rows.none { it.id == selectedSessionId }
+        fun isFilterForcingGroupsOpen(status: SessionListStatus, unreadOnly: Boolean): Boolean =
+            unreadOnly || status == SessionListStatus.Archived
 
         /**
-         * Group collapse state (web `isGroupCollapsed`): searching forces
-         * everything open, an explicit override wins, otherwise the
-         * [defaultGroupCollapsed] heuristic.
+         * Web collapse default (`SessionList.tsx` `isGroupCollapsed` tail): a
+         * quiet group — no active, no pinned, not holding the open session —
+         * starts collapsed; anything live starts expanded. A lens forcing the
+         * groups open ([filterActive]) wins over that fold, and a row whose
+         * reopen the hub is still answering keeps its group open so the
+         * spinner is seen (web `reopeningSessionIds`).
+         */
+        fun defaultGroupCollapsed(
+            rows: List<SessionRowUi>,
+            selectedSessionId: String?,
+            filterActive: Boolean = false,
+            openingSessionIds: Set<String> = emptySet(),
+        ): Boolean {
+            // Archived-only would otherwise collapse every group; unread-only
+            // would fold the very rows it kept.
+            if (filterActive) return false
+            // A row a reopen is in flight for stays in sight, wherever the
+            // reopen was started (the row's menu, the archived toast, the
+            // conversation view): group folding under it would hide the wait.
+            if (openingSessionIds.isNotEmpty() && rows.any { it.id in openingSessionIds }) return false
+            return rows.none { it.summary.active || it.summary.pinned == true } && rows.none { it.id == selectedSessionId }
+        }
+
+        /**
+         * Group collapse state (web `isGroupCollapsed`): a fold made while a
+         * lens is on (temporary, [filterOverrides]) beats everything; a text
+         * query opens everything; an explicit saved fold wins over a lens; a
+         * lens then keeps the rest open; otherwise the [defaultGroupCollapsed]
+         * heuristic.
          */
         fun isGroupCollapsed(
             key: String,
@@ -2615,11 +2783,17 @@ class SessionListViewModel(
             selectedSessionId: String?,
             searching: Boolean,
             overrides: Map<String, Boolean>,
+            filterActive: Boolean = false,
+            filterOverrides: Map<String, Boolean> = emptyMap(),
+            openingSessionIds: Set<String> = emptySet(),
         ): Boolean {
+            filterOverrides[key]?.let { return it }
             if (searching) return false
-            val override = overrides[key]
-            if (override != null) return override
-            return defaultGroupCollapsed(rows, selectedSessionId)
+            // Web returns before `savedFolds`: a lens owns the fold, and the
+            // saved one is what comes back when the lens is turned off.
+            if (filterActive) return false
+            overrides[key]?.let { return it }
+            return defaultGroupCollapsed(rows, selectedSessionId, filterActive, openingSessionIds)
         }
 
         /** Web `useCursorChatStoreStatus` staleness window — re-probe after this. */

@@ -68,6 +68,13 @@ internal fun ChatHost(
     onNavigateToSession: (String) -> Unit,
     dictation: DictationController?,
     onOpenFiles: () -> Unit,
+    /**
+     * A workspace file the conversation points at. The host never decides where
+     * it opens: on the wide workspace the caller puts it in the third column
+     * (`wideFilesSessionId` + `widePreview`, web `router.tsx:633-672`), and
+     * otherwise pushes its own file page — so the chat is left standing either
+     * way.
+     */
     onOpenFile: (String, Int?) -> Unit,
     onOpenSession: (String, ChatOpenTarget?) -> Unit,
     onOpenScratchlist: (() -> Unit)?,

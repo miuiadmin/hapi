@@ -145,8 +145,12 @@ private class FakeSessionStore : SessionListStore {
 
     var reopenResult: app.hapi.protocol.wire.ReopenSessionResponse? = null
     var reopenFailure: Exception? = null
+
+    /** When set, `reopenSession` suspends until it completes — a reopen the hub has not answered yet. */
+    var reopenGate: CompletableDeferred<Unit>? = null
     override suspend fun reopenSession(sessionId: String): app.hapi.protocol.wire.ReopenSessionResponse {
         record("reopen:$sessionId")
+        reopenGate?.await()
         reopenFailure?.let { throw it }
         return reopenResult
             ?: app.hapi.protocol.wire.ReopenSessionResponse(sessionId = sessionId, resumed = true)
@@ -1649,6 +1653,170 @@ class SessionListViewModelTest {
         viewModel.setSearchQuery("deploy")
         val searching = viewModel.uiState.first { it.isSearching }
         assertFalse(searching.sections.single { it.kind == SessionSectionKind.DIRECTORY }.collapsed)
+    }
+
+    // ------------------------- P6k: the lenses that force the groups open --
+
+    @Test
+    fun `the archived lens opens every group and writes no fold`() = runTest {
+        val prefs = InMemorySessionGroupCollapsePrefs()
+        val sessions = FakeSessionStore().apply {
+            set(summary("quiet", updatedAt = 900, path = "/repo/quiet"))
+        }
+        val (viewModel) = buildViewModel(sessions, groupCollapsePrefs = prefs)
+        val key = viewModel.uiState.first { it.rows.size == 1 }.sections.single().key.orEmpty()
+        assertTrue(viewModel.uiState.value.sections.single().collapsed, "a quiet group folds by default")
+
+        // Archived-only: no row has an active session, so the default fold would
+        // hide exactly what the operator asked for (web `listView.status === 'archived'`).
+        viewModel.setStatusFilter(SessionListStatus.Archived)
+        val archived = viewModel.uiState.first { it.statusFilter == SessionListStatus.Archived }
+        assertFalse(archived.sections.single { it.key == key }.collapsed, "the lens opens the group")
+        runCurrent()
+        assertTrue(prefs.overrides("hub-test").first().isEmpty(), "the lens's expansion is not persisted")
+
+        // A fold under the lens is temporary too: it holds while the lens is on…
+        viewModel.toggleDirectoryGroup(key)
+        val foldedUnderLens = viewModel.uiState.first { s -> s.sections.single { it.key == key }.collapsed }
+        assertTrue(prefs.overrides("hub-test").first().isEmpty(), "a fold under a lens is not written")
+
+        // …and the saved folds are what the list shows again once it is off.
+        viewModel.setStatusFilter(SessionListStatus.All)
+        val clear = viewModel.uiState.first { it.statusFilter == SessionListStatus.All }
+        assertTrue(clear.sections.single { it.key == key }.collapsed, "leaving the lens restores the saved fold")
+        runCurrent()
+        assertTrue(prefs.overrides("hub-test").first().isEmpty())
+        assertTrue(foldedUnderLens.sections.isNotEmpty())
+    }
+
+    @Test
+    fun `the unread lens opens every group too`() = runTest {
+        val sessions = FakeSessionStore().apply {
+            set(summary("unread", updatedAt = 900, path = "/repo/quiet").copy(contentRevision = 1))
+        }
+        val (viewModel) = buildViewModel(sessions)
+        val key = viewModel.uiState.first { it.rows.size == 1 }.sections.single().key.orEmpty()
+        assertTrue(viewModel.uiState.value.sections.single().collapsed)
+
+        viewModel.setUnreadOnly(true)
+        val unread = viewModel.uiState.first { it.unreadOnly }
+        assertEquals(listOf("unread"), unread.rows.map { it.id })
+        // Unread rows would otherwise fold into a quiet group, hiding the very
+        // rows the lens kept (web `listView.unreadOnly`).
+        assertFalse(unread.sections.single { it.key == key }.collapsed)
+
+        viewModel.setUnreadOnly(false)
+        assertTrue(viewModel.uiState.first { !it.unreadOnly }.sections.single { it.key == key }.collapsed)
+    }
+
+    @Test
+    fun `a saved fold still holds under a lens`() = runTest {
+        // An explicit fold is the operator's own choice; the lens only lifts the
+        // inferred fold, as the web's `savedFolds` do.
+        val prefs = InMemorySessionGroupCollapsePrefs()
+        val sessions = FakeSessionStore().apply {
+            set(summary("quiet", updatedAt = 900, path = "/repo/quiet"))
+        }
+        val (viewModel) = buildViewModel(sessions, groupCollapsePrefs = prefs)
+        val key = viewModel.uiState.first { it.rows.size == 1 }.sections.single().key.orEmpty()
+        viewModel.toggleDirectoryGroup(key) // opens it, and records that
+        runCurrent()
+        assertEquals(mapOf(key to false), prefs.overrides("hub-test").first())
+        viewModel.toggleDirectoryGroup(key) // folds it again: an explicit, saved fold
+        runCurrent()
+        assertEquals(mapOf(key to true), prefs.overrides("hub-test").first())
+
+        // A lens that owns the fold opens the group without touching the saved one…
+        viewModel.setStatusFilter(SessionListStatus.Archived)
+        assertFalse(viewModel.uiState.first { it.statusFilter == SessionListStatus.Archived }.sections.single().collapsed)
+        runCurrent()
+        assertEquals(mapOf(key to true), prefs.overrides("hub-test").first())
+
+        // …and leaving it restores exactly what the operator had folded.
+        viewModel.setStatusFilter(SessionListStatus.All)
+        assertTrue(viewModel.uiState.first { it.statusFilter == SessionListStatus.All }.sections.single().collapsed)
+        assertEquals(mapOf(key to true), prefs.overrides("hub-test").first())
+    }
+
+    // -------------------------------------- P6k: a reopen the hub answers --
+
+    @Test
+    fun `a reopen spins its row, sends nothing twice, and clears with the id it started with`() = runTest {
+        val sessions = FakeSessionStore().apply {
+            set(summary("s1", updatedAt = 900, lifecycleState = "archived"), summary("live", updatedAt = 800, active = true))
+            reopenResult = app.hapi.protocol.wire.ReopenSessionResponse(sessionId = "s2", resumed = true)
+        }
+        val (viewModel) = buildViewModel(sessions)
+        viewModel.uiState.first { it.rows.size == 2 }
+        val gate = CompletableDeferred<Unit>()
+        sessions.reopenGate = gate
+
+        viewModel.reopenSession("s1")
+        runCurrent()
+        assertTrue(viewModel.uiState.value.rows.first { it.id == "s1" }.reopening, "the row says it is being reopened")
+
+        // The second tap is not a second request: the row is already waiting.
+        viewModel.reopenSession("s1")
+        runCurrent()
+        assertEquals(1, sessions.calls.value.count { it == "reopen:s1" })
+        assertTrue(viewModel.uiState.value.rows.first { it.id == "s1" }.reopening)
+
+        // The hub answers with a superseding id; the row's wait ends with the
+        // id the reopen was started with, so nothing is left spinning.
+        sessions.reopenGate = null
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(viewModel.uiState.value.rows.none { it.reopening })
+        assertEquals("s2" in viewModel.uiState.value.rows.map { it.id }, false, "the list is the store's, not the answer's")
+
+        // And the row can be reopened again once the wait is over.
+        sessions.reopenGate = null
+        viewModel.reopenSession("s1")
+        runCurrent()
+        assertEquals(2, sessions.calls.value.count { it == "reopen:s1" })
+    }
+
+    @Test
+    fun `a reopen clears its wait when the hub refuses`() = runTest {
+        val sessions = FakeSessionStore().apply {
+            set(summary("s1", updatedAt = 900, lifecycleState = "archived"))
+            reopenFailure = app.hapi.data.api.ApiError(status = 409, code = "resume_unavailable", body = "{}", message = "Runner is offline")
+        }
+        val (viewModel) = buildViewModel(sessions)
+        viewModel.uiState.first { it.rows.size == 1 }
+        val errors = mutableListOf<SessionListError>()
+        val collector = launch { viewModel.errors.collect { errors += it } }
+
+        viewModel.reopenSession("s1")
+        runCurrent()
+        assertTrue(viewModel.uiState.value.rows.none { it.reopening }, "a failure ends the wait")
+        assertTrue(errors.any { it is SessionListError.ReopenFailed && it.sessionId == "s1" })
+        collector.cancel()
+    }
+
+    @Test
+    fun `a reopen in flight opens the row's quiet group, and folds it again on failure`() = runTest {
+        val sessions = FakeSessionStore().apply {
+            set(summary("s1", updatedAt = 900, path = "/repo/quiet", lifecycleState = "archived"))
+        }
+        val (viewModel) = buildViewModel(sessions)
+        val key = viewModel.uiState.first { it.rows.size == 1 }.sections.single().key.orEmpty()
+        assertTrue(viewModel.uiState.value.sections.single().collapsed, "a group of one archived row folds")
+
+        val gate = CompletableDeferred<Unit>()
+        sessions.reopenGate = gate
+        viewModel.reopenSession("s1")
+        runCurrent()
+        // Started from anywhere (here: not the row's own menu), the wait must
+        // be visible — a folded group would hide the spinner (web
+        // `reopeningSessionIds` in `isGroupCollapsed`).
+        assertFalse(viewModel.uiState.value.sections.single { it.key == key }.collapsed)
+        assertTrue(viewModel.uiState.value.rows.single().reopening)
+
+        sessions.reopenFailure = app.hapi.data.api.ApiError(status = 409, code = "no_machine_online", body = "{}", message = "Machine is offline")
+        gate.complete(Unit)
+        runCurrent()
+        assertTrue(viewModel.uiState.value.sections.single { it.key == key }.collapsed, "the wait is over: the group folds again")
     }
 
     @Test

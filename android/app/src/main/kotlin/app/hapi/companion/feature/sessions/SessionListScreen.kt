@@ -545,6 +545,12 @@ fun SessionListScreen(
             CursorReopenGateReason.Checking -> stringResource(R.string.sessions_reopen_cursor_checking)
             null -> null
         }
+        // The menu names the wait when this row's reopen is already in flight
+        // (web `restoring ? t('session.restoring') : …`): a second tap sends
+        // nothing, and the entry says why instead of failing silently.
+        val rowReopening = state.rows.firstOrNull { it.id == row.id }?.reopening == true
+        val restoringLabel = stringResource(R.string.sessions_reopen_restoring)
+        val disabledReason = if (rowReopening) restoringLabel else reopenDisabledReason
         val reopenHint =
             if (gateUi?.probeUnverified == true) stringResource(R.string.sessions_reopen_cursor_unverified) else null
         // The web's row menu: centered on the point that was long-pressed.
@@ -725,9 +731,11 @@ fun SessionListScreen(
                 HapiActionMenuItem(
                     text = stringResource(R.string.sessions_action_reopen),
                     icon = HapiIcons.Reopen,
-                    enabled = reopenDisabledReason == null,
-                    hint = reopenDisabledReason ?: reopenHint,
+                    enabled = disabledReason == null,
+                    hint = disabledReason ?: reopenHint,
                     onClick = {
+                        // The ViewModel refuses a second request for the same
+                        // row; the click here is the operator's one intent.
                         viewModel.reopenSession(row.id)
                         close()
                     },
@@ -2107,20 +2115,37 @@ private fun SessionRowHeaderLine(
                 // At rest, unread is an 8px dot in the foreground color.
                 Box(Modifier.size(8.dp).background(tokens.fg, CircleShape).testTag("session-unread"))
             }
-            // Half a pixel lower than the icons it sits between
-            // (`translate-y-[0.5px]`), its digits in step.
-            Text(
-                text = sessionTimeLabel(sessionListTime(summary, now, showStoppedTime)),
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                fontWeight = titleLook.fontWeight,
-                color = if (marks.emphasizeUnread) tokens.link else hint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .offset { IntOffset(0, with(density) { 0.5.dp.roundToPx() }) }
-                    
-                    .testTag("session-time"),
-            )
+            // A reopen in flight takes the time's place (web
+            // `SessionRowSummary` `restoring`): the row itself says what is
+            // being waited on, with the same turn as the running mark.
+            if (row.reopening) {
+                val restoring = stringResource(R.string.sessions_reopen_restoring)
+                val angle = rememberSpinnerTurns(label = "session-reopening", periodMillis = 2_000)
+                Icon(
+                    imageVector = HapiIcons.Loader,
+                    contentDescription = restoring,
+                    tint = tokens.badgeSuccessText,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .rotate(angle)
+                        .testTag("session-reopening"),
+                )
+            } else {
+                // Half a pixel lower than the icons it sits between
+                // (`translate-y-[0.5px]`), its digits in step.
+                Text(
+                    text = sessionTimeLabel(sessionListTime(summary, now, showStoppedTime)),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = titleLook.fontWeight,
+                    color = if (marks.emphasizeUnread) tokens.link else hint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .offset { IntOffset(0, with(density) { 0.5.dp.roundToPx() }) }
+
+                        .testTag("session-time"),
+                )
+            }
         }
     }
 }

@@ -322,7 +322,7 @@
     <string name="settings_shortcuts_action_effort_increase">Increase reasoning effort</string>
     <string name="settings_shortcuts_action_dictation">Toggle voice input</string>
     <string name="settings_shortcuts_action_scratchlist">Toggle scratchlist</string>
-    <string name="settings_shortcuts_composer_only">Composer focus only</string>
+    <string name="settings_shortcuts_composer_only">Works only while the chat input is focused.</string>
     <string name="settings_shortcuts_record">Press shortcut…</string>
     <string name="settings_shortcuts_unassigned">Unassigned</string>
     <string name="settings_shortcuts_clear">Clear</string>
@@ -673,6 +673,7 @@
     <string name="sessions_wide_empty_title">Select a session</string>
     <string name="sessions_wide_empty_body">Choose a conversation from the sidebar or start a new one.</string>
     <string name="sessions_wide_new_session">New session</string>
+    <string name="sessions_wide_browse">Browse directories</string>
     <string name="sessions_group_new">New session here</string>
     <string name="sessions_group_copy_path">Copy path</string>
     <string name="sessions_group_archive_all">Archive all</string>
@@ -1256,6 +1257,7 @@
     <string name="pending_in_hours">in %1$dh</string>
     <string name="pending_in_days">in %1$dd</string>
     <string name="chat_markdown_image_failed">Image failed to load · Tap to retry</string>
+    <string name="chat_markdown_image_open">Open image</string>
     <string name="chat_picker_title">Attach</string>
     <string name="chat_picker_photos">Photo library</string>
     <string name="chat_picker_camera">Camera</string>

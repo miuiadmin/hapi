@@ -303,13 +303,13 @@
     <string name="settings_shortcuts_action_effort_increase">推論強度を上げる</string>
     <string name="settings_shortcuts_action_dictation">音声入力を切り替え</string>
     <string name="settings_shortcuts_action_scratchlist">スクラッチリストを切り替え</string>
-    <string name="settings_shortcuts_composer_only">入力欄フォーカス時のみ</string>
+    <string name="settings_shortcuts_composer_only">チャットの入力欄にフォーカスがあるときだけ使えます。</string>
     <string name="settings_shortcuts_record">キーを押してください…</string>
     <string name="settings_shortcuts_unassigned">未割り当て</string>
     <string name="settings_shortcuts_clear">解除</string>
     <string name="settings_shortcuts_reset">初期値に戻す</string>
     <string name="settings_shortcuts_invalid">Ctrl/Cmd または Alt + キー、あるいは Shift + Tab/矢印キーを指定してください。</string>
-    <string name="settings_shortcuts_conflict">すでに「%1$s」に割り当てられています。</string>
+    <string name="settings_shortcuts_conflict">「%1$s」に割り当て済みです。</string>
     <string name="settings_voice_title">音声</string>
     <string name="settings_voice_summary">音声アシスタント、音声入力、ボイス設定</string>
     <string name="settings_hub_voice_live">バックエンド：%1$s</string>
@@ -609,6 +609,7 @@
     <string name="sessions_wide_empty_title">セッションを選択</string>
     <string name="sessions_wide_empty_body">サイドバーから会話を選ぶか、新しいセッションを開始します。</string>
     <string name="sessions_wide_new_session">新しいセッション</string>
+    <string name="sessions_wide_browse">ディレクトリを参照</string>
     <string name="sessions_group_new">このディレクトリで新規作成</string>
     <string name="sessions_group_copy_path">パスをコピー</string>
     <string name="sessions_group_archive_all">すべてアーカイブ</string>
@@ -1237,6 +1238,7 @@
     <string name="pending_in_hours">%1$d時間後</string>
     <string name="pending_in_days">%1$d日後</string>
     <string name="chat_markdown_image_failed">画像を読み込めませんでした · タップして再試行</string>
+    <string name="chat_markdown_image_open">画像を開く</string>
     <string name="chat_picker_title">添付</string>
     <string name="chat_picker_photos">フォトライブラリ</string>
     <string name="chat_picker_camera">カメラ</string>

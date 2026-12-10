@@ -283,16 +283,75 @@ internal sealed interface LocateTarget {
         override val version: Int,
         val destination: Destination? = null,
         val pendingRequestId: String? = null,
+        /** The word the jump carried and where it first hits the located message, once known. */
+        val search: SearchMatchTarget? = null,
     ) : LocateTarget
-    data class Applied(override val version: Int, val messageBlockId: String?) : LocateTarget
+    data class Applied(
+        override val version: Int,
+        val messageBlockId: String?,
+        /** The word the jump carried and where it first hits the located message. */
+        val search: SearchMatchTarget? = null,
+    ) : LocateTarget
     data class Missing(override val version: Int, val messageUnavailable: Boolean) : LocateTarget
     /** Retry budget exhausted; the route has been consumed, but the user can try again. */
     data class Failed(override val version: Int, val target: ChatOpenTarget) : LocateTarget
 
     sealed interface Destination {
-        data class Message(val id: String, val blockId: String? = null) : Destination
+        data class Message(
+            val id: String,
+            val blockId: String? = null,
+            /** The search word the jump carried, if any (what the located card highlights). */
+            val query: String? = null,
+        ) : Destination
         data class AsyncQuestion(val requestId: String) : Destination
     }
+}
+
+/**
+ * Web `HappyThread`'s search target carried by a locate result
+ * (`searchQuery` + the first hit): the word a search jump brought, and the
+ * place in the located block's own text it first lands on (`-1` while the
+ * block shows no such text — a tool card, say). The transcript paints those
+ * words with the search match background and scrolls the first one into
+ * view; where the block renders the word outside its selectable text (a code
+ * fence), the paint is skipped and the located card's outline says where the
+ * hit is, as the web does.
+ */
+internal data class SearchMatchTarget(val query: String, val firstOffset: Int = -1) {
+    val active: Boolean get() = query.isNotBlank()
+}
+
+/** Case-insensitive occurrences of [query] in [text], in source order — minus any inside [excluded] runs. */
+internal fun searchMatchRanges(text: String, query: String, excluded: List<IntRange> = emptyList()): List<IntRange> {
+    val needle = query.trim()
+    if (needle.isEmpty() || text.isEmpty()) return emptyList()
+    val ranges = mutableListOf<IntRange>()
+    var from = 0
+    while (from <= text.length - needle.length) {
+        val at = text.indexOf(needle, from, ignoreCase = true)
+        if (at < 0) break
+        val range = at until at + needle.length
+        // A run rendered as code (a fence or an inline span) cannot carry the
+        // highlight: its glyphs are drawn by the code renderer, not this text.
+        if (excluded.none { it.first < range.last + 1 && range.first < it.last + 1 }) ranges += range
+        from = at + 1
+    }
+    return ranges
+}
+
+/** Where [query] first matches [text] (`-1` when it does not, or the text is not there). */
+internal fun firstSearchMatchOffset(text: String?, query: String?): Int {
+    if (text == null || query.isNullOrBlank()) return -1
+    return searchMatchRanges(text, query).firstOrNull()?.first ?: -1
+}
+
+/** The words a search jump can highlight in a block; null when the block shows no text of its own. */
+internal fun searchableText(block: VisibleChatBlock?): String? = when (block) {
+    is UserTextBlock -> block.text
+    is AgentTextBlock -> block.text
+    is AgentReasoningBlock -> block.text
+    is app.hapi.protocol.chat.CliOutputBlock -> block.text
+    else -> null
 }
 
 internal val LocateTarget?.messageAnchorId: String?
@@ -635,9 +694,9 @@ data class ComposerUiState(
  * Web `shouldRouteToScratchlist` (`HappyComposer.tsx` park interception):
  * while the composer sits in scratchlist mode, Send parks the draft instead
  * of delivering — unless a scheduled send is pending, which keeps the real
- * send contract. No schedule-composition surface exists on this branch yet
- * (scheduled sends only arrive via retry preservation), so callers pass
- * `schedulePending = false`; the function keeps the full web contract.
+ * send contract. Callers pass the live pick (`pendingSchedule.value != null`):
+ * a pending schedule outranks scratchlist mode on both the button's look and
+ * the send's route, so a park never swallows the moment the operator picked.
  */
 fun scratchlistSendRouting(scratchlistMode: Boolean, schedulePending: Boolean): Boolean =
     scratchlistMode && !schedulePending
@@ -1427,6 +1486,8 @@ class ChatViewModel(
         val messagesVersion: Long,
         val historyVersion: Long,
         val blockId: String?,
+        /** The jump's word and its first hit in that block, when the target carried one. */
+        val search: SearchMatchTarget? = null,
     )
     private val locateProjection = MutableStateFlow<LocateProjection?>(null)
 
@@ -2337,6 +2398,7 @@ class ChatViewModel(
         importingShare,
         stopFlow.progress,
         outboxFull,
+        pendingSchedule,
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         ComposerUiState(
@@ -2344,7 +2406,11 @@ class ChatViewModel(
             isSending = (values[1] as SendAttempt?) != null && (values[2] as SessionLiveState?)?.active != true,
             canSteer = (values[2] as SessionLiveState?)?.let { it.thinking && it.active } == true,
             focusRequest = values[3] as Long,
-            routesToScratchlist = scratchlistSendRouting(values[4] as Boolean, schedulePending = false),
+            // A picked send time outranks scratchlist mode: parking would swallow it.
+            routesToScratchlist = scratchlistSendRouting(
+                values[4] as Boolean,
+                schedulePending = (values[8] as PendingSchedule?) != null,
+            ),
             isImportingShare = values[5] as Boolean,
             aborting = (values[6] as StopProgress).busy,
             outboxFull = values[7] as Boolean,
@@ -3238,7 +3304,8 @@ class ChatViewModel(
     }
 
     private sealed interface MessageLocationResult {
-        data class Found(val blockId: String) : MessageLocationResult
+        /** The row's block, with the jump's search word and its first hit when it carried one. */
+        data class Found(val blockId: String, val search: SearchMatchTarget? = null) : MessageLocationResult
         data object Missing : MessageLocationResult
         data object RetryExhausted : MessageLocationResult
     }
@@ -3253,7 +3320,7 @@ class ChatViewModel(
             val version = pending.version
             val requestId = pending.target.pendingRequestId
             val directTarget = pending.target.messageId?.takeIf { requestId == null }
-                ?.let { LocateTarget.Destination.Message(it) }
+                ?.let { LocateTarget.Destination.Message(it, query = pending.target.messageQuery) }
             mutableLocateTarget.value = LocateTarget.Resolving(version, directTarget)
             if (requestId != null) openingDetailJob?.join()
             val request = requestId?.let { currentDetail()?.agentState?.requests?.get(it) }
@@ -3281,7 +3348,7 @@ class ChatViewModel(
                 return@launch
             }
 
-            val destination = LocateTarget.Destination.Message(messageId)
+            val destination = LocateTarget.Destination.Message(messageId, query = pending.target.messageQuery)
             val resolving = LocateTarget.Resolving(version, destination, liveRequestId)
             mutableLocateTarget.value = resolving
             readerFollowsTail = false
@@ -3298,7 +3365,10 @@ class ChatViewModel(
             }
             when (result) {
                 is MessageLocationResult.Found -> {
-                    mutableLocateTarget.value = resolving.copy(destination = destination.copy(blockId = result.blockId))
+                    mutableLocateTarget.value = resolving.copy(
+                        destination = destination.copy(blockId = result.blockId),
+                        search = result.search,
+                    )
                     if (liveRequestId != null) awaitRequestConsumption(version, liveRequestId)
                 }
                 MessageLocationResult.Missing -> finishMissingLocation(version, messageUnavailable = true)
@@ -3317,12 +3387,16 @@ class ChatViewModel(
                 return MessageLocationResult.Missing
             }
             // A busy load or an SSE update may have supplied the row while we backed off.
-            awaitLocationProjection(resolving.version, store.state.value)?.let { return MessageLocationResult.Found(it) }
+            awaitLocationProjection(resolving.version, store.state.value)?.let { found ->
+                return MessageLocationResult.Found(checkNotNull(found.blockId), found.search)
+            }
             when (val outcome = withContext(workerContext) { store.loadMessageContext(messageId) }) {
                 is MessageContextLoadResult.Loaded -> {
                     val applied = store.state.value
                     if (applied.historyVersion >= outcome.historyVersion) {
-                        awaitLocationProjection(resolving.version, applied)?.let { return MessageLocationResult.Found(it) }
+                        awaitLocationProjection(resolving.version, applied)?.let { found ->
+                            return MessageLocationResult.Found(checkNotNull(found.blockId), found.search)
+                        }
                         if (store.state.value.olderGeneration == applied.olderGeneration) return MessageLocationResult.Missing
                     }
                 }
@@ -3339,12 +3413,12 @@ class ChatViewModel(
     private fun locationRequestIsLive(requestId: String?): Boolean =
         requestId == null || currentDetail()?.agentState?.requests?.containsKey(requestId) == true
 
-    private suspend fun awaitLocationProjection(version: Int, window: MessageWindowState): String? =
+    private suspend fun awaitLocationProjection(version: Int, window: MessageWindowState): LocateProjection? =
         locateProjection.filterNotNull().first {
             it.version == version && (it.generation > window.olderGeneration ||
                 (it.generation == window.olderGeneration && it.messagesVersion >= window.messagesVersion &&
                     it.historyVersion >= window.historyVersion))
-        }.blockId
+        }.takeIf { it.blockId != null }
 
     /** A request can settle between the REST detail and the panel/card actually opening. */
     private suspend fun awaitRequestConsumption(version: Int, requestId: String) {
@@ -3372,7 +3446,7 @@ class ChatViewModel(
                     finishMissingLocation(version, messageUnavailable = false)
                     return
                 }
-                mutableLocateTarget.value = LocateTarget.Applied(version, blockId)
+                mutableLocateTarget.value = LocateTarget.Applied(version, blockId, current.search)
                 markInitialTargetConsumed(version)
             }
             // The acknowledged-missing target ends the navigation with it.
@@ -4587,9 +4661,10 @@ class ChatViewModel(
         if (attachments.hasUnsettled()) return
         // Web `shouldRouteToScratchlist` park interception: in scratchlist
         // mode Send parks the draft (both tap and steer long-press — the web
-        // interceptor runs before any intent handling). A pending schedule
-        // would keep the real send; none can exist on this surface yet.
-        if (scratchlistSendRouting(scratchlistMode.value, schedulePending = false)) {
+        // interceptor runs before any intent handling) — but a picked send
+        // time keeps the real send contract: it is resolved below and must
+        // not be swallowed by a park.
+        if (scratchlistSendRouting(scratchlistMode.value, schedulePending = mutablePendingSchedule.value != null)) {
             parkComposerDraft()
             return
         }
@@ -6764,8 +6839,15 @@ class ChatViewModel(
      *
      * @return the hub's verdict, or null on guard/error. With [announce], how
      * a cancel of the user's own went is said out loud, as the web's does.
+     * [automatic] is the page's own request (web `automatic: true`): a `busy`
+     * answer then leaves an already unknown row for the reader to decide on,
+     * instead of taking it off the selector.
      */
-    private suspend fun cancelQueuedInternal(row: WindowMessage, announce: Boolean): String? {
+    private suspend fun cancelQueuedInternal(
+        row: WindowMessage,
+        announce: Boolean,
+        automatic: Boolean = false,
+    ): String? {
         if (queuedOpPending.value) return null
         if (!queuedOpPending.compareAndSet(expect = false, update = true)) return null
         val store = awaitWindowStore()
@@ -6777,6 +6859,11 @@ class ChatViewModel(
             if (response.status == "invoked" && invokedMessage != null) {
                 store.appendOptimistic(invokedMessage.asWindowMessage(MessageStatus.Sent))
             } else if (response.status == "busy") {
+                // Web #1839: a row the reader could not settle either — it was
+                // already an unknown delivery when this cancel was asked — is
+                // taken off the selector (its second cancel clears the bar)
+                // before the read-back below, while the conversation keeps it.
+                if (!automatic && row.deliveryUnconfirmed) store.dismissQueuedRow(localId)
                 holdBusyCancel(store, row)
             }
             // The outcome is said out loud, except a `cancelled` that is only the first half of an edit.
@@ -7397,15 +7484,27 @@ class ChatViewModel(
         steerKey: String?,
     ): WaitingModel {
         val rows = buildQueuedRows(window, opPending, session, steerKey = steerKey)
-        val waiting = rows.filterNot { it.isScheduledLater(now()) }
+        // A row the reader took off the selector by cancelling an already
+        // unknown delivery (web `queueDismissed`, #1839) no longer *waits* for
+        // that list — `isWaitingForAgent` leaves it out — but the conversation
+        // keeps it, drawn where a delivered prompt is, its line saying the
+        // outcome is unknown, and the panel's own list keeps its ↻.
+        val store = windowStore.value
+        val dismissed = rows.filter { store?.isQueuedRowDismissed(it.localId) == true }
+        val waiting = rows.filter { it !in dismissed }.filterNot { it.isScheduledLater(now()) }
         // Only a taken or failed row moves to the transcript. A pending row
         // hidden by an explicit cancel, or moved to a future time, has no
         // replacement to wait for.
         val settled = window.messages.asSequence().filterNot { it.isQueuedForInvocation }
             .mapTo(HashSet()) { it.localId ?: it.id }
         val placed = waitingPlacement.place(waiting, session.thinking, settled, window.messagesVersion)
-        val head = placed?.first
-        val threadRow = placed?.let { (row, arrived) ->
+        // The dismissed row holds the thread's one place: it is the row the
+        // reader just acted on, and it must not leave the conversation with
+        // the selector entry.
+        val pinned = dismissed.firstOrNull { !it.isScheduledLater(now()) }
+        val chosen = pinned?.let { it to false } ?: placed
+        val head = chosen?.first
+        val threadRow = chosen?.let { (row, arrived) ->
             window.messages.firstOrNull { it.localId == row.localId && it.id == row.id }
                 ?.let { message ->
                     // The send phase gives delivery facts precedence over the
@@ -7428,7 +7527,7 @@ class ChatViewModel(
         }
         return WaitingModel(
             inThread = threadRow,
-            inPanel = rows.filter { it !== head },
+            inPanel = rows.filter { it !== head && it !in dismissed },
             threadSettlements = waitingPlacement.threadSettlements,
         )
     }
@@ -9133,9 +9232,17 @@ class ChatViewModel(
         val resolving = inputs.locateTarget as? LocateTarget.Resolving
         val destination = resolving?.destination
         if (resolving != null && destination is LocateTarget.Destination.Message) {
+            val blockId = findLocationBlock(destination.id, normalized, visibleBlocks)
+            // The locate result carries the word and its first hit: what the
+            // located card paints and scrolls to (web `searchQuery`).
+            val search = destination.query?.takeIf { it.isNotBlank() }?.let { word ->
+                val text = searchableText(visibleBlocks.firstOrNull { it.stableId == blockId })
+                SearchMatchTarget(word, firstSearchMatchOffset(text, word))
+            }
             locateProjection.value = LocateProjection(
                 resolving.version, window.olderGeneration, window.messagesVersion, window.historyVersion,
-                findLocationBlock(destination.id, normalized, visibleBlocks),
+                blockId,
+                search,
             )
         }
         previousGroups = visibleBlocks.filterIsInstance<ToolGroupBlock>()

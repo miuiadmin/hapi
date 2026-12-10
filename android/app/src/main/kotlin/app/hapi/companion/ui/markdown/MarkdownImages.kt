@@ -9,11 +9,13 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -29,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isFinite
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.ChatMedia
+import app.hapi.companion.ui.components.ZoomableImage
+import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.markdown.HrefPolicy
 import coil.compose.AsyncImagePainter
@@ -151,6 +155,130 @@ internal fun imageAltText(node: Image): String {
     return sb.toString().trim()
 }
 
+// ── Gallery (web `galleryId="chat-markdown-images"`) ─────────────────────────
+
+/**
+ * One markdown image a viewer can page through: the placeholder id the inline
+ * run carries, what to load, and what to call it.
+ *
+ * web 同构/分歧: the web's gallery is the set of `[data-image-preview-trigger]`
+ * buttons sharing `galleryId` in DOM order (`ImagePreview.tsx:93-112`), read at
+ * click time. There is no DOM here, so the list is collected from the parsed
+ * document instead — the same document order, and stable while the document
+ * streams (an appended paragraph can only add to the tail).
+ */
+internal data class MarkdownImageEntry(
+    /** Placeholder id inside its own text run ([MarkdownInlineImageSpec.id]) — the tap's key. */
+    val id: String,
+    /** Document-order position across the whole markdown segment, from 0. */
+    val index: Int,
+    val alt: String,
+    val url: String,
+    /** True → hub-origin src, must go through the authed [ChatMedia] loader. */
+    val authed: Boolean,
+    /** Web `markdownImageFileName`: the src's basename, else the alt, else "Image". */
+    val fileName: String,
+) {
+    /** Web `label`: the alt text when it says something, else the file name. */
+    val label: String get() = alt.ifBlank { fileName }
+}
+
+/**
+ * Web `markdownImageFileName` (`markdown-image.tsx:49-65`): the candidate path
+ * minus query/fragment, back-slashes folded, then its basename — percent-decoded
+ * where that is possible — falling back to the alt text and finally to "Image".
+ */
+internal fun markdownImageFileName(url: String, alt: String): String {
+    val withoutMeta = url.substringBefore('#').substringBefore('?')
+    val normalized = withoutMeta.replace('\\', '/')
+    val basename = normalized.substringAfterLast('/')
+    val decoded = runCatching { java.net.URLDecoder.decode(basename, "UTF-8") }.getOrNull()
+    return decoded?.takeIf { it.isNotBlank() }
+        ?: basename.takeIf { it.isNotBlank() }
+        ?: alt.trim().takeIf { it.isNotEmpty() }
+        ?: "Image"
+}
+
+/**
+ * Every renderable image of one markdown segment, in document order — the
+ * Android stand-in for the web's shared-`galleryId` DOM scan. Ordinals count
+ * every image node (the walker's own counter), so a degraded image leaves a
+ * gap instead of shifting the ids of the ones after it.
+ */
+internal fun markdownImageEntries(
+    document: Node,
+    hubMediaUrl: (path: String) -> String? = { null },
+    hasAuthedLoader: Boolean = false,
+): List<MarkdownImageEntry> {
+    val entries = mutableListOf<MarkdownImageEntry>()
+    var ordinal = 0
+    fun walk(from: Node?) {
+        var child = from?.firstChild
+        while (child != null) {
+            if (child is Image) {
+                val alt = imageAltText(child)
+                val destination = child.destination.orEmpty()
+                val spec = markdownInlineImageSpec(
+                    destination = destination,
+                    alt = alt,
+                    ordinal = ordinal,
+                    hubMediaUrl = hubMediaUrl,
+                    hasAuthedLoader = hasAuthedLoader,
+                )
+                if (spec != null) {
+                    entries += MarkdownImageEntry(
+                        id = spec.id,
+                        index = ordinal,
+                        alt = alt,
+                        url = spec.url,
+                        authed = spec.authed,
+                        fileName = markdownImageFileName(
+                            url = (resolveMarkdownImageSrc(destination) as? MarkdownImageSrc.Relative)?.path
+                                ?: spec.url,
+                            alt = alt,
+                        ),
+                    )
+                }
+                ordinal += 1
+            }
+            walk(child)
+            child = child.next
+        }
+    }
+    walk(document)
+    return entries
+}
+
+/** Where a tapped placeholder sits in its segment's gallery (-1 when it has none). */
+internal fun markdownImageIndex(entries: List<MarkdownImageEntry>, id: String?): Int {
+    if (id == null) return -1
+    return entries.indexOfFirst { it.id == id }
+}
+
+/**
+ * The open preview of one markdown segment: which entry the reader tapped, or
+ * none. Hoisted above the blocks (into [Markdown]) so every image of the
+ * segment shares one gallery and one viewer; the tapped entry is held by id
+ * rather than position, so a document that grows under an open viewer keeps
+ * showing the same picture ([markdownImageIndex] re-resolves it).
+ */
+@Stable
+internal class MarkdownImageGalleryState {
+    var openId by mutableStateOf<String?>(null)
+        private set
+
+    fun open(id: String) {
+        openId = id
+    }
+
+    fun close() {
+        openId = null
+    }
+}
+
+/** The segment's gallery, for the inline images to open into; null outside a markdown segment. */
+internal val LocalMarkdownImageGallery = staticCompositionLocalOf<MarkdownImageGalleryState?> { null }
+
 // ── Inline content assembly ──────────────────────────────────────────────────
 
 /**
@@ -196,7 +324,10 @@ internal fun markdownImageInlineContent(
  * One inline markdown image rendered with Coil through `LocalChatMedia`
  * (mirrors `GeneratedImageBlockView`'s loader usage). Loading shows a quiet
  * tonal placeholder; failure shows a tappable retry label (a fresh
- * `key(attempt)` composition re-runs the request).
+ * `key(attempt)` composition re-runs the request). A loaded image is a
+ * `cursor-zoom-in` trigger like the web's (web `markdown-image.tsx:153` →
+ * `ImagePreview`'s button): tapping it opens the segment's gallery at this
+ * picture, with ←/→ paging through the rest.
  *
  * web 同构/分歧: the web's markdown `<img>` is bare (no loading/failure UI —
  * broken images just vanish); native surfaces both states because Coil's
@@ -213,6 +344,8 @@ internal fun InlineMarkdownImage(
     // third-party host (the web sends no headers either).
     val loader = (if (spec.authed) media.imageLoader else null) ?: LocalContext.current.imageLoader
     val colors = MaterialTheme.hapi
+    val gallery = LocalMarkdownImageGallery.current
+    val openLabel = stringResource(R.string.chat_markdown_image_open)
     var attempt by remember(spec.id) { mutableStateOf(0) }
     key(attempt) {
         SubcomposeAsyncImage(
@@ -239,7 +372,15 @@ internal fun InlineMarkdownImage(
                     )
                 }
                 is AsyncImagePainter.State.Success -> SubcomposeAsyncImageContent(
-                    modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(12.dp))
+                        // Only a picture that loaded is a preview trigger (the
+                        // web disables its button until `onLoad` too).
+                        .then(
+                            if (gallery == null) Modifier
+                            else Modifier.clickable(onClickLabel = openLabel) { gallery.open(spec.id) },
+                        ),
                 )
                 else -> Box(
                     modifier = Modifier
@@ -250,4 +391,24 @@ internal fun InlineMarkdownImage(
             }
         }
     }
+}
+
+/**
+ * The segment's gallery as the viewer wants it: every entry with the loader its
+ * src needs (authed → the hub's credential loader, absolute → the process default),
+ * in document order. Not composable, so the caller can keep it behind a
+ * `remember` keyed on the entries.
+ */
+internal fun markdownGalleryImages(
+    entries: List<MarkdownImageEntry>,
+    media: ChatMedia,
+    fallbackLoader: coil.ImageLoader?,
+): List<ZoomableImage> = entries.map { entry ->
+    ZoomableImage(
+        content = ZoomableImageContent.Loaded(
+            model = entry.url,
+            imageLoader = if (entry.authed) media.imageLoader ?: fallbackLoader else null,
+        ),
+        fileName = entry.fileName,
+    )
 }

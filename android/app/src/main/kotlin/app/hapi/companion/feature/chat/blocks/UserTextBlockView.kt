@@ -99,6 +99,9 @@ import app.hapi.protocol.wire.isSessionTaskMessageLocalId
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import java.util.Locale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 
 /** Web `text-[10px] leading-none`: the lines under a prompt's text. */
 private val Caption = TextStyle(fontSize = 10.sp, lineHeight = 10.sp)
@@ -352,7 +355,29 @@ private fun SessionOnlyPromptText(text: String, style: TextStyle) {
             }
         }
     }
-    Text(text = annotated, style = style)
+    // A search jump's word (web `HappyThread`'s match highlight) over the
+    // prompt's own words, and where it landed, for the transcript to scroll to.
+    val searchTarget = LocalSearchMatch.current
+    val tokens = MaterialTheme.hapiTokens
+    val highlighted = remember(annotated, searchTarget, tokens) {
+        searchTarget?.takeIf { it.active }?.let { target ->
+            highlightSearchMatches(annotated, target.query, emptyList(), tokens.searchMatchBg, tokens.searchMatchFg)
+        }
+    }
+    val anchor = LocalSearchWordAnchor.current
+    var coordinates by remember(annotated) { mutableStateOf<LayoutCoordinates?>(null) }
+    Text(
+        text = highlighted?.text ?: annotated,
+        style = style,
+        onTextLayout = { result ->
+            val first = highlighted?.first
+            val placed = coordinates
+            if (anchor != null && first != null && placed != null && placed.isAttached) {
+                anchor(placed.positionInRoot().y + result.getBoundingBox(first.first).top)
+            }
+        },
+        modifier = if (anchor == null) Modifier else Modifier.onGloballyPositioned { coordinates = it },
+    )
 }
 
 @Composable

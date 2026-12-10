@@ -44,6 +44,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layoutId
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
@@ -68,12 +69,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.feature.chat.ChatMedia
+import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.feature.chat.LocalChatMedia
 import app.hapi.companion.ui.components.HapiSquareCheckGlyph
 import app.hapi.companion.ui.components.HapiSquareGlyph
 import app.hapi.companion.ui.theme.HapiExtendedColors
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.hapi
+import coil.imageLoader
 import app.hapi.protocol.markdown.HrefDecision
 import app.hapi.protocol.markdown.HrefPolicy
 import app.hapi.protocol.markdown.MarkdownTransforms
@@ -119,6 +122,13 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import app.hapi.companion.feature.chat.blocks.LocalSearchMatch
+import app.hapi.companion.feature.chat.blocks.LocalSearchWordAnchor
+import app.hapi.companion.feature.chat.blocks.highlightSearchMatches
+import app.hapi.companion.ui.theme.hapiTokens
 
 // ── Link handling ────────────────────────────────────────────────────────────
 
@@ -183,7 +193,39 @@ fun Markdown(text: String, modifier: Modifier = Modifier) {
     // The reading style is the theme's body token (the web's chat text,
     // 15/28), scaled by the display setting like every other reading surface.
     val baseStyle = LocalHapiTypeStyles.current.body
-    CompositionLocalProvider(LocalTextStyle provides baseStyle) {
+    // This segment's image gallery (web `galleryId="chat-markdown-images"`,
+    // `markdown-image.tsx:153`): collected from the parsed document in document
+    // order, so a streamed append can only add to the tail and every block of
+    // the segment pages through one list. The open entry is remembered by id,
+    // not position, and the state itself outlives the document so an open
+    // viewer is not dismissed by the text growing under it.
+    val media = LocalChatMedia.current
+    val gallery = remember { MarkdownImageGalleryState() }
+    val galleryEntries = remember(parsed, media) {
+        parsed?.let {
+            markdownImageEntries(
+                document = it.document,
+                hubMediaUrl = media.hubMediaUrl,
+                hasAuthedLoader = media.imageLoader != null,
+            )
+        }.orEmpty()
+    }
+    val fallbackImageLoader = LocalContext.current.imageLoader
+    val galleryImages = remember(galleryEntries, media, fallbackImageLoader) {
+        markdownGalleryImages(galleryEntries, media, fallbackImageLoader)
+    }
+    val openImage = markdownImageIndex(galleryEntries, gallery.openId)
+    if (openImage >= 0 && galleryImages.isNotEmpty()) {
+        ZoomableImageViewerDialog(
+            images = galleryImages,
+            initialIndex = openImage,
+            onDismiss = { gallery.close() },
+        )
+    }
+    CompositionLocalProvider(
+        LocalTextStyle provides baseStyle,
+        LocalMarkdownImageGallery provides gallery,
+    ) {
         // The web drops a last paragraph's bottom margin (`last:mb-0`), not a
         // list's, a quote's or a table's: what remains is room under the text.
         val trailing = parsed?.document?.lastChild?.let { blockMargins(it, last = true).bottom } ?: 0.dp
@@ -194,8 +236,21 @@ fun Markdown(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Parsed AST plus the task-list markers stripped out of it (identity-keyed). */
-internal class ParsedMarkdown(val document: Node, val taskMarkers: Map<Node, Boolean>)
+/**
+ * Parsed AST plus the task-list markers stripped out of it (identity-keyed),
+ * and the document-order ordinal of every image node.
+ *
+ * The ordinal is assigned here, once per parse, rather than by each text run's
+ * own counter: a placeholder id is the handle an image gallery taps through
+ * ([MarkdownImageEntry]), and two paragraphs both counting from zero would give
+ * two different pictures the same handle. [ParsedMarkdown.imageOrdinals] makes
+ * the id unique across the whole segment and equal to the gallery's position.
+ */
+internal class ParsedMarkdown(
+    val document: Node,
+    val taskMarkers: Map<Node, Boolean>,
+    val imageOrdinals: Map<Node, Int> = emptyMap(),
+)
 
 private val TASK_MARKER = Regex("""^\[([ xX])\]\s+""")
 
@@ -226,7 +281,23 @@ internal fun prepareDocument(text: String): ParsedMarkdown {
         }
         node = stack.removeLastOrNull()
     }
-    return ParsedMarkdown(document, markers)
+    return ParsedMarkdown(document, markers, imageOrdinals(document))
+}
+
+/** Document-order ordinals for every [Image] node (the walker's own traversal). */
+internal fun imageOrdinals(document: Node): Map<Node, Int> {
+    val ordinals = HashMap<Node, Int>()
+    var ordinal = 0
+    fun walk(root: Node) {
+        var child = root.firstChild
+        while (child != null) {
+            if (child is Image) ordinals[child] = ordinal++
+            walk(child)
+            child = child.next
+        }
+    }
+    walk(document)
+    return ordinals
 }
 
 // ── Block rendering ──────────────────────────────────────────────────────────
@@ -292,13 +363,14 @@ private fun blockMargins(node: Node, inLooseItem: Boolean = false, first: Boolea
 @Composable
 private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolean) {
     when (node) {
-        is Paragraph -> MarkdownInlineText(node)
+        is Paragraph -> MarkdownInlineText(node, parsed)
         // Web `markdown-text.tsx` renders h1–h6 as real `<h1>`–`<h6>` elements,
         // so a reader is told a section starts here. Only the role is added:
         // the type stays the one `headingStyle` already picked, and the block
         // stays its own node — nothing is merged into the paragraphs around it.
         is Heading -> MarkdownInlineText(
             node,
+            parsed,
             style = headingStyle(node.level),
             modifier = Modifier.semantics { heading() },
         )
@@ -332,7 +404,7 @@ private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolea
             codeEndPadding = 16.dp,
             fallbackLabel = stringResource(R.string.code_plain_fallback),
         )
-        is TableBlock -> MarkdownTable(node)
+        is TableBlock -> MarkdownTable(node, parsed)
         is ThematicBreak -> HorizontalDivider(color = MaterialTheme.hapi.divider)
         is HtmlBlock -> HtmlBlockFallback(node.literal.orEmpty())
         is MathBlockNode -> KaTeXMathBlock(latex = node.latex)
@@ -514,7 +586,7 @@ private fun HtmlBlockFallback(literal: String) {
 private class TableRowModel(val isHeader: Boolean, val cells: List<TableCell>)
 
 @Composable
-private fun MarkdownTable(table: TableBlock) {
+private fun MarkdownTable(table: TableBlock, parsed: ParsedMarkdown) {
     val colors = MaterialTheme.hapi
     val rows = remember(table) { collectTableRows(table) }
     if (rows.isEmpty()) return
@@ -531,7 +603,7 @@ private fun MarkdownTable(table: TableBlock) {
                 .background(colors.tableBackground)
                 .horizontalScroll(rememberScrollState()),
         ) {
-            TableGrid(rows, columnCount, colors, fillWidth = fillWidth)
+            TableGrid(rows, columnCount, colors, parsed, fillWidth = fillWidth)
         }
     }
 }
@@ -565,7 +637,13 @@ private fun collectTableRows(table: TableBlock): List<TableRowModel> {
  * the cells, placed behind them. The whole grid lives in a horizontal scroller.
  */
 @Composable
-private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiExtendedColors, fillWidth: Dp) {
+private fun TableGrid(
+    rows: List<TableRowModel>,
+    columnCount: Int,
+    colors: HapiExtendedColors,
+    parsed: ParsedMarkdown,
+    fillWidth: Dp,
+) {
     // web cells: `px-3 py-2 text-sm` (the header row semibold).
     val cellStyle = LocalTextStyle.current.copy(fontSize = 14.sp, lineHeight = 20.sp)
     Layout(
@@ -590,6 +668,7 @@ private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiE
                     ) {
                         MarkdownInlineText(
                             cell,
+                            parsed,
                             style = if (row.isHeader) cellStyle.copy(fontWeight = FontWeight.SemiBold) else cellStyle,
                             textAlign = when (alignment) {
                                 TableCell.Alignment.CENTER -> TextAlign.Center
@@ -675,6 +754,7 @@ private fun TableGrid(rows: List<TableRowModel>, columnCount: Int, colors: HapiE
 @Composable
 private fun MarkdownInlineText(
     parent: Node,
+    parsed: ParsedMarkdown,
     style: TextStyle = LocalTextStyle.current,
     textAlign: TextAlign? = null,
     modifier: Modifier = Modifier,
@@ -684,9 +764,30 @@ private fun MarkdownInlineText(
     val media = LocalChatMedia.current
     val resolvedStyle = if (textAlign != null) style.copy(textAlign = textAlign) else style
     val (annotated, ctx) = remember(parent, colors, handler, media) {
-        val context = InlineContext(colors, handler, media)
+        val context = InlineContext(colors, handler, media, parsed.imageOrdinals)
         buildAnnotatedString { appendInlineChildren(parent, context, insideLink = false) } to context
     }
+    // A search jump's word (web `HappyThread`'s match highlight): painted onto
+    // the text this node draws, never onto a run the code renderer owns —
+    // those are the runs in [InlineContext.codeRuns], whose spans this string
+    // cannot carry. A message whose only hit is inside code therefore paints
+    // nothing here, and the located card's own outline stands for it.
+    val searchTarget = LocalSearchMatch.current
+    val searchColors = MaterialTheme.hapiTokens
+    val highlighted = remember(annotated, searchTarget, ctx.codeRuns, searchColors) {
+        searchTarget?.takeIf { it.active }?.let { target ->
+            highlightSearchMatches(
+                source = annotated,
+                query = target.query,
+                excluded = ctx.codeRuns,
+                background = searchColors.searchMatchBg,
+                foreground = searchColors.searchMatchFg,
+            )
+        }
+    }
+    val shown = highlighted?.text ?: annotated
+    val anchor = LocalSearchWordAnchor.current
+    var textCoordinates by remember(annotated) { mutableStateOf<LayoutCoordinates?>(null) }
     val density = LocalDensity.current
     val fontSize = resolvedStyle.fontSize
     val codePads = remember(ctx, fontSize, density) { codePadContent(ctx, fontSize, density) }
@@ -705,12 +806,21 @@ private fun MarkdownInlineText(
     }
     val laidOut: (TextLayoutResult) -> Unit = { result ->
         codeBoxes = ctx.codeRuns.flatMap { run -> codeBoxes(result, run, emPx) }
+        // Where the painted word sits, in root coordinates: what the transcript
+        // scrolls into view (`LocalSearchWordAnchor`).
+        val first = highlighted?.first
+        val coordinates = textCoordinates
+        if (anchor != null && first != null && coordinates != null && coordinates.isAttached) {
+            anchor(coordinates.positionInRoot().y + result.getBoundingBox(first.first).top)
+        }
     }
     // The caller's modifier carries what the block is (a heading), the drawn boxes its look.
-    val textModifier = modifier.then(drawCodeBoxes)
+    val textModifier = modifier
+        .then(drawCodeBoxes)
+        .then(if (anchor == null) Modifier else Modifier.onGloballyPositioned { textCoordinates = it })
     if (ctx.images.isEmpty()) {
         Text(
-            text = annotated,
+            text = shown,
             style = resolvedStyle,
             inlineContent = codePads,
             onTextLayout = laidOut,
@@ -725,7 +835,7 @@ private fun MarkdownInlineText(
             markdownImageInlineContent(ctx.images, maxWidth, density, media)
         }
         Text(
-            text = annotated,
+            text = shown,
             style = resolvedStyle,
             inlineContent = codePads + imageContent,
             onTextLayout = laidOut,
@@ -790,15 +900,20 @@ private class InlineContext(
     val colors: HapiExtendedColors,
     val handler: MarkdownLinkHandler,
     val media: ChatMedia,
+    /** Document-order ordinal per image node ([ParsedMarkdown.imageOrdinals]). */
+    val imageOrdinals: Map<Node, Int> = emptyMap(),
 ) {
     /** Inline image specs in document order (ordinal = placeholder key suffix). */
     val images: MutableList<MarkdownInlineImageSpec> = mutableListOf()
 
-    /** Counts every Image node seen, whether it renders or degrades (stable ids). */
+    /** Counts every Image node seen here, whether it renders or degrades (stable fallback ids). */
     var imageOrdinal: Int = 0
         private set
 
     fun nextImageOrdinal(): Int = imageOrdinal++
+
+    /** The image's handle: the document-wide ordinal, else this run's own count. */
+    fun ordinalOf(node: Node): Int = imageOrdinals[node] ?: nextImageOrdinal()
 
     val linkStyles = TextLinkStyles(
         style = SpanStyle(
@@ -1009,7 +1124,7 @@ private fun AnnotatedString.Builder.appendClassifiedLink(
  * stable across recompositions (same parse + media → same ids).
  */
 private fun AnnotatedString.Builder.appendImage(node: Image, ctx: InlineContext) {
-    val ordinal = ctx.nextImageOrdinal()
+    val ordinal = ctx.ordinalOf(node)
     val spec = markdownInlineImageSpec(
         destination = node.destination.orEmpty(),
         alt = imageAltText(node),

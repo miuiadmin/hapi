@@ -1046,8 +1046,38 @@ class MessageWindowStore(
     /** SSE `messages-consumed` (web `markMessagesConsumed`). */
     suspend fun markConsumed(localIds: List<String>, invokedAt: Long, steered: Boolean = false) {
         if (localIds.isEmpty()) return
+        // The row is the conversation's, taken: any selector dismissal of it is over.
+        clearDismissedQueued(localIds)
         update { MessageWindowLogic.markConsumed(it, localIds, invokedAt, steered) }
         persist()
+    }
+
+    // ------------------------------------------------- dismissed queued rows --
+
+    /**
+     * Rows the reader took off the queued selector by cancelling one whose
+     * outcome the hub could not settle (web `queueDismissed`, #1839): the row
+     * stops being a *waiting* message for that list, while the conversation
+     * keeps it as one whose outcome is still the reader's to resolve.
+     *
+     * Keyed by localId (a row's identity across its optimistic id → hub id),
+     * in memory only — the mark is this screen's own bookkeeping — and a
+     * consumed, requeued, or removed row drops it.
+     */
+    private val dismissedQueuedRows: MutableSet<String> = java.util.Collections.synchronizedSet(mutableSetOf())
+
+    /** Web `appendOptimisticMessage`'s `queueDismissed: true`: the row leaves the selector. */
+    fun dismissQueuedRow(localId: String) {
+        if (localId.isNotBlank()) dismissedQueuedRows.add(localId)
+    }
+
+    /** Web `isWaitingForAgent`'s `!msg.queueDismissed`: whether the row left the selector. */
+    fun isQueuedRowDismissed(localId: String?): Boolean = localId != null && localId.isNotBlank() && localId in dismissedQueuedRows
+
+    /** Web `markMessagesConsumed` / `markMessagesRequeued`: the row is the queue's again. */
+    private fun clearDismissedQueued(localIds: Collection<String>) {
+        if (localIds.isEmpty()) return
+        synchronized(dismissedQueuedRows) { dismissedQueuedRows.removeAll(localIds.toSet()) }
     }
 
     /**
@@ -1128,6 +1158,9 @@ class MessageWindowStore(
      */
     suspend fun markRequeued(localIds: List<String>, onlyIf: Map<String, WindowMessage>? = null): Map<String, WindowMessage> =
         applyGuardedMark(localIds, onlyIf, MessageWindowLogic::markRequeued)
+            // A row back in the queue waits again: its dismissal is spent (web
+            // `markMessagesRequeued` drops `queueDismissed`).
+            .also { written -> clearDismissedQueued(written.keys) }
 
     /** A busy cancel restores an unknown-delivery row, but never overwrites a row received while DELETE was in flight. */
     suspend fun holdAfterBusyCancel(snapshot: WindowMessage): WindowMessage? {
@@ -1147,6 +1180,7 @@ class MessageWindowStore(
 
     /** SSE `message-cancelled` / optimistic DELETE removal (web `removeOptimisticMessage`). */
     suspend fun removeMessage(localIdOrId: String) {
+        clearDismissedQueued(listOf(localIdOrId))
         update { MessageWindowLogic.removeByLocalIdOrId(it, localIdOrId) }
         persist()
     }
@@ -1155,6 +1189,9 @@ class MessageWindowStore(
 
     /** Append a pre-built optimistic row (web `appendOptimisticMessage`). */
     suspend fun appendOptimistic(message: WindowMessage) {
+        // A row (re)appended is drawn where it belongs; the page's own write
+        // that holds an unknown delivery sets the dismissal afterwards.
+        message.localId?.let { localId -> clearDismissedQueued(listOf(localId)) }
         update { MessageWindowLogic.appendOptimistic(it, message) }
         persist()
     }

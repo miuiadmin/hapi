@@ -473,7 +473,7 @@ private fun FileContent(
         FileContentUiState.Binary -> HintBlock(stringResource(R.string.files_viewer_binary))
         is FileContentUiState.Image -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             item(key = "image") {
-                ImageContent(content, state.fileName, imageLoader)
+                ImageContent(content, state.fileName, state.sizeBytes, imageLoader)
             }
         }
         is FileContentUiState.Text -> key(state.path) {
@@ -794,6 +794,8 @@ internal fun splitSourceChunks(text: String, linesPerChunk: Int = FILE_CHUNK_LIN
 private fun ImageContent(
     content: FileContentUiState.Image,
     fileName: String,
+    /** The read's byte count, worn by the viewer's title bar (web `ImagePreview fileSize`). */
+    sizeBytes: Long?,
     imageLoader: ImageLoader,
 ) {
     var viewerOpen by remember(content) { mutableStateOf(false) }
@@ -815,7 +817,15 @@ private fun ImageContent(
     }
     if (viewerOpen) {
         ZoomableImageViewerDialog(
-            images = listOf(ZoomableImage(ZoomableImageContent.Loaded(content.bytes, imageLoader), fileName)),
+            // Web `file.tsx` → `ImagePreview`: the file's own byte count, its
+            // pixel size measured by the viewer once the bitmap is there.
+            images = listOf(
+                ZoomableImage(
+                    content = ZoomableImageContent.Loaded(content.bytes, imageLoader),
+                    fileName = fileName,
+                    sizeBytes = sizeBytes,
+                ),
+            ),
             onDismiss = { viewerOpen = false },
         )
     }

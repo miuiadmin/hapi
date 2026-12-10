@@ -322,13 +322,13 @@
     <string name="settings_shortcuts_action_effort_increase">Увеличить глубину рассуждения</string>
     <string name="settings_shortcuts_action_dictation">Переключить голосовой ввод</string>
     <string name="settings_shortcuts_action_scratchlist">Переключить черновики</string>
-    <string name="settings_shortcuts_composer_only">Только при фокусе на поле ввода</string>
+    <string name="settings_shortcuts_composer_only">Работает только тогда, когда поле ввода чата в фокусе.</string>
     <string name="settings_shortcuts_record">Нажмите клавиши…</string>
     <string name="settings_shortcuts_unassigned">Не назначено</string>
     <string name="settings_shortcuts_clear">Очистить</string>
     <string name="settings_shortcuts_reset">Сбросить по умолчанию</string>
     <string name="settings_shortcuts_invalid">Используйте Ctrl/Cmd или Alt с клавишей, либо Shift + Tab/стрелки.</string>
-    <string name="settings_shortcuts_conflict">Уже назначено для «%1$s».</string>
+    <string name="settings_shortcuts_conflict">Уже назначено действию «%1$s».</string>
     <string name="settings_voice_title">Голос</string>
     <string name="settings_voice_summary">Голосовой ассистент, диктовка, голоса и ключи</string>
     <string name="settings_hub_voice_live">Бэкенд: %1$s</string>
@@ -670,6 +670,7 @@
     <string name="sessions_wide_empty_title">Выберите сессию</string>
     <string name="sessions_wide_empty_body">Откройте диалог на боковой панели или начните новую сессию.</string>
     <string name="sessions_wide_new_session">Новая сессия</string>
+    <string name="sessions_wide_browse">Обзор каталогов</string>
     <string name="sessions_group_new">Новая сессия здесь</string>
     <string name="sessions_group_copy_path">Копировать путь</string>
     <string name="sessions_group_archive_all">Архивировать все</string>
@@ -1243,6 +1244,7 @@
     <string name="pending_in_hours">через %1$d ч</string>
     <string name="pending_in_days">через %1$d дн</string>
     <string name="chat_markdown_image_failed">Не удалось загрузить изображение · Нажмите, чтобы повторить</string>
+    <string name="chat_markdown_image_open">Открыть изображение</string>
     <string name="chat_picker_title">Прикрепить</string>
     <string name="chat_picker_photos">Галерея</string>
     <string name="chat_picker_camera">Камера</string>

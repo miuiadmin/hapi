@@ -13,6 +13,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -46,6 +47,15 @@ class SessionListFilterPersistenceTest {
             unreadWrites += enabled
             unreadFlow.value = enabled
         }
+
+        val machineFlow = MutableStateFlow<String?>(null)
+        val machineWrites = mutableListOf<String?>()
+
+        override val machineFilter get() = machineFlow
+        override suspend fun setMachineFilter(machineId: String?) {
+            machineWrites += machineId
+            machineFlow.value = machineId
+        }
     }
 
     private class BareSessionStore : SessionListStore {
@@ -72,15 +82,49 @@ class SessionListFilterPersistenceTest {
         override fun applyMachineEvent(event: app.hapi.protocol.wire.SyncEvent.MachineUpdated) = Unit
     }
 
-    private fun TestScope.buildViewModel(orderStore: SessionListOrderStore): SessionListViewModel =
+    private fun TestScope.buildViewModel(
+        orderStore: SessionListOrderStore,
+        sessions: BareSessionStore = BareSessionStore(),
+    ): SessionListViewModel =
         SessionListViewModel(
-            sessionStore = BareSessionStore(),
+            sessionStore = sessions,
             machineStore = BareMachineStore(),
             lastSeenStore = LastSeenStore(backgroundScope),
             scope = backgroundScope,
             hubKey = "hub-test",
             orderStore = orderStore,
         )
+
+    /** A row of [machineId], quiet and with a conversation, so the list keeps it. */
+    private fun session(id: String, machineId: String?, updatedAt: Long = 0): SessionSummary = SessionSummary(
+        id = id,
+        active = false,
+        thinking = false,
+        activeAt = 0,
+        updatedAt = updatedAt,
+        hasConversationContent = true,
+        pinned = null,
+        globalPinned = null,
+        backgroundTaskCount = 0,
+        pendingRequestsCount = 0,
+        metadata = app.hapi.protocol.wire.SessionSummaryMetadata(
+            name = id,
+            path = "/repo/$id",
+            machineId = machineId,
+            flavor = "claude",
+        ),
+        metadataVersion = 0,
+        agentStateVersion = 0,
+        todosUpdatedAt = 0,
+        todoProgress = null,
+        pendingRequestKinds = emptyList(),
+        pendingRequests = emptyList(),
+        futureScheduledMessageCount = 0,
+        nextScheduledAt = null,
+        model = null,
+        modelReasoningEffort = null,
+        effort = null,
+    )
 
     @Test
     fun `stored filters seed the view model`() = runTest {
@@ -151,6 +195,97 @@ class SessionListFilterPersistenceTest {
         runCurrent()
         assertEquals(SessionListStatus.All, viewModel.uiState.value.statusFilter)
         assertEquals(false, viewModel.uiState.value.unreadOnly)
+    }
+
+    // ------------------------------------- machine pick (P6k, web
+    // `hapi-session-list-machine-filter`): restored on launch, and a machine
+    // that no longer answers falls back to All for good.
+
+    @Test
+    fun `a stored machine pick narrows the first list a fresh view model builds`() = runTest {
+        val store = RecordingOrderStore().apply { machineFlow.value = "m2" }
+        val sessions = BareSessionStore().apply {
+            sessions.value = listOf(session("a", "m1", 2_000), session("b", "m2", 1_000))
+        }
+        // Before the first list is drawn the pick is already the one the store holds.
+        val viewModel = buildViewModel(store, sessions)
+        runCurrent()
+        assertEquals("m2", viewModel.uiState.value.activeMachineFilter)
+
+        // And the chips are derived from every session, so the other machine is still offered.
+        val state = viewModel.uiState.first { it.rows.isNotEmpty() }
+        assertEquals(listOf("b"), state.rows.map { it.id })
+        assertEquals(setOf("m1", "m2"), state.machineFilters.map { it.id }.toSet())
+        assertTrue(state.hasActiveFilters)
+    }
+
+    @Test
+    fun `a stale machine pick falls back to All and is cleared in the store`() = runTest {
+        val store = RecordingOrderStore().apply { machineFlow.value = "gone" }
+        val sessions = BareSessionStore().apply {
+            sessions.value = listOf(session("a", "m1", 2_000), session("b", "m2", 1_000))
+        }
+        val viewModel = buildViewModel(store, sessions)
+        runCurrent()
+
+        // The list is All: a pick nothing answers is not a filter.
+        assertEquals(null, viewModel.uiState.value.activeMachineFilter)
+        assertEquals(listOf("a", "b"), viewModel.uiState.value.rows.map { it.id })
+        // Nothing is written back as a filter, and the stale key is gone — the
+        // next launch starts at All instead of trying the same dead id again.
+        assertTrue(null in store.machineWrites, "the stale pick is cleared through the store")
+        assertNull(store.machineFlow.value)
+    }
+
+    @Test
+    fun `a pick with a single machine in the list is All`() = runTest {
+        val store = RecordingOrderStore().apply { machineFlow.value = "m1" }
+        val sessions = BareSessionStore().apply { sessions.value = listOf(session("a", "m1")) }
+        val viewModel = buildViewModel(store, sessions)
+        runCurrent()
+
+        // One machine is no choice at all (web `showMachineFilterBar` needs two).
+        assertEquals(null, viewModel.uiState.value.activeMachineFilter)
+        assertNull(store.machineFlow.value, "the pick is dropped rather than kept for a later list")
+    }
+
+    @Test
+    fun `an empty snapshot is not a reason to drop the restored pick`() = runTest {
+        val store = RecordingOrderStore().apply { machineFlow.value = "m2" }
+        val sessions = BareSessionStore()
+        val viewModel = buildViewModel(store, sessions)
+        runCurrent()
+        // The list has not arrived: nothing is decided about the pick yet.
+        assertTrue(store.machineWrites.isEmpty(), "an empty list says nothing about the machine")
+
+        sessions.sessions.value = listOf(session("a", "m1", 2_000), session("b", "m2", 1_000))
+        runCurrent()
+        assertEquals("m2", viewModel.uiState.value.activeMachineFilter)
+        assertEquals(listOf("b"), viewModel.uiState.value.rows.map { it.id })
+    }
+
+    @Test
+    fun `a fresh view model restores the machine pick the previous one made`() = runTest {
+        val store = RecordingOrderStore()
+        val sessions = BareSessionStore().apply {
+            sessions.value = listOf(session("a", "m1", 2_000), session("b", "m2", 1_000))
+        }
+        val first = buildViewModel(store, sessions)
+        runCurrent()
+        first.setMachineFilter("m2")
+        runCurrent()
+        assertEquals(listOf<String?>("m2"), store.machineWrites)
+
+        val second = buildViewModel(store, sessions)
+        runCurrent()
+        assertEquals("m2", second.uiState.value.activeMachineFilter)
+        assertEquals(listOf("b"), second.uiState.value.rows.map { it.id })
+
+        // Clearing the filters clears the pick too — the chips' "Clear" means every lens.
+        second.clearFilters()
+        runCurrent()
+        assertNull(store.machineFlow.value)
+        assertEquals(null, second.uiState.value.activeMachineFilter)
     }
 
     @Test

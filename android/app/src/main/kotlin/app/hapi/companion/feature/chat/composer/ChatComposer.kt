@@ -429,6 +429,11 @@ internal fun ChatComposer(
                             // a drag mid-gesture.
                             val listState = rememberLazyListState()
                             var draggingId by remember { mutableStateOf<String?>(null) }
+                            // One gallery for the whole tray (web
+                            // `galleryId="composer-attachments"`): a chip opens
+                            // it at its own picture and ←/→ pages the rest.
+                            val gallery = remember(attachments) { composerAttachmentGallery(attachments) }
+                            var previewId by remember { mutableStateOf<String?>(null) }
                             val currentOnMove by rememberUpdatedState(onAttachmentMove)
                             val haptics = LocalHapticFeedback.current
 
@@ -478,8 +483,23 @@ internal fun ChatComposer(
                                         dragging = attachment.id == draggingId,
                                         onRetry = { onAttachmentRetry(attachment.id) },
                                         onRemove = { onAttachmentRemove(attachment.id) },
+                                        onOpenPreview = { previewId = attachment.id },
                                     )
                                 }
+                            }
+                            val previewIndex = composerAttachmentGalleryIndex(gallery, previewId)
+                            if (previewIndex >= 0) {
+                                ZoomableImageViewerDialog(
+                                    images = gallery.map { entry ->
+                                        ZoomableImage(
+                                            content = ZoomableImageContent.Loaded(entry.bytes),
+                                            fileName = entry.fileName,
+                                            sizeBytes = entry.sizeBytes,
+                                        )
+                                    },
+                                    initialIndex = previewIndex,
+                                    onDismiss = { previewId = null },
+                                )
                             }
                         }
                         if (pendingSchedule != null) {
@@ -814,9 +834,10 @@ internal fun composerSendGate(state: ComposerUiState, attachments: List<Composer
  * One tray chip: 36 dp thumb (image preview / MIME glyph, spinner while
  * uploading), filename + status line, ✕ to remove. A failed chip tints error
  * and taps to retry. A Ready image chip taps into the zoomable preview (web
- * `AttachmentItem` → `ImagePreview`, `cursor-zoom-in`); uploading chips and
- * other files stay as they were. [dragging] lifts + dims the chip under a
- * reorder drag (web dims the dragged chip, SortableComposerAttachments.tsx).
+ * `AttachmentItem` → `ImagePreview`, `cursor-zoom-in`) — the tray hosts the one
+ * gallery, so [onOpenPreview] only names the chip; uploading chips and other
+ * files stay as they were. [dragging] lifts + dims the chip under a reorder
+ * drag (web dims the dragged chip, SortableComposerAttachments.tsx).
  */
 @Composable
 private fun ComposerAttachmentChip(
@@ -824,13 +845,13 @@ private fun ComposerAttachmentChip(
     dragging: Boolean = false,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
+    onOpenPreview: () -> Unit = {},
 ) {
     val failed = attachment.status == ComposerAttachmentStatus.Failed
     // The preview shows the chip's own pixels (the preparer's ≤512 px JPEG, what the
     // sent bubble's thumbnail shows too); nothing else of a Ready chip is on this surface.
     val previewable = attachment.status == ComposerAttachmentStatus.Ready &&
         attachment.mimeType.startsWith("image/") && attachment.previewBytes != null
-    var previewOpen by remember(attachment.id) { mutableStateOf(false) }
     val previewLabel = stringResource(R.string.chat_attachment_preview, attachment.filename)
     Surface(
         color = if (failed) {
@@ -849,7 +870,7 @@ private fun ComposerAttachmentChip(
         onClick = {
             when {
                 failed -> onRetry()
-                previewable -> previewOpen = true
+                previewable -> onOpenPreview()
             }
         },
         enabled = failed || previewable,
@@ -901,16 +922,6 @@ private fun ComposerAttachmentChip(
                 onClick = onRemove,
                 iconSize = 12.dp,
                 slotSize = 40.dp,
-            )
-        }
-    }
-    if (previewOpen) {
-        // Composed only while open: the decode is the chip's own thumbnail's.
-        val thumbnail = rememberChipThumbnail(attachment.previewBytes)
-        if (thumbnail != null) {
-            ZoomableImageViewerDialog(
-                images = listOf(ZoomableImage(ZoomableImageContent.Decoded(thumbnail), attachment.filename)),
-                onDismiss = { previewOpen = false },
             )
         }
     }
@@ -966,6 +977,54 @@ internal fun formatChipSize(bytes: Long): String = when {
     bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / (1024.0 * 1024.0))
     bytes >= 1024 -> "%.0f KB".format(bytes / 1024.0)
     else -> "$bytes B"
+}
+
+/**
+ * The composer's zoomable gallery: every chip whose picture can be opened, in
+ * tray order — the Android stand-in for the web's shared
+ * `galleryId="composer-attachments"` (`AttachmentItem.tsx:233`, whose
+ * `ImagePreview` buttons are collected in DOM order on tap).
+ *
+ * Only a Ready image with preview bytes is in it: an upload in flight has no
+ * final picture, a failed one has nothing to show, and a non-image renders a
+ * glyph rather than a thumbnail — the web's own `previewUrl && !isError`
+ * condition. Skipping them here (rather than at tap time) is what makes the
+ * gallery's indices and its page counter match what the tray shows.
+ */
+internal fun composerAttachmentGallery(attachments: List<ComposerAttachmentUi>): List<ComposerGalleryImage> =
+    attachments.mapNotNull { attachment ->
+        val bytes = attachment.previewBytes
+        if (attachment.status != ComposerAttachmentStatus.Ready ||
+            !attachment.mimeType.startsWith("image/") ||
+            bytes == null
+        ) {
+            null
+        } else {
+            ComposerGalleryImage(
+                id = attachment.id,
+                fileName = attachment.filename,
+                bytes = bytes,
+                sizeBytes = attachment.sizeBytes,
+            )
+        }
+    }
+
+/**
+ * One page of the composer's gallery: the chip's identity (what a tap names),
+ * its file name and the thumbnail bytes the viewer decodes — the same ≤512 px
+ * JPEG the chip shows.
+ */
+internal class ComposerGalleryImage(
+    val id: String,
+    val fileName: String,
+    val bytes: ByteArray,
+    val sizeBytes: Long,
+)
+
+/** Where a tapped chip sits in [composerAttachmentGallery] (-1 when it is not in it). */
+internal fun composerAttachmentGalleryIndex(gallery: List<ComposerGalleryImage>, id: String?): Int {
+    if (id == null) return -1
+    return gallery.indexOfFirst { it.id == id }
 }
 
 /**

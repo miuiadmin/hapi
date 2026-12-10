@@ -179,8 +179,21 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
     val url = remember(block.imageId) { media.generatedImageUrl(block.imageId) }
     var viewerOpen by remember(block.id) { mutableStateOf(false) }
     var failure by remember(block.id) { mutableStateOf<String?>(null) }
+    // Web `GeneratedImageCard` keeps the `fileSize` of the blob it fetched
+    // (`ToolMessage.tsx:218`) and hands it to `ImagePreview`. Native renders the
+    // hub URL through Coil and never holds the blob, so the size is asked for
+    // once, when the viewer opens — the same fetch the web does, on the same
+    // cached client — and stays null (no line) until it lands.
+    var mediaSize by remember(block.id) { mutableStateOf<Long?>(null) }
     val label = mediaLabel(block)
     val loader = media.imageLoader
+
+    LaunchedEffect(block.id, viewerOpen, url) {
+        val fetch = media.fetchGeneratedMedia ?: return@LaunchedEffect
+        val target = url ?: return@LaunchedEffect
+        if (!viewerOpen || mediaSize != null) return@LaunchedEffect
+        mediaSize = runCatching { fetch(target, block.imageId, block.fileName).length() }.getOrNull()
+    }
 
     if (loader == null || url == null) {
         GeneratedMediaCard(block, modifier) {
@@ -237,7 +250,13 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
 
     if (viewerOpen) {
         ZoomableImageViewerDialog(
-            images = listOf(ZoomableImage(ZoomableImageContent.Loaded(url, loader), block.fileName)),
+            images = listOf(
+                ZoomableImage(
+                    content = ZoomableImageContent.Loaded(url, loader),
+                    fileName = block.fileName,
+                    sizeBytes = mediaSize,
+                ),
+            ),
             onDismiss = { viewerOpen = false },
         )
     }

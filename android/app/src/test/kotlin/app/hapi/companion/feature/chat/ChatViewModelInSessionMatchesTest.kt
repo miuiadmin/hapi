@@ -113,7 +113,7 @@ class ChatViewModelInSessionMatchesTest {
         assertEquals(0, settled.currentIndex)
         val first = h.viewModel.awaitMessageAnchor("m-1:0")
         h.viewModel.consumeLocateTarget(first.version)
-        assertEquals(LocateTarget.Applied(first.version, "m-1:0"), h.viewModel.locateTarget.value)
+        assertEquals(LocateTarget.Applied(first.version, "m-1:0", SearchMatchTarget("needle", 0)), h.viewModel.locateTarget.value)
 
         h.viewModel.navigateInSessionMatch(1)
         val state = h.viewModel.inSessionMatches.value
@@ -123,7 +123,7 @@ class ChatViewModelInSessionMatchesTest {
         val recentered = h.viewModel.awaitMessageAnchor("m-1:0")
         assertTrue(recentered.version > first.version, "the completed jump is reset so the location runs again")
         h.viewModel.consumeLocateTarget(recentered.version)
-        assertEquals(LocateTarget.Applied(recentered.version, "m-1:0"), h.viewModel.locateTarget.value)
+        assertEquals(LocateTarget.Applied(recentered.version, "m-1:0", SearchMatchTarget("needle", 0)), h.viewModel.locateTarget.value)
         h.viewModel.stop()
     }
 

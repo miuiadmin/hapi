@@ -63,7 +63,7 @@ class ChatViewModelLocateTargetTest {
         assertEquals(MessageViewMode.History, store.state.value.viewMode)
         assertTrue(store.state.value.requiresLatestReset)
         h.viewModel.consumeLocateTarget(ready.version)
-        assertEquals(LocateTarget.Applied(ready.version, "historical:0"), h.viewModel.locateTarget.value)
+        assertEquals(LocateTarget.Applied(ready.version, "historical:0", SearchMatchTarget("result", 11)), h.viewModel.locateTarget.value)
         assertTrue(h.viewModel.initialTargetConsumed.value)
         h.viewModel.start() // Already retained by the holder: nothing restarts after the route is replaced.
         assertTrue(api.queries.value.isEmpty())
@@ -107,7 +107,7 @@ class ChatViewModelLocateTargetTest {
         assertTrue(api.queries.value.any { it is MessagesQuery.Latest })
         assertEquals(MessageViewMode.History, store.state.value.viewMode)
         assertEquals(listOf("historical"), store.state.value.messages.map { it.id })
-        assertEquals(LocateTarget.Applied(ready.version, "historical:0"), h.viewModel.locateTarget.value)
+        assertEquals(LocateTarget.Applied(ready.version, "historical:0", SearchMatchTarget("find", -1)), h.viewModel.locateTarget.value)
         assertEquals(0L, h.viewModel.jumpToken.value)
         h.viewModel.stop()
     }
@@ -320,7 +320,7 @@ class ChatViewModelLocateTargetTest {
         h.viewModel.retryLocateTarget(failure.version)
         assertEquals(resolved, h.viewModel.locateTarget.value, "a stale retry callback cannot override a newer target")
         h.viewModel.consumeLocateTarget(resolved.version)
-        assertEquals(LocateTarget.Applied(resolved.version, "historical:0"), h.viewModel.locateTarget.value)
+        assertEquals(LocateTarget.Applied(resolved.version, "historical:0", SearchMatchTarget("find", -1)), h.viewModel.locateTarget.value)
         h.viewModel.stop()
     }
 
@@ -342,7 +342,7 @@ class ChatViewModelLocateTargetTest {
         assertEquals(current, h.viewModel.locateTarget.value)
         assertEquals(listOf("new"), h.messageWindows.open(SESSION_ID).state.value.messages.map { it.id })
         h.viewModel.consumeLocateTarget(current.version)
-        assertEquals(LocateTarget.Applied(current.version, "new:0"), h.viewModel.locateTarget.value)
+        assertEquals(LocateTarget.Applied(current.version, "new:0", SearchMatchTarget("find", -1)), h.viewModel.locateTarget.value)
         h.viewModel.stop()
     }
 

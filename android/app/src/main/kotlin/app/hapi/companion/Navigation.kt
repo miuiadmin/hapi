@@ -109,6 +109,10 @@ import app.hapi.companion.feature.files.FilesViewModel
 import app.hapi.companion.feature.files.ViewerMode
 import app.hapi.companion.feature.home.HomeScreen
 import app.hapi.companion.feature.home.WideFilesPanelPreview
+import app.hapi.companion.feature.home.WidePanelBack
+import app.hapi.companion.feature.home.canBrowseDirectories
+import app.hapi.companion.feature.home.wideChatFileOpen
+import app.hapi.companion.feature.home.widePanelBackFrom
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPage
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserController
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
@@ -498,6 +502,10 @@ fun HapiNavigation() {
     // The file open inside the third column (web: `files` ⇄ `file` in the same
     // panel `<aside>`), never a full-pane route.
     var widePreview by remember { mutableStateOf<WideFilesPanelPreview?>(null) }
+    // True when the column was opened by the chat's own citation rather than by
+    // its browser: back then leaves the column for the chat
+    // (`widePanelBackFrom`), because the reader never visited a browser.
+    var widePanelFromChat by remember { mutableStateOf(false) }
     // The wide workspace's rails, dragged (web `useSidebarResize`: 280–600 for the
     // session rail, 320–900 for the files panel). The width lives here, above the
     // layout, so a window resize does not lose it, and is written to DataStore
@@ -523,11 +531,15 @@ fun HapiNavigation() {
         if (!wideFilesAvailable || currentRoute != Routes.CHAT || wideFilesSessionId != openChatId) {
             wideFilesSessionId = null
             widePreview = null
+            widePanelFromChat = false
         }
     }
     // A page of its own (chat ⇄ files ⇄ terminal) leaves the preview behind: it
     // belongs to the session list column the user was on.
-    LaunchedEffect(currentEntry) { widePreview = null }
+    LaunchedEffect(currentEntry) {
+        widePreview = null
+        widePanelFromChat = false
+    }
     // Every export entry reads its support from the local `hubGraph` in its
     // destination, never an outer value captured across a hub swap; the list,
     // sidebar and chat subtrees are keyed on the graph so an open dialog goes
@@ -605,8 +617,17 @@ fun HapiNavigation() {
             val hubGraph = activeHubGraph ?: return@composable
             val scope = rememberCoroutineScope()
             if (navWideWorkspace.value) {
+                // Web `SessionsIndexPage` (`router.tsx:505-532`): the empty pane
+                // offers new-session and, when this hub has a machine with a
+                // workspace root, the directory browser — the same gate the
+                // phone list and the wide sidebar read (`canBrowseDirectories`),
+                // so no arrangement offers an entry the others hide.
+                val machines by hubGraph.machineStore.machines.collectAsState()
                 app.hapi.companion.feature.home.WideEmptySessionPane(
                     onNewSession = { navController.navigate(Routes.newSession()) },
+                    onBrowse = if (canBrowseDirectories(machines)) {
+                        { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
+                    } else null,
                 )
             } else {
                 val holder = viewModel<SessionListViewModelHolder>(
@@ -635,7 +656,7 @@ fun HapiNavigation() {
                         onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
                         onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
                         onOpenSession = { sessionId, target -> openChatFromHub(hubGraph, sessionId, target) },
-                        onBrowse = if (machines.any { RemoteDirectoryPath.workspaceRoots(it).isNotEmpty() }) {
+                        onBrowse = if (canBrowseDirectories(machines)) {
                             { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
                         } else null,
                         onNewSession = { navController.navigate(Routes.newSession()) },
@@ -976,14 +997,43 @@ fun HapiNavigation() {
                     onOpenFiles = {
                         if (navWideFilesPanel.value) {
                             wideFilesSessionId = if (wideFilesSessionId == sessionId) null else sessionId
+                            // The header's toggle is the column's own browser.
+                            widePanelFromChat = false
                         } else {
                             navController.navigate(Routes.files(sessionId))
                         }
                     },
                     onOpenFile = { path, line ->
-                        // Chat citations open full mode; the cited line renders as
-                        // a hint chip (no per-line highlight — B-M4c trade-off).
-                        navController.navigate(Routes.fileViewer(sessionId, path, mode = "file", line = line))
+                        // Web `router.tsx:633-672`: with the third column up, the
+                        // cited file opens *there* — `files` ⇄ `file` inside the
+                        // same panel `<aside>`, chat untouched, nothing pushed.
+                        // Below that width it keeps its own full-pane page (the
+                        // cited line renders as a hint chip either way — no
+                        // per-line highlight, B-M4c trade-off).
+                        //
+                        // Both guards the panel's own taps use apply here: the
+                        // hub that cited the file must still be the active one
+                        // (a swap mid-tap must not write a preview into the new
+                        // hub's column), and the column must belong to this
+                        // session — `panelSessionId` re-checks
+                        // `wideFilesSessionId == openChatId` before drawing.
+                        val wide = wideChatFileOpen(
+                            wideFilesPanel = navWideFilesPanel.value &&
+                                graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
+                                graph.activeHubGraph.value === hubGraph,
+                            sessionId = sessionId,
+                            path = path,
+                        )
+                        if (wide != null) {
+                            wideFilesSessionId = wide.sessionId
+                            widePreview = wide.preview
+                            // Nothing was browsed: back leaves the column for
+                            // this chat instead of landing in a browser the
+                            // reader never saw.
+                            widePanelFromChat = true
+                        } else {
+                            navController.navigate(Routes.fileViewer(sessionId, path, mode = "file", line = line))
+                        }
                     },
                     onOpenScratchlist = { navController.navigate(Routes.scratchlist(sessionId)) },
                     onOpenSession = { targetId, target -> openChatFromHub(hubGraph, targetId, target) },
@@ -1495,7 +1545,19 @@ fun HapiNavigation() {
         // it (web `SessionDetailRoute` renders `files` ⇄ `file` in one
         // `<aside>`). Only leaving the session closes it.
         val panelPreview = widePreview?.takeIf { it.sessionId == panelSessionId }
-        BackHandler(enabled = panelPreview != null) { widePreview = null }
+        BackHandler(enabled = panelPreview != null) {
+            // A file picked in the column's browser backs out to that browser;
+            // one the chat cited backs out to the chat and closes the column
+            // (`widePanelBackFrom`).
+            when (widePanelBackFrom(widePanelFromChat)) {
+                WidePanelBack.BROWSER -> widePreview = null
+                WidePanelBack.CLOSE_PANEL -> {
+                    widePreview = null
+                    wideFilesSessionId = null
+                    widePanelFromChat = false
+                }
+            }
+        }
         app.hapi.companion.feature.home.WideWorkspaceScaffold(
             screenWidthDp = screenWidthDp,
             widths = paneWidths,
@@ -1517,7 +1579,7 @@ fun HapiNavigation() {
                                 launchSingleTop = true
                             }
                         },
-                        onBrowse = if (sidebarMachines.any { RemoteDirectoryPath.workspaceRoots(it).isNotEmpty() }) {
+                        onBrowse = if (canBrowseDirectories(sidebarMachines)) {
                             { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
                         } else null,
                         onNewSession = { navController.navigate(Routes.newSession()) },
@@ -1572,7 +1634,10 @@ fun HapiNavigation() {
                                 onAddFileToComposer = chatVm?.let { model ->
                                     { path -> model.insertComposerText(path) }
                                 },
-                                onBack = { wideFilesSessionId = null },
+                                onBack = {
+                                    wideFilesSessionId = null
+                                    widePanelFromChat = false
+                                },
                                 onOpenFile = { path, staged ->
                                     // Same browse-origin rule + hub-identity
                                     // guard as the phone route; the target stays
@@ -1581,6 +1646,8 @@ fun HapiNavigation() {
                                         graph.activeHubGraph.value === wideHubGraph
                                     ) {
                                         widePreview = WideFilesPanelPreview(panelSessionId, path, staged)
+                                        // Picked in the browser: back returns to it.
+                                        widePanelFromChat = false
                                     }
                                 },
                             )

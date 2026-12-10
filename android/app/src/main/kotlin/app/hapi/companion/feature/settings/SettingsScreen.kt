@@ -34,6 +34,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.hapi.companion.R
 import app.hapi.companion.di.LocalAppGraph
+import app.hapi.companion.feature.pairing.CompanionPairingSection
 import app.hapi.companion.push.PushBinding
 import app.hapi.companion.ui.theme.ColorThemePreset
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
@@ -129,6 +130,7 @@ fun SettingsGeneralScreen(
         onOpenChannelSettings = { channelId -> openChannelNotificationSettings(context, channelId) },
         onOpenMachines = onOpenMachines,
         onOpenVoice = onOpenVoice,
+        companionPairing = { CompanionPairingSection(hubUrl = activeBaseUrl) },
         onSetThemeMode = viewModel::setThemeMode,
         onSetDynamicColor = viewModel::setDynamicColor,
         onSetPreset = viewModel::setPreset,
@@ -160,6 +162,27 @@ private fun rememberPushNotificationPermission(): State<PushNotificationPermissi
     return permission
 }
 
+/**
+ * What the Cursor automatic-retry setting has to say when it could not be
+ * read or written (web `routes/settings/chat.tsx`):
+ *
+ * - [None] — nothing failed.
+ * - [Sync] — the write failed but the setting could still be read back: the
+ *   hub refused to change it (some active session kept its old value), so the
+ *   web says its own sentence — "Setting was left unchanged." — rather than
+ *   the transport's words.
+ * - [Detail] — the read failed: there is no setting, only the reason it could
+ *   not be read, which is the hub's to phrase.
+ */
+internal enum class CursorRetryFailure { None, Sync, Detail }
+
+/** [CursorRetryFailure] for the state the settings screen was handed. */
+internal fun cursorRetryFailure(setting: CursorRetrySetting): CursorRetryFailure = when {
+    setting.error.isNullOrBlank() -> CursorRetryFailure.None
+    setting.enabled != null -> CursorRetryFailure.Sync
+    else -> CursorRetryFailure.Detail
+}
+
 /** State-injected body of [SettingsGeneralScreen] — previewable without a VM. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -187,6 +210,8 @@ internal fun SettingsGeneralContent(
     onOpenChannelSettings: (String) -> Boolean = { false },
     onOpenMachines: () -> Unit = {},
     onOpenVoice: () -> Unit = {},
+    /** The pairing card, supplied by the route (tests and previews leave it out). */
+    companionPairing: (@Composable () -> Unit)? = null,
     onSetThemeMode: (ThemeMode) -> Unit,
     onSetDynamicColor: (Boolean) -> Unit,
     onSetPreset: (ColorThemePreset) -> Unit,
@@ -260,13 +285,18 @@ internal fun SettingsGeneralContent(
             }
         }
 
-        // The Cursor automatic retry setting: a switch while the hub reports
-        // it, otherwise a row that asks again.
+        // The Cursor automatic retry setting (web `routes/settings/chat.tsx`
+        // "Model errors"): a switch with its description while the hub
+        // reports the setting, otherwise a row that asks again. A write that
+        // could not be applied says the web's own sentence — it is about the
+        // setting, not the hub's transport — while a read that failed keeps
+        // the hub's words, which are all there is to say about it.
         if (cursorRetry.enabled != null || cursorRetry.error != null) {
-            SettingsSection(title = "Cursor") {
+            SettingsSection(title = stringResource(R.string.settings_section_model_errors)) {
                 if (cursorRetry.enabled != null) {
                     SettingsSwitchRow(
                         label = stringResource(R.string.settings_cursor_retry),
+                        description = stringResource(R.string.settings_cursor_retry_desc),
                         checked = cursorRetry.enabled,
                         enabled = !cursorRetry.pending,
                         onCheckedChange = onSetCursorRetry,
@@ -278,7 +308,21 @@ internal fun SettingsGeneralContent(
                         onClick = onRefreshCursorRetry,
                     )
                 }
-                cursorRetry.error?.takeIf { it.isNotBlank() }?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                when (cursorRetryFailure(cursorRetry)) {
+                    CursorRetryFailure.None -> Unit
+                    CursorRetryFailure.Sync -> Text(
+                        text = stringResource(R.string.settings_cursor_retry_sync_failed),
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("settings-cursor-retry-sync-failed"),
+                    )
+                    // The read failed: there is no setting to describe, only
+                    // what the hub said about reading it.
+                    CursorRetryFailure.Detail -> Text(
+                        text = cursorRetry.error.orEmpty(),
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag("settings-cursor-retry-detail"),
+                    )
+                }
             }
         }
 
@@ -530,6 +574,9 @@ internal fun SettingsGeneralContent(
                 )
             }
         }
+
+        // Web: the pairing card is the page's last block (`general.tsx`, `settings.companion.title`).
+        companionPairing?.invoke()
     }
 
     if (showFallbackUrlsDialog) {
