@@ -133,12 +133,20 @@ class SettingsBackupTest {
     fun `Web full fixture applies, old aliases lose, and export remains a v1 file`() = runTest {
         withStores { s ->
             val fixture = fixture()
-            assertEquals(56, fixture.settings.size)
+            assertEquals(60, fixture.settings.size)
             assertEquals(fixture.settings.keys, WebSettingsKey.entries.map { it.storageKey }.toSet())
             assertEquals(AppLanguage.SIMPLIFIED_CHINESE, s.gateway().importJson(encode(fixture)).language)
-            // P6i: the Web's own `hapi.fue.v1.*` keys are first-sighting acknowledgements.
+            // P6i/P6l: the Web's own `hapi.fue.v1.*` keys are first-sighting
+            // acknowledgements — the session list's two and the composer's four.
             assertEquals(
-                setOf(FueFeature.SESSION_LIST_VIEW_MENU, FueFeature.SESSION_LIST_SEARCH_SCOPE),
+                setOf(
+                    FueFeature.SESSION_LIST_VIEW_MENU,
+                    FueFeature.SESSION_LIST_SEARCH_SCOPE,
+                    FueFeature.RICH_COMPOSER_MENTIONS,
+                    FueFeature.SCRATCHLIST_TOGGLE,
+                    FueFeature.COMPOSER_TERMINAL_TO_AGENT,
+                    FueFeature.SESSION_TITLE_LOCK,
+                ),
                 s.fue.acknowledged.first(),
             )
             assertEquals(ThemeMode.OLED, s.theme.settings.first().mode)
@@ -190,6 +198,10 @@ class SettingsBackupTest {
             assertEquals("custom:#abcdef", androidExport.settings["hapi-user-message-bg"])
             assertEquals("1", androidExport.settings["hapi.fue.v1.session-list-view-menu"])
             assertEquals("1", androidExport.settings["hapi.fue.v1.session-list-search-scope"])
+            assertEquals("1", androidExport.settings["hapi.fue.v1.rich-composer-mentions"])
+            assertEquals("1", androidExport.settings["hapi.fue.v1.scratchlist-toggle"])
+            assertEquals("1", androidExport.settings["hapi.fue.v1.composer-terminal-to-agent"])
+            assertEquals("1", androidExport.settings["hapi.fue.v1.session-title-lock"])
             val legacy = setOf("hapi-show-active-sessions-only", "hapi-tool-grouping-mode", "hapi-terminal-tool-display-mode", "hapi-voice-id")
             assertEquals(fixture.settings.keys - legacy, androidExport.settings.keys)
             for (key in WebSettingsKey.entries.filter { it.webOnly }) {

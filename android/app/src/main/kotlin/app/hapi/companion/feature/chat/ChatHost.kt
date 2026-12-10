@@ -27,6 +27,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavType
@@ -39,6 +43,7 @@ import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.feature.sessions.ChatOpenTarget
+import app.hapi.companion.feature.sessions.FuePrefs
 import app.hapi.companion.feature.sessions.LocalSessionActionFailures
 import app.hapi.companion.feature.sessions.SessionActionFailure
 import app.hapi.companion.feature.chat.blocks.*
@@ -56,6 +61,7 @@ import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.NeutralChatSurfaces
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.protocol.chat.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** Session lifetime surrounds native navigation. The holder stops the pipe on exit,
@@ -93,6 +99,19 @@ internal fun ChatHost(
      * chat's own back when null; the host pops to the list.
      */
     onSessionNotFound: (() -> Unit)? = null,
+    /**
+     * A markdown link to another page of this app (web SPA path →
+     * [app.hapi.protocol.markdown.HrefDecision.Navigate]): its native route,
+     * which the caller's nav controller pushes. Empty — tests and previews
+     * without one — leaves those links inert.
+     */
+    onOpenSpaRoute: (String) -> Unit = {},
+    /**
+     * First-sighting acknowledgements (web `useFue`): the composer's badges and
+     * the rename dialog's title-lock badge. Null — tests and previews — draws
+     * none of them.
+     */
+    fuePrefs: FuePrefs? = null,
 ) {
     val navigation = rememberNavController()
     val entry by navigation.currentBackStackEntryAsState()
@@ -108,6 +127,7 @@ internal fun ChatHost(
     val latestBack by rememberUpdatedState(onBack)
     val latestNavigate by rememberUpdatedState(onNavigateToSession)
     val latestOpenSession by rememberUpdatedState(onOpenSession)
+    val latestOpenSpaRoute by rememberUpdatedState(onOpenSpaRoute)
     val context = LocalContext.current
     // Said into the app's toasts (web `ToastProvider`: the strip is the app's, drawn once over
     // every page — `AppToasts`), so what is said here is up wherever the user goes next, for its time.
@@ -210,6 +230,7 @@ internal fun ChatHost(
         LocalMarkdownLinkHandler provides rememberChatLinkHandler(
             onOpenFile = openFile,
             onOpenSession = { pauseReading(); latestOpenSession(it, null) },
+            onOpenSpaRoute = { target -> pauseReading(); latestOpenSpaRoute(target) },
         ),
     ) {
         NeutralChatSurfaces {
@@ -234,6 +255,8 @@ internal fun ChatHost(
                             chatShortcuts = chatShortcuts,
                             onOpenFiles = { pauseReading(); onOpenFiles() }, onOpenFile = openFile,
                             onOpenSession = { sessionId, target -> pauseReading(); latestOpenSession(sessionId, target) },
+                            onOpenSpaRoute = { target -> pauseReading(); latestOpenSpaRoute(target) },
+                            fuePrefs = fuePrefs,
                             onOpenScratchlist = onOpenScratchlist?.let { open -> { pauseReading(); open() } },
                             sessionExport = sessionExport,
                             onOpenTerminal = onOpenTerminal?.let { open -> { pauseReading(); open() } },
@@ -428,7 +451,7 @@ private fun ToolReader(
                 item("notice") { InspectionNotice(inspected.stale) }
                 item("body") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        ToolInspectorHeader(presentation, tool.name, tool.state, path?.let { displayToolPath(it, basePath) })
+                        ToolInspectorHeader(presentation, tool.name, tool, path?.let { displayToolPath(it, basePath) })
                         if (path != null && name in setOf("Edit", "MultiEdit", "Write", "NotebookEdit")) {
                             OutlinedButton(
                                 onClick = { openFile(path, null) },
@@ -459,10 +482,12 @@ private fun ToolReader(
 
 /**
  * Inspector header (iOS `ToolDetailView`): symbol + friendly title with the
- * raw tool name beneath, a labelled status, and a selectable workspace path.
+ * raw tool name beneath, a labelled status, the timing grid, and a selectable
+ * workspace path.
  */
 @Composable
-private fun ToolInspectorHeader(presentation: ToolCardPresentation, rawName: String, state: String, path: String?) {
+private fun ToolInspectorHeader(presentation: ToolCardPresentation, rawName: String, tool: ChatToolCall, path: String?) {
+    val state = tool.state
     val secondary = MaterialTheme.hapi.textSecondary
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(verticalAlignment = Alignment.Top) {
@@ -492,9 +517,61 @@ private fun ToolInspectorHeader(presentation: ToolCardPresentation, rawName: Str
                 )
             }
         }
+        ToolInspectorTiming(tool)
         if (path != null) {
             SelectionContainer(Modifier.padding(start = 30.dp)) {
                 Text(path, style = HapiTypography.caption.copy(fontFamily = HapiTypography.monoFamily), color = secondary)
+            }
+        }
+    }
+}
+
+/**
+ * Web `ToolTimingDetails` (`ToolCard.tsx`:171-203): Started and Finished as
+ * labels over one shared column of values, then how long the call took. A
+ * running tool has no Finished line and keeps counting; a call whose clocks
+ * disagree has no Duration rather than a wrong one.
+ */
+@Composable
+private fun ToolInspectorTiming(tool: ChatToolCall) {
+    var now by remember(tool.id, tool.state) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(tool.id, tool.state) {
+        while (tool.state == ToolState.RUNNING) {
+            delay(1_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val timing = toolTimingRows(tool, now)
+    if (timing.isEmpty) return
+    val hint = MaterialTheme.hapi.hint
+    val startedLabel = stringResource(R.string.tool_started_at)
+    val completedLabel = stringResource(R.string.tool_completed_at)
+    val durationLabel = stringResource(R.string.tool_duration)
+    val started = timing.startedAt?.let { rememberMessageTimestamp(it) }
+    val completed = timing.completedAt?.let { rememberMessageTimestamp(it) }
+    val rows = listOfNotNull(
+        started?.let { startedLabel to it },
+        completed?.let { completedLabel to it },
+        timing.durationMs?.let { durationLabel to formatToolDuration(it) },
+    )
+    val labelStyle = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium)
+    val valueStyle = HapiTypography.caption.copy(fontFamily = HapiTypography.monoFamily)
+    // Web `grid-cols-[max-content_1fr]`: one label column as wide as its longest word.
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val labelWidth = remember(rows, labelStyle, density) {
+        rows.maxOfOrNull { (label, _) ->
+            with(density) { measurer.measure(AnnotatedString(label), labelStyle).size.width.toDp() }
+        } ?: 0.dp
+    }
+    Column(
+        modifier = Modifier.padding(start = 30.dp).testTag("tool-inspector-timing"),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        rows.forEach { (label, value) ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(label, style = labelStyle, color = hint, modifier = Modifier.width(labelWidth))
+                Text(value, style = valueStyle, color = hint, modifier = Modifier.padding(start = 12.dp))
             }
         }
     }

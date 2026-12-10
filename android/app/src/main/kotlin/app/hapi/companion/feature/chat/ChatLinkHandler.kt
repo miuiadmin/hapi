@@ -52,7 +52,10 @@ import kotlinx.coroutines.launch
  * the session file viewer (B-M4c) via [onOpenFile] — the chat screen wires
  * it to `chat/{id}/file` in full mode, passing the cited line along as a
  * hint. Session citations (`/sessions/<id>`) route to that session's chat
- * via [onOpenSession] (web `SessionPathAnchor` parity).
+ * via [onOpenSession] (web `SessionPathAnchor` parity); a link to another
+ * in-app page (`/settings/voice`, `/sessions/<id>/files`, …) is
+ * [HrefDecision.Navigate] and goes to this app's route via [onOpenSpaRoute]
+ * — the web router's job, done by the caller's nav controller.
  *
  * [allowedSchemes] is the app's own DataStore set when null; tests and
  * previews hand in a [MemoryAllowedLinkSchemes].
@@ -61,6 +64,7 @@ import kotlinx.coroutines.launch
 fun rememberChatLinkHandler(
     onOpenFile: (path: String, line: Int?) -> Unit = { _, _ -> },
     onOpenSession: (sessionId: String) -> Unit = {},
+    onOpenSpaRoute: (target: String) -> Unit = {},
     allowedSchemes: AllowedLinkSchemes? = null,
 ): MarkdownLinkHandler {
     val context = LocalContext.current
@@ -125,11 +129,13 @@ fun rememberChatLinkHandler(
         )
     }
 
-    return remember(context, onOpenFile, onOpenSession, store) {
+    return remember(context, onOpenFile, onOpenSession, onOpenSpaRoute, store) {
         object : MarkdownLinkHandler {
             override fun onFilePath(path: String, line: Int?) = onOpenFile(path, line)
 
             override fun onSessionReference(sessionId: String) = onOpenSession(sessionId)
+
+            override fun onSpaRoute(target: String) = onOpenSpaRoute(target)
 
             override fun onUrl(url: String, decision: HrefDecision) {
                 when (decision) {
@@ -140,6 +146,7 @@ fun rememberChatLinkHandler(
                         } else {
                             confirmUrl = url
                         }
+                    is HrefDecision.Navigate -> onOpenSpaRoute(decision.target)
                     is HrefDecision.Blocked -> Unit
                 }
             }

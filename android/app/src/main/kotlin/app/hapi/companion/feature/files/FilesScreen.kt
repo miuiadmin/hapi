@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -133,7 +134,10 @@ import kotlinx.coroutines.launch
  * `components/SessionFiles/DirectoryTree.tsx`), the page the chat header's files button opens.
  *
  * The header is the conversation's own — web `SessionHeader`, with the files button in its
- * pressed look — when the conversation is under this page ([chat]); without it a plain one.
+ * pressed look, and the session's ⋮ menu in its [actions] slot — when the conversation is under
+ * this page; without it a plain one. In the wide workspace's third column the page draws its own
+ * 40dp head instead ("files" and a close button, web `files.tsx:538-552`'s `filesPanel?.inPanel`
+ * branch), because that column sits beside the conversation's header rather than under it.
  * Under the header: the search strip with the refresh button; the two tabs, 变更 and 目录; then
  * the open tab's list — or, while the search box has a query, what the search found, whichever
  * tab is open.
@@ -159,6 +163,20 @@ fun FilesScreen(
     hubUrl: String? = null,
     /** Web `hapi-dir-scroll-<sessionId>:<tab>` twin: where each of the three lists was left. */
     scrollMemory: FilesListScrollMemory = FilesListScrollMemory.shared,
+    /**
+     * Web `filesPanel?.inPanel` (`files.tsx:538-552`): this page is the wide workspace's third
+     * column, so it draws the column's own 40dp head ("文件" and ✕) instead of the conversation's
+     * header — and no ⋮ menu, which the web's column does not have either.
+     */
+    inPanel: Boolean = false,
+    /** The column's ✕; null falls back to [onBack] (the same way out, as on the web). */
+    onClose: (() -> Unit)? = null,
+    /**
+     * The session's ⋮ menu (web `SessionHeader`'s `SessionActionMenu`, which `files.tsx:554`
+     * draws on this route too), handed in by the caller that owns the conversation's model.
+     * Null — no conversation under this page, or a fixture — leaves only the page's own actions.
+     */
+    actions: (@Composable () -> Unit)? = null,
 ) {
     DisposableEffect(viewModel) {
         viewModel.start()
@@ -225,6 +243,9 @@ fun FilesScreen(
         onAddFileToComposer = onAddFileToComposer,
         scrollKeys = scrollKeys,
         modifier = modifier,
+        inPanel = inPanel,
+        onClose = onClose,
+        actions = actions,
     )
 }
 
@@ -254,6 +275,12 @@ internal fun FilesPage(
     modifier: Modifier = Modifier,
     /** Where each list was left (web `hapi-dir-scroll-<sessionId>:<tab>`); null keeps no places. */
     scrollKeys: FilesListScrollKeys? = null,
+    /** Web `filesPanel?.inPanel`: draw the third column's own 40dp head instead of a header. */
+    inPanel: Boolean = false,
+    /** That head's ✕; null falls back to [onBack]. */
+    onClose: (() -> Unit)? = null,
+    /** The session's ⋮ menu, drawn in the conversation header's actions (null leaves the page's own two). */
+    actions: (@Composable () -> Unit)? = null,
 ) {
     // Each list keeps its own place, and keeps it across remounts — the wide
     // workspace's panel swaps this page for a file viewer and back, which used to
@@ -285,29 +312,37 @@ internal fun FilesPage(
         modifier = modifier.fillMaxSize(),
         containerColor = tokens.bg,
         topBar = {
-            if (header != null) {
-                ChatHeader(
-                    header = header,
-                    reconnecting = false,
-                    onBack = onBack,
-                    onRetry = {},
-                    modifier = Modifier.padding(end = HeaderActionsEnd).testTag("files-header"),
-                ) {
-                    // Web `headerToggleClass(true)`: the files button in its pressed look, which returns to the conversation.
-                    HeaderAction(icon = HapiIcons.Files, contentDescription = returnToChat, onClick = onBack, modifier = Modifier.testTag("files-return"), active = true)
-                    // Web's outline button: opens the conversation's outline.
-                    HeaderAction(
-                        icon = HapiIcons.Outline,
-                        contentDescription = openOutline,
-                        onClick = {
-                            OutlineOpenSignal.request()
-                            onBack()
-                        },
-                        modifier = Modifier.testTag("files-outline"),
-                    )
+            when {
+                // Web `filesPanel?.inPanel`: the wide workspace's third column is beside
+                // the conversation's header, not under it, so it draws its own head — the
+                // page's title and the ✕ that closes the column.
+                inPanel -> FilesPanelHead(onClose = onClose ?: onBack)
+                header != null -> {
+                    ChatHeader(
+                        header = header,
+                        reconnecting = false,
+                        onBack = onBack,
+                        onRetry = {},
+                        modifier = Modifier.padding(end = HeaderActionsEnd).testTag("files-header"),
+                    ) {
+                        // Web `headerToggleClass(true)`: the files button in its pressed look, which returns to the conversation.
+                        HeaderAction(icon = HapiIcons.Files, contentDescription = returnToChat, onClick = onBack, modifier = Modifier.testTag("files-return"), active = true)
+                        // Web's outline button: opens the conversation's outline.
+                        HeaderAction(
+                            icon = HapiIcons.Outline,
+                            contentDescription = openOutline,
+                            onClick = {
+                                OutlineOpenSignal.request()
+                                onBack()
+                            },
+                            modifier = Modifier.testTag("files-outline"),
+                        )
+                        // The session's own ⋮ menu (web `files.tsx:554` renders `SessionHeader`,
+                        // whose `SessionActionMenu` this is). Absent without a conversation to wire.
+                        actions?.invoke()
+                    }
                 }
-            } else {
-                HapiPageHeader(title = stringResource(R.string.files_title), onBack = onBack, titleSize = HapiPageTitleSize.Medium, tag = "files-header")
+                else -> HapiPageHeader(title = stringResource(R.string.files_title), onBack = onBack, titleSize = HapiPageTitleSize.Medium, tag = "files-header")
             }
         },
     ) { padding ->
@@ -344,6 +379,83 @@ internal fun FilesPage(
     }
 
     menu?.let { open -> FileActionsMenu(menuActions, open.path) }
+}
+
+/**
+ * The wide workspace's third column head (web `files.tsx:538-552`, the
+ * `filesPanel?.inPanel` branch): 40 tall under the status bar, the page's title
+ * with the room left over, and the ✕ that closes the column (`button.close`,
+ * a 32px round button with a 16px glyph in the hint color).
+ */
+@Composable
+private fun FilesPanelHead(onClose: () -> Unit) {
+    val tokens = MaterialTheme.hapiTokens
+    val closeLabel = stringResource(R.string.dialog_close)
+    Column(Modifier.fillMaxWidth().background(tokens.bg).statusBarsPadding()) {
+        Row(
+            modifier = Modifier
+                .testTag("files-panel-head")
+                .fillMaxWidth()
+                .height(40.dp)
+                .drawBehind {
+                    // The hairline has a pixel of its own under the padding, as a CSS border does.
+                    val y = size.height - 1.dp.toPx()
+                    drawLine(tokens.border, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
+                }
+                .padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.files_title),
+                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = tokens.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).testTag("files-panel-title"),
+            )
+            Box(
+                modifier = Modifier
+                    .testTag("files-panel-close")
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .pressable(role = Role.Button, onClick = onClose)
+                    .semantics { contentDescription = closeLabel },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(HapiIcons.Close, contentDescription = null, tint = tokens.hint, modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+/**
+ * A files route for a session with no workspace path: the web offers no such
+ * page at all (`SessionChat.tsx:2679` hides the entry; `files.tsx` has nothing to
+ * list), so a route that arrives anyway — a restored back stack, a deep link —
+ * keeps its back affordance and says why there is nothing here.
+ */
+@Composable
+internal fun MissingFilesScreen(onBack: () -> Unit) {
+    val tokens = MaterialTheme.hapiTokens
+    Scaffold(
+        containerColor = tokens.bg,
+        topBar = {
+            HapiPageHeader(
+                title = stringResource(R.string.files_title),
+                onBack = onBack,
+                titleSize = HapiPageTitleSize.Medium,
+                tag = "files-missing-header",
+            )
+        },
+    ) { padding ->
+        Text(
+            text = stringResource(R.string.files_missing_workspace),
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.hint,
+            modifier = Modifier.padding(padding).padding(horizontal = 20.dp, vertical = 16.dp).testTag("files-missing-body"),
+        )
+    }
 }
 
 // ------------------------------------------------------- file-action menu --

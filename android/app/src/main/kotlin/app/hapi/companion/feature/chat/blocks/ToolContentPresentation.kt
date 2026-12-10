@@ -110,7 +110,13 @@ internal fun extractResultText(result: JsonElement, depth: Int = 0): String? {
 
 internal sealed interface ToolResultStyle {
     data object Terminal : ToolResultStyle
-    data class Code(val language: String?) : ToolResultStyle
+    /**
+     * Source-shaped output: a file read (web `ReadResultView`) or a document
+     * too large for prose. [path] is the file whose extension names the
+     * language, and [numbered] carries the agy read's own line numbers (web
+     * `nativeKind === 'agy-numbered-read'`).
+     */
+    data class Code(val language: String?, val path: String? = null, val numbered: Boolean = false) : ToolResultStyle
     data object Markdown : ToolResultStyle
 }
 
@@ -124,7 +130,7 @@ internal fun toolResultStyle(tool: ChatToolCall): ToolResultStyle {
         val path = getInputStringAny(file, listOf("filePath", "file_path"))
             ?: getInputStringAny(tool.input, listOf("file_path", "path", "file", "notebook_path"))
             ?: if (readCommand) getInputStringAny(parsed, listOf("name", "path", "file_path")) else null
-        return ToolResultStyle.Code(languageForPath(path))
+        return ToolResultStyle.Code(languageForPath(path), path, tool.nativeKind == "agy-numbered-read")
     }
     if (name in setOf("WebFetch", "WebSearch", "Task", "Agent", "Skill", "ExitPlanMode", "exit_plan_mode")) {
         return ToolResultStyle.Markdown
@@ -171,4 +177,119 @@ internal fun toolResultMetadata(result: JsonElement?, depth: Int = 0): List<Stri
         if (nested.isNotEmpty()) return nested
     }
     return emptyList()
+}
+
+// ----------------------------------------------------------- run streams --
+// Web `_results.tsx` `extractStdoutStderr` (:350-369) draws a command's two
+// streams as two labelled code blocks; the merged "stderr:" paragraph
+// `extractResultText` builds stays for every other reader of the payload.
+
+/** A command result's two streams; either may be absent, and both may be empty. */
+internal data class StdoutStderr(val stdout: String?, val stderr: String?)
+
+/**
+ * Web `extractStdoutStderr`: the result's own `stdout`/`stderr`, else the pair
+ * its envelope (`output`, and here also `result`/`data`) carries.
+ */
+internal fun extractStdoutStderr(result: JsonElement?, depth: Int = 0): StdoutStderr? {
+    if (depth > 4) return null
+    val obj = result as? JsonObject ?: return null
+    val stdout = obj["stdout"].textValue()
+    val stderr = obj["stderr"].textValue()
+    if (stdout != null || stderr != null) return StdoutStderr(stdout, stderr)
+    for (key in listOf("output", "result", "data")) {
+        val nested = extractStdoutStderr(obj[key], depth + 1)
+        if (nested != null) return nested
+    }
+    return null
+}
+
+/**
+ * Web `CodexBashResultView`'s status pill (`_results.tsx`:574-576): `exit N`
+ * when the payload carries a numeric exit code, else its status word.
+ */
+internal fun streamBadge(result: JsonElement?, depth: Int = 0): String? {
+    if (depth > 4) return null
+    val obj = result as? JsonObject ?: return null
+    val exitCode = listOf("exit_code", "exitCode").firstNotNullOfOrNull { key ->
+        (obj[key] as? JsonPrimitive)?.takeIf { it !is JsonNull && !it.isString && it.content.toDoubleOrNull() != null }
+    }
+    exitCode?.let { return "exit ${it.content}" }
+    (obj["status"] as? JsonPrimitive)?.takeIf { it !is JsonNull && it.isString }?.content?.takeIf { it.isNotEmpty() }
+        ?.let { return it }
+    for (key in listOf("output", "result", "data")) {
+        val nested = streamBadge(obj[key], depth + 1)
+        if (nested != null) return nested
+    }
+    return null
+}
+
+// ------------------------------------------------------------ file reads --
+// Web `_results.tsx` `ReadResultView` (:669-711): the opened file's path, the
+// content under a "File content" label, and the file's own line numbers.
+
+/** Web `extractReadFileContent` (:371-386): a `result.file` with its content. */
+internal data class ReadFileContent(val filePath: String?, val content: String)
+
+internal fun extractReadFileContent(result: JsonElement?): ReadFileContent? {
+    val file = (result as? JsonObject)?.get("file") as? JsonObject ?: return null
+    val content = file["content"].textValue() ?: return null
+    return ReadFileContent(getInputStringAny(file, listOf("filePath", "file_path")), content)
+}
+
+/** A read whose lines each carry their true file line number. */
+internal data class NumberedFileLines(val startLine: Int, val body: String)
+
+private val NUMBERED_FILE_LINE = Regex("^(\\d+): ?(.*)$")
+
+/**
+ * Web `parseNumberedFileLines` (:427-443): agy prefixes every read line with
+ * its real number ("50: <line>", "51: <line>", …). The block is numbered only
+ * when the prefixes are strictly consecutive; then the numbers are stripped
+ * and the first one kept so the gutter starts where the read did instead of
+ * restarting at 1 (which would make a partial read look like line 1).
+ */
+internal fun parseNumberedFileLines(text: String): NumberedFileLines? {
+    val lines = text.split('\n')
+    if (lines.size < 2) return null
+    var startLine: Int? = null
+    var expected = 0
+    val body = ArrayList<String>(lines.size)
+    for (line in lines) {
+        val match = NUMBERED_FILE_LINE.matchEntire(line) ?: return null
+        val number = match.groupValues[1].toIntOrNull() ?: return null
+        if (startLine == null) {
+            startLine = number
+            expected = number
+        }
+        if (number != expected) return null
+        expected++
+        body += match.groupValues[2]
+    }
+    val start = startLine ?: return null
+    return NumberedFileLines(start, body.joinToString("\n"))
+}
+
+/** An opencode read's `path`/`content` envelope, unwrapped. */
+internal data class OpencodeReadOutput(val path: String?, val body: String, val isOpencodeRead: Boolean)
+
+private val OPENCODE_READ_ENVELOPE =
+    Regex("^<path>([\\s\\S]*?)</path>\\s*<type>file</type>\\s*<content>\\n?([\\s\\S]*)</content>\\s*$")
+private val OPENCODE_END_OF_FILE = Regex("\\n\\(End of file[^)]*\\)\\n?$")
+
+/** Web `unwrapOpencodeReadOutput` (:445-453): opencode wraps a read in `<path>/<content>`. */
+internal fun unwrapOpencodeReadOutput(text: String): OpencodeReadOutput {
+    val wrapper = OPENCODE_READ_ENVELOPE.matchEntire(text)
+        ?: return OpencodeReadOutput(path = null, body = text, isOpencodeRead = false)
+    return OpencodeReadOutput(
+        path = wrapper.groupValues[1].trim(),
+        body = wrapper.groupValues[2].replace(OPENCODE_END_OF_FILE, ""),
+        isOpencodeRead = true,
+    )
+}
+
+/** Web `basename` (`utils/path.ts`): the last segment of a POSIX or Windows path. */
+internal fun basenamePath(path: String): String {
+    val parts = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+    return parts.lastOrNull() ?: path
 }

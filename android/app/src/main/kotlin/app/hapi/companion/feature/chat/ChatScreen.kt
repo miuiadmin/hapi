@@ -59,6 +59,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -129,6 +130,7 @@ import app.hapi.companion.feature.chat.share.ShareTurnDialog
 import app.hapi.companion.ui.components.FolderGlyph
 import app.hapi.companion.feature.sessions.ArchiveSessionDialog
 import app.hapi.companion.feature.sessions.ChatOpenTarget
+import app.hapi.companion.feature.sessions.FuePrefs
 import app.hapi.companion.feature.sessions.DeleteSessionDialog
 import app.hapi.companion.feature.sessions.LinkPrDialog
 import app.hapi.companion.feature.sessions.PinMode
@@ -263,6 +265,18 @@ internal fun ChatScreen(
     onOpenFile: (path: String, line: Int?) -> Unit = { _, _ -> },
     /** Markdown session citations → push that session's chat (web SessionPathAnchor parity). */
     onOpenSession: (String, ChatOpenTarget?) -> Unit = { _, _ -> },
+    /**
+     * Markdown links to another page of this app (web SPA path →
+     * [app.hapi.protocol.markdown.HrefDecision.Navigate]): its native route,
+     * pushed by the caller's nav controller. Empty leaves them inert.
+     */
+    onOpenSpaRoute: (String) -> Unit = {},
+    /**
+     * First-sighting acknowledgements (web `useFue`): the composer's badges and
+     * the rename dialog's title-lock badge. Null (tests / previews without an
+     * app graph) draws none of them.
+     */
+    fuePrefs: FuePrefs? = null,
     /** null ⇒ no scratchlist top-bar entry (tests / previews). */
     onOpenScratchlist: (() -> Unit)? = null,
     /** null ⇒ no export entry in the overflow menu (tests / previews). */
@@ -357,13 +371,12 @@ internal fun ChatScreen(
     val reopenHint =
         if (cursorReopenGate.probeUnverified) stringResource(R.string.sessions_reopen_cursor_unverified) else null
     var configSheetOpen by remember { mutableStateOf(false) }
-    var renameDialogOpen by remember { mutableStateOf(false) }
     var linkPrDialogOpen by remember { mutableStateOf(false) }
-    // The store may already update the row while these dialogs are waiting for their requests.
-    var archiveDialogTitle by remember(viewModel.sessionId) { mutableStateOf<String?>(null) }
-    var deleteDialogTitle by remember(viewModel.sessionId) { mutableStateOf<String?>(null) }
-    var exportDialogOpen by remember { mutableStateOf(false) }
-    var openTraceDialogOpen by remember { mutableStateOf(false) }
+    // The ⋮ menu's session-scoped actions and the dialogs behind them, in one
+    // host the files page takes too (web `SessionActionMenu` +
+    // `SessionHeader:719-742`; `files.tsx:554` draws the same header).
+    val sessionActions = rememberSessionActionsState(viewModel.sessionId)
+
     var branchPoint by remember { mutableStateOf<Pair<String?, String?>?>(null) }
     // Web terminalVisible (SessionChat state): survives rotation, resets on a
     // fresh app entry like the web's per-mount useState.
@@ -848,14 +861,18 @@ internal fun ChatScreen(
             ) {
                 // Two icons max (device feedback: four icons squeezed the
                 // title out). The web's own first header button: the session's
-                // files. Its gear lives in the composer's toolbar (as on the
-                // web); destructive/session-scoped actions are in the overflow
-                // menu below.
-                HeaderAction(
-                    icon = HapiIcons.Files,
-                    contentDescription = stringResource(R.string.chat_open_files),
-                    onClick = onOpenFiles,
-                )
+                // files — and only for a session that has a workspace to browse
+                // (web `SessionChat.tsx:2679` passes `onToggleFiles` only when
+                // `metadata.path` is there). Its gear lives in the composer's
+                // toolbar (as on the web); destructive/session-scoped actions
+                // are in the overflow menu below.
+                if (state.header.hasWorkspacePath) {
+                    HeaderAction(
+                        icon = HapiIcons.Files,
+                        contentDescription = stringResource(R.string.chat_open_files),
+                        onClick = onOpenFiles,
+                    )
+                }
                 run {
                     val inputTranslationAvailable by viewModel.inputTranslationAvailable.collectAsState()
                     // The EN chip's state and the menu row's pending share one
@@ -903,7 +920,7 @@ internal fun ChatScreen(
                         onToggleVoiceAssistant = if (voiceAssistant != null) onToggleVoiceAssistant else null,
                         voiceAssistantActive = voiceAssistantState is VoiceAssistantState.Connecting || voiceAssistantState is VoiceAssistantState.Connected,
                         onOpenTrace = if (developerMode) {
-                            { openTraceDialogOpen = true }
+                            { sessionActions.openTraceOpen = true }
                         } else {
                             null
                         },
@@ -914,9 +931,9 @@ internal fun ChatScreen(
                         } else {
                             null
                         },
-                        onRename = { renameDialogOpen = true },
+                        onRename = { sessionActions.renameOpen = true },
                         onExport = if (sessionExport != null) {
-                            { exportDialogOpen = true }
+                            { sessionActions.exportOpen = true }
                         } else {
                             null
                         },
@@ -952,9 +969,9 @@ internal fun ChatScreen(
                         sessionGlobalPinned = menuState.globalPinned,
                         onSetPinMode = if (menuState.available) viewModel::setSessionPinMode else null,
                         onArchive = if (state.header.canArchive) {
-                            { archiveDialogTitle = state.header.title }
+                            { sessionActions.archiveTitle = state.header.title }
                         } else null,
-                        onDelete = { deleteDialogTitle = state.header.title },
+                        onDelete = { sessionActions.deleteTitle = state.header.title },
                     )
                 }
             }
@@ -1118,6 +1135,16 @@ internal fun ChatScreen(
                             onDictationCancel = { dictation?.cancel() },
                             onDictationSend = onDictationSend,
                             onOpenFiles = onOpenFiles,
+                            // Web `showTerminalButton` + the screen's own gate
+                            // (`canViewAgentTerminal`'s sibling): an active session on a
+                            // host that reports the capability. Both composer
+                            // presentations (the card and the full-page editor) read
+                            // this one toolbar.
+                            onOpenTerminal = if (state.header.active && state.header.terminalSupported) {
+                                onOpenTerminal
+                            } else {
+                                null
+                            },
                             onOpenScratchlist = if (viewModel.scratchlistEnabled) onOpenScratchlist else null,
                             onParkDraft = if (
                                 parkDraftEligible(viewModel.scratchlistEnabled, composerState.text)
@@ -1132,6 +1159,7 @@ internal fun ChatScreen(
                             } else {
                                 null
                             },
+                            fuePrefs = fuePrefs,
                         )
                         }
                     }
@@ -1145,6 +1173,7 @@ internal fun ChatScreen(
             LocalMarkdownLinkHandler provides rememberChatLinkHandler(
                 onOpenFile = onOpenFile,
                 onOpenSession = { onOpenSession(it, null) },
+                onOpenSpaRoute = onOpenSpaRoute,
             ),
             LocalChatInteractions provides interactions,
         ) {
@@ -1423,23 +1452,15 @@ internal fun ChatScreen(
             onDismiss = { outlineSheetOpen = false },
         )
     }
-    if (renameDialogOpen) {
-        val titleSuggestionAvailable by viewModel.titleSuggestionAvailable.collectAsState()
-        RenameSessionDialog(
-            initialName = state.header.name ?: state.header.title,
-            initialTitleLocked = state.header.titleLocked,
-            hasCustomName = !state.header.name.isNullOrEmpty(),
-            onConfirm = { name, titleLocked -> viewModel.renameSession(name, titleLocked) },
-            onLockChange = { locked -> viewModel.setSessionTitleLock(locked) },
-            onDismiss = { renameDialogOpen = false },
-            onSuggestTitle = if (titleSuggestionAvailable) {
-                { viewModel.suggestSessionTitle() }
-            } else {
-                null
-            },
-            onConfirmGenerated = { text, titleLocked -> viewModel.updateSessionSummary(text, titleLocked) },
-        )
-    }
+    // Rename, Open trace, Archive, Delete and Export — the session-scoped dialogs
+    // the ⋮ menu opens, drawn by the shared host so the files page has them too.
+    SessionActionsDialogs(
+        actions = sessionActions,
+        viewModel = viewModel,
+        sessionExport = sessionExport,
+        toasts = toasts,
+        fuePrefs = fuePrefs,
+    )
     if (linkPrDialogOpen) {
         val primaryPr = getPrimaryGithubPrRef(state.header.externalRefs)
         LinkPrDialog(
@@ -1447,13 +1468,6 @@ internal fun ChatScreen(
             onUpsert = viewModel::upsertExternalRef,
             onRemovePrimary = if (primaryPr != null) viewModel::removePrimaryExternalRef else null,
             onDismiss = { linkPrDialogOpen = false },
-        )
-    }
-    if (openTraceDialogOpen) {
-        val trace by viewModel.openTrace.collectAsState()
-        SessionOpenTraceDialog(
-            trace = trace,
-            onDismiss = { openTraceDialogOpen = false },
         )
     }
     branchPoint?.let { (localId, msgId) ->
@@ -1467,46 +1481,6 @@ internal fun ChatScreen(
                 branchPoint = null
             },
             onDismiss = { branchPoint = null },
-        )
-    }
-    archiveDialogTitle?.let { title ->
-        ArchiveSessionDialog(
-            sessionTitle = title,
-            active = state.header.active,
-            botName = homeBot?.name,
-            onConfirm = { viewModel.archiveSession(homeBot) },
-            onDismiss = { archiveDialogTitle = null },
-        )
-    }
-    deleteDialogTitle?.let { title ->
-        // Web SessionHeader reads the list row, not the conversation detail, for attached jobs.
-        val runningJob by viewModel.runningAttachedJob.collectAsState()
-        val hasRunningAttachedJob = runningJob?.isRunning == true
-        DeleteSessionDialog(
-            sessionTitle = title,
-            scratchlistCount = scratchlistCount,
-            botName = homeBot?.name,
-            hasRunningAttachedJob = hasRunningAttachedJob,
-            onConfirm = { viewModel.deleteSession(homeBot, clearAttachedJobs = hasRunningAttachedJob) },
-            onDismiss = { deleteDialogTitle = null },
-            onClearStaleJob = { job -> viewModel.clearStaleSessionJob(job) },
-        )
-    }
-    if (exportDialogOpen && sessionExport != null) {
-        SessionExportDialog(
-            sessionId = viewModel.sessionId,
-            support = sessionExport,
-            onDismiss = { exportDialogOpen = false },
-            onSaved = { filename ->
-                scope.launch {
-                    toasts.show(
-                        HapiToastWords(
-                            title = context.getString(R.string.chat_export_toast_title),
-                            body = context.getString(R.string.chat_export_toast_body, filename),
-                        ),
-                    )
-                }
-            },
         )
     }
     val conversationHistory by viewModel.conversationHistory.collectAsState()
@@ -1573,6 +1547,161 @@ internal fun ChatScreen(
             onDismiss = { shareTurnBlock = null },
         )
     }
+}
+
+/**
+ * The session-scoped actions of the ⋮ menu and the dialogs behind them — Rename,
+ * Open trace (developer mode), Export, Archive, Reopen and Delete — in one host
+ * (web `SessionActionMenu` plus `SessionHeader:719-742`'s own dialogs). The
+ * conversation's header and the files page both use it: the web draws the same
+ * `SessionHeader` on `/sessions/:id/files` (`files.tsx:554`), so the page's menu
+ * is the session's menu, not a copy of it.
+ */
+@Stable
+internal class SessionActionsState {
+    /** The rename dialog is up (web `renameOpen`). */
+    var renameOpen by mutableStateOf(false)
+
+    /** The export dialog is up (web `exportOpen`). */
+    var exportOpen by mutableStateOf(false)
+
+    /** The open-trace dialog is up (web `openTraceOpen`). */
+    var openTraceOpen by mutableStateOf(false)
+
+    /** The title the Archive dialog is about; null while it is closed (web `archiveOpen`). */
+    var archiveTitle by mutableStateOf<String?>(null)
+
+    /** The title the Delete dialog is about; null while it is closed (web `deleteOpen`). */
+    var deleteTitle by mutableStateOf<String?>(null)
+}
+
+/**
+ * The host's state, kept per session: the store may update the row while a
+ * dialog waits on its request, so the dialog outlives the title it was opened
+ * from — but a different session starts from none of it.
+ */
+@Composable
+internal fun rememberSessionActionsState(sessionId: String? = null): SessionActionsState =
+    remember(sessionId) { SessionActionsState() }
+
+/**
+ * The dialogs behind the ⋮ menu (web `SessionHeader:719-742`): Rename, Open
+ * trace, Archive, Delete and Export, opened by [actions] and reading their
+ * session facts from [viewModel]. Drawn by whoever holds the host — the
+ * conversation's screen, and the files page through its header's `actions` slot.
+ */
+@Composable
+internal fun SessionActionsDialogs(
+    actions: SessionActionsState,
+    viewModel: ChatViewModel,
+    sessionExport: SessionExportSupport?,
+    toasts: HapiToastHostState = LocalHapiToasts.current,
+    /** First-sighting acknowledgements (web `useFue`): the rename dialog's padlock badge. */
+    fuePrefs: FuePrefs? = null,
+) {
+    val state by viewModel.uiState.collectAsState()
+    val homeBot = viewModel.homeBot.collectAsState().value
+    val scratchlistCount by viewModel.scratchlistCount.collectAsState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    if (actions.renameOpen) {
+        val titleSuggestionAvailable by viewModel.titleSuggestionAvailable.collectAsState()
+        RenameSessionDialog(
+            initialName = state.header.name ?: state.header.title,
+            initialTitleLocked = state.header.titleLocked,
+            hasCustomName = !state.header.name.isNullOrEmpty(),
+            onConfirm = { name, titleLocked -> viewModel.renameSession(name, titleLocked) },
+            onLockChange = { locked -> viewModel.setSessionTitleLock(locked) },
+            onDismiss = { actions.renameOpen = false },
+            onSuggestTitle = if (titleSuggestionAvailable) {
+                { viewModel.suggestSessionTitle() }
+            } else {
+                null
+            },
+            onConfirmGenerated = { text, titleLocked -> viewModel.updateSessionSummary(text, titleLocked) },
+            fuePrefs = fuePrefs,
+        )
+    }
+    if (actions.openTraceOpen) {
+        val trace by viewModel.openTrace.collectAsState()
+        SessionOpenTraceDialog(
+            trace = trace,
+            onDismiss = { actions.openTraceOpen = false },
+        )
+    }
+    actions.archiveTitle?.let { title ->
+        ArchiveSessionDialog(
+            sessionTitle = title,
+            active = state.header.active,
+            botName = homeBot?.name,
+            onConfirm = { viewModel.archiveSession(homeBot) },
+            onDismiss = { actions.archiveTitle = null },
+        )
+    }
+    actions.deleteTitle?.let { title ->
+        // Web SessionHeader reads the list row, not the conversation detail, for attached jobs.
+        val runningJob by viewModel.runningAttachedJob.collectAsState()
+        val hasRunningAttachedJob = runningJob?.isRunning == true
+        DeleteSessionDialog(
+            sessionTitle = title,
+            scratchlistCount = scratchlistCount,
+            botName = homeBot?.name,
+            hasRunningAttachedJob = hasRunningAttachedJob,
+            onConfirm = { viewModel.deleteSession(homeBot, clearAttachedJobs = hasRunningAttachedJob) },
+            onDismiss = { actions.deleteTitle = null },
+            onClearStaleJob = { job -> viewModel.clearStaleSessionJob(job) },
+        )
+    }
+    if (actions.exportOpen && sessionExport != null) {
+        SessionExportDialog(
+            sessionId = viewModel.sessionId,
+            support = sessionExport,
+            onDismiss = { actions.exportOpen = false },
+            onSaved = { filename ->
+                scope.launch {
+                    toasts.show(
+                        HapiToastWords(
+                            title = context.getString(R.string.chat_export_toast_title),
+                            body = context.getString(R.string.chat_export_toast_body, filename),
+                        ),
+                    )
+                }
+            },
+        )
+    }
+}
+
+/**
+ * The ⋮ button and the session-scoped rows of its menu, wired to [actions]
+ * (web `SessionActionMenu`'s first, last and destructive halves): Rename,
+ * Open trace in developer mode, Export when the hub supports it, Archive
+ * while the CLI still owns the session, and Reopen / Delete while it is
+ * stopped. The conversation adds its own rows (terminal, concise view, pins,
+ * reads, translation…) in [SessionOverflowMenu] beside these; a page that has
+ * no conversation state of its own — the files page — takes exactly this set,
+ * as the web's files route draws the session's own header.
+ */
+@Composable
+internal fun SessionActionsMenuButton(
+    actions: SessionActionsState,
+    header: ChatHeaderUi,
+    sessionExport: SessionExportSupport?,
+    developerMode: Boolean,
+    onReopen: () -> Unit,
+    reopenDisabledReason: String? = null,
+    reopenHint: String? = null,
+) {
+    SessionOverflowMenu(
+        active = header.active,
+        onRename = { actions.renameOpen = true },
+        onReopen = onReopen,
+        onDelete = { actions.deleteTitle = header.title },
+        onArchive = if (header.canArchive) ({ actions.archiveTitle = header.title }) else null,
+        onExport = if (sessionExport != null) ({ actions.exportOpen = true }) else null,
+        onOpenTrace = if (developerMode) ({ actions.openTraceOpen = true }) else null,
+        reopenDisabledReason = reopenDisabledReason,
+        reopenHint = reopenHint,
+    )
 }
 
 /**

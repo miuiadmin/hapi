@@ -20,6 +20,15 @@ enum class ComposerToolbarItemId(val storageKey: String) {
      * the way the web's own normalize appends an item it has never seen.
      */
     EXPAND("expand"),
+
+    /**
+     * The session's interactive terminal (web `TerminalButton`,
+     * `ComposerButtons.tsx:1016-1030`; the item id is `terminal` in
+     * `useComposerToolbarLayout.ts:3-38`). The web has had the id all along —
+     * the client only gained the button now, so a layout stored before this
+     * item existed gets it appended by [ComposerToolbarLayout.normalize].
+     */
+    TERMINAL("terminal"),
     SCRATCHLIST("scratchlist"),
     SCHEDULE("schedule"),
     ABORT("abort");
@@ -126,13 +135,16 @@ data class ComposerToolbarLayout(
     companion object {
         /**
          * The web's order, minus the items this client has no button for:
-         * attachment, session settings, expand, then the two that arrived
-         * later — scratchlist and schedule — and abort last.
+         * attachment, session settings, expand, then the terminal (the web's
+         * `terminal` sits after its model/effort pickers, which this client
+         * has no button for), the two that arrived later — scratchlist and
+         * schedule — and abort last.
          */
         val DEFAULT_LEFT = listOf(
             ComposerToolbarItemId.ATTACHMENT,
             ComposerToolbarItemId.SETTINGS,
             ComposerToolbarItemId.EXPAND,
+            ComposerToolbarItemId.TERMINAL,
             ComposerToolbarItemId.SCRATCHLIST,
             ComposerToolbarItemId.SCHEDULE,
             ComposerToolbarItemId.ABORT,

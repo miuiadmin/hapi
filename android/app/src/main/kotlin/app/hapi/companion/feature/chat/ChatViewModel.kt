@@ -466,6 +466,18 @@ data class ChatHeaderUi(
     val flavor: String? = null,
     /** Raw custom `metadata.name` (rename-dialog prefill; the title cascade may show more). */
     val name: String? = null,
+    /**
+     * Whether the session carries a workspace path (`metadata.path`). The web
+     * gates the files entry on exactly this (`SessionChat.tsx:2679`:
+     * `onToggleFiles={session.metadata?.path ? … : undefined}`,
+     * `files.tsx:539`): with no workspace there is nothing to browse, so the
+     * header offers no files button at all, and a files route that arrives
+     * anyway (a restored stack, a deep link) shows its own missing note. The
+     * default suits a header drawn without a session behind it (fixtures,
+     * previews); the conversation's own header is built from the detail or the
+     * list row, so it says what the session says.
+     */
+    val hasWorkspacePath: Boolean = true,
     /** `metadata.titleLocked` — the rename dialog's padlock as the session has it (web `currentTitleLocked`). */
     val titleLocked: Boolean = false,
     val active: Boolean,
@@ -9499,6 +9511,7 @@ class ChatViewModel(
             showLabels = prefs.showLabels,
             flavor = flavor,
             name = detail?.metadata?.name ?: summary?.metadata?.name,
+            hasWorkspacePath = ((detail?.metadata?.path ?: summary?.metadata?.path) ?: "").isNotBlank(),
             titleLocked = (detail?.metadata?.titleLocked ?: summary?.metadata?.titleLocked) == true,
             active = detail?.active ?: summary?.active ?: false,
             thinking = detail?.thinking ?: summary?.thinking ?: false,

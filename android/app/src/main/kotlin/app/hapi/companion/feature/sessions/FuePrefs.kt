@@ -1,5 +1,12 @@
 package app.hapi.companion.feature.sessions
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
@@ -13,6 +20,7 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 /**
  * The features that advertise themselves on first sight (web `useFue`,
@@ -30,7 +38,36 @@ enum class FueFeature(val storageKey: String) {
     SESSION_LIST_VIEW_MENU("hapi.fue.v1.session-list-view-menu"),
 
     /** The search field's scope endcap — web `SessionList.tsx:1028`. */
-    SESSION_LIST_SEARCH_SCOPE("hapi.fue.v1.session-list-search-scope");
+    SESSION_LIST_SEARCH_SCOPE("hapi.fue.v1.session-list-search-scope"),
+
+    /**
+     * The composer's `@`-mention support — web `HappyComposer.tsx:718`. The
+     * explainer is the composer's own (the affordance is the field), so it is
+     * engaged as soon as the composer is live, as on the web.
+     */
+    RICH_COMPOSER_MENTIONS("hapi.fue.v1.rich-composer-mentions"),
+
+    /**
+     * The composer's scratchlist mode switch — web `ComposerButtons.tsx:440`.
+     * Its badge and the entry counter share one corner and never show
+     * together: the operator is being told what the feature is, *or* how many
+     * drafts are stashed (web `FueDot`'s doc comment).
+     */
+    SCRATCHLIST_TOGGLE("hapi.fue.v1.scratchlist-toggle"),
+
+    /**
+     * The composer's terminal entry — web `ComposerButtons.tsx:516`
+     * (`TerminalButton`, #2011): the page it opens explains To agent /
+     * Selection to agent, so the explainer comes first and the tap that
+     * dismisses it is the tap that navigates.
+     */
+    COMPOSER_TERMINAL_TO_AGENT("hapi.fue.v1.composer-terminal-to-agent"),
+
+    /**
+     * The rename dialog's title padlock — web `RenameSessionDialog.tsx:43`:
+     * locking a title stops agent activity from renaming it.
+     */
+    SESSION_TITLE_LOCK("hapi.fue.v1.session-title-lock");
 
     companion object {
         fun fromStorageKey(key: String): FueFeature? = entries.firstOrNull { it.storageKey == key }
@@ -110,4 +147,65 @@ class DataStoreFuePrefs(private val dataStore: DataStore<Preferences>) : FuePref
             }
         }
     }
+}
+
+/**
+ * One feature's first-sighting state as a screen holds it — the native twin of
+ * web `useFue`'s return value: [status] to draw the badge and the explainer
+ * from, [engage] on the first touch of the affordance, and [acknowledge] from
+ * the explainer's "Got it"/✕.
+ */
+data class FueState(
+    val feature: FueFeature,
+    val status: FueStatus,
+    val engage: () -> Unit,
+    val acknowledge: () -> Unit,
+)
+
+/**
+ * Collects [prefs] into [FueState] for one [feature]. [prefs] null (tests and
+ * previews without an app graph) is [FueStatus.ACKNOWLEDGED]: there is nowhere
+ * to remember a dismissal, so a badge there would be one the operator can
+ * never put down — the composer's and the padlock's badges are simply not
+ * drawn.
+ *
+ * Terminal, as on the web: [FueState.acknowledge] writes the store in the same
+ * step it hides the explainer, and no timer dismisses anything — reading speed
+ * varies.
+ *
+ * An engagement asked for before the store's first read (a composer that
+ * engages on mount, on a feature the operator acknowledged long ago) waits for
+ * it: the explainer never flashes over a feature that is already dismissed.
+ */
+@Composable
+fun rememberFue(feature: FueFeature, prefs: FuePrefs?): FueState {
+    var acknowledged by remember(prefs) { mutableStateOf(emptySet<FueFeature>()) }
+    var requested by remember(feature) { mutableStateOf(false) }
+    // A host with no store is "loaded" at once: there is nothing to read.
+    var loaded by remember(prefs) { mutableStateOf(prefs == null) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(prefs) {
+        val store = prefs ?: return@LaunchedEffect
+        store.acknowledged.collect { known ->
+            acknowledged = known
+            loaded = true
+        }
+    }
+    val engaging = requested && loaded
+    val status = if (prefs == null) {
+        FueStatus.ACKNOWLEDGED
+    } else {
+        feature.status(acknowledged, if (engaging) feature else null)
+    }
+    return FueState(
+        feature = feature,
+        status = status,
+        // First touch only: an acknowledgement is terminal, and a second touch
+        // while the explainer shows changes nothing.
+        engage = { if (!engaging && feature !in acknowledged) requested = true },
+        acknowledge = {
+            requested = false
+            prefs?.let { store -> scope.launch { store.acknowledge(feature) } }
+        },
+    )
 }

@@ -232,6 +232,10 @@ internal class SettingsBackupGateway(
         fun fueKey(feature: FueFeature): WebSettingsKey = when (feature) {
             FueFeature.SESSION_LIST_VIEW_MENU -> FUE_SESSION_LIST_VIEW_MENU
             FueFeature.SESSION_LIST_SEARCH_SCOPE -> FUE_SESSION_LIST_SEARCH_SCOPE
+            FueFeature.RICH_COMPOSER_MENTIONS -> FUE_RICH_COMPOSER_MENTIONS
+            FueFeature.SCRATCHLIST_TOGGLE -> FUE_SCRATCHLIST_TOGGLE
+            FueFeature.COMPOSER_TERMINAL_TO_AGENT -> FUE_COMPOSER_TERMINAL_TO_AGENT
+            FueFeature.SESSION_TITLE_LOCK -> FUE_SESSION_TITLE_LOCK
         }
 
         fun <T : Any> MutablePreferences.setOrRemove(key: Preferences.Key<T>, value: T?) {

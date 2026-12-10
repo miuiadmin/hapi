@@ -4,11 +4,15 @@ import android.content.res.Resources
 import androidx.compose.ui.graphics.vector.ImageVector
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.codexPatchFiles
+import app.hapi.companion.feature.chat.blocks.toolDurationMs
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.feature.chat.blocks.toolPresentationName
 import app.hapi.protocol.chat.ChatToolCall
+import app.hapi.protocol.chat.ToolState
+import app.hapi.protocol.chat.getGoalToolName
 import app.hapi.protocol.chat.getInputStringAny
 import app.hapi.protocol.chat.isAskUserQuestionToolName
+import app.hapi.protocol.chat.parseWorkflowInput
 import app.hapi.protocol.chat.isRequestUserInputToolName
 import app.hapi.protocol.chat.truncate
 import kotlinx.serialization.json.JsonArray
@@ -33,7 +37,7 @@ data class ToolCardPresentation(
 /** The web's glyph per kind of tool, as `knownTools.tsx` picks them. */
 private object ToolIcons {
     val TERMINAL = HapiIcons.ToolTerminal
-    /** A read, and a grep (`Grep` → EyeIcon on the web). */
+    /** A read, and a grep (`Grep` → EyeIcon on the web), and DSH's `cordis_inspect_*` directory reads. */
     val READ = HapiIcons.ToolEye
     val SEARCH = HapiIcons.ToolSearch
     /** An edit, a write, a patch: the web's `FileDiffIcon`. */
@@ -44,7 +48,15 @@ private object ToolIcons {
     /** A plan, a proposal, a background job: the web's `ClipboardIcon`. */
     val PLAN = HapiIcons.ToolClipboard
     val IDEA = HapiIcons.ToolBulb
+    /** A goal (`create_goal`/`get_goal`/`update_goal`): the web's `BulbIcon`. */
+    val BULB = HapiIcons.ToolBulb
     val PUZZLE = HapiIcons.ToolPuzzle
+    /** DSH `run_code`: the web's `CodeIcon`. */
+    val CODE = HapiIcons.ToolCode
+    /** DSH `plugin_market`: the web's `PackageIcon`. */
+    val PACKAGE = HapiIcons.ToolPackage
+    /** DSH `skill`: a capability the model picked up (`SparklesIcon`). */
+    val SPARKLES = HapiIcons.ToolSparkles
     val MESSAGE = HapiIcons.ToolMessageSquare
     val TEAM = HapiIcons.ToolUsers
     val WARNING = HapiIcons.ToolAlertTriangle
@@ -59,6 +71,16 @@ private fun JsonElement?.asStringOrNull(): String? =
     (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
 private fun countLines(text: String): Int = text.split('\n').size
+
+/** Web `firstCodeLine`: the program's first non-blank line, trimmed. */
+internal fun firstCodeLine(code: String?): String? {
+    if (code == null) return null
+    for (line in code.split('\n')) {
+        val trimmed = line.trim()
+        if (trimmed.isNotEmpty()) return trimmed
+    }
+    return null
+}
 
 /** Strip the session root so paths read workspace-relative (web `resolveDisplayPath`). */
 internal fun displayPath(path: String, basePath: String?): String {
@@ -197,6 +219,21 @@ fun toolCardPresentation(
 
     if (name.startsWith("mcp__")) {
         return ToolCardPresentation(ToolIcons.PUZZLE, mcpTitle(name), null)
+    }
+    // The goal tools (web `getGoalToolName` + `knownTools.tsx`): one glyph for
+    // the lifecycle's three verbs, titled by which verb this call is.
+    getGoalToolName(name)?.let { goal ->
+        return ToolCardPresentation(
+            ToolIcons.BULB,
+            res.getString(
+                when (goal) {
+                    "create_goal" -> R.string.tool_create_goal
+                    "get_goal" -> R.string.tool_get_goal
+                    else -> R.string.tool_update_goal
+                },
+            ),
+            null,
+        )
     }
     if (isAskUserQuestionToolName(name) || isRequestUserInputToolName(name)) {
         return ToolCardPresentation(ToolIcons.QUESTION, questionTitle(input, res), questionSubtitle(input, res))
@@ -367,10 +404,11 @@ fun toolCardPresentation(
 
         "ExitPlanMode", "exit_plan_mode" -> return ToolCardPresentation(ToolIcons.PLAN, res.getString(R.string.tool_plan_proposal), null)
 
-        "Skill" -> {
-            val skill = getInputStringAny(input, listOf("skill"))
+        "Skill", "skill" -> {
+            // DSH's lowercase form sends {name}; Claude's sends {skill} — read both.
+            val skill = getInputStringAny(input, listOf("skill", "name"))
             return ToolCardPresentation(
-                ToolIcons.PUZZLE,
+                ToolIcons.SPARKLES,
                 skill?.let { res.getString(R.string.tool_skill_named, it) } ?: res.getString(R.string.tool_skill),
                 null,
             )
@@ -421,6 +459,81 @@ fun toolCardPresentation(
         "AgyAsyncTask" -> return ToolCardPresentation(ToolIcons.PLAN, description ?: res.getString(R.string.tool_background_task), null)
 
         "AgyError" -> return ToolCardPresentation(ToolIcons.WARNING, description ?: res.getString(R.string.tool_error), null)
+
+        // DSH's own vocabulary (web `knownTools.tsx`'s DSH entries). Each keeps
+        // the greppable subject in its title and its qualifier as the subtitle.
+        "run_code" -> {
+            // The tool's contract makes input.description the label; the
+            // program's first line stands in when the model skipped it — and
+            // previews what actually runs when it did not.
+            val inputDescription = getInputStringAny(input, listOf("description"))
+            val firstLine = firstCodeLine(getInputStringAny(input, listOf("code")))
+            val title = inputDescription?.let { truncate(it, 120) }
+                ?: firstLine?.let { truncate(it, 80) }
+                ?: res.getString(R.string.tool_run_code)
+            return ToolCardPresentation(ToolIcons.CODE, title, if (inputDescription == null) null else firstLine?.let { truncate(it, 80) })
+        }
+
+        "workflow" -> return ToolCardPresentation(
+            ToolIcons.TEAM,
+            res.getString(R.string.tool_workflow),
+            parseWorkflowInput(input)?.name,
+        )
+
+        "plugin_manager" -> {
+            val action = getInputStringAny(input, listOf("action"))
+            val target = getInputStringAny(input, listOf("target"))
+            val title = when {
+                action != null && target != null -> "$action ${truncate(target, 60)}"
+                action != null -> action
+                else -> res.getString(R.string.tool_plugin_manager)
+            }
+            return ToolCardPresentation(ToolIcons.PUZZLE, title, getInputStringAny(input, listOf("registry")))
+        }
+
+        "plugin_market" -> {
+            val action = getInputStringAny(input, listOf("action"))
+            val focus = getInputStringAny(input, listOf("target", "name", "query"))
+            val title = when {
+                action != null && focus != null -> "$action ${truncate(focus, 60)}"
+                action != null -> action
+                else -> res.getString(R.string.tool_plugin_market)
+            }
+            // The query only reaches the header when no index target did.
+            val subtitle = if (getInputStringAny(input, listOf("target", "name")) != null) {
+                getInputStringAny(input, listOf("query"))
+            } else {
+                null
+            }
+            return ToolCardPresentation(ToolIcons.PACKAGE, title, subtitle)
+        }
+
+        "job_output" -> {
+            val jobId = getInputStringAny(input, listOf("job_id"))
+            return ToolCardPresentation(
+                ToolIcons.PLAN,
+                jobId?.let { res.getString(R.string.tool_job_named, truncate(it, 48)) }
+                    ?: res.getString(R.string.tool_job_output),
+                null,
+            )
+        }
+
+        "job_list" -> return ToolCardPresentation(ToolIcons.PLAN, res.getString(R.string.tool_job_list), null)
+
+        "cordis_inspect_list" -> return ToolCardPresentation(
+            ToolIcons.READ, res.getString(R.string.tool_cordis_inspect_list), null,
+        )
+
+        "cordis_inspect_query" -> {
+            val provider = getInputStringAny(input, listOf("provider"))
+            val method = getInputStringAny(input, listOf("method"))
+            val title = when {
+                provider != null && method != null -> "${truncate(provider, 48)}.${truncate(method, 48)}"
+                provider != null -> truncate(provider, 48)
+                else -> res.getString(R.string.tool_cordis_inspect_query)
+            }
+            return ToolCardPresentation(ToolIcons.READ, title, getInputStringAny(input, listOf("platform")))
+        }
     }
 
     // Generic fallback (web `getToolPresentation` tail): promote a semantic
@@ -473,4 +586,33 @@ internal fun toolSummaryPresentation(tool: ChatToolCall, basePath: String?, res:
     val subtitle = presentation.subtitle ?: description?.takeIf { it.isNotBlank() }
     return presentation.copy(title = presentation.title.take(240),
         subtitle = subtitle?.take(240)?.split(Regex("\\s+"))?.joinToString(" ")?.takeIf { it != presentation.title })
+}
+
+// ------------------------------------------------------- inspector timing --
+// Web `ToolTimingDetails` (`ToolCard.tsx`:171-203) and `getToolTimingDetails`
+// (:77-101): the detail page's Started / Finished / Duration grid. A running
+// tool has no finish line, and a duration whose end precedes its start
+// (mixed clocks) is left out rather than shown as a wrong number.
+
+/** The three values the inspector's timing grid can show; null means "no such row". */
+internal data class ToolTimingRows(
+    val startedAt: Long?,
+    val completedAt: Long?,
+    /** Filled while a tool runs, from its start to [nowMs]. */
+    val durationMs: Long?,
+) {
+    val isEmpty: Boolean get() = startedAt == null && completedAt == null && durationMs == null
+}
+
+internal fun toolTimingRows(tool: ChatToolCall, nowMs: Long): ToolTimingRows {
+    if (tool.state == ToolState.PENDING) return ToolTimingRows(null, null, null)
+    val active = tool.state == ToolState.RUNNING
+    val hasExecPair = tool.execStartedAt != null && tool.execCompletedAt != null
+    val start = if (active || !hasExecPair) tool.startedAt ?: tool.createdAt.toDouble() else tool.execStartedAt
+    val end = if (active) null else if (hasExecPair) tool.execCompletedAt else tool.completedAt
+    return ToolTimingRows(
+        startedAt = start?.toLong(),
+        completedAt = end?.toLong(),
+        durationMs = toolDurationMs(tool, nowMs),
+    )
 }

@@ -13,13 +13,19 @@ import java.io.ByteArrayOutputStream
  * - Custom schemes (`vscode:` ...)          -> [HrefDecision.ConfirmFirst]: confirm dialog,
  *   or none at all for a scheme the user chose to always allow — the set is
  *   persisted by the app, its rules are here ([isAlwaysAllowed] and friends).
- * - Deny-listed schemes / scheme-less rest  -> [HrefDecision.Blocked]: inert text.
+ * - Known in-app SPA paths (`/settings/voice`, `/sessions/<id>/files`) ->
+ *   [HrefDecision.Navigate]: the app's own navigation graph has that page, so
+ *   the link opens it ([HrefPolicy.spaRoute] maps the web path onto the
+ *   native route).
+ * - Deny-listed schemes / any other scheme-less target -> [HrefDecision.Blocked]:
+ *   inert text.
  *
- * Scheme-less targets differ from the web on purpose: the SPA-route branch
- * (`/settings`, `#anchor`, protocol-relative `//host`) has no native equivalent,
- * so those fall to Blocked. Workspace-file targets are the caller's job:
- * run [MarkdownTransforms.rewriteExplicitLinkTarget] BEFORE [classify]; anything
- * that survives to classify() without a scheme is inert.
+ * Scheme-less targets that the web router would 404 (a relative `docs/a.md`,
+ * an `#anchor`, a protocol-relative `//host`) stay Blocked — there is no page
+ * to open. Workspace-file targets are the caller's job: run
+ * [MarkdownTransforms.rewriteExplicitLinkTarget] BEFORE [classify]; anything
+ * that survives to classify() without a scheme is either a known SPA route or
+ * inert.
  */
 sealed interface HrefDecision {
     /** IANA-registered safe scheme: open without ceremony. */
@@ -27,6 +33,13 @@ sealed interface HrefDecision {
 
     /** Unknown custom scheme: ask the user before dispatching. */
     data class ConfirmFirst(val scheme: String) : HrefDecision
+
+    /**
+     * A known in-app route: navigate to [target], which is a destination of
+     * this app's own navigation graph (`Routes`, `Navigation.kt`) — the native
+     * twin of the web router's path. Never a web URL.
+     */
+    data class Navigate(val target: String) : HrefDecision
 
     /** Deny-listed or unresolvable: render as inert text, never dispatch. */
     data object Blocked : HrefDecision
@@ -90,14 +103,102 @@ object HrefPolicy {
         // owned by the file-path layer, never confirmable custom schemes.
         if (MarkdownTransforms.isWindowsAbsolutePath(trimmed)) return HrefDecision.Blocked
 
-        // Scheme-less: no SPA router on native -- fail closed to inert.
-        if (!hasScheme(trimmed)) return HrefDecision.Blocked
+        // Scheme-less: a known in-app page opens it, anything else is inert.
+        if (!hasScheme(trimmed)) {
+            val target = spaRoute(trimmed) ?: return HrefDecision.Blocked
+            return HrefDecision.Navigate(target)
+        }
 
         val scheme = normalizedScheme(trimmed) ?: return HrefDecision.Blocked
         return when {
             scheme in DENY_SCHEMES -> HrefDecision.Blocked
             scheme in IANA_SAFE_SCHEMES -> HrefDecision.Allowed
             else -> HrefDecision.ConfirmFirst(scheme)
+        }
+    }
+
+    // ----------------------------------------------------------- SPA routes --
+    // Web `markdown-href-policy.ts` keeps a list of SPA paths the web router
+    // serves; a markdown href of one of them is a link into the app, not a
+    // dead end. The native app has the same pages under its own route names
+    // (`Routes`, `Navigation.kt`), so the same href navigates here — the map
+    // is the only place the two spellings meet.
+
+    /** Web `splitHrefMeta`: the path before the first `?`/`#`, and the suffix from it (or `""`). */
+    fun splitHrefMeta(href: String): Pair<String, String> {
+        val hashIdx = href.indexOf('#')
+        val queryIdx = href.indexOf('?')
+        val cut = when {
+            hashIdx >= 0 && queryIdx >= 0 -> minOf(hashIdx, queryIdx)
+            hashIdx >= 0 -> hashIdx
+            queryIdx >= 0 -> queryIdx
+            else -> -1
+        }
+        return if (cut < 0) href to "" else href.substring(0, cut) to href.substring(cut)
+    }
+
+    /**
+     * Web `STATIC_SPA_PATHS` -> this app's route for each page (`Routes.*`).
+     *
+     * Two deliberate degradations:
+     * - `/share` is the web's pending-share picker; the app keeps pending
+     *   shares on its home list, whose pending-share strip is where the picker
+     *   lives.
+     * - `/settings/voice/voices` and `/settings/voice/advanced` are separate
+     *   pages on the web but sections of the voice page here, so they land on
+     *   the voice page rather than a route of their own.
+     */
+    val STATIC_SPA_ROUTES: Map<String, String> = mapOf(
+        "/" to "home",
+        "/sessions" to "home",
+        "/browse" to "browse",
+        "/share" to "home",
+        "/settings" to "settings",
+        "/settings/general" to "settings/general",
+        "/settings/display" to "settings/display",
+        "/settings/chat" to "settings/chat",
+        "/settings/shortcuts" to "settings/shortcuts",
+        "/settings/voice" to "settings/voice",
+        "/settings/voice/voices" to "settings/voice",
+        "/settings/voice/advanced" to "settings/voice",
+        "/settings/machines" to "settings/machines",
+        "/settings/models" to "settings/models",
+        "/settings/passkeys" to "settings/passkeys",
+        "/settings/about" to "settings/about",
+        "/settings/storage" to "settings/storage",
+        "/settings/usage" to "settings/usage",
+    )
+
+    /**
+     * Web `SESSION_SPA_PATH`: `/sessions/<id>` plus the known children only —
+     * the session's chat, its files browser, one file (`file` needs a path
+     * query, so it opens the browser it came from) and its terminal.
+     */
+    private val SESSION_SPA_PATH = Regex("""^/sessions/([^/]+)(?:/(files|file|terminal))?/?$""")
+
+    /**
+     * The native route for a web SPA path, or null when the path is no page
+     * of this app. Query and fragment are stripped first (web `splitHrefMeta`),
+     * as is a trailing slash; protocol-relative and relative targets never
+     * match (they are not app paths).
+     */
+    fun spaRoute(href: String): String? {
+        val trimmed = href.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("//")) return null
+        val raw = splitHrefMeta(trimmed).first
+        if (raw.isEmpty() || !raw.startsWith("/")) return null
+        val path = raw.trimEnd('/').ifEmpty { "/" }
+        STATIC_SPA_ROUTES[path]?.let { return it }
+        val match = SESSION_SPA_PATH.matchEntire(path) ?: return null
+        val id = percentDecodeOrNull(match.groupValues[1]) ?: return null
+        if (id.isEmpty() || '/' in id) return null
+        return when (match.groupValues[2]) {
+            "" -> "chat/$id"
+            "terminal" -> "chat/$id/terminal"
+            // `files`, and `file` without the path query the web route needs:
+            // both open the session's files browser.
+            else -> "chat/$id/files"
         }
     }
 

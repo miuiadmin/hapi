@@ -41,6 +41,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.components.HapiAlertDialog
@@ -50,6 +52,10 @@ import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.components.HapiDialogError
 import app.hapi.companion.ui.components.HapiTextField
+import app.hapi.companion.ui.components.FueCalloutCard
+import app.hapi.companion.ui.components.FueCalloutPositionProvider
+import app.hapi.companion.ui.components.FueCalloutTexts
+import app.hapi.companion.ui.components.FueDot
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.data.api.ApiError
@@ -148,6 +154,12 @@ fun RenameSessionDialog(
     onDismiss: () -> Unit,
     onSuggestTitle: (suspend () -> String)? = null,
     onConfirmGenerated: (suspend (text: String, titleLocked: Boolean) -> Unit)? = null,
+    /**
+     * First-sighting acknowledgements (web `useFue('session-title-lock')`):
+     * null — tests and previews without an app graph — draws no badge on the
+     * padlock.
+     */
+    fuePrefs: FuePrefs? = null,
 ) {
     var name by remember { mutableStateOf(initialName) }
     var titleLocked by remember { mutableStateOf(initialTitleLocked) }
@@ -242,6 +254,11 @@ fun RenameSessionDialog(
                     Box(Modifier.matchParentSize()) {
                         // The web's padlock button: `absolute right-0 top-0 h-full w-11`, an `aria-pressed` toggle
                         // the hint color paints, its `title` (lock or unlock) a long-press tooltip here.
+                        //
+                        // First sighting (web `useFue('session-title-lock')`): a dot on the
+                        // padlock until it is used, then one explainer — locked titles stop
+                        // agent activity renaming them — dismissed for good.
+                        val lockFue = rememberFue(FueFeature.SESSION_TITLE_LOCK, fuePrefs)
                         val lockLabel = stringResource(R.string.sessions_rename_title_lock)
                         val lockHint = stringResource(if (titleLocked) R.string.sessions_rename_unlock_title else R.string.sessions_rename_lock_title)
                         TooltipBox(
@@ -256,7 +273,17 @@ fun RenameSessionDialog(
                                     .fillMaxHeight()
                                     .width(44.dp)
                                     .clip(RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp))
-                                    .toggleable(value = titleLocked, enabled = !busy, role = Role.Button, onValueChange = { titleLocked = it })
+                                    .toggleable(
+                                        value = titleLocked,
+                                        enabled = !busy,
+                                        role = Role.Button,
+                                        onValueChange = {
+                                            // The first use is what the explainer introduces;
+                                            // the lock itself flips either way.
+                                            lockFue.engage()
+                                            titleLocked = it
+                                        },
+                                    )
                                     .semantics { contentDescription = lockLabel }
                                     .testTag("rename-session-lock"),
                             ) {
@@ -265,6 +292,34 @@ fun RenameSessionDialog(
                                     contentDescription = null,
                                     tint = MaterialTheme.hapi.hint,
                                     modifier = Modifier.size(20.dp),
+                                )
+                                if (lockFue.status != FueStatus.ACKNOWLEDGED) {
+                                    FueDot(
+                                        label = stringResource(R.string.fue_new_feature_dot),
+                                        pulsing = lockFue.status == FueStatus.UNSEEN,
+                                        modifier = Modifier.align(Alignment.TopEnd),
+                                    )
+                                }
+                            }
+                        }
+                        if (lockFue.status == FueStatus.ENGAGING) {
+                            // Portalled out of the dialog's field, as the web's callout is
+                            // portalled to `document.body`: the field clips, the explainer
+                            // must not be.
+                            Popup(
+                                popupPositionProvider = FueCalloutPositionProvider(),
+                                onDismissRequest = lockFue.acknowledge,
+                                properties = PopupProperties(focusable = false),
+                            ) {
+                                FueCalloutCard(
+                                    texts = FueCalloutTexts(
+                                        title = stringResource(R.string.sessions_rename_title_lock_fue_title),
+                                        body = stringResource(R.string.sessions_rename_title_lock_fue_body),
+                                        dismissLabel = stringResource(R.string.fue_got_it),
+                                        closeLabel = stringResource(R.string.fue_close_aria_label),
+                                        onDismiss = lockFue.acknowledge,
+                                    ),
+                                    tag = "fue-callout-title-lock",
                                 )
                             }
                         }

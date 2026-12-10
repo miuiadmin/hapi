@@ -48,15 +48,76 @@ class HrefPolicyTest {
     }
 
     @Test
-    fun `scheme-less targets are inert on native`() {
-        // No SPA router here: app routes, anchors, and protocol-relative URLs
-        // from the web policy all fail closed (workspace files are handled by
+    fun `scheme-less targets that are no app page are inert`() {
+        // Unknown paths, anchors, and protocol-relative URLs from the web
+        // policy all fail closed (workspace files are handled by
         // rewriteExplicitLinkTarget before classify is consulted).
         assertEquals(HrefDecision.Blocked, HrefPolicy.classify(""))
-        assertEquals(HrefDecision.Blocked, HrefPolicy.classify("/settings"))
+        assertEquals(HrefDecision.Blocked, HrefPolicy.classify("/settings/nope"))
         assertEquals(HrefDecision.Blocked, HrefPolicy.classify("docs/a.md"))
         assertEquals(HrefDecision.Blocked, HrefPolicy.classify("#anchor"))
         assertEquals(HrefDecision.Blocked, HrefPolicy.classify("//example.com/x"))
+        assertEquals(HrefDecision.Blocked, HrefPolicy.classify("/path:12"))
+    }
+
+    @Test
+    fun `known SPA settings pages navigate to their native routes`() {
+        // Web `STATIC_SPA_PATHS` -> `Routes` (`Navigation.kt`).
+        assertEquals(HrefDecision.Navigate("home"), HrefPolicy.classify("/"))
+        assertEquals(HrefDecision.Navigate("home"), HrefPolicy.classify("/sessions"))
+        assertEquals(HrefDecision.Navigate("browse"), HrefPolicy.classify("/browse"))
+        assertEquals(HrefDecision.Navigate("home"), HrefPolicy.classify("/share"))
+        assertEquals(HrefDecision.Navigate("settings"), HrefPolicy.classify("/settings"))
+        assertEquals(HrefDecision.Navigate("settings/general"), HrefPolicy.classify("/settings/general"))
+        assertEquals(HrefDecision.Navigate("settings/display"), HrefPolicy.classify("/settings/display"))
+        assertEquals(HrefDecision.Navigate("settings/chat"), HrefPolicy.classify("/settings/chat"))
+        assertEquals(HrefDecision.Navigate("settings/shortcuts"), HrefPolicy.classify("/settings/shortcuts"))
+        assertEquals(HrefDecision.Navigate("settings/machines"), HrefPolicy.classify("/settings/machines"))
+        assertEquals(HrefDecision.Navigate("settings/models"), HrefPolicy.classify("/settings/models"))
+        assertEquals(HrefDecision.Navigate("settings/passkeys"), HrefPolicy.classify("/settings/passkeys"))
+        assertEquals(HrefDecision.Navigate("settings/about"), HrefPolicy.classify("/settings/about"))
+        assertEquals(HrefDecision.Navigate("settings/storage"), HrefPolicy.classify("/settings/storage"))
+        assertEquals(HrefDecision.Navigate("settings/usage"), HrefPolicy.classify("/settings/usage"))
+        // Trailing slashes and surrounding whitespace are the same page.
+        assertEquals(HrefDecision.Navigate("settings/chat"), HrefPolicy.classify("  /settings/chat/  "))
+    }
+
+    @Test
+    fun `voice sub-pages degrade to the voice page`() {
+        // The web has separate `voices`/`advanced` routes; here they are
+        // sections of the voice page, so the link lands there.
+        assertEquals(HrefDecision.Navigate("settings/voice"), HrefPolicy.classify("/settings/voice"))
+        assertEquals(HrefDecision.Navigate("settings/voice"), HrefPolicy.classify("/settings/voice/voices"))
+        assertEquals(HrefDecision.Navigate("settings/voice"), HrefPolicy.classify("/settings/voice/advanced"))
+    }
+
+    @Test
+    fun `session SPA paths navigate to the session pages`() {
+        assertEquals(HrefDecision.Navigate("chat/abc-123"), HrefPolicy.classify("/sessions/abc-123"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123"), HrefPolicy.classify("/sessions/abc-123/"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123/files"), HrefPolicy.classify("/sessions/abc-123/files"))
+        // `file` needs the path query the web route reads: the browser it
+        // came from is the best native page for the bare path.
+        assertEquals(HrefDecision.Navigate("chat/abc-123/files"), HrefPolicy.classify("/sessions/abc-123/file"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123/terminal"), HrefPolicy.classify("/sessions/abc-123/terminal"))
+        // Query and fragment are stripped first (web `splitHrefMeta`), so the
+        // same page is still reached.
+        assertEquals(HrefDecision.Navigate("chat/abc-123"), HrefPolicy.classify("/sessions/abc-123?messageId=x"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123"), HrefPolicy.classify("/sessions/abc-123#top"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123/files"), HrefPolicy.classify("/sessions/abc-123/files?path=a"))
+        // Unknown children stay inert, and so does a path-escaped id.
+        assertEquals(HrefDecision.Blocked, HrefPolicy.classify("/sessions/abc-123/scratchlist"))
+        assertEquals(HrefDecision.Blocked, HrefPolicy.classify("/sessions/a%2Fb"))
+    }
+
+    @Test
+    fun `splitHrefMeta cuts at the first query or fragment`() {
+        assertEquals("/a/b" to "", HrefPolicy.splitHrefMeta("/a/b"))
+        assertEquals("/a/b" to "?x=1", HrefPolicy.splitHrefMeta("/a/b?x=1"))
+        assertEquals("/a/b" to "#top", HrefPolicy.splitHrefMeta("/a/b#top"))
+        assertEquals("/a/b" to "?x#y", HrefPolicy.splitHrefMeta("/a/b?x#y"))
+        assertEquals("/a/b" to "#y?x", HrefPolicy.splitHrefMeta("/a/b#y?x"))
+        assertEquals("" to "", HrefPolicy.splitHrefMeta(""))
     }
 
     @Test

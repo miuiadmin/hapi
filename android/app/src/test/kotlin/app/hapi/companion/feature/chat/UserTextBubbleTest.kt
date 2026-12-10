@@ -104,6 +104,7 @@ class UserTextBubbleTest {
             override fun onFilePath(path: String, line: Int?) = error("user text must not open files")
             override fun onUrl(url: String, decision: HrefDecision) = error("user text must not open other URLs")
             override fun onSessionReference(sessionId: String) { opened += sessionId }
+            override fun onSpaRoute(target: String) = error("user text must not open app pages")
         }
         compose.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {

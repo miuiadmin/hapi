@@ -82,4 +82,44 @@ class PairingLinksTest {
         assertNull(PairingLinks.parse("https://example.com/some/page"))
         assertNull(PairingLinks.parse("hello world"))
     }
+
+    @Test
+    fun `a pasted field that is only one half of a pairing is not a link`() {
+        // Manual entry (docs/guide/native-apps.md: "paste a pairing link into
+        // either field to fill both values"): only a link fills both fields —
+        // a hub URL and a bare token stay exactly as pasted.
+        assertNull(PairingLinks.parse("https://hub.example.com:8443"))
+        assertNull(PairingLinks.parse("https://hub.example.com:8443/"))
+        assertNull(PairingLinks.parse("hub.example.com:8443"))
+        assertNull(PairingLinks.parse("tok_9f8:default"))
+        assertNull(PairingLinks.parse("abc123"))
+        assertNull(PairingLinks.parse("10.0.0." + "2:3006"))
+    }
+
+    @Test
+    fun `a pasted link tolerates surrounding whitespace`() {
+        // A paste from a chat message or a shell prompt arrives with newlines.
+        val link = PairingLinks.parse("  hapicompanion://bind?hub=https%3A%2F%2Fhub.example.com&code=tok%3Ateam\n")
+
+        assertEquals("https://hub.example.com", link?.hubUrl)
+        assertEquals("tok:team", link?.accessToken)
+    }
+
+    @Test
+    fun `a pasted link must carry both halves`() {
+        assertNull(PairingLinks.parse("hapicompanion://bind?hub=https%3A%2F%2Fhub.example.com"))
+        assertNull(PairingLinks.parse("hapicompanion://bind?code=tok"))
+        assertNull(PairingLinks.parse("hapicompanion://bind"))
+        assertNull(PairingLinks.parse("https://app.hapi.run/?hub=https%3A%2F%2Fhub.example.com"))
+    }
+
+    @Test
+    fun `junk that merely looks like a link stays junk`() {
+        assertNull(PairingLinks.parse("hapicompanion://bind?hub=not-a-url&code=tok"))
+        assertNull(PairingLinks.parse("hapicompanion://bind?hub=http%3A%2F%2Fhub.example.com&code=tok"))
+        assertNull(PairingLinks.parse("hapicompanion://other?hub=https%3A%2F%2Fhub.example.com&code=tok"))
+        assertNull(PairingLinks.parse("hapicompanion://bind?hub=https%3A%2F%2Fhub.example.com&code="))
+        assertNull(PairingLinks.parse("hapicompanion://bind?hub=https%3A%2F%2Fhub.example.com&code=%zz"))
+        assertNull(PairingLinks.parse("\u0000\u0001"))
+    }
 }

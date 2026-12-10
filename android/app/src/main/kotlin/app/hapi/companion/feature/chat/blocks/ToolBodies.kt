@@ -26,6 +26,7 @@ import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -151,17 +152,17 @@ internal fun ToolCallBody(
         if (checklist != null) {
             ChecklistList(checklist)
         } else if (questionTool) {
-            QuestionToolBody(tool)
+            QuestionToolBody(tool, basePath)
         } else if (plan != null) {
             // Plans are reading documents, never paged/truncated tool source.
             Markdown(text = plan)
-            if (planProposalShowsResult(tool)) ToolResultSection(tool)
+            if (planProposalShowsResult(tool)) ToolResultSection(tool, basePath)
         } else if (toolView != null) {
-            ToolViewBody(tool, toolView, dialog = showSourceToggle)
+            ToolViewBody(tool, toolView, dialog = showSourceToggle, basePath = basePath)
         } else {
             SectionLabel(stringResource(R.string.settings_usage_input))
             ToolInputSection(tool, basePath)
-            ToolResultSection(tool)
+            ToolResultSection(tool, basePath)
         }
     var sourceExpanded by rememberSaveable(tool.id) { mutableStateOf(false) }
         if (showSourceToggle && (tool.input != null || tool.result != null || answers != null)) {
@@ -195,7 +196,7 @@ internal fun ToolCallBody(
 }
 
 @Composable
-private fun QuestionToolBody(tool: ChatToolCall) {
+private fun QuestionToolBody(tool: ChatToolCall, basePath: String?) {
     // Compose test effects can resume on a worker. Keep CPU work off-main,
     // but publish every resulting state change on Android's main thread.
     val details by produceState<QuestionToolDetails?>(null, tool) {
@@ -209,7 +210,7 @@ private fun QuestionToolBody(tool: ChatToolCall) {
         SectionLabel(stringResource(if (prepared.hasAnswers) R.string.tool_questions_answers else R.string.settings_usage_input))
         if (prepared.questions.isEmpty()) GenericJsonInput(tool.input)
         else QuestionDetailsView(prepared.questions)
-        if (prepared.showResult) ToolResultSection(tool)
+        if (prepared.showResult) ToolResultSection(tool, basePath)
     }
 }
 
@@ -963,20 +964,33 @@ private fun AgentFieldChip(label: String, value: String) {
 
 // ----------------------------------------------------------------- result --
 
-/** How a tool result renders: parsed diff > extracted text > pretty JSON. */
+/** How a tool result renders: parsed diff > run streams > read source > extracted text > pretty JSON. */
 internal sealed interface ResultRendering {
     data class Diffs(val files: List<DiffFile>) : ResultRendering
     data class Terminal(val text: String) : ResultRendering
+    /**
+     * A command's two streams, each its own labelled block (web `_results.tsx`
+     * `BashResultView` :529-539 and `CodexBashResultView` :574-581), under the
+     * `exit N` / status pill those views put above them when the payload has one.
+     */
+    data class Streams(val stdout: String?, val stderr: String?, val badge: String?) : ResultRendering
     data class Json(val pretty: String) : ResultRendering
+    /** Prose too large for the Markdown renderer, kept as source. */
     data class Code(val text: String, val language: String?) : ResultRendering
+    /**
+     * A file read (web `ReadResultView` :669-711): the content under a "File
+     * content" label, the file's basename above it, and — for a numbered read —
+     * the line the content starts on.
+     */
+    data class Read(val text: String, val language: String?, val path: String?, val startLine: Int?) : ResultRendering
     data class Prose(val text: String) : ResultRendering
 }
 
 /** The inspector's Result section: its label, then the generic rendering of the result. */
 @Composable
-private fun ToolResultSection(tool: ChatToolCall) {
+private fun ToolResultSection(tool: ChatToolCall, basePath: String?) {
     ToolResultLabel(tool)
-    ToolResultBody(tool)
+    ToolResultBody(tool, basePath)
 }
 
 @Composable
@@ -988,7 +1002,7 @@ private fun ToolResultLabel(tool: ChatToolCall) {
 
 /** What the generic result view draws under the label (web `GenericResultView`): nothing-yet words, metadata, the rendering. */
 @Composable
-private fun ToolResultBody(tool: ChatToolCall) {
+private fun ToolResultBody(tool: ChatToolCall, basePath: String?) {
     val result = tool.result?.takeUnless { it is JsonNull }
     if (result == null) {
         // Say so instead of ending the page on the input (iOS parity); 4px under the label, as the rest is.
@@ -1025,25 +1039,112 @@ private fun ToolResultBody(tool: ChatToolCall) {
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         val metadata = remember(result) { toolResultMetadata(result) }
-        if (metadata.isNotEmpty()) SectionLabel(metadata.joinToString(" · "))
+        // The streams carry the web's own exit/status pill, and a read is
+        // titled by its file: neither repeats the merged metadata line.
+        val titled = rendering is ResultRendering.Streams || rendering is ResultRendering.Read
+        if (!titled && metadata.isNotEmpty()) SectionLabel(metadata.joinToString(" · "))
         when (val rendering = rendering) {
             is ResultRendering.Diffs -> rendering.files.forEach { DiffView(file = it) }
+            is ResultRendering.Streams -> StreamsContent(rendering)
             is ResultRendering.Terminal -> ToolTextContent(code = rendering.text, terminal = true, isError = isError)
             is ResultRendering.Json -> ToolTextContent(code = rendering.pretty, language = "json")
             is ResultRendering.Code -> ToolTextContent(code = rendering.text, language = rendering.language)
+            is ResultRendering.Read -> ReadResultContent(rendering, basePath)
             is ResultRendering.Prose -> Markdown(text = rendering.text)
             null -> Unit
         }
     }
 }
 
+/**
+ * A command's result the way the web draws it: one code block per stream,
+ * under a "stdout"/"stderr" label, and the `exit N` / status pill when the
+ * payload carries one. Each stream is keyed and pages on its own, so a long
+ * stdout never pages its stderr along with it.
+ */
+@Composable
+private fun StreamsContent(streams: ResultRendering.Streams) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        streams.badge?.let { ResultStatusPill(it) }
+        streams.stdout?.takeIf { it.isNotEmpty() }?.let { stdout ->
+            key("stdout") { ToolTextContent(code = stdout, language = "text", title = "stdout") }
+        }
+        streams.stderr?.takeIf { it.isNotEmpty() }?.let { stderr ->
+            key("stderr") { ToolTextContent(code = stderr, language = "text", title = "stderr") }
+        }
+    }
+}
+
+/** Web `ResultMetaPill`: a rounded, bordered, mono pill above the blocks. */
+@Composable
+private fun ResultStatusPill(text: String) {
+    val tokens = MaterialTheme.hapiTokens
+    Row(
+        modifier = Modifier
+            .heightIn(min = 20.dp)
+            .border(1.dp, tokens.border, CircleShape)
+            .background(tokens.subtleBg, CircleShape)
+            .padding(horizontal = 8.dp, vertical = 1.dp)
+            .testTag("tool-result-pill"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = HapiTypography.monoFamily, lineHeight = 20.sp),
+            color = MaterialTheme.hapi.hint,
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * A file read (web `ReadResultView`): the file's basename in mono above the
+ * content, then the content as source under the "File content" label, its
+ * gutter starting at the line the read did when the payload numbered it.
+ */
+@Composable
+private fun ReadResultContent(read: ResultRendering.Read, basePath: String?) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        read.path?.let { path ->
+            Text(
+                text = basenamePath(displayPath(path, basePath)),
+                style = HapiTypography.caption.copy(fontFamily = HapiTypography.monoFamily),
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.testTag("tool-read-path"),
+            )
+        }
+        ToolTextContent(
+            code = read.text,
+            language = read.language,
+            title = stringResource(R.string.tool_file_content),
+            startLine = read.startLine,
+        )
+    }
+}
+
 internal fun resultRendering(tool: ChatToolCall): ResultRendering? {
     val result = tool.result ?: return null
     if (result is JsonNull) return null
+    val style = toolResultStyle(tool)
+    if (style == ToolResultStyle.Terminal) {
+        // A command result's own streams beat the merged paragraph: the two
+        // blocks stay apart, and an empty pair still shows its exit/status.
+        val streams = extractStdoutStderr(result)
+        if (streams != null) {
+            val badge = streamBadge(result)
+            if (!streams.stdout.isNullOrEmpty() || !streams.stderr.isNullOrEmpty()) {
+                return ResultRendering.Streams(streams.stdout, streams.stderr, badge)
+            }
+            // Web: no blocks at all → the pill alone ("Done" / "(no output)").
+            if (badge != null) return ResultRendering.Streams(null, null, badge)
+        }
+    }
+    if (style is ToolResultStyle.Code) return readResultRendering(tool, result, style)
     val text = extractResultText(result)
     if (text != null) {
         if (text.isBlank()) return null
-        return when (val style = toolResultStyle(tool)) {
+        return when (style) {
+            // Unreachable: a read took the branch above. Kept for the sealed table.
             is ToolResultStyle.Code -> ResultRendering.Code(text, style.language)
             ToolResultStyle.Markdown -> if (fitsToolPage(text)) ResultRendering.Prose(text)
                 else ResultRendering.Code(text, "markdown")
@@ -1056,6 +1157,33 @@ internal fun resultRendering(tool: ChatToolCall): ResultRendering? {
         }
     }
     return ResultRendering.Json(prettyJson(result))
+}
+
+/**
+ * Web `ReadResultView`: `result.file.content` when the payload carries it,
+ * else the text — unwrapped from opencode's envelope, stripped of agy's
+ * line-number prefixes, and sniffed for a language when the path has no
+ * extension that names one.
+ */
+private fun readResultRendering(
+    tool: ChatToolCall,
+    result: JsonElement,
+    style: ToolResultStyle.Code,
+): ResultRendering? {
+    val file = extractReadFileContent(result)
+    val raw = file?.content ?: extractResultText(result) ?: return null
+    val unwrapped = unwrapOpencodeReadOutput(raw)
+    val numbered = style.numbered || unwrapped.isOpencodeRead
+    val parsed = if (numbered) parseNumberedFileLines(unwrapped.body) else null
+    val body = parsed?.body ?: unwrapped.body
+    if (body.isBlank()) return null
+    val path = file?.filePath ?: unwrapped.path ?: style.path
+    return ResultRendering.Read(
+        text = body,
+        language = inferCodeLanguage(path, body) ?: "text",
+        path = path,
+        startLine = parsed?.startLine,
+    )
 }
 
 // ---------------------------------------------------------------- helpers --
@@ -1096,6 +1224,48 @@ internal fun languageForPath(path: String?): String? {
     if (name.startsWith('.') && name.count { it == '.' } == 1) return null
     return EXTENSION_LANGUAGES[name.substringAfterLast('.', missingDelimiterValue = "")]
 }
+
+private val TYPESCRIPT_LINE = Regex(
+    "(?m)^\\s*(import|export)\\s.+from\\s+['\"][^'\"]+['\"]|^\\s*(const|let|var|function|class|interface|type)\\s+\\w+",
+)
+private val PYTHON_LINE = Regex("(?m)^\\s*def\\s+\\w+\\(|^\\s*class\\s+\\w+\\(|^\\s*from\\s+\\w+\\s+import\\s+")
+
+/** Web `looksLikeHtml` (`_results.tsx`:151-154). */
+private fun looksLikeHtml(text: String): Boolean {
+    val trimmed = text.trimStart()
+    return trimmed.startsWith("<!DOCTYPE") || trimmed.startsWith("<html") ||
+        trimmed.startsWith("<div") || trimmed.startsWith("<span")
+}
+
+/** Web `looksLikeJson`: a document that opens and closes as one JSON value. */
+private fun looksLikeJson(text: String): Boolean {
+    val trimmed = text.trim()
+    return (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]"))
+}
+
+/**
+ * Web `looksLikeCodeContent` (`_results.tsx`:238-247): what the *content*
+ * says it is, for a file whose name names no language (.txt, .log, no
+ * extension at all — agy's step output, an opencode read of a script).
+ */
+internal fun sniffCodeLanguage(text: String): String? {
+    if (looksLikeJson(text)) return "json"
+    if (looksLikeHtml(text)) return "html"
+    val head = text.trimStart()
+    if (head.startsWith("diff --git") || head.startsWith("@@ ")) return "diff"
+    if (head.startsWith("#!/bin/bash") || head.startsWith("#!/usr/bin/env bash") || head.startsWith("#!/bin/sh")) return "shellscript"
+    if (TYPESCRIPT_LINE.containsMatchIn(text)) return "typescript"
+    if (PYTHON_LINE.containsMatchIn(text)) return "python"
+    return null
+}
+
+/**
+ * Web `inferCodeLanguage` (`_results.tsx`:249-251): the extension's language,
+ * else the content's own shape. Callers fall back to plain `text`.
+ */
+internal fun inferCodeLanguage(path: String?, text: String): String? =
+    languageForPath(path) ?: sniffCodeLanguage(text)
 
 private fun JsonPrimitive.contentOrNullIfNotString(): String? = if (isString) content else null
 
@@ -1202,7 +1372,7 @@ internal fun hasToolViewContent(tool: ChatToolCall): Boolean = when (toolViewKin
  * — and the outcome again under "Result".
  */
 @Composable
-private fun ToolViewBody(tool: ChatToolCall, view: ToolViewKind, dialog: Boolean) {
+private fun ToolViewBody(tool: ChatToolCall, view: ToolViewKind, dialog: Boolean, basePath: String?) {
     // Compose test effects can resume on a worker. Keep the parsing off-main,
     // but publish every resulting state change on Android's main thread.
     val parsed by produceState<ToolViewModel?>(null, tool, view) {
@@ -1214,45 +1384,45 @@ private fun ToolViewBody(tool: ChatToolCall, view: ToolViewKind, dialog: Boolean
         is ToolViewModel.Workflow -> {
             if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
             WorkflowView(model, running = tool.state == "running" || tool.state == "pending", showDetail = dialog, showScript = dialog)
-            if (dialog) ToolViewResultSection(tool, view)
+            if (dialog) ToolViewResultSection(tool, view, basePath)
         }
         is ToolViewModel.RunCode -> {
             if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
             RunCodeView(model, dialog = dialog)
-            if (dialog) ToolViewResultSection(tool, view)
+            if (dialog) ToolViewResultSection(tool, view, basePath)
         }
         is ToolViewModel.PluginManager -> {
             if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
             PluginManagerView(model, dialog = dialog)
-            if (dialog) ToolViewResultSection(tool, view)
+            if (dialog) ToolViewResultSection(tool, view, basePath)
         }
         is ToolViewModel.Goal -> {
             if (dialog) SectionLabel(stringResource(R.string.settings_usage_input))
             // The dialog surface carries the metadata and the raw answer (web `renderMetadata`).
             GoalView(model, dialog = dialog, rawResult = tool.result?.takeUnless { it is JsonNull })
-            if (dialog) ToolViewResultSection(tool, view)
+            if (dialog) ToolViewResultSection(tool, view, basePath)
         }
     }
 }
 
 /** The inspector's Result section for a view's tool (web `toolResultViewRegistry` / `GoalResultView`). */
 @Composable
-private fun ToolViewResultSection(tool: ChatToolCall, view: ToolViewKind) {
+private fun ToolViewResultSection(tool: ChatToolCall, view: ToolViewKind, basePath: String?) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         ToolResultLabel(tool)
         when (view) {
             // Web `WorkflowResultView`: the outcome summary, else the generic rendering.
             ToolViewKind.WORKFLOW -> {
                 val outcome = tool.result?.takeUnless { it is JsonNull }?.let(::parseWorkflowResult)
-                if (outcome != null) WorkflowOutcomeView(outcome) else ToolResultBody(tool)
+                if (outcome != null) WorkflowOutcomeView(outcome) else ToolResultBody(tool, basePath)
             }
             // Web `GoalResultView`: the goal view (dialog surface) of a completed call it can read, else the generic one.
             ToolViewKind.GOAL -> {
                 val result = if (tool.state == "completed") parseGoalToolResult(tool.result) else null
-                if (result != null) GoalSummary(result, dialog = true, rawResult = tool.result) else ToolResultBody(tool)
+                if (result != null) GoalSummary(result, dialog = true, rawResult = tool.result) else ToolResultBody(tool, basePath)
             }
             // run_code and plugin_manager have no result view of their own there.
-            ToolViewKind.RUN_CODE, ToolViewKind.PLUGIN_MANAGER -> ToolResultBody(tool)
+            ToolViewKind.RUN_CODE, ToolViewKind.PLUGIN_MANAGER -> ToolResultBody(tool, basePath)
         }
     }
 }

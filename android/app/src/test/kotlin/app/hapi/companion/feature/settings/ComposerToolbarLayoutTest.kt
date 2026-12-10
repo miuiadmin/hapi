@@ -19,6 +19,7 @@ class ComposerToolbarLayoutTest {
                 ComposerToolbarItemId.SETTINGS,
                 ComposerToolbarItemId.ATTACHMENT,
                 ComposerToolbarItemId.EXPAND,
+                ComposerToolbarItemId.TERMINAL,
                 ComposerToolbarItemId.SCRATCHLIST,
             ),
             layout.left,
@@ -34,6 +35,7 @@ class ComposerToolbarLayoutTest {
                 ComposerToolbarItemId.ATTACHMENT,
                 ComposerToolbarItemId.SETTINGS,
                 ComposerToolbarItemId.EXPAND,
+                ComposerToolbarItemId.TERMINAL,
                 ComposerToolbarItemId.SCRATCHLIST,
                 ComposerToolbarItemId.SCHEDULE,
                 ComposerToolbarItemId.ABORT,
@@ -42,6 +44,50 @@ class ComposerToolbarLayoutTest {
         )
         assertEquals("expand", ComposerToolbarItemId.EXPAND.storageKey)
         assertEquals(ComposerToolbarItemId.EXPAND, ComposerToolbarItemId.fromStorageKey("expand"))
+    }
+
+    @Test
+    fun `the terminal item is the web's id and is appended to a layout stored before it`() {
+        assertEquals("terminal", ComposerToolbarItemId.TERMINAL.storageKey)
+        assertEquals(ComposerToolbarItemId.TERMINAL, ComposerToolbarItemId.fromStorageKey("terminal"))
+        // What this client wrote in P6i: attachment, settings, expand, scratchlist, schedule, abort.
+        val legacy = """{"mode":"left","left":["attachment","settings","expand","scratchlist","schedule","abort"],"right":[],"hidden":[]}"""
+        val layout = ComposerToolbarLayout.decodeJson(legacy)
+        assertEquals(
+            listOf(
+                ComposerToolbarItemId.ATTACHMENT,
+                ComposerToolbarItemId.SETTINGS,
+                ComposerToolbarItemId.EXPAND,
+                ComposerToolbarItemId.SCRATCHLIST,
+                ComposerToolbarItemId.SCHEDULE,
+                ComposerToolbarItemId.ABORT,
+                // Appended at the end, as the Web's normalize appends an item it has never seen.
+                ComposerToolbarItemId.TERMINAL,
+            ),
+            layout.left,
+        )
+        assertEquals(ComposerToolbarGroup.LEFT, layout.groupOf(ComposerToolbarItemId.TERMINAL))
+        // And it round-trips as a native item from then on.
+        val moved = layout.moveItem(ComposerToolbarItemId.TERMINAL, ComposerToolbarGroup.RIGHT)
+        assertEquals(moved, ComposerToolbarLayout.decodeJson(moved.encodeJson()))
+        assertEquals(listOf(ComposerToolbarItemId.TERMINAL), moved.right)
+    }
+
+    @Test
+    fun `a web layout that has the terminal item imports it without a residual copy`() {
+        // The Web's own stored layout: `terminal` sits after its model/effort
+        // pickers, which this client keeps opaque (`fast`, `model`, `effort`).
+        val web = """{"mode":"split","left":["attachment","fast","model","settings"],"right":["expand","effort"],"hidden":["terminal","abort"]}"""
+        val layout = SettingsBackupValueCodecs.decodeToolbar(web)
+        assertEquals(ComposerToolbarItemId.TERMINAL, layout.hidden.first())
+        // `terminal` is native now: the residual is only the items this client
+        // has no button for, and exporting merges the two without writing it twice.
+        val residual = SettingsBackupValueCodecs.toolbarResidual(web)
+        // Only the pickers this client has no button for are left opaque.
+        assertEquals(true, residual?.contains("\"fast\""))
+        val exported = SettingsBackupValueCodecs.encodeToolbar(layout, residual)!!
+        val hidden = exported.substringAfter("\"hidden\":[").substringBefore("]")
+        assertEquals(1, hidden.split("terminal").size - 1, "terminal is written once")
     }
 
     @Test
@@ -56,8 +102,10 @@ class ComposerToolbarLayoutTest {
                 ComposerToolbarItemId.SCRATCHLIST,
                 ComposerToolbarItemId.SCHEDULE,
                 ComposerToolbarItemId.ABORT,
-                // Appended, as the Web's normalize appends an item its stored layout lacks.
+                // Appended in the default row's order, as the Web's normalize appends an
+                // item its stored layout lacks — P6i's expand, then P6l's terminal.
                 ComposerToolbarItemId.EXPAND,
+                ComposerToolbarItemId.TERMINAL,
             ),
             layout.left,
         )

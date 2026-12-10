@@ -75,6 +75,12 @@ internal enum class WebSettingsKey(val storageKey: String, val webOnly: Boolean 
      */
     FUE_SESSION_LIST_VIEW_MENU("hapi.fue.v1.session-list-view-menu"),
     FUE_SESSION_LIST_SEARCH_SCOPE("hapi.fue.v1.session-list-search-scope"),
+
+    /** P6l: the composer's three first-sightings and the rename padlock's. */
+    FUE_RICH_COMPOSER_MENTIONS("hapi.fue.v1.rich-composer-mentions"),
+    FUE_SCRATCHLIST_TOGGLE("hapi.fue.v1.scratchlist-toggle"),
+    FUE_COMPOSER_TERMINAL_TO_AGENT("hapi.fue.v1.composer-terminal-to-agent"),
+    FUE_SESSION_TITLE_LOCK("hapi.fue.v1.session-title-lock"),
 }
 
 internal fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)

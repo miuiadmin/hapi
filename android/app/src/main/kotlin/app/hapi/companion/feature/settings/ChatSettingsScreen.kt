@@ -316,6 +316,7 @@ private fun toolbarItemLabelRes(item: ComposerToolbarItemId): Int = when (item) 
     ComposerToolbarItemId.ATTACHMENT -> R.string.settings_chat_toolbar_item_attachment
     ComposerToolbarItemId.SETTINGS -> R.string.settings_chat_toolbar_item_settings
     ComposerToolbarItemId.EXPAND -> R.string.settings_chat_toolbar_item_expand
+    ComposerToolbarItemId.TERMINAL -> R.string.settings_chat_toolbar_item_terminal
     ComposerToolbarItemId.SCRATCHLIST -> R.string.settings_chat_toolbar_item_scratchlist
     ComposerToolbarItemId.SCHEDULE -> R.string.settings_chat_toolbar_item_schedule
     ComposerToolbarItemId.ABORT -> R.string.settings_chat_toolbar_item_abort

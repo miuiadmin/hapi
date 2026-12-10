@@ -49,6 +49,9 @@ import app.hapi.companion.di.viewModelFactory
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.feature.chat.ChatHost
 import app.hapi.companion.feature.chat.ChatViewModel
+import app.hapi.companion.feature.chat.SessionActionsDialogs
+import app.hapi.companion.feature.chat.SessionActionsMenuButton
+import app.hapi.companion.feature.chat.rememberSessionActionsState
 import app.hapi.companion.feature.chat.ForkPreviewDialog
 import app.hapi.companion.feature.chat.ForkPreviewErrorDialog
 import app.hapi.companion.feature.chat.HistoryActionConfirmDialog
@@ -95,6 +98,7 @@ import app.hapi.companion.feature.settings.isOwnerNamespace
 import app.hapi.companion.feature.chat.composer.MediaRecorderDictation
 import app.hapi.companion.feature.files.ApiFilesGateway
 import app.hapi.companion.feature.files.MissingFileViewerScreen
+import app.hapi.companion.feature.files.MissingFilesScreen
 import app.hapi.companion.di.hapiDataStore
 import app.hapi.companion.feature.files.DirectoryExpandPrefs
 import app.hapi.companion.feature.files.DirectorySortPrefs
@@ -109,6 +113,7 @@ import app.hapi.companion.feature.files.FilesViewModel
 import app.hapi.companion.feature.files.ViewerMode
 import app.hapi.companion.feature.home.HomeScreen
 import app.hapi.companion.feature.home.WideFilesPanelPreview
+import app.hapi.companion.feature.home.WideFilesPanelPreviewSaver
 import app.hapi.companion.feature.home.WidePanelBack
 import app.hapi.companion.feature.home.canBrowseDirectories
 import app.hapi.companion.feature.home.wideChatFileOpen
@@ -501,11 +506,16 @@ fun HapiNavigation() {
     var wideFilesSessionId by rememberSaveable { mutableStateOf<String?>(null) }
     // The file open inside the third column (web: `files` ⇄ `file` in the same
     // panel `<aside>`), never a full-pane route.
-    var widePreview by remember { mutableStateOf<WideFilesPanelPreview?>(null) }
+    // Web keeps the open file in the route (`files` ⇄ `file` inside the same
+    // `<aside>`); here it is route-scoped state, saved with the process so a
+    // recreation lands in the same column, at the same file.
+    var widePreview by rememberSaveable(stateSaver = WideFilesPanelPreviewSaver) {
+        mutableStateOf<WideFilesPanelPreview?>(null)
+    }
     // True when the column was opened by the chat's own citation rather than by
     // its browser: back then leaves the column for the chat
     // (`widePanelBackFrom`), because the reader never visited a browser.
-    var widePanelFromChat by remember { mutableStateOf(false) }
+    var widePanelFromChat by rememberSaveable { mutableStateOf(false) }
     // The wide workspace's rails, dragged (web `useSidebarResize`: 280–600 for the
     // session rail, 320–900 for the files panel). The width lives here, above the
     // layout, so a window resize does not lose it, and is written to DataStore
@@ -1037,7 +1047,23 @@ fun HapiNavigation() {
                     },
                     onOpenScratchlist = { navController.navigate(Routes.scratchlist(sessionId)) },
                     onOpenSession = { targetId, target -> openChatFromHub(hubGraph, targetId, target) },
+                    // Web router parity: a markdown link to another page of this app
+                    // (`/settings/voice`, `/sessions/<id>/files`, `/browse`, …) is a
+                    // push of the app's own route, not an external browser. Same
+                    // hub-identity guard as the file links above: a link tapped in
+                    // the exit animation of the old hub's chat must not land in the
+                    // newly-active hub's graph.
+                    onOpenSpaRoute = { target ->
+                        if (graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
+                            graph.activeHubGraph.value === hubGraph
+                        ) {
+                            navController.navigate(target) { launchSingleTop = true }
+                        }
+                    },
                     onOpenTerminal = { navController.navigate(Routes.terminal(sessionId)) },
+                    // First-sighting acknowledgements (web `useFue`): the composer's
+                    // three badges and the rename dialog's title padlock.
+                    fuePrefs = graph.fuePrefs,
                     sessionExport = hubGraph.sessionExportSupport,
                     // Web `onShowMoreModels`: the catalog dialog there is the
                     // Settings models page here, which keeps the chat under it.
@@ -1149,10 +1175,46 @@ fun HapiNavigation() {
             // under this page, and a token should not recompose a list of files.
             val chatModel = chatHolder?.viewModel
             val chatHeader by remember(chatModel) { derivedStateOf { chatModel?.uiState?.value?.header } }
+            // Web `SessionChat.tsx:2679` offers the files entry only for a session with a
+            // workspace path; a route that arrives anyway (a restored stack, a deep link)
+            // keeps its back affordance instead of a page with nothing to list.
+            if (chatHeader?.hasWorkspacePath == false) {
+                MissingFilesScreen(onBack = { navController.popBackStack() })
+                return@composable
+            }
+            // The session's ⋮ menu and its dialogs (web `files.tsx:554` draws `SessionHeader`,
+            // whose `SessionActionMenu` is the one the conversation has). One host for this page,
+            // so a dialog it opens survives the page's own reloads; without a conversation under
+            // this page there is nobody to wire the menu to — only the page's own actions are left.
+            val header = chatHeader
+            val sessionActions = rememberSessionActionsState(sessionId)
+            val developerMode = if (chatModel != null) chatModel.developerMode.collectAsState().value else false
+            val actions: (@Composable () -> Unit)? = if (chatModel != null && header != null) {
+                {
+                    SessionActionsMenuButton(
+                        actions = sessionActions,
+                        header = header,
+                        sessionExport = hubGraph.sessionExportSupport,
+                        developerMode = developerMode,
+                        onReopen = chatModel::reopenSession,
+                    )
+                    SessionActionsDialogs(
+                        actions = sessionActions,
+                        viewModel = chatModel,
+                        sessionExport = hubGraph.sessionExportSupport,
+                        // Same first-sighting badge the conversation's own host draws
+                        // (web `SessionHeader` is the one component on both pages).
+                        fuePrefs = graph.fuePrefs,
+                    )
+                }
+            } else {
+                null
+            }
             FilesScreen(
                 viewModel = holder.viewModel,
-                header = chatHeader,
+                header = header,
                 hubUrl = hubGraph.hubUrl,
+                actions = actions,
                 onAddFileToComposer = chatModel?.let { model ->
                     { path ->
                         // The page hands the reference as the web writes it (`formatFileReference`: the path in backticks).
@@ -1455,6 +1517,10 @@ fun HapiNavigation() {
             composable(Routes.PAIRING_MANUAL) { entry ->
                 val viewModel = pairingViewModel(navController, entry)
                 val state by viewModel.state.collectAsState()
+                // A deep link that landed on the pairing graph before this screen
+                // did fills the two fields on the first frame (web: "paste a
+                // pairing link into either field to fill both values").
+                val prefill by viewModel.prefill.collectAsState()
                 NavigateHomeOnSuccess(navController, state)
 
                 ManualEntryScreen(
@@ -1462,6 +1528,10 @@ fun HapiNavigation() {
                     onPair = viewModel::pair,
                     onBack = { navController.popBackStack() },
                     onDismissError = viewModel::dismissError,
+                    prefill = prefill,
+                    // A link pasted into either field is the same pairing the
+                    // deep-link path remembers: the shared ViewModel keeps it.
+                    onPrefillLink = viewModel::prefillFromLink,
                 )
             }
 
@@ -1631,6 +1701,14 @@ fun HapiNavigation() {
                                 viewModel = panelFilesHolder.viewModel,
                                 header = chatHeader,
                                 hubUrl = wideHubGraph.hubUrl,
+                                // Web `filesPanel?.inPanel` (`files.tsx:538-552`): the column draws
+                                // its own 40dp head — "文件" and the ✕ that closes it — instead of
+                                // the conversation's header, so the ⋮ menu has no place here either.
+                                inPanel = true,
+                                onClose = {
+                                    wideFilesSessionId = null
+                                    widePanelFromChat = false
+                                },
                                 onAddFileToComposer = chatVm?.let { model ->
                                     { path -> model.insertComposerText(path) }
                                 },

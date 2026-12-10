@@ -41,6 +41,46 @@ class FuePrefsTest {
     }
 
     @Test
+    fun `the composer and rename features carry the web's keys`() {
+        // P6l: the four features web `useFue` introduces in the composer and the
+        // rename dialog, under the same `hapi.fue.v1.*` keys.
+        assertEquals("hapi.fue.v1.rich-composer-mentions", FueFeature.RICH_COMPOSER_MENTIONS.storageKey)
+        assertEquals("hapi.fue.v1.scratchlist-toggle", FueFeature.SCRATCHLIST_TOGGLE.storageKey)
+        assertEquals("hapi.fue.v1.composer-terminal-to-agent", FueFeature.COMPOSER_TERMINAL_TO_AGENT.storageKey)
+        assertEquals("hapi.fue.v1.session-title-lock", FueFeature.SESSION_TITLE_LOCK.storageKey)
+        for (feature in FueFeature.entries) {
+            assertEquals(feature, FueFeature.fromStorageKey(feature.storageKey))
+            assertTrue(feature.storageKey.startsWith("hapi.fue.v1."), "${feature.name} is not under the web prefix")
+        }
+        // Six features, six distinct keys.
+        assertEquals(FueFeature.entries.size, FueFeature.entries.map { it.storageKey }.toSet().size)
+    }
+
+    @Test
+    fun `each new feature is acknowledged on its own`() = runTest {
+        val prefs = InMemoryFuePrefs()
+        val composerFeatures = listOf(
+            FueFeature.RICH_COMPOSER_MENTIONS,
+            FueFeature.SCRATCHLIST_TOGGLE,
+            FueFeature.COMPOSER_TERMINAL_TO_AGENT,
+            FueFeature.SESSION_TITLE_LOCK,
+        )
+        for (feature in composerFeatures) {
+            assertEquals(FueStatus.UNSEEN, feature.status(prefs.acknowledged.first(), engaging = null))
+        }
+        prefs.acknowledge(FueFeature.SCRATCHLIST_TOGGLE)
+        assertEquals(setOf(FueFeature.SCRATCHLIST_TOGGLE), prefs.acknowledged.first())
+        assertEquals(
+            FueStatus.ACKNOWLEDGED,
+            FueFeature.SCRATCHLIST_TOGGLE.status(prefs.acknowledged.first(), engaging = FueFeature.SCRATCHLIST_TOGGLE),
+        )
+        assertEquals(
+            FueStatus.UNSEEN,
+            FueFeature.SESSION_TITLE_LOCK.status(prefs.acknowledged.first(), engaging = null),
+        )
+    }
+
+    @Test
     fun `nothing is acknowledged at first`() = runTest {
         val scope = newScope()
         try {
@@ -77,7 +117,10 @@ class FuePrefsTest {
             val reopened = DataStoreFuePrefs(PreferenceDataStoreFactory.create(scope = secondScope) { file })
             assertEquals(setOf(FueFeature.SESSION_LIST_VIEW_MENU), reopened.acknowledged.first())
             reopened.acknowledge(FueFeature.SESSION_LIST_SEARCH_SCOPE)
-            assertEquals(FueFeature.entries.toSet(), reopened.acknowledged.first())
+            assertEquals(
+                setOf(FueFeature.SESSION_LIST_VIEW_MENU, FueFeature.SESSION_LIST_SEARCH_SCOPE),
+                reopened.acknowledged.first(),
+            )
         } finally {
             secondScope.coroutineContext[Job]?.cancelAndJoin()
         }

@@ -22,6 +22,8 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -219,6 +221,36 @@ const val WIDE_FILES_PANEL_RESIZER_TAG = "wide-files-panel-resizer"
 
 /** The file open in the wide workspace's third column (`null` shows the browser). */
 data class WideFilesPanelPreview(val sessionId: String, val path: String, val staged: Boolean?)
+
+/**
+ * The column's open file across a process recreation. The web has no such state
+ * to save — there the file *is* the route (`files` ⇄ `file`, one `<aside>`) — so
+ * here the (hub-independent) triple is written plainly: the session, the path,
+ * and which side of the diff was open, if any. `staged` is tri-state, hence the
+ * third string. No file saves as nothing at all (a `listSaver` keeps an empty
+ * list as "not saved"), which is the same column the state starts in: the
+ * browser, with nothing open.
+ */
+val WideFilesPanelPreviewSaver: Saver<WideFilesPanelPreview?, Any> = listSaver(
+    save = { preview ->
+        if (preview == null) {
+            emptyList()
+        } else {
+            listOf(preview.sessionId, preview.path, preview.staged?.toString() ?: "none")
+        }
+    },
+    restore = { saved ->
+        if (saved.size < 3) {
+            null
+        } else {
+            WideFilesPanelPreview(
+                sessionId = saved[0],
+                path = saved[1],
+                staged = saved[2].toBooleanStrictOrNull(),
+            )
+        }
+    },
+)
 
 /**
  * True when this hub has something to browse: a machine that announced a

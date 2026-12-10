@@ -153,12 +153,21 @@ interface MarkdownLinkHandler {
      * they render as inert text.
      */
     fun onUrl(url: String, decision: HrefDecision)
+
+    /**
+     * A known in-app page (web SPA path, [HrefDecision.Navigate]): [target] is
+     * this app's own route (`Routes`, `Navigation.kt`), so the host navigates
+     * there instead of opening a browser. Blocked destinations never reach
+     * here.
+     */
+    fun onSpaRoute(target: String)
 }
 
 private object NoOpMarkdownLinkHandler : MarkdownLinkHandler {
     override fun onFilePath(path: String, line: Int?) = Unit
     override fun onSessionReference(sessionId: String) = Unit
     override fun onUrl(url: String, decision: HrefDecision) = Unit
+    override fun onSpaRoute(target: String) = Unit
 }
 
 val LocalMarkdownLinkHandler = staticCompositionLocalOf<MarkdownLinkHandler> { NoOpMarkdownLinkHandler }
@@ -1102,7 +1111,10 @@ private fun AnnotatedString.Builder.appendLink(node: Link, ctx: InlineContext) {
     appendClassifiedLink(destination, ctx) { appendInlineChildren(node, ctx, insideLink = true) }
 }
 
-/** Apply [HrefPolicy]: blocked → inert hint text; otherwise clickable via the handler. */
+/**
+ * Apply [HrefPolicy]: blocked → inert hint text; a known in-app page → a link
+ * that asks the host to navigate there; otherwise clickable via the handler.
+ */
 private fun AnnotatedString.Builder.appendClassifiedLink(
     url: String,
     ctx: InlineContext,
@@ -1110,6 +1122,12 @@ private fun AnnotatedString.Builder.appendClassifiedLink(
 ) {
     when (val decision = HrefPolicy.classify(url)) {
         is HrefDecision.Blocked -> withStyle(SpanStyle(color = ctx.colors.hint)) { content() }
+        is HrefDecision.Navigate -> {
+            // Web `A()`: the router's own path — here the app's route, which the
+            // host pushes exactly as a session citation pushes its chat.
+            val listener = LinkInteractionListener { ctx.handler.onSpaRoute(decision.target) }
+            withLink(LinkAnnotation.Clickable("hapi-spa:${decision.target}", ctx.linkStyles, listener)) { content() }
+        }
         else -> {
             val listener = LinkInteractionListener { ctx.handler.onUrl(url, decision) }
             withLink(LinkAnnotation.Clickable("url:$url", ctx.linkStyles, listener)) { content() }

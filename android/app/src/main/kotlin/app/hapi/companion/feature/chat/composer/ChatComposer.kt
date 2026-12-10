@@ -115,6 +115,15 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.SkillSummary
 import app.hapi.protocol.wire.SlashCommand
+import app.hapi.companion.feature.sessions.FueFeature
+import app.hapi.companion.feature.sessions.FuePrefs
+import app.hapi.companion.feature.sessions.FueState
+import app.hapi.companion.feature.sessions.FueStatus
+import app.hapi.companion.feature.sessions.rememberFue
+import app.hapi.companion.ui.components.FueCalloutCard
+import app.hapi.companion.ui.components.FueCalloutPopup
+import app.hapi.companion.ui.components.FueCalloutTexts
+import app.hapi.companion.ui.components.FueDot
 import kotlinx.coroutines.delay
 import app.hapi.companion.feature.chat.tasks.TaskPickerBridge
 import app.hapi.companion.feature.chat.tasks.TaskDraftsHolder
@@ -237,6 +246,20 @@ internal fun ChatComposer(
     onToggleScratchlist: (() -> Unit)? = null,
     /** null ⇒ no settings button in the toolbar (tests / previews). */
     onOpenSettings: (() -> Unit)? = null,
+    /**
+     * The session's interactive terminal (web `TerminalButton`, the toolbar's
+     * `terminal` item). null ⇒ no button: the screen only offers it on an
+     * active session whose host reports the capability (web
+     * `showTerminalButton`).
+     */
+    onOpenTerminal: (() -> Unit)? = null,
+    /**
+     * First-sighting acknowledgements (web `useFue`): the composer's three
+     * badges — `@`-mentions, the scratchlist switch and the terminal entry.
+     * Null (tests / previews without an app graph) draws no badges and never
+     * writes a store.
+     */
+    fuePrefs: FuePrefs? = null,
     /** Read the authoritative document after Send; avoids waiting for a combined UI state echo. */
     currentInput: (() -> ComposerInputValue)? = null,
 ) {
@@ -325,6 +348,16 @@ internal fun ChatComposer(
      */
     @Composable
     fun ComposerStrip(expanded: Boolean) {
+        // First sighting (web `useFue`): the three composer features that
+        // advertise themselves — `@`-mentions, the scratchlist switch and the
+        // terminal entry. The composer itself is the mention affordance, so its
+        // explainer opens as soon as the field is live (web: "Composer itself is
+        // the affordance"); a dot there would claim the caret's corner, so the
+        // explainer is the whole badge for that one.
+        val mentionFue = rememberFue(FueFeature.RICH_COMPOSER_MENTIONS, fuePrefs)
+        LaunchedEffect(Unit) { mentionFue.engage() }
+        val scratchlistFue = rememberFue(FueFeature.SCRATCHLIST_TOGGLE, fuePrefs)
+        val terminalFue = rememberFue(FueFeature.COMPOSER_TERMINAL_TO_AGENT, fuePrefs)
         // Opaque strip, deliberately not a Surface: Surface clips its content, which
         // cut the card's and popups' soft shadows into a hard top edge.
         Box(
@@ -391,6 +424,22 @@ internal fun ChatComposer(
                     onPermissionClick = onPermissionClick,
                 )
                 aboveCard?.invoke()
+                // Web `FueCallout` over the composer: the `@`-mention explainer,
+                // shown from the field's first appearance until the operator
+                // acknowledges it — then never again (the store remembers).
+                if (mentionFue.status == FueStatus.ENGAGING) {
+                    FueCalloutCard(
+                        texts = FueCalloutTexts(
+                            title = stringResource(R.string.composer_rich_mentions_fue_title),
+                            body = stringResource(R.string.composer_rich_mentions_fue_body),
+                            dismissLabel = stringResource(R.string.fue_got_it),
+                            closeLabel = stringResource(R.string.fue_close_aria_label),
+                            onDismiss = mentionFue.acknowledge,
+                        ),
+                        tag = "fue-callout-rich-mentions",
+                        modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                    )
+                }
                 // The web composer card: `rounded-[20px] bg-[var(--app-secondary-bg)]`,
                 // flat — no border, no shadow.
                 // web `sendError ? 'ring-1 ring-red-500' : ''`: while the line about a send it could
@@ -641,10 +690,22 @@ internal fun ChatComposer(
                                             touchHeight = 40.dp,
                                             tag = "composer-expand",
                                         )
+                                        // Web `TerminalButton`: the only composer entry into the
+                                        // session's PTY; hidden (null) where the screen has no
+                                        // terminal to offer. First sighting: the tap that opens the
+                                        // explainer only explains — "Got it" then navigates (#2011).
+                                        ComposerToolbarItemId.TERMINAL -> if (onOpenTerminal != null) {
+                                            ComposerTerminalButton(
+                                                fue = terminalFue,
+                                                enabled = !state.isSending && !state.isImportingShare,
+                                                onOpen = onOpenTerminal,
+                                            )
+                                        }
                                         ComposerToolbarItemId.SCRATCHLIST -> if (onToggleScratchlist != null) {
                                             ScratchlistToggleButton(
                                                 active = state.routesToScratchlist,
                                                 count = scratchlistCount,
+                                                fue = scratchlistFue,
                                                 onClick = onToggleScratchlist,
                                                 modifier = Modifier.testTag("composer-scratchlist"),
                                             )
@@ -1160,49 +1221,144 @@ private val ScratchlistAmber = androidx.compose.ui.graphics.Color(0xFFF59E0B)
  * round button as its neighbours; on, an amber disc with a white glyph. With
  * entries in the list and the mode off, their count sits on its top-right
  * corner (web: `h-3 min-w-[12px] px-[3px] rounded-full bg-amber-500`, 8px
- * bold white digits). The web's one-time "new feature" dot is not carried.
+ * bold white digits).
+ *
+ * The corner is shared with the first-sighting dot (web `FueDot`), and the two
+ * never show together: the operator is being introduced to the feature *or*
+ * told how many drafts are stashed, never both — the onboarding signal wins
+ * until it is acknowledged, because the count cannot be read as "you have N
+ * items" before the feature is understood.
  */
 @Composable
 private fun ScratchlistToggleButton(
     active: Boolean,
     count: Int,
+    fue: FueState,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(modifier) {
-        ComposerToolButton(
-            iconRes = 0,
-            // web `ScratchlistToggleIcon`: a page with two lines, 18px.
-            icon = HapiIcons.ScratchlistToggle,
-            contentDescription = stringResource(R.string.chat_composer_scratchlist_toggle),
-            onClick = onClick,
-            container = if (active) ScratchlistAmber else null,
-            tint = if (active) Color.White else null,
+    val showDot = fue.status != FueStatus.ACKNOWLEDGED
+    val callout = if (fue.status == FueStatus.ENGAGING) {
+        FueCalloutTexts(
+            title = stringResource(R.string.composer_scratchlist_fue_title),
+            body = stringResource(R.string.composer_scratchlist_fue_body),
+            dismissLabel = stringResource(R.string.fue_got_it),
+            closeLabel = stringResource(R.string.fue_close_aria_label),
+            onDismiss = fue.acknowledge,
         )
-        if (!active && count > 0) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = 2.dp, y = (-2).dp)
-                    .defaultMinSize(minWidth = 12.dp, minHeight = 12.dp)
-                    .clip(CircleShape)
-                    .background(ScratchlistAmber)
-                    .padding(horizontal = 3.dp),
-            ) {
-                Text(
-                    text = if (count > 99) "99+" else count.toString(),
-                    color = Color.White,
-                    style = HapiTypography.caption.copy(
-                        fontSize = 8.sp,
-                        lineHeight = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFeatureSettings = "tnum",
-                    ),
-                    maxLines = 1,
+    } else {
+        null
+    }
+    val button: @Composable () -> Unit = {
+        Box(modifier) {
+            ComposerToolButton(
+                iconRes = 0,
+                // web `ScratchlistToggleIcon`: a page with two lines, 18px.
+                icon = HapiIcons.ScratchlistToggle,
+                contentDescription = stringResource(R.string.chat_composer_scratchlist_toggle),
+                onClick = {
+                    // First touch introduces the feature; the mode still flips,
+                    // as on the web (the explainer floats over it).
+                    fue.engage()
+                    onClick()
+                },
+                container = if (active) ScratchlistAmber else null,
+                tint = if (active) Color.White else null,
+            )
+            if (showDot) {
+                FueDot(
+                    label = stringResource(R.string.fue_new_feature_dot),
+                    pulsing = fue.status == FueStatus.UNSEEN,
+                    modifier = Modifier.align(Alignment.TopEnd),
+                )
+            }
+            if (!showDot && !active && count > 0) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = 2.dp, y = (-2).dp)
+                        .defaultMinSize(minWidth = 12.dp, minHeight = 12.dp)
+                        .clip(CircleShape)
+                        .background(ScratchlistAmber)
+                        .padding(horizontal = 3.dp),
+                ) {
+                    Text(
+                        text = if (count > 99) "99+" else count.toString(),
+                        color = Color.White,
+                        style = HapiTypography.caption.copy(
+                            fontSize = 8.sp,
+                            lineHeight = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+    if (callout != null) {
+        FueCalloutPopup(texts = callout, tag = "fue-callout-scratchlist-toggle", content = button)
+    } else {
+        button()
+    }
+}
+
+/**
+ * The composer's terminal entry (web `TerminalButton`, #2011): the only
+ * composer way into the session PTY, so it carries the first-sighting
+ * explainer. The first tap only explains — navigating away would unmount this
+ * button (and the explainer) before it could be read; "Got it" acknowledges
+ * and then opens the terminal the operator asked for.
+ */
+@Composable
+private fun ComposerTerminalButton(
+    fue: FueState,
+    enabled: Boolean,
+    onOpen: () -> Unit,
+) {
+    val showDot = fue.status != FueStatus.ACKNOWLEDGED
+    val callout = if (fue.status == FueStatus.ENGAGING) {
+        FueCalloutTexts(
+            title = stringResource(R.string.composer_terminal_fue_title),
+            body = stringResource(R.string.composer_terminal_fue_body),
+            dismissLabel = stringResource(R.string.fue_got_it),
+            closeLabel = stringResource(R.string.fue_close_aria_label),
+            onDismiss = {
+                fue.acknowledge()
+                onOpen()
+            },
+        )
+    } else {
+        null
+    }
+    val button: @Composable () -> Unit = {
+        Box {
+            ComposerToolButton(
+                iconRes = 0,
+                icon = HapiIcons.Terminal,
+                contentDescription = stringResource(R.string.chat_open_terminal),
+                onClick = {
+                    if (showDot) fue.engage() else onOpen()
+                },
+                enabled = enabled,
+                touchHeight = 40.dp,
+                tag = "composer-terminal",
+            )
+            if (showDot) {
+                FueDot(
+                    label = stringResource(R.string.fue_new_feature_dot),
+                    pulsing = fue.status == FueStatus.UNSEEN,
+                    modifier = Modifier.align(Alignment.TopEnd),
                 )
             }
         }
+    }
+    if (callout != null) {
+        FueCalloutPopup(texts = callout, tag = "fue-callout-composer-terminal", content = button)
+    } else {
+        button()
     }
 }
 

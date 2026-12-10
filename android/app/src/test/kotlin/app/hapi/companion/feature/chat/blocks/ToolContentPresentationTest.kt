@@ -17,8 +17,16 @@ import kotlin.test.assertTrue
 
 class ToolContentPresentationTest {
     private fun json(text: String) = HapiJson.parseToJsonElement(text)
-    private fun tool(name: String = "Bash", input: JsonElement? = null, result: JsonElement? = null, state: String = "completed") =
-        ChatToolCall(id = "tool", name = name, state = state, input = input, createdAt = 0, description = null, result = result)
+    private fun tool(
+        name: String = "Bash",
+        input: JsonElement? = null,
+        result: JsonElement? = null,
+        state: String = "completed",
+        nativeKind: String? = null,
+    ) = ChatToolCall(
+        id = "tool", name = name, state = state, input = input, createdAt = 0, description = null,
+        nativeKind = nativeKind, result = result,
+    )
 
     @Test fun aliasesAndFreeformInputsDoNotRewriteRecordedCalls() {
         val call = tool("functions.exec_command", input = json("""{"cmd":"printf 'hello\\n'","workdir":"/workspace"}"""))
@@ -77,7 +85,8 @@ class ToolContentPresentationTest {
         assertEquals(ToolResultStyle.Terminal, toolResultStyle(tool("read", state = "error")))
         // A foreign `read`-shaped input still yields the twin's code style;
         // the bodies degrade to the generic JSON view for missing keys.
-        assertEquals(ToolResultStyle.Code("kotlin"), toolResultStyle(tool("read", input = json("""{"file_path":"a.kt"}"""))))
+        // The style carries the file whose extension names the language.
+        assertEquals(ToolResultStyle.Code("kotlin", "a.kt"), toolResultStyle(tool("read", input = json("""{"file_path":"a.kt"}"""))))
         assertEquals(ToolResultStyle.Terminal, toolResultStyle(tool("grep", input = json("""{"pattern":"x"}"""))))
     }
 
@@ -146,11 +155,13 @@ class ToolContentPresentationTest {
     @Test fun fileAndMarkdownResultsUseSemanticRenderersButErrorsStayLiteral() {
         val input = json("""{"file_path":"/workspace/main.ts"}""")
         val result = json("""{"file":{"filePath":"main.swift","content":"let x = 1\n"}}""")
-        val rendered = assertIs<ResultRendering.Code>(resultRendering(tool("functions.Read", input, result)))
+        val rendered = assertIs<ResultRendering.Read>(resultRendering(tool("functions.Read", input, result)))
         assertEquals("let x = 1\n", rendered.text)
         assertEquals("swift", rendered.language)
+        assertEquals("main.swift", rendered.path)
+        assertNull(rendered.startLine)
         val parsed = json("""{"parsed_cmd":[{"type":"read","name":"main.kt"}]}""")
-        assertEquals(ToolResultStyle.Code("kotlin"), toolResultStyle(tool("CodexBash", input = parsed)))
+        assertEquals(ToolResultStyle.Code("kotlin", "main.kt"), toolResultStyle(tool("CodexBash", input = parsed)))
         assertEquals(ToolResultStyle.Markdown, toolResultStyle(tool("WebFetch")))
         assertEquals(ToolResultStyle.Terminal, toolResultStyle(tool("WebFetch", state = "error")))
         assertEquals(ToolResultStyle.Terminal, toolResultStyle(tool("Read", input = input, state = "error")))
@@ -182,6 +193,116 @@ class ToolContentPresentationTest {
         assertEquals("", extractResultText(result))
         assertEquals(listOf("exit_code: 1", "status: failed", "session_id: 42"), toolResultMetadata(result))
         assertEquals(emptyList(), toolResultMetadata(json("""{"exit_code":null,"status":{"text":"not metadata"}}""")))
+    }
+
+    @Test fun bashStreamsRenderApartWithTheirExitOrStatusBadge() {
+        // Web `BashResultView` / `CodexBashResultView`: two labelled blocks, and
+        // the pill the codex view puts above them (`_results.tsx`:529-539,574-581).
+        val both = assertIs<ResultRendering.Streams>(
+            resultRendering(tool("Bash", result = json("""{"stdout":"out\n","stderr":"warn\n","exit_code":1}"""))),
+        )
+        assertEquals("out\n", both.stdout)
+        assertEquals("warn\n", both.stderr)
+        assertEquals("exit 1", both.badge)
+        // Nested output envelope, camelCase code.
+        val nested = assertIs<ResultRendering.Streams>(
+            resultRendering(tool("bash", result = json("""{"output":{"stdout":"o","stderr":"e","exitCode":0}}"""))),
+        )
+        assertEquals("exit 0", nested.badge)
+        // A status word stands in when the payload has no code.
+        assertEquals(
+            "failed",
+            assertIs<ResultRendering.Streams>(resultRendering(tool("CodexBash", result = json("""{"stdout":"o","status":"failed"}""")))).badge,
+        )
+        // An empty pair keeps the pill (web: "Done" / "(no output)") …
+        val empty = assertIs<ResultRendering.Streams>(
+            resultRendering(tool("Bash", result = json("""{"stdout":"","stderr":"","exit_code":0}"""))),
+        )
+        assertNull(empty.stdout)
+        assertNull(empty.stderr)
+        assertEquals("exit 0", empty.badge)
+        // … while an empty pair with nothing to say falls back through the generic paths.
+        assertEquals(
+            "failed",
+            assertIs<ResultRendering.Terminal>(resultRendering(tool("Bash", result = json("""{"stdout":"","error":{"message":"failed"}}""")))).text,
+        )
+        // The merged paragraph is still what every other reader gets.
+        assertEquals("  out  \n\n\nstderr:\n err \n", extractResultText(json("""{"stdout":"  out  \n","stderr":" err \n"}""")))
+        assertEquals(StdoutStderr(null, "err"), extractStdoutStderr(json("""{"result":{"data":{"stderr":"err"}}}""")))
+        assertNull(extractStdoutStderr(json("""{"content":"not a stream"}""")))
+    }
+
+    @Test fun readResultsCarryThePathLineAndTheStartingLine() {
+        // agy prefixes every line with the file's own line number; the prefix
+        // is stripped and the first number becomes the gutter's start.
+        val numbered = assertIs<ResultRendering.Read>(
+            resultRendering(
+                tool(
+                    "read",
+                    input = json("""{"file_path":"/w/src/main.kt"}"""),
+                    result = JsonPrimitive("50: val a = 1\n51: val b = 2"),
+                    nativeKind = "agy-numbered-read",
+                ),
+            ),
+        )
+        assertEquals("val a = 1\nval b = 2", numbered.text)
+        assertEquals(50, numbered.startLine)
+        assertEquals("/w/src/main.kt", numbered.path)
+        assertEquals("kotlin", numbered.language)
+
+        // Prefixes that skip a line are not a numbered block: nothing is stripped.
+        val verbatim = assertIs<ResultRendering.Read>(
+            resultRendering(tool("Read", input = json("""{"file_path":"a.txt"}"""), result = JsonPrimitive("1: a\n3: b\n"))),
+        )
+        assertEquals("1: a\n3: b\n", verbatim.text)
+        assertNull(verbatim.startLine)
+
+        // opencode's envelope: the path comes from the wrapper, the closing
+        // note goes, and the language is sniffed from the content.
+        val wrapped = assertIs<ResultRendering.Read>(
+            resultRendering(
+                tool(
+                    "Read",
+                    result = JsonPrimitive(
+                        "<path>/w/run.py</path>\n<type>file</type>\n<content>\ndef go():\n  pass\n(End of file - total 2 lines)\n</content>\n",
+                    ),
+                ),
+            ),
+        )
+        assertEquals("/w/run.py", wrapped.path)
+        assertEquals("def go():\n  pass", wrapped.text)
+        assertEquals("python", wrapped.language)
+
+        // `result.file` keeps its own path, and its content is not re-parsed as numbered.
+        val file = assertIs<ResultRendering.Read>(
+            resultRendering(
+                tool(
+                    "Read",
+                    input = json("""{"file_path":"/w/main.ts"}"""),
+                    result = json("""{"file":{"filePath":"/w/main.ts","content":"1: kept\n2: kept too\n"}}"""),
+                ),
+            ),
+        )
+        assertEquals("/w/main.ts", file.path)
+        assertEquals("1: kept\n2: kept too\n", file.text)
+        assertEquals("typescript", file.language)
+        assertNull(file.startLine)
+    }
+
+    @Test fun readLanguageComesFromThePathThenFromTheContent() {
+        assertEquals("kotlin", inferCodeLanguage("/w/a.kt", "whatever"))
+        assertEquals("json", inferCodeLanguage("/w/a.log", """{"a": 1}"""))
+        assertEquals("html", inferCodeLanguage(null, "<div>x</div>"))
+        assertEquals("diff", inferCodeLanguage(null, "@@ -1 +1 @@\n-a\n+b"))
+        assertEquals("shellscript", inferCodeLanguage(null, "#!/bin/sh\necho x"))
+        assertEquals("typescript", inferCodeLanguage(null, "const a = 1"))
+        assertEquals("python", inferCodeLanguage(null, "def go():\n  pass"))
+        assertNull(inferCodeLanguage("/w/a.txt", "plain words"))
+        // `languageForPath`'s own answers stay where they were.
+        assertEquals("typescript", languageForPath("C:\\work\\main.MTS"))
+        assertNull(languageForPath("/work.ts/README"))
+        assertEquals("main.kt", basenamePath("/w/src/main.kt"))
+        assertEquals("main.kt", basenamePath("C:\\w\\main.kt"))
     }
 
     @Test fun optionDescriptionsAndLanguageInference() {
