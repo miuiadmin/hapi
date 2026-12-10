@@ -13,10 +13,11 @@ import {
     readSessionLaunch,
     recordFixedRoute,
     writeCatalogDshOverlay,
+    type DshProviderAlias,
 } from '@/agentModelConfig/sessionLaunch'
 import { SessionModelProxy, applyLoopbackNoProxyToEnv } from '@/agentModelConfig/sessionProxy'
 import { onTurnAborted } from '@/agentModelConfig/turnAbort'
-import type { SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
+import { DSH_OWN_ROUTE, type SessionLaunchPlan } from '@hapi/protocol/modelCatalog'
 import { hubEntriesFromEnv } from '@/agentModelConfig/launchResolution'
 import { sweepStaleSessionFiles } from '@/agentModelConfig/staleSessionFiles'
 import { getInvokedCwd } from '@/utils/invokedCwd'
@@ -25,9 +26,34 @@ import type { AgentState, SessionPermissionMode } from '@/api/types'
 import type { Flavors, PermissionModeOf } from '@hapi/protocol/types'
 
 import { DshRemoteLauncher } from './dshRemoteLauncher'
+import { readDshLastUsedModel } from './utils/dshSessionState'
 import { DshSession } from './session'
 import { dshModeForPreference, type DshMode } from './types'
 import { dshImageAttachmentsFor, formatDshUserMessage } from './utils/dshPromptContent'
+
+/**
+ * dsh opens a session on the provider it last ran on, by name. One the plan's
+ * table does not have — a gateway's name from before — is to be defined on
+ * it, for the model the session last ran (see `buildCatalogDshOverlayYaml`).
+ * Only for a session that is opened again: a new one has run on nothing yet.
+ */
+async function dshProvidersToDefineForResume(
+    dshSessionId: string | undefined,
+    dshLaunch: NonNullable<SessionLaunchPlan['dsh']>
+): Promise<DshProviderAlias[] | undefined> {
+    if (!dshSessionId) return undefined
+    const lastUsed = await readDshLastUsedModel(dshSessionId)
+    if (!lastUsed) return undefined
+    // The machine's own fixed route is the `llm` plugin's own provider, under its own name.
+    const defined = new Set<string>([
+        DSH_OWN_ROUTE,
+        ...dshLaunch.routes.map((route) => route.route),
+        ...(dshLaunch.ownRoutes ?? []).map((route) => route.route),
+    ])
+    if (defined.has(lastUsed.provider)) return undefined
+    logger.info(`[model-launch] the session was last run on provider "${lastUsed.provider}" (${lastUsed.model}), which the route table does not have; it is defined there, to open the session`)
+    return [{ provider: lastUsed.provider, modelId: lastUsed.model }]
+}
 
 export async function runDsh(opts: {
     startedBy?: 'runner' | 'terminal'
@@ -73,7 +99,7 @@ export async function runDsh(opts: {
     let catalogOverlayPath: string | undefined
     let initialCatalogRevision: number | undefined
 
-    const applyDshCatalogLaunch = async (dshLaunch: NonNullable<SessionLaunchPlan['dsh']>): Promise<string> => {
+    const applyDshCatalogLaunch = async (dshLaunch: NonNullable<SessionLaunchPlan['dsh']>, alsoKnownAs?: readonly DshProviderAlias[]): Promise<string> => {
         // A machine whose fixed route another setting left in place keeps it: the door is only in use while a plan says so.
         let fixedRouteInUse = false
         if (dshLaunch.fixed) {
@@ -111,6 +137,7 @@ export async function runDsh(opts: {
             fixed: fixedRouteInUse ? dshLaunch.fixed : undefined,
             fixedRouteBaseUrl: sessionModelProxy?.fixedRouteBaseUrl,
             ownRoutes: dshLaunch.ownRoutes,
+            alsoKnownAs,
         })
         applyCatalogRouteKeysToEnv(routesForChild)
         if (fixedRouteInUse) applyFixedRouteKeyToEnv(sessionModelProxy!.token)
@@ -150,7 +177,7 @@ export async function runDsh(opts: {
     // After the session is known: the record of a fixed route about to be pointed names the session.
     if (initialLaunch?.dsh) {
         try {
-            catalogOverlayPath = await applyDshCatalogLaunch(initialLaunch.dsh)
+            catalogOverlayPath = await applyDshCatalogLaunch(initialLaunch.dsh, await dshProvidersToDefineForResume(opts.resumeSessionId, initialLaunch.dsh))
             initialCatalogRevision = initialLaunch.catalogRevision
         } catch (error) {
             // Without the route table the session still runs on the machine's

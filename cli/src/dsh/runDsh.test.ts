@@ -422,6 +422,99 @@ describe('runDsh', () => {
         delete process.env.HAPI_DSH_KEY_cccccccc
     })
 
+    describe('a session opened again, whose last provider the route table does not have', () => {
+        // dsh opens a session on the provider it last ran on, by name (its own record of it): one the table does not
+        // define and the session does not open — "no adapter registered for provider …" (2026-12-09 live; 2026-12-10
+        // again for two sessions the hub had just opened again on the installed build).
+        const DSH_SESSION = 'dsh-session-9cdb8b'
+        let dshHome: string
+        const lastUsed = (provider: string, model: string) => {
+            mkdirSync(join(dshHome, 'storages', 'session_projcache', 'sessions'), { recursive: true })
+            writeFileSync(join(dshHome, 'storages', 'session_projcache', 'sessions', `${DSH_SESSION}.json`), JSON.stringify({
+                version: 7,
+                record: { identity: { formatVersion: 4 }, rows: { modelSelection: { ver: 3, seq: 294, val: { lastUsed: { provider, model }, pending: null } } } },
+            }))
+        }
+        const plan = (routes: Array<Record<string, unknown>>) => JSON.stringify({
+            catalogRevision: 1,
+            dsh: { routes },
+        })
+        const routeB = {
+            route: 'hapi-bbbbbbbb',
+            displayName: 'Gateway B',
+            baseUrl: 'https://gw-b.example.com',
+            apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+            apiKey: 'sk-dsh-b-secret',
+            models: [{ id: 'm1' }],
+        }
+        beforeEach(() => {
+            dshHome = mkdtempSync(join(tmpdir(), 'hapi-dsh-home-'))
+            process.env.DSH_HOME = dshHome
+        })
+        afterEach(() => {
+            delete process.env.DSH_HOME
+            rmSync(dshHome, { recursive: true, force: true })
+        })
+        type Provider = { api?: string; baseURL?: string; apiKeyEnv?: string; models?: Array<{ id: string }> }
+        async function openAgain(stdin: string): Promise<Record<string, Provider>> {
+            stubStdin([stdin])
+            harness.launcherLaunch.mockImplementationOnce(() => new Promise<void>(() => undefined))
+            harness.bootstrapExistingSession.mockResolvedValue({
+                api: {},
+                session: harness.session,
+                sessionInfo: { id: 'hapi-session-dsh', metadata: { dshSessionId: DSH_SESSION } },
+            })
+            const startedBefore = harness.launcherConstructor.mock.calls.length
+            void runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project', existingSessionId: 'hapi-session-dsh', resumeSessionId: DSH_SESSION })
+            await vi.waitFor(() => expect(harness.launcherConstructor.mock.calls.length).toBeGreaterThan(startedBefore))
+            const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as { catalogOverlayPath?: string }
+            const rows = parseYaml(readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')) as Array<{ id: string; config?: { providers?: Record<string, Provider> } }>
+            return rows.find((row) => row.id === 'llm-pi-ai')!.config!.providers!
+        }
+
+        it('is defined on the table under that name, as the first of the catalog\'s routes, for the one model the session last ran', async () => {
+            lastUsed('hapi-8a1cdb8b', 'deepseek-v4-flash-aipm')
+            const providers = await openAgain(plan([routeB]))
+            expect(Object.keys(providers)).toEqual(['hapi-bbbbbbbb', 'hapi-8a1cdb8b'])
+            expect(providers['hapi-8a1cdb8b']).toMatchObject({
+                api: 'anthropic-messages',
+                apiKeyEnv: 'HAPI_DSH_KEY_bbbbbbbb',
+                // Through this session's proxy, as the route it is defined as; never the gateway's address.
+                models: [{ id: 'deepseek-v4-flash-aipm' }],
+            })
+            expect(providers['hapi-8a1cdb8b']!.baseURL).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/dsh\/hapi-bbbbbbbb$/)
+        })
+
+        it('as the route that has that model when one does, with the model as that route defines it', async () => {
+            lastUsed('hapi-222e0223', 'm2')
+            const providers = await openAgain(plan([routeB, { ...routeB, route: 'hapi-cccccccc', displayName: 'Gateway C', apiKeyEnv: 'HAPI_DSH_KEY_cccccccc', models: [{ id: 'm2', name: 'Model Two', maxTokens: 4096 }] }]))
+            expect(providers['hapi-222e0223']).toMatchObject({
+                apiKeyEnv: 'HAPI_DSH_KEY_cccccccc',
+                models: [{ id: 'm2', name: 'Model Two' }],
+            })
+            expect(providers['hapi-222e0223']!.baseURL).toMatch(/\/dsh\/hapi-cccccccc$/)
+        })
+
+        it('and not when the table has the name already', async () => {
+            lastUsed('hapi-bbbbbbbb', 'm1')
+            expect(Object.keys(await openAgain(plan([routeB])))).toEqual(['hapi-bbbbbbbb'])
+        })
+
+        it('nor when dsh says nothing of what the session last ran on', async () => {
+            expect(Object.keys(await openAgain(plan([routeB])))).toEqual(['hapi-bbbbbbbb'])
+        })
+
+        it('nor for a session that is new: it has run on nothing yet', async () => {
+            lastUsed('hapi-8a1cdb8b', 'deepseek-v4-flash-aipm')
+            stubStdin([plan([routeB])])
+            harness.bootstrapSession.mockResolvedValue({ api: {}, session: harness.session, sessionInfo: { id: 'hapi-session-dsh', metadata: {} }, metadata: {} })
+            await runDsh({ startedBy: 'runner', workingDirectory: '/tmp/project' })
+            const launcherOpts = harness.launcherConstructor.mock.calls.at(-1)![1] as { catalogOverlayPath?: string }
+            const rows = parseYaml(readFileSync(launcherOpts.catalogOverlayPath!, 'utf8')) as Array<{ id: string; config?: { providers?: Record<string, Provider> } }>
+            expect(Object.keys(rows.find((row) => row.id === 'llm-pi-ai')!.config!.providers!)).toEqual(['hapi-bbbbbbbb'])
+        })
+    })
+
     it('a wrapper the runner started sweeps what killed wrappers left behind; one started from a terminal leaves them', async () => {
         // The runner state dir is the suite's own temporary home, shared by every test file of the run — and
         // every wrapper another file starts sweeps it. So this test keeps its own: what it leaves there is

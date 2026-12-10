@@ -200,6 +200,8 @@ export type CatalogDshOwn = NonNullable<SessionLaunchPlan['dsh']>['own']
 export type CatalogDshOwnRoute = NonNullable<NonNullable<SessionLaunchPlan['dsh']>['ownRoutes']>[number]
 /** The machine's fixed dsh route as the hub has it pointed at the session's proxy (a machine whose own routes another tool wrote). */
 export type CatalogDshFixed = NonNullable<SessionLaunchPlan['dsh']>['fixed']
+/** A provider to define besides the routes, under a name the session was last run on (see `buildCatalogDshOverlayYaml`). */
+export type DshProviderAlias = { provider: string; modelId: string }
 /** The environment variable the pointed fixed route reads its key from: this session's proxy token, as for a route of the catalog. */
 export const CATALOG_FIXED_ROUTE_KEY_ENV = 'HAPI_DSH_KEY_FIXED'
 /** Fields of the fixed route that pointing it elsewhere replaces; everything else the route said stays as the machine has it. */
@@ -352,6 +354,7 @@ export function buildCatalogDshOverlayYaml(
     own?: CatalogDshOwn,
     fixed?: { original: Record<string, unknown>; baseURL?: string; models: DshModelEntry[] },
     ownRoutes?: readonly CatalogDshOwnRoute[],
+    alsoKnownAs?: readonly DshProviderAlias[],
 ): string {
     const providers: Record<string, Record<string, unknown>> = {}
     // The machine's own routes first, each as the machine has it with the models the plan lists on it.
@@ -369,6 +372,31 @@ export function buildCatalogDshOverlayYaml(
     }
     for (const route of routes) {
         providers[route.route] = dshProviderOfRoute(route)
+    }
+    // A provider the session was last run on, by a name this table does not have — a gateway's name from
+    // before, one the catalog does not hold for this machine now. dsh opens the session on that name or not
+    // at all, so it is defined here, for the one model the session last ran: as the route that has that
+    // model, else as the first of the catalog's, else as the pointed fixed route. The wrapper moves the
+    // session to the model the hub has for it as soon as it is open; this is for opening it.
+    for (const alias of alsoKnownAs ?? []) {
+        if (alias.provider.length === 0 || Object.hasOwn(providers, alias.provider)) continue
+        const like = routes.find((route) => route.models.some((entry) => entry.id === alias.modelId)) ?? routes[0]
+        if (like) {
+            const entry = like.models.find((candidate) => candidate.id === alias.modelId)
+            providers[alias.provider] = {
+                api: like.api ?? 'anthropic-messages',
+                baseURL: like.baseUrl,
+                apiKeyEnv: like.apiKeyEnv,
+                models: [entry ? dshPiAiEntryOf(entry) : withOutputCap({ id: alias.modelId })],
+            }
+        } else if (fixed?.baseURL) {
+            providers[alias.provider] = {
+                api: 'openai-completions',
+                baseURL: fixed.baseURL,
+                apiKeyEnv: CATALOG_FIXED_ROUTE_KEY_ENV,
+                models: withOutputCap({ id: alias.modelId }) as Record<string, unknown>,
+            }
+        }
     }
     const entries: Parameters<typeof serializeDshOverlay>[0] = []
     if (own) {
@@ -457,7 +485,7 @@ function overlayWriteError(what: 'read' | 'write', error: unknown): Error {
  */
 export async function writeCatalogDshOverlay(
     routes: readonly CatalogDshRoute[],
-    options: { overlayPath?: string; baseDir?: string; own?: CatalogDshOwn; fixed?: CatalogDshFixed; fixedRouteBaseUrl?: string; ownRoutes?: readonly CatalogDshOwnRoute[] } = {},
+    options: { overlayPath?: string; baseDir?: string; own?: CatalogDshOwn; fixed?: CatalogDshFixed; fixedRouteBaseUrl?: string; ownRoutes?: readonly CatalogDshOwnRoute[]; alsoKnownAs?: readonly DshProviderAlias[] } = {},
 ): Promise<{ path: string; changed: boolean }> {
     const targetPath = options.overlayPath ?? catalogDshOverlayPath(options.baseDir)
     const nextText = buildCatalogDshOverlayYaml(
@@ -465,6 +493,7 @@ export async function writeCatalogDshOverlay(
         options.own,
         options.fixed ? { original: options.fixed.original, baseURL: options.fixedRouteBaseUrl, models: options.fixed.models.map((entry) => entry.model) } : undefined,
         options.ownRoutes,
+        options.alsoKnownAs,
     )
 
     try {

@@ -3885,6 +3885,9 @@ export class SyncEngine {
         // An engine built without its constructor (a test that seeds what the tick reaches for) has none of this,
         // and one that was stopped is not looked at any more.
         if (this.idleDshRecycleConfig === undefined || this.stopped) return
+        // Off by the hub's environment (`HAPI_DSH_IDLE_RECYCLE=off`): the way to stop this without a build — the
+        // sessions then move to the installed build as before this sweep, before the message they are given.
+        if (process.env.HAPI_DSH_IDLE_RECYCLE === 'off') return
         void this.startWhenWritable('idleDshRecycles', async () => {
             await this.sweepIdleDshRecycles()
         })
