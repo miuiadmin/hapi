@@ -285,18 +285,39 @@ internal fun FileViewerBody(
     // stopped (web `restoreFileScroll` + the sessionStorage save on unmount).
     val listState = rememberLazyListState()
     val content = state.content
+    // Only the source and image bodies keep a place: the diff's rows are a list
+    // of their own ([diffListState]), read once the diff has parsed.
     val contentReady = content is FileContentUiState.Text || content is FileContentUiState.Image
     var restoredKey by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(scrollKey, contentReady) {
-        if (scrollKey == null || !contentReady || restoredKey == scrollKey) return@LaunchedEffect
-        // Restore once per file — a query refresh of the same file must not
-        // drag the reader back (web `restoredScrollKeyRef`).
-        restoredKey = scrollKey
-        scrollMemory.read(scrollKey)?.let { saved -> listState.scrollToItem(saved.index, saved.offset) }
+        if (scrollKey == null || !contentReady) return@LaunchedEffect
+        if (restoredKey != scrollKey) {
+            // Restore once per file — a query refresh of the same file must not
+            // drag the reader back (web `restoredScrollKeyRef`).
+            restoredKey = scrollKey
+            scrollMemory.read(scrollKey)?.let { saved -> listState.scrollToItem(saved.index, saved.offset) }
+        }
         // Every later stop is remembered where it happened, so leaving the
-        // screen (or the files panel remounting) finds it.
+        // screen (or the files panel remounting) finds it. Recording resumes when
+        // the body comes back (a diff round trip does not forget the place).
         snapshotFlow { FileViewerScrollPosition(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) }
             .collect { position -> scrollMemory.write(scrollKey, position) }
+    }
+    // The diff body is virtualized in its own list, so it keeps a place of its
+    // own, and only once the diff has arrived: before that there are no rows to
+    // land on (web restores the page scroller after `git-diff-file` renders).
+    val diffListState = rememberLazyListState()
+    val diffKey = remember(scrollKey) { scrollKey?.let { it + FileViewerScrollMemory.DIFF_SUFFIX } }
+    val diffReady = state.diff is DiffUiState.Ready
+    var restoredDiffKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(diffKey, diffReady) {
+        if (diffKey == null || !diffReady) return@LaunchedEffect
+        if (restoredDiffKey != diffKey) {
+            restoredDiffKey = diffKey
+            scrollMemory.read(diffKey)?.let { saved -> diffListState.scrollToItem(saved.index, saved.offset) }
+        }
+        snapshotFlow { FileViewerScrollPosition(diffListState.firstVisibleItemIndex, diffListState.firstVisibleItemScrollOffset) }
+            .collect { position -> scrollMemory.write(diffKey, position) }
     }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         (state.diff as? DiffUiState.Failed)?.let { failure ->
@@ -304,7 +325,7 @@ internal fun FileViewerBody(
         }
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (state.mode) {
-                ViewerMode.DIFF -> DiffContent(state)
+                ViewerMode.DIFF -> DiffContent(state, diffListState)
                 ViewerMode.FILE -> FileContent(state, imageLoader, htmlDocument, listState, renderMarkdown)
             }
         }
@@ -420,12 +441,12 @@ private fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
 // ---------------------------------------------------------------- content --
 
 @Composable
-private fun DiffContent(state: FileViewerUiState) {
+private fun DiffContent(state: FileViewerUiState, listState: LazyListState) {
     when (val diff = state.diff) {
         DiffUiState.Loading -> LoadingBlock()
         DiffUiState.Empty -> HintBlock(stringResource(R.string.files_viewer_no_changes))
         is DiffUiState.Failed -> Unit // The same warning stays visible after the fallback to file mode.
-        is DiffUiState.Ready -> VirtualizedDiffList(files = diff.files, modifier = Modifier.fillMaxSize())
+        is DiffUiState.Ready -> VirtualizedDiffList(files = diff.files, modifier = Modifier.fillMaxSize(), listState = listState)
     }
 }
 
@@ -620,8 +641,11 @@ private fun ExpandableFileError(message: String, diff: Boolean) {
     )
 }
 
-/** Web ExpandableErrorMessage: count graphemes, not UTF-16 code units. */
-private fun fileErrorPreview(message: String): String? {
+/**
+ * Web `ExpandableErrorMessage`: count graphemes, not UTF-16 code units, and
+ * collapse whitespace to one line. Shared with the 变更 tab's git error line.
+ */
+internal fun fileErrorPreview(message: String): String? {
     val singleLine = message.replace(Regex("[\\s\\p{Z}\\uFEFF]+"), " ").trim()
     val graphemes = BreakIterator.getCharacterInstance(Locale.ROOT).apply { setText(singleLine) }
     var end = 0

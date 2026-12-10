@@ -16,6 +16,9 @@ interface ModelCatalogApi {
     suspend fun updateModelCatalogModel(modelId: String, request: UpdateModelCatalogModelRequest): ModelCatalogStatusResponse
     suspend fun setModelCatalogModelsShown(request: SetModelCatalogModelsShownRequest): ModelCatalogStatusResponse
     suspend fun discoverModelCatalogSource(sourceId: String): ModelCatalogStatusResponse
+
+    /** Reads every online machine again: the list is what they have now (web `recollectModelCatalog`). */
+    suspend fun recollectModelCatalog(): ModelCatalogStatusResponse
     suspend fun recollectModelCatalogMachine(machineId: String): ModelCatalogStatusResponse
     suspend fun probeModelCatalogMachine(machineId: String): ModelCatalogStatusResponse
     suspend fun deleteModelCatalogSource(sourceId: String): ModelCatalogStatusResponse

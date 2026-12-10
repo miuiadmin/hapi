@@ -39,6 +39,13 @@ interface BotLedgerGateway {
     suspend fun listItemEvents(botId: String, itemId: String): List<BotItemEvent>
     suspend fun getNeedsYou(botId: String): List<NeedsYouEntry>
     suspend fun listWorkers(botId: String): List<BotWorker>
+
+    /**
+     * The item ids the ledger tick for [botId] named, taken once (web
+     * `ledgerItemIds`): only those logs are read again. A bot-level change
+     * names none.
+     */
+    fun takeLedgerItemIds(botId: String): Set<String> = emptySet()
 }
 
 class HubBotLedgerGateway(
@@ -86,6 +93,8 @@ class HubBotLedgerGateway(
 
     override suspend fun listWorkers(botId: String): List<BotWorker> =
         withContext(ioDispatcher) { api.listBotWorkers(botId).workers }
+
+    override fun takeLedgerItemIds(botId: String): Set<String> = botStore?.takeLedgerItemIds(botId).orEmpty()
 }
 
 data class LedgerActionErrorUi(
@@ -177,6 +186,18 @@ class BotLedgerViewModel(
 
     fun refresh(showLoading: Boolean = false) {
         scope.launch { refreshNow(showLoading = showLoading) }
+    }
+
+    /**
+     * A ledger tick (`bot-items-changed`): the snapshot is read again, and so is
+     * the log of every item the event named that the sheet already shows (web
+     * `queueBotLedgerInvalidation`). The optimistic patches stay on
+     * [itemsWithPendingPatches], so a tick neither drops nor re-applies them.
+     */
+    suspend fun onLedgerTick(showLoading: Boolean = false) {
+        val openItems = synchronized(stateLock) { mutableState.value.eventsByItem.keys.toSet() }
+        gateway.takeLedgerItemIds(botId).forEach { itemId -> if (itemId in openItems) loadItemEvents(itemId) }
+        refreshNow(showLoading = showLoading)
     }
 
     suspend fun refreshNow(showLoading: Boolean = false) {

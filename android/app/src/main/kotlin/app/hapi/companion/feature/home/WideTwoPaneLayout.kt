@@ -1,6 +1,9 @@
 package app.hapi.companion.feature.home
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,9 +18,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +57,121 @@ fun wideSidebarWidth(screenWidthDp: Int): Dp = if (screenWidthDp >= 1200) 360.dp
 
 fun wideFilesPanelWidth(screenWidthDp: Int): Dp = if (screenWidthDp >= 1440) 420.dp else 360.dp
 
+// ------------------------------------------------------- pane resizing --
+
+/**
+ * The rails' draggable range: the web's own numbers (`useSidebarResize.ts`
+ * `SESSION_SIDEBAR_OPTIONS` 280–600, `SessionFilesPanel.tsx`
+ * `SESSION_FILES_PANEL_RESIZE` 320–900). The two fixed pairs above stay the
+ * default — a width the finger never touched is still the breakpoint's pair.
+ */
+const val WIDE_SIDEBAR_RESIZE_MIN_DP = 280
+const val WIDE_SIDEBAR_RESIZE_MAX_DP = 600
+const val WIDE_FILES_PANEL_RESIZE_MIN_DP = 320
+const val WIDE_FILES_PANEL_RESIZE_MAX_DP = 900
+
+/**
+ * What the routed page keeps when both rails are wide: the rails give way
+ * before the page does (web keeps the middle pane `min-w-0` and caps the rails
+ * against the viewport in `index.css`). The rails' own minimums are hard — at
+ * the 840dp breakpoint they still win, and the page takes what is left.
+ */
+const val WIDE_PANE_CONTENT_MIN_DP = 360
+
+/** The hairline between two panes — drawn, not laid out: the finger gets [WIDE_PANE_RESIZER_WIDTH]. */
+val WIDE_PANE_DIVIDER_WIDTH = 1.dp
+
+/**
+ * The strip that takes the finger between two panes. It is wider than the
+ * hairline it draws so a 1dp line can still be caught, and it takes its width
+ * out of the row — 11dp per divider the layout did not spend before.
+ */
+val WIDE_PANE_RESIZER_WIDTH = 12.dp
+
+/** Which rail a resize handle moves. */
+enum class WidePaneSide { SIDEBAR, FILES_PANEL }
+
+/** The rail's width inside its own range (web `clamp` in `useSidebarResize`). */
+fun clampWidePaneWidth(side: WidePaneSide, widthDp: Int): Int = when (side) {
+    WidePaneSide.SIDEBAR -> widthDp.coerceIn(WIDE_SIDEBAR_RESIZE_MIN_DP, WIDE_SIDEBAR_RESIZE_MAX_DP)
+    WidePaneSide.FILES_PANEL -> widthDp.coerceIn(WIDE_FILES_PANEL_RESIZE_MIN_DP, WIDE_FILES_PANEL_RESIZE_MAX_DP)
+}
+
+/** The width a rail has when nobody has dragged it: the breakpoint pair above. */
+fun defaultWidePaneWidth(side: WidePaneSide, screenWidthDp: Int): Int = when (side) {
+    WidePaneSide.SIDEBAR -> wideSidebarWidth(screenWidthDp).value.toInt()
+    WidePaneSide.FILES_PANEL -> wideFilesPanelWidth(screenWidthDp).value.toInt()
+}
+
+/** The two rails as they are drawn at the current width. */
+data class WidePaneWidths(val sidebarDp: Int, val filesPanelDp: Int)
+
+/**
+ * The widths to draw at [screenWidthDp]: each rail inside its range, then —
+ * when the row cannot hold both rails and [WIDE_PANE_CONTENT_MIN_DP] of page —
+ * the trailing rail shrinks first and the rail before the page second. Run on
+ * every composition, so crossing the 840dp breakpoint (or any window resize)
+ * re-clamps a stored width instead of pushing the page off the row.
+ */
+fun reclampWidePaneWidths(
+    screenWidthDp: Int,
+    sidebarDp: Int,
+    filesPanelDp: Int,
+    panelShown: Boolean,
+): WidePaneWidths {
+    var sidebar = clampWidePaneWidth(WidePaneSide.SIDEBAR, sidebarDp)
+    var panel = if (panelShown) clampWidePaneWidth(WidePaneSide.FILES_PANEL, filesPanelDp) else 0
+    // Two handles when the third column is there, one when it is not.
+    val handles = if (panelShown) 2 else 1
+    val budget = screenWidthDp - WIDE_PANE_CONTENT_MIN_DP - handles * WIDE_PANE_RESIZER_WIDTH.value.toInt()
+    if (sidebar + panel > budget) {
+        panel = (budget - sidebar).coerceAtLeast(if (panelShown) WIDE_FILES_PANEL_RESIZE_MIN_DP else 0)
+        if (sidebar + panel > budget) {
+            sidebar = (budget - panel).coerceAtLeast(WIDE_SIDEBAR_RESIZE_MIN_DP)
+        }
+    }
+    return WidePaneWidths(sidebarDp = sidebar, filesPanelDp = panel)
+}
+
+/**
+ * The rails' widths as the finger left them, hoisted out of the layout so the
+ * choice outlives a window resize. `null` is "never dragged" — the breakpoint
+ * default then — and [WidePaneSide] says which rail moved.
+ *
+ * [onPersist] is called once per gesture (web writes localStorage when the drag
+ * ends, not on every pointer move).
+ */
+@Stable
+class WidePaneWidthsState(
+    sidebarWidthDp: Int? = null,
+    filesPanelWidthDp: Int? = null,
+    private val onPersist: ((WidePaneSide, Int) -> Unit)? = null,
+) {
+    var sidebarWidthDp by mutableStateOf(sidebarWidthDp)
+        private set
+
+    var filesPanelWidthDp by mutableStateOf(filesPanelWidthDp)
+        private set
+
+    /** A width kept from an earlier session (DataStore, web localStorage): no write. */
+    fun restore(side: WidePaneSide, widthDp: Int) = onDrag(side, widthDp)
+
+    /** The handle moving: the rail follows the finger, nothing is written yet. */
+    fun onDrag(side: WidePaneSide, widthDp: Int) {
+        val next = clampWidePaneWidth(side, widthDp)
+        when (side) {
+            WidePaneSide.SIDEBAR -> sidebarWidthDp = next
+            WidePaneSide.FILES_PANEL -> filesPanelWidthDp = next
+        }
+    }
+
+    /** The finger lifted: where it stopped is kept. */
+    fun onDragEnd(side: WidePaneSide, widthDp: Int) {
+        onDrag(side, widthDp)
+        onPersist?.invoke(side, clampWidePaneWidth(side, widthDp))
+    }
+}
+
 /**
  * Routes whose page keeps the session sidebar in the wide workspace: the
  * session list itself (which *is* the rail there) and every hub page under
@@ -69,6 +197,8 @@ fun keepsWideWorkspaceSidebar(screenWidthDp: Int, route: String?): Boolean =
 const val WIDE_SIDEBAR_TAG = "wide-session-sidebar"
 const val WIDE_FILES_PANEL_TAG = "wide-files-panel"
 const val WIDE_FILES_PANEL_VIEWER_TAG = "wide-files-panel-viewer"
+const val WIDE_SIDEBAR_RESIZER_TAG = "wide-sidebar-resizer"
+const val WIDE_FILES_PANEL_RESIZER_TAG = "wide-files-panel-resizer"
 
 /** The file open in the wide workspace's third column (`null` shows the browser). */
 data class WideFilesPanelPreview(val sessionId: String, val path: String, val staged: Boolean?)
@@ -80,6 +210,11 @@ data class WideFilesPanelPreview(val sessionId: String, val path: String, val st
  * `content` is the callers' `movableContentOf` NavHost slot: the same content
  * is called from here and from the phone stack, so switching between the two
  * arrangements moves the host instead of rebuilding it.
+ *
+ * [widths] carries the rails' dragged widths (web `useSidebarResize`'s state):
+ * each handle moves its own rail — the sidebar's widens to the right, the files
+ * panel's widens to the left — and every drawn width is re-clamped against the
+ * current screen, so a stored 900dp panel never pushes the page off an 840dp row.
  */
 @Composable
 fun WideWorkspaceScaffold(
@@ -87,23 +222,40 @@ fun WideWorkspaceScaffold(
     sidebar: @Composable () -> Unit,
     panel: (@Composable () -> Unit)? = null,
     content: @Composable (Modifier) -> Unit,
+    widths: WidePaneWidthsState = remember { WidePaneWidthsState() },
 ) {
+    val resolved = reclampWidePaneWidths(
+        screenWidthDp = screenWidthDp,
+        sidebarDp = widths.sidebarWidthDp ?: defaultWidePaneWidth(WidePaneSide.SIDEBAR, screenWidthDp),
+        filesPanelDp = widths.filesPanelWidthDp ?: defaultWidePaneWidth(WidePaneSide.FILES_PANEL, screenWidthDp),
+        panelShown = panel != null,
+    )
     Row(Modifier.fillMaxSize()) {
         Box(
             Modifier
-                .width(wideSidebarWidth(screenWidthDp))
+                .width(resolved.sidebarDp.dp)
                 .fillMaxHeight()
                 .testTag(WIDE_SIDEBAR_TAG),
         ) {
             sidebar()
         }
-        WidePaneDivider()
+        WidePaneResizer(
+            side = WidePaneSide.SIDEBAR,
+            widthDp = resolved.sidebarDp,
+            widths = widths,
+            tag = WIDE_SIDEBAR_RESIZER_TAG,
+        )
         content(Modifier.weight(1f).fillMaxHeight())
         if (panel != null) {
-            WidePaneDivider()
+            WidePaneResizer(
+                side = WidePaneSide.FILES_PANEL,
+                widthDp = resolved.filesPanelDp,
+                widths = widths,
+                tag = WIDE_FILES_PANEL_RESIZER_TAG,
+            )
             Box(
                 Modifier
-                    .width(wideFilesPanelWidth(screenWidthDp))
+                    .width(resolved.filesPanelDp.dp)
                     .fillMaxHeight()
                     .testTag(WIDE_FILES_PANEL_TAG),
             ) {
@@ -113,13 +265,64 @@ fun WideWorkspaceScaffold(
     }
 }
 
+/**
+ * One resize handle: the hairline the panes are already divided by, plus the
+ * strip that takes the finger (web `useSidebarResize`'s separator, which is a
+ * 4px div with a global pointermove listener).
+ *
+ * The drag is horizontal-only, which is the whole of the touch arbitration: a
+ * vertical gesture on the handle's edge falls through to the list beside it and
+ * scrolls, because a horizontal `draggable` claims nothing until the finger
+ * travels sideways past the touch slop. The rail a handle grows is the one it is
+ * moved away from — the sidebar sits to its left, the files panel to its right.
+ */
 @Composable
-private fun WidePaneDivider() {
+private fun WidePaneResizer(
+    side: WidePaneSide,
+    widthDp: Int,
+    widths: WidePaneWidthsState,
+    tag: String,
+) {
+    val divider = MaterialTheme.hapiTokens.divider
+    val density = LocalDensity.current
+    val current by rememberUpdatedState(widthDp)
+    // The gesture's numbers, in the handle's own frame: the width it started
+    // from and how far the finger has travelled since (web seeds `startWidthRef`
+    // from the rendered width, so there is no dead zone before it responds).
+    var startedDp by remember { mutableStateOf(0f) }
+    var travelledPx by remember { mutableStateOf(0f) }
+
+    fun draggedWidth(): Int {
+        val travelled = with(density) { travelledPx.toDp().value }
+        val grown = if (side == WidePaneSide.FILES_PANEL) startedDp - travelled else startedDp + travelled
+        return grown.toInt()
+    }
+
     Box(
         Modifier
-            .width(1.dp)
+            .testTag(tag)
+            .width(WIDE_PANE_RESIZER_WIDTH)
             .fillMaxHeight()
-            .background(MaterialTheme.hapiTokens.divider),
+            .draggable(
+                state = rememberDraggableState { delta ->
+                    travelledPx += delta
+                    widths.onDrag(side, draggedWidth())
+                },
+                orientation = Orientation.Horizontal,
+                startDragImmediately = false,
+                onDragStarted = {
+                    travelledPx = 0f
+                    startedDp = current.toFloat()
+                },
+                onDragStopped = { widths.onDragEnd(side, draggedWidth()) },
+            )
+            .drawBehind {
+                drawRect(
+                    color = divider,
+                    topLeft = Offset((size.width - WIDE_PANE_DIVIDER_WIDTH.toPx()) / 2f, 0f),
+                    size = Size(WIDE_PANE_DIVIDER_WIDTH.toPx(), size.height),
+                )
+            },
     )
 }
 

@@ -12,11 +12,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -33,6 +28,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
@@ -47,6 +44,7 @@ import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.feature.chat.PermissionRowOverride
 import app.hapi.companion.feature.settings.ToolCardDisplayMode
+import app.hapi.companion.ui.components.rememberSpinnerTurns
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
@@ -246,6 +244,15 @@ internal fun ToolSummaryLayout(
     val stacked = LocalDensity.current.fontScale >= 1.5f
     val tokens = MaterialTheme.hapiTokens
     val hint = MaterialTheme.hapi.hint
+    // What TalkBack says of the header's button (P6f): a card that folds says
+    // whether it is open; one that opens the inspector says so.
+    val headerState = stringResource(
+        when (expanded) {
+            null -> R.string.chat_block_header_opens_details
+            true -> R.string.chat_reasoning_state_expanded
+            false -> R.string.chat_reasoning_state_collapsed
+        },
+    )
     // The web tool card header (`CardHeader p-3`, `pb-2` under a detail line):
     // 12px of padding — 8px below when there is a detail line — then a column
     // (`flex-1 flex-col gap-1`) of a row and, 4px under it, the detail line.
@@ -256,6 +263,7 @@ internal fun ToolSummaryLayout(
     // 2px up when there is a detail line.
     Column(
         Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = onClick)
+            .semantics { stateDescription = headerState }
             .heightIn(min = 38.dp)
             .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = if (subtitle == null) 12.dp else 8.dp),
         verticalArrangement = Arrangement.Center,
@@ -326,12 +334,9 @@ private fun SummaryTrailing(expanded: Boolean?, status: @Composable () -> Unit, 
 @Composable
 internal fun ToolStatusIndicator(state: String) {
     // Tailwind's `animate-spin`: one turn a second, in a straight line.
-    val turn by rememberInfiniteTransition(label = "tool-running").animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
-        label = "tool-running-turn",
-    )
+    // P6f: one turn a second — the glyph alone while the device asks for
+    // reduced motion; its state is also in the words beside it.
+    val turn = rememberSpinnerTurns(label = "tool-running")
     when (state) {
         ToolState.RUNNING -> Icon(
             imageVector = HapiIcons.ToolStatusRunning,

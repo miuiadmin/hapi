@@ -973,6 +973,13 @@ class HapiApiTest {
         assertTrue(session.api.modelSwitchClient.readTimeoutMillis >= HapiCallTimeouts.MODEL_SWITCH_CALL_TIMEOUT_MS)
         assertEquals(120_000, session.api.archiveClient.callTimeoutMillis)
         assertTrue(session.api.archiveClient.readTimeoutMillis >= 120_000)
+        // Reading every online machine again answers only once the whole fleet has reported.
+        assertEquals(
+            HapiCallTimeouts.CATALOG_COLLECT_CALL_TIMEOUT_MS,
+            session.api.catalogCollectClient.callTimeoutMillis.toLong(),
+        )
+        assertEquals(180_000, session.api.catalogCollectClient.callTimeoutMillis)
+        assertTrue(session.api.catalogCollectClient.readTimeoutMillis >= 180_000)
         assertEquals(5_000, session.api.visibilityClient.callTimeoutMillis)
         assertEquals(0, session.api.exemptClient.callTimeoutMillis)
         // Like the other tiers, the model switch client shares the connection pool and dispatcher.

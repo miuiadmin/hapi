@@ -10,7 +10,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -270,6 +275,40 @@ class SessionTaskListTest {
         compose.onNodeWithTag("thread-side-panel-close").performClick()
         compose.onNodeWithTag("pending-tab").assertContentDescriptionEquals(said(R.string.pending_tab_label_next, 3, "in 2m") + ". " + said(R.string.pending_tab_attention))
         compose.onAllNodesWithTag("pending-tab-attention").assertCountEquals(1)
+    }
+
+    private fun liveRegion(mode: LiveRegionMode) =
+        SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, mode)
+
+    @Test
+    fun `a task that is waiting on the clock announces its state and never the countdown`() {
+        mount(Panel(SessionTasksState(tasks = listOf(task("a", nextRunAt = now + 2 * minute)), loaded = true)))
+        // What a screen reader holds: the state alone, in a live region, so it is
+        // said once when it changes — the clock's number is drawn, not read.
+        compose.onNodeWithTag("task-status")
+            .assert(liveRegion(LiveRegionMode.Polite))
+            .assertTextEquals(said(R.string.tasks_status_next_run_live))
+        // The line the eye reads still counts down, a minute at a time.
+        compose.onAllNodesWithText(said(R.string.tasks_next_run, "in 2m")).assertCountEquals(1)
+    }
+
+    @Test
+    fun `a state that does not tick is announced as the words it is drawn in`() {
+        mount(
+            Panel(
+                SessionTasksState(
+                    tasks = listOf(
+                        task("a", state = SessionTask.STATE_PAUSED, nextRunAt = null),
+                        task("b", pending = true, runCount = 1, nextRunAt = null),
+                    ),
+                    loaded = true,
+                ),
+            ),
+        )
+        val status = compose.onAllNodesWithTag("task-status")
+        status.assertCountEquals(2)
+        status[0].assert(liveRegion(LiveRegionMode.Polite)).assertTextEquals(said(R.string.tasks_paused))
+        status[1].assert(liveRegion(LiveRegionMode.Polite)).assertTextEquals(said(R.string.tasks_sent_waiting))
     }
 
     @Test

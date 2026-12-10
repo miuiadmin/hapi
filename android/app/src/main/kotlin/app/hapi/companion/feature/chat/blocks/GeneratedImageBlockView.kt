@@ -8,12 +8,6 @@ import android.widget.MediaController
 import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -69,6 +63,7 @@ import app.hapi.companion.ui.components.HapiImageGlyph
 import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
+import app.hapi.companion.ui.components.rememberPulseAlpha
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.GeneratedImageBlock
@@ -320,13 +315,8 @@ private fun GeneratedMediaGateButton(kind: GeneratedMediaKind, onLoad: () -> Uni
 /** Web G7 loading skeleton: gray pulsing h-48 w-72 block. */
 @Composable
 private fun GeneratedMediaSkeleton() {
-    val transition = rememberInfiniteTransition(label = "generated-media-pulse")
-    val alpha by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.4f,
-        animationSpec = infiniteRepeatable(tween(700, easing = LinearEasing), RepeatMode.Reverse),
-        label = "generated-media-pulse-alpha",
-    )
+    // P6f: 1 to 0.4 and back, and a plain block when the device asks for reduced motion.
+    val alpha = rememberPulseAlpha(label = "generated-media-pulse", from = 1f, to = 0.4f, periodMillis = 700)
     Box(
         modifier = Modifier
             .widthIn(max = 288.dp)

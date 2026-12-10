@@ -1,11 +1,6 @@
 package app.hapi.companion.feature.chat.composer
 
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -91,6 +86,7 @@ import app.hapi.companion.ui.components.HapiActionMenuRow
 import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
+import app.hapi.companion.ui.components.rememberSpinnerTurns
 import app.hapi.companion.ui.components.softShadow
 import app.hapi.companion.feature.chat.LocalComposerSendError
 import app.hapi.companion.feature.chat.sendErrorRing
@@ -920,12 +916,8 @@ private fun ComposerToolButton(
 ) {
     val base = tint ?: MaterialTheme.hapiTokens.fg.copy(alpha = 0.60f)
     // Tailwind's `animate-spin`: one turn a second, in a straight line.
-    val turn by rememberInfiniteTransition(label = "composer-tool-spin").animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
-        label = "composer-tool-spin-turn",
-    )
+    // P6f: one turn a second, none at all under reduced motion.
+    val turn = rememberSpinnerTurns(label = "composer-tool-spin")
     // A target taller than its circle hangs the circle from its top edge, the
     // way the web's row leaves its spare 8px below the buttons.
     val anchor = if (touchHeight > slotSize) Alignment.TopCenter else Alignment.Center

@@ -48,6 +48,7 @@ class ModelCatalogBrokenWordsTest {
                         onRenameModel = { _, _ -> },
                         onDeleteModel = {},
                         onRecollectMachine = {},
+                        onRecollectAll = {},
                         onProbeMachine = {},
                         onForgetMachine = {},
                         onAcknowledgeUnreadable = {},

@@ -28,7 +28,16 @@ class FileViewerScrollMemory(private val capacity: Int = MAX_ENTRIES) {
 
     /** Web key for one file. `staged` only distinguishes the two sides of a diff. */
     fun key(sessionId: String, path: String, staged: Boolean?): String =
-        "$KEY_PREFIX$sessionId:${encodePath(path)}:${if (staged == true) "staged" else "unstaged"}"
+        "$KEY_PREFIX$sessionId:${encodeScrollKeyPart(path)}:${if (staged == true) "staged" else "unstaged"}"
+
+    /**
+     * The diff body's own entry, one per file side. The web has a single scroller
+     * per file page and so a single entry; here the diff is a virtualized list of
+     * its own beside the source view, and the two index spaces have nothing to do
+     * with each other — so the same file keeps a place per mode.
+     */
+    fun diffKey(sessionId: String, path: String, staged: Boolean?): String =
+        key(sessionId, path, staged) + DIFF_SUFFIX
 
     @Synchronized
     fun read(key: String): FileViewerScrollPosition? = positions[key]
@@ -43,24 +52,6 @@ class FileViewerScrollMemory(private val capacity: Int = MAX_ENTRIES) {
         positions.clear()
     }
 
-    /**
-     * `encodeURIComponent` of the path part alone: the separator is what has to
-     * stay unambiguous, and a workspace path may legitimately contain `:`.
-     * Encoding is done by hand because `URLEncoder` is form encoding (`+` for
-     * a space), which would collide with a real `+` in a file name.
-     */
-    private fun encodePath(path: String): String = buildString(path.length) {
-        for (char in path) {
-            if (char == '%' || char == ':') {
-                append('%')
-                append(HEX[(char.code shr 4) and 0xF])
-                append(HEX[char.code and 0xF])
-            } else {
-                append(char)
-            }
-        }
-    }
-
     companion object {
         /** App-wide map, the stand-in for one browsing session's `sessionStorage`. */
         val shared = FileViewerScrollMemory()
@@ -68,6 +59,27 @@ class FileViewerScrollMemory(private val capacity: Int = MAX_ENTRIES) {
         internal const val KEY_PREFIX = "hapi-file-scroll-"
         internal const val MAX_ENTRIES = 64
 
-        private const val HEX = "0123456789ABCDEF"
+        /** What [diffKey] appends: the diff body is a list of its own (see there). */
+        internal const val DIFF_SUFFIX = ":diff"
     }
 }
+
+/**
+ * `encodeURIComponent` of one key part: the `:` separator is what has to stay
+ * unambiguous, and a workspace path and a hub URL may both legitimately contain
+ * one. Encoding is done by hand because `URLEncoder` is form encoding (`+` for
+ * a space), which would collide with a real `+` in a file name.
+ */
+internal fun encodeScrollKeyPart(value: String): String = buildString(value.length) {
+    for (char in value) {
+        if (char == '%' || char == ':') {
+            append('%')
+            append(HEX[(char.code shr 4) and 0xF])
+            append(HEX[char.code and 0xF])
+        } else {
+            append(char)
+        }
+    }
+}
+
+private const val HEX = "0123456789ABCDEF"

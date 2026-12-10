@@ -34,6 +34,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -101,6 +103,10 @@ internal fun ToolGroupBlockView(
         if (exploration) null else groupHeaderSubtitle(block, resources)?.let { block.tools.size }
     }
     val summary = block.summary
+    // What TalkBack says of the fold, in the reader's language (P6f).
+    val foldState = stringResource(
+        if (expanded) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed,
+    )
 
     ToolCardSurface(modifier) {
         Column {
@@ -109,6 +115,7 @@ internal fun ToolGroupBlockView(
                 Modifier
                     .fillMaxWidth()
                     .clickable(role = Role.Button) { open = !open }
+                    .semantics { stateDescription = foldState }
                     .testTag("tool-group-header-${block.id}")
                     .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = if (badge == null) 12.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically,

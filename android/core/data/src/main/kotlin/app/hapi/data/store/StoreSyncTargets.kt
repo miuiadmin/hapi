@@ -182,8 +182,9 @@ class StoreSyncTargets(
         bots?.scheduleRefresh()
     }
 
+    /** The item the event names is the log that moved; a bot-level change names none (`web` `queueBotLedgerInvalidation`). */
     override fun onBotItemsChanged(scope: SseSubscriptionKey, event: SyncEvent.BotItemsChanged) {
-        bots?.notifyLedgerChanged(event.botId)
+        bots?.notifyLedgerChanged(event.botId, event.itemId)
     }
 
     override fun requestFullResync(scope: SseSubscriptionKey) {

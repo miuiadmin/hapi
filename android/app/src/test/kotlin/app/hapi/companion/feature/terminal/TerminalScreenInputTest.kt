@@ -6,18 +6,28 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performFirstLinkClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.TextLayoutResult
 import app.hapi.companion.ui.theme.HapiTheme
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -154,6 +164,110 @@ class TerminalScreenInputTest {
 
     private fun line(text: String, wrapped: Boolean = false) =
         TerminalSnapshotLine(listOf(TerminalRun(text, TerminalStyle())), wrapped)
+
+    // -------------------------------------------------- startup deadline --
+
+    @Test
+    fun `a timed-out terminal says so and offers the retry that re-creates it`() {
+        // The state the view model reports 15 s after a `terminal:create` the hub
+        // never answered: the app's sentence (not the web's English literal) and
+        // the existing Retry, which re-creates the terminal on the same socket
+        // (TerminalViewModelTest) — reachable here, as the session is still active.
+        var retries = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                TerminalBanners(
+                    state = TerminalUiState(
+                        status = TerminalStatus.Error(TERMINAL_STARTUP_TIMEOUT_MESSAGE),
+                        session = TerminalSessionUi(loaded = true, active = true),
+                        snapshot = TerminalEmulator().snapshot(),
+                        fontSizeSp = 13,
+                    ),
+                    onRetry = { retries += 1 },
+                )
+            }
+        }
+        compose.onNodeWithText("Terminal startup timed out.").assertExists()
+        compose.onNodeWithText("Retry").performClick()
+        compose.runOnIdle { assertEquals(1, retries) }
+    }
+
+    @Test
+    fun `only the app's own deadline sentence is translated`() {
+        // Hub and transport sentences stay exactly as they arrived (web parity);
+        // the one state the app words itself is read in the app's language.
+        assertEquals("Zeitüberschreitung.", terminalErrorText(TERMINAL_STARTUP_TIMEOUT_MESSAGE, "Zeitüberschreitung."))
+        assertEquals("session inactive", terminalErrorText("session inactive", "Zeitüberschreitung."))
+        assertEquals("Disconnected: ping timeout", terminalErrorText("Disconnected: ping timeout", "Zeitüberschreitung."))
+    }
+
+    // ------------------------------------------------------ terminal links --
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a terminal address opens where it points`() {
+        // Web `WebLinksAddon`: output is not dead text — an address opens.
+        val url = "https://example.test/build/42"
+        val text = "built: $url"
+        var opened: String? = null
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                CompositionLocalProvider(LocalUriHandler provides openedInto { opened = it }) {
+                    TerminalGrid(
+                        state = gridState(listOf(line(text))),
+                        onGridMeasured = { _, _ -> },
+                        linksEnabled = true,
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText(text)
+            .performFirstLinkClick { (it.item as? LinkAnnotation.Clickable)?.tag == "terminal-url:$url" }
+        compose.runOnIdle { assertEquals(url, opened) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun `a long soft-wrapped-off line still opens the address at the tapped character`() {
+        // `TerminalLineText` lays one line out with softWrap = false and clips it
+        // at the viewport: the address runs off the right edge, and what is
+        // visible of it must be the hit region for the whole address.
+        val url = "https://example.test/" + "segment/".repeat(24)
+        val text = "GET $url"
+        var opened: String? = null
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                CompositionLocalProvider(LocalUriHandler provides openedInto { opened = it }) {
+                    TerminalGrid(
+                        state = gridState(listOf(line(text))),
+                        onGridMeasured = { _, _ -> },
+                        linksEnabled = true,
+                    )
+                }
+            }
+        }
+        val node = compose.onNodeWithText(text)
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.runOnIdle {
+            node.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(layouts)
+        }
+        compose.waitForIdle()
+        val addressStart = layouts.first().getBoundingBox(text.indexOf(url))
+        assertTrue(addressStart.left >= 0f, "the address starts left of the line")
+        node.performTouchInput { click(Offset(addressStart.left + 1f, addressStart.center.y)) }
+        compose.runOnIdle { assertEquals(url, opened) }
+    }
+
+    private fun gridState(lines: List<TerminalSnapshotLine>) = TerminalUiState(
+        status = TerminalStatus.Connected,
+        session = TerminalSessionUi(loaded = true, active = true),
+        snapshot = TerminalEmulator().snapshot().copy(lines = lines),
+        fontSizeSp = 13,
+    )
+
+    private fun openedInto(onOpen: (String) -> Unit) = object : UriHandler {
+        override fun openUri(uri: String) = onOpen(uri)
+    }
 
     private fun View.terminalKeyboard(): TerminalKeyboardField? {
         if (this is TerminalKeyboardField) return this

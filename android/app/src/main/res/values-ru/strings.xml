@@ -453,6 +453,9 @@
     <string name="settings_models_machine_relay_ok">Релей активен</string>
     <string name="settings_models_machine_relay_down">Релей отключён</string>
     <string name="settings_models_machine_action_failed">Не удалось связаться с машиной.</string>
+    <string name="settings_models_collect_all">Перечитать все машины</string>
+    <string name="settings_models_collecting_all">Чтение…</string>
+    <string name="settings_models_collect_all_failed">Перечитать машины не удалось</string>
     <string name="settings_models_calls_section">Недавние вызовы</string>
     <string name="settings_models_calls_refresh">Обновить</string>
     <string name="settings_models_calls_empty">Для этой машины нет записей удалённых вызовов.</string>
@@ -1453,6 +1456,9 @@
     <string name="files_viewer_loading_file">Загрузка файла…</string>
     <string name="files_viewer_expand_error">Show full error</string>
     <string name="files_viewer_collapse_error">Collapse error</string>
+    <!-- Web `files.changes.expandError` / `files.changes.collapseError`: the 変更 tab's git error line, folded to one line. -->
+    <string name="files_changes_expand_error">Показать сообщение об ошибке целиком</string>
+    <string name="files_changes_collapse_error">Свернуть сообщение об ошибке</string>
     <string name="files_viewer_diff_unavailable">Изменения недоступны.</string>
     <string name="files_viewer_diff_unavailable_detail">Изменения недоступны: %1$s</string>
     <string name="files_viewer_read_failed">Не удалось прочитать файл.</string>

@@ -34,9 +34,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -264,14 +269,32 @@ private fun SessionTaskRow(
                         TaskStatusKind.DUE_NOW -> stringResource(R.string.tasks_due_now)
                         TaskStatusKind.NEXT_RUN -> stringResource(R.string.tasks_next_run, formatFutureRelativeTime(task.nextRunAt ?: now, now))
                     }
-                    // A held-up line is the web's warning colour, a variable it never defines: it reads in the foreground colour.
-                    Text(
-                        text = text,
-                        style = taskLineStyle,
-                        color = if (kind == TaskStatusKind.HELD_UP) tokens.fg else tokens.hint,
-                        // The tag inside the margin: the node is the line itself, not the 4 above it.
-                        modifier = Modifier.padding(top = 4.dp).testTag("task-status"),
-                    )
+                    // The line is a live region, so a state that changes is
+                    // said once (P6f). "Next run" is the one that also tells the
+                    // time: the drawn line keeps its countdown for the eye, but
+                    // the sentence a screen reader holds is the state alone — a
+                    // node whose text changed every minute would read the clock
+                    // aloud every minute.
+                    val countingDown = kind == TaskStatusKind.NEXT_RUN
+                    val spoken = if (countingDown) stringResource(R.string.tasks_status_next_run_live) else text
+                    Column(
+                        Modifier
+                            .padding(top = 4.dp)
+                            .testTag("task-status")
+                            .semantics(mergeDescendants = !countingDown) {
+                                liveRegion = LiveRegionMode.Polite
+                                if (countingDown) this.text = AnnotatedString(spoken)
+                            },
+                    ) {
+                        Text(
+                            text = text,
+                            style = taskLineStyle,
+                            // A held-up line is the web's warning colour, a variable it never defines: it reads in the foreground colour.
+                            color = if (kind == TaskStatusKind.HELD_UP) tokens.fg else tokens.hint,
+                            // The clock's number is drawn, not read.
+                            modifier = if (countingDown) Modifier.semantics { hideFromAccessibility() } else Modifier,
+                        )
+                    }
                 }
             }
             if (confirming) {

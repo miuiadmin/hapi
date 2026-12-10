@@ -14,11 +14,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -48,6 +43,7 @@ import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.components.rememberSpinnerTurns
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapiTokens
@@ -272,12 +268,8 @@ internal fun SendStatusIcon(phase: SendPhase, ink: Color) {
  */
 @Composable
 private fun SendingSpinner(modifier: Modifier, tint: Color) {
-    val turn by rememberInfiniteTransition(label = "send-spinner").animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
-        label = "send-spinner-turn",
-    )
+    // P6f: one turn a second, and a still ring under reduced motion.
+    val turn = rememberSpinnerTurns(label = "send-spinner")
     Icon(imageVector = HapiIcons.SendSpinner, contentDescription = null, tint = tint, modifier = modifier.rotate(turn))
 }
 

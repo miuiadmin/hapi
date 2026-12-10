@@ -208,7 +208,8 @@ fun BotLedgerSheet(
     val actionScope = rememberCoroutineScope()
 
     LaunchedEffect(viewModel, ledgerTick) {
-        viewModel.refreshNow(showLoading = state.bot == null && state.loading)
+        // A changed ledger reads the snapshot again and refetches the open items' logs the event named.
+        viewModel.onLedgerTick(showLoading = state.bot == null && state.loading)
     }
 
     LaunchedEffect(viewModel, state.notFound) {
@@ -655,6 +656,19 @@ private fun LedgerIdentity(bot: BotSummary, compact: Boolean) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        // Web puts the failure reason beside the state (`bot.state === 'failed'`): the hub's own words.
+        if (bot.state == "failed") {
+            bot.lastError?.takeIf { it.isNotBlank() }?.let { reason ->
+                Text(
+                    text = "· $reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.hapi.hint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("bot-ledger-last-error"),
+                )
+            }
+        }
     }
 }
 
@@ -1303,7 +1317,9 @@ private fun BotItemCardView(
                     .heightIn(min = 48.dp)
                     .clickable(role = Role.Button) {
                         expanded = !expanded
-                        if (expanded && eventsUi == null) onExpand()
+                        // Web `useBotItemEvents` refetches a stale log when its card opens; the ledger keeps no
+                        // staleness clock, so opening an item reads its log again — a tick can then refresh it.
+                        if (expanded) onExpand()
                     }
                     .semantics { stateDescription = expandedLabel }
                     .testTag("bot-item-expand-${item.number}")

@@ -433,6 +433,9 @@
     <string name="settings_models_machine_relay_ok">中継接続中</string>
     <string name="settings_models_machine_relay_down">中継切断</string>
     <string name="settings_models_machine_action_failed">マシンにアクセスできませんでした。</string>
+    <string name="settings_models_collect_all">すべてのマシンを再読み込み</string>
+    <string name="settings_models_collecting_all">読み込み中…</string>
+    <string name="settings_models_collect_all_failed">マシンの再読み込みに失敗しました</string>
     <string name="settings_models_calls_section">最近の呼び出し</string>
     <string name="settings_models_calls_refresh">更新</string>
     <string name="settings_models_calls_empty">このマシンのリモート呼び出し記録はありません。</string>
@@ -1432,6 +1435,9 @@
     <string name="files_viewer_loading_file">ファイルを読み込み中…</string>
     <string name="files_viewer_expand_error">エラー全文を表示</string>
     <string name="files_viewer_collapse_error">エラーを折りたたむ</string>
+    <!-- Web `files.changes.expandError` / `files.changes.collapseError`: the 変更 tab's git error line, folded to one line. -->
+    <string name="files_changes_expand_error">エラー全文を表示</string>
+    <string name="files_changes_collapse_error">エラーを折りたたむ</string>
     <string name="files_viewer_diff_unavailable">差分を取得できません。</string>
     <string name="files_viewer_diff_unavailable_detail">差分を取得できません：%1$s</string>
     <string name="files_viewer_read_failed">ファイルを読み取れませんでした。</string>

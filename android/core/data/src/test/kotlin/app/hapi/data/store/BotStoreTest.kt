@@ -17,9 +17,11 @@ import app.hapi.protocol.wire.UpdateBotRequest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 
 private class FakeBotApi : BotApi {
@@ -78,11 +80,33 @@ class BotStoreTest {
         store.updateBot("b1", UpdateBotRequest(paused = true))
         assertEquals("paused", assertIs<BotListState.Loaded>(store.bots.value).bots.single().state)
 
-        store.notifyLedgerChanged("b1")
+        store.notifyLedgerChanged("b1", "i1")
         assertEquals(1L, store.ledgerTicks.value["b1"])
+        assertEquals(setOf("i1"), store.takeLedgerItemIds("b1"))
 
         store.archiveBot("b1")
         assertEquals(listOf("b1"), api.archivedIds)
         assertEquals(0, assertIs<BotListState.Loaded>(store.bots.value).bots.size)
+    }
+
+    @Test
+    fun `a burst of item events raises one tick that names every item it saw`(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            // Both SSE pipes deliver the same event and one change arrives as a burst: one tick serves them all.
+            val store = BotStore(FakeBotApi(), scope, coalesceDelayMs = 1_000L)
+            store.notifyLedgerChanged("b1", "i1")
+            store.notifyLedgerChanged("b1", "i2")
+            store.notifyLedgerChanged("b2")
+            store.flushLedgerTicks()
+
+            assertEquals(1L, store.ledgerTicks.value["b1"])
+            assertEquals(1L, store.ledgerTicks.value["b2"])
+            assertEquals(setOf("i1", "i2"), store.takeLedgerItemIds("b1"))
+            assertTrue(store.takeLedgerItemIds("b1").isEmpty(), "the open ledger takes a tick's items once")
+            assertTrue(store.takeLedgerItemIds("b2").isEmpty(), "a bot-level change names no item")
+        } finally {
+            scope.cancel()
+        }
     }
 }

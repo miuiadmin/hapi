@@ -10,6 +10,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -155,6 +155,10 @@ fun FilesScreen(
     header: ChatHeaderUi? = null,
     /** Web `handleAddFileToComposer`: the path goes into the conversation's composer and the page returns to it; null hides the row. */
     onAddFileToComposer: ((path: String) -> Unit)? = null,
+    /** The hub this session lives on: the scroll memory's key is hub + session + tab (null keeps no places). */
+    hubUrl: String? = null,
+    /** Web `hapi-dir-scroll-<sessionId>:<tab>` twin: where each of the three lists was left. */
+    scrollMemory: FilesListScrollMemory = FilesListScrollMemory.shared,
 ) {
     DisposableEffect(viewModel) {
         viewModel.start()
@@ -196,6 +200,11 @@ fun FilesScreen(
         }
     }
 
+    // Hub + session, once: each list's own key adds its tab. A fixture body
+    // (no hub) keeps no places, as the web keeps none without a session.
+    val scrollKeys = remember(hubUrl, viewModel.sessionId, scrollMemory) {
+        hubUrl?.let { FilesListScrollKeys(memory = scrollMemory, hubUrl = it, sessionId = viewModel.sessionId) }
+    }
     FilesPage(
         header = header,
         tab = tab,
@@ -214,6 +223,7 @@ fun FilesScreen(
         onToggle = viewModel::toggleDirectory,
         onDownload = viewModel::downloadFile,
         onAddFileToComposer = onAddFileToComposer,
+        scrollKeys = scrollKeys,
         modifier = modifier,
     )
 }
@@ -242,11 +252,15 @@ internal fun FilesPage(
     onDownload: (path: String, fileName: String) -> Unit,
     onAddFileToComposer: ((path: String) -> Unit)?,
     modifier: Modifier = Modifier,
+    /** Where each list was left (web `hapi-dir-scroll-<sessionId>:<tab>`); null keeps no places. */
+    scrollKeys: FilesListScrollKeys? = null,
 ) {
-    // Each list keeps its own place while the page lives (web `hapi-dir-scroll-{sessionId}:{tab}`).
-    val changesListState = rememberLazyListState()
-    val browseListState = rememberLazyListState()
-    val searchListState = rememberLazyListState()
+    // Each list keeps its own place, and keeps it across remounts — the wide
+    // workspace's panel swaps this page for a file viewer and back, which used to
+    // land every list at the top (web `files.tsx` restores the entry on mount).
+    val changesListState = rememberFilesListState(scrollKeys, scrollKeys?.key(FilesTab.CHANGES))
+    val browseListState = rememberFilesListState(scrollKeys, scrollKeys?.key(FilesTab.DIRECTORIES))
+    val searchListState = rememberFilesListState(scrollKeys, scrollKeys?.searchKey())
 
     // One file menu at a time (web keeps a page-level menu singleton), opened where the finger was.
     var menu by remember { mutableStateOf<FileMenu?>(null) }
@@ -1023,10 +1037,21 @@ private fun Notice(text: String) {
     }
 }
 
-/** The line git's refusals are written in (`border-b bg-amber-500/10 px-3 py-2 text-xs text-[var(--app-hint)]`). */
+/**
+ * The line git's refusals are written in (`border-b bg-amber-500/10 px-3 py-2
+ * text-xs text-[var(--app-hint)]`), folded: web `ExpandableErrorMessage` in the
+ * changes list (`files.tsx` above the sections) keeps the message to one
+ * truncated line — whitespace collapsed, 160 graphemes, an ellipsis — and shows
+ * it whole on a tap, folding it back on the next. A message short enough to fit
+ * is left alone and takes no tap, as the web's plain branch does.
+ */
 @Composable
 private fun ErrorLine(message: String) {
     val tokens = MaterialTheme.hapiTokens
+    // A new message folds again: the expansion belongs to what was shown.
+    val preview = remember(message) { fileErrorPreview(message) }
+    var expanded by remember(message) { mutableStateOf(false) }
+    val toggle = stringResource(if (expanded) R.string.files_changes_collapse_error else R.string.files_changes_expand_error)
     Box(
         Modifier
             .testTag("files-error-line")
@@ -1038,7 +1063,22 @@ private fun ErrorLine(message: String) {
             .background(HapiPalette.amber500.copy(alpha = 0.10f))
             .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 9.dp),
     ) {
-        Text(text = message, style = MaterialTheme.typography.bodySmall, color = tokens.hint)
+        Text(
+            text = if (expanded || preview == null) message else preview,
+            style = MaterialTheme.typography.bodySmall,
+            color = tokens.hint,
+            maxLines = if (!expanded && preview != null) 1 else Int.MAX_VALUE,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(
+                    if (preview != null) {
+                        Modifier.clickable(onClickLabel = toggle, role = Role.Button) { expanded = !expanded }
+                    } else {
+                        Modifier
+                    },
+                ),
+        )
     }
 }
 

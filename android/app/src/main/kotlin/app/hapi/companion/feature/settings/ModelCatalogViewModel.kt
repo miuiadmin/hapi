@@ -39,6 +39,10 @@ data class ModelCatalogScreenState(
     val discoveringSourceId: String? = null,
     val machineBusy: MachineBusyAction? = null,
     val machineError: Pair<String, String>? = null,
+    /** Web `mutations.recollectAll.isPending`: every machine is being asked for its list. */
+    val recollectingAll: Boolean = false,
+    /** Web `readAllError`: why reading every machine again did not work. */
+    val recollectAllError: String? = null,
     val selectedCallsMachineId: String? = null,
     val callsByMachine: Map<String, ModelCallsAuditState> = emptyMap(),
 )
@@ -70,17 +74,7 @@ class ModelCatalogViewModel(
         try {
             val response = api.getModelCatalog()
             mutableState.update { cur ->
-                val defaultMachine = cur.selectedCallsMachineId
-                    ?.takeIf { id -> response.machines.any { it.machineId == id } }
-                    ?: response.machines.firstOrNull { it.gone != true }?.machineId
-                    ?: response.machines.firstOrNull()?.machineId
-                cur.copy(
-                    loading = false,
-                    refreshing = false,
-                    status = response,
-                    loadError = null,
-                    selectedCallsMachineId = defaultMachine,
-                )
+                withStatus(cur.copy(loading = false, refreshing = false, loadError = null), response)
             }
         } catch (c: CancellationException) {
             throw c
@@ -93,6 +87,15 @@ class ModelCatalogViewModel(
                 )
             }
         }
+    }
+
+    /** The status, with the recent-calls machine kept when the new list still has it (web `models.tsx`). */
+    private fun withStatus(cur: ModelCatalogScreenState, response: ModelCatalogStatusResponse): ModelCatalogScreenState {
+        val defaultMachine = cur.selectedCallsMachineId
+            ?.takeIf { id -> response.machines.any { it.machineId == id } }
+            ?: response.machines.firstOrNull { it.gone != true }?.machineId
+            ?: response.machines.firstOrNull()?.machineId
+        return cur.copy(status = response, selectedCallsMachineId = defaultMachine)
     }
 
     fun toggleModelShown(modelId: String, shown: Boolean) {
@@ -183,6 +186,31 @@ class ModelCatalogViewModel(
     fun recollectMachine(machineId: String) {
         runMachineAction(machineId, MachineBusyAction.Kind.RECOLLECT) {
             api.recollectModelCatalogMachine(machineId)
+        }
+    }
+
+    /**
+     * Reads every online machine again (web `mutations.recollectAll`): the page
+     * shows the read as pending until the whole fleet has answered, and a
+     * failure is the page's own error line rather than a machine's.
+     */
+    fun recollectAll() {
+        if (mutableState.value.recollectingAll) return
+        mutableState.update { it.copy(recollectingAll = true, recollectAllError = null) }
+        scope.launch {
+            try {
+                val updated = api.recollectModelCatalog()
+                mutableState.update { cur -> withStatus(cur.copy(recollectingAll = false), updated) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                mutableState.update {
+                    it.copy(
+                        recollectingAll = false,
+                        recollectAllError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                    )
+                }
+            }
         }
     }
 

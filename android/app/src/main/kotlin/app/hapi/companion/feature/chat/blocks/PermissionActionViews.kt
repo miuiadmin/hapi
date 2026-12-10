@@ -1,10 +1,5 @@
 package app.hapi.companion.feature.chat.blocks
 
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -40,6 +35,7 @@ import app.hapi.companion.feature.chat.PermissionAction
 import app.hapi.companion.feature.chat.PermissionRowOverride
 import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.companion.feature.sessions.words
+import app.hapi.companion.ui.components.rememberSpinnerTurns
 import app.hapi.protocol.chat.ChatToolCall
 import app.hapi.protocol.catalog.Flavors
 import app.hapi.protocol.wire.AgentStatePermissionOption
@@ -278,12 +274,9 @@ private fun PermissionRowButton(label: String, tone: AnswerTone, onItsWire: Bool
 /** Web `components/Spinner.tsx` at `sm` — 16px, a ring at a quarter's opacity and an arc at three quarters — turning once a second (`animate-spin`); a question's Submit pill shows it too. */
 @Composable
 internal fun PageSpinner(tint: Color, modifier: Modifier = Modifier) {
-    val turn by rememberInfiniteTransition(label = "page-spinner").animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1000, easing = LinearEasing)),
-        label = "page-spinner-turn",
-    )
+    // P6f: one turn a second, and no transition at all when the device asks
+    // for reduced motion (the ring then simply stands still).
+    val turn = rememberSpinnerTurns(label = "page-spinner")
     Icon(imageVector = HapiIcons.Spinner, contentDescription = null, tint = tint, modifier = modifier.rotate(turn))
 }
 

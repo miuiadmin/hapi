@@ -178,6 +178,8 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.cancellation.CancellationException
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiMotion
+import app.hapi.companion.ui.components.ProvideReducedMotion
+import app.hapi.companion.ui.components.rememberReducedMotion
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 
@@ -496,6 +498,27 @@ fun HapiNavigation() {
     // The file open inside the third column (web: `files` ⇄ `file` in the same
     // panel `<aside>`), never a full-pane route.
     var widePreview by remember { mutableStateOf<WideFilesPanelPreview?>(null) }
+    // The wide workspace's rails, dragged (web `useSidebarResize`: 280–600 for the
+    // session rail, 320–900 for the files panel). The width lives here, above the
+    // layout, so a window resize does not lose it, and is written to DataStore
+    // once per gesture — the web writes localStorage when the drag ends too, and
+    // app-wide rather than per hub.
+    val paneWidthContext = LocalContext.current.applicationContext
+    val paneWidthPrefs = remember(paneWidthContext) {
+        app.hapi.companion.di.WidePaneWidthPrefs(paneWidthContext.hapiDataStore)
+    }
+    val paneWidths = remember(paneWidthPrefs) {
+        app.hapi.companion.feature.home.WidePaneWidthsState(
+            onPersist = { side, widthDp ->
+                navigationScope.launch { paneWidthPrefs.setWidth(side, widthDp) }
+            },
+        )
+    }
+    LaunchedEffect(paneWidths, paneWidthPrefs) {
+        // What was dragged last time; absent widths keep the breakpoint's pair.
+        paneWidthPrefs.sidebarWidth.first()?.let { paneWidths.restore(app.hapi.companion.feature.home.WidePaneSide.SIDEBAR, it) }
+        paneWidthPrefs.filesPanelWidth.first()?.let { paneWidths.restore(app.hapi.companion.feature.home.WidePaneSide.FILES_PANEL, it) }
+    }
     LaunchedEffect(openChatId, wideFilesAvailable, currentRoute) {
         if (!wideFilesAvailable || currentRoute != Routes.CHAT || wideFilesSessionId != openChatId) {
             wideFilesSessionId = null
@@ -526,14 +549,18 @@ fun HapiNavigation() {
         app.hapi.companion.feature.home.isWideFilesPanelAvailable(screenWidthDp),
     )
     val navHostSlot = remember { movableContentOf<Modifier> { navModifier ->
+    // P6f: the device's "Remove animations" reaches every page below this
+    // point through LocalReducedMotion; a push then lands in one frame.
+    ProvideReducedMotion {
+    val reduced = rememberReducedMotion()
     NavHost(
         navController = navController,
         startDestination = startDestination,
         modifier = navModifier,
-        enterTransition = { HapiMotion.pushEnter() },
-        exitTransition = { HapiMotion.pushExit() },
-        popEnterTransition = { HapiMotion.popEnter() },
-        popExitTransition = { HapiMotion.popExit() },
+        enterTransition = { HapiMotion.pushEnter(reduced) },
+        exitTransition = { HapiMotion.pushExit(reduced) },
+        popEnterTransition = { HapiMotion.popEnter(reduced) },
+        popExitTransition = { HapiMotion.popExit(reduced) },
     ) {
         composable(Routes.SHARE, arguments = listOf(navArgument("requestId") { type = NavType.StringType })) { entry ->
             val batch = shares.find { it.id == entry.arguments?.getString("requestId") } ?: return@composable
@@ -1074,6 +1101,7 @@ fun HapiNavigation() {
             FilesScreen(
                 viewModel = holder.viewModel,
                 header = chatHeader,
+                hubUrl = hubGraph.hubUrl,
                 onAddFileToComposer = chatModel?.let { model ->
                     { path ->
                         // The page hands the reference as the web writes it (`formatFileReference`: the path in backticks).
@@ -1410,6 +1438,7 @@ fun HapiNavigation() {
     }
     }
     }
+    }
     val wideHubGraph = activeHubGraph
     if (wideSettingsCategory != null && wideHubGraph != null && wideHubGraph.hubUrl == wideHubUrl) {
         var isOwner by remember(wideHubGraph) { mutableStateOf(false) }
@@ -1468,6 +1497,7 @@ fun HapiNavigation() {
         BackHandler(enabled = panelPreview != null) { widePreview = null }
         app.hapi.companion.feature.home.WideWorkspaceScaffold(
             screenWidthDp = screenWidthDp,
+            widths = paneWidths,
             sidebar = {
                 // Keyed on the graph: a hub swap rebuilds the whole sidebar
                 // list, its open menu and any export dialog with it, so the
@@ -1536,6 +1566,7 @@ fun HapiNavigation() {
                             FilesScreen(
                                 viewModel = panelFilesHolder.viewModel,
                                 header = chatHeader,
+                                hubUrl = wideHubGraph.hubUrl,
                                 onAddFileToComposer = chatVm?.let { model ->
                                     { path -> model.insertComposerText(path) }
                                 },

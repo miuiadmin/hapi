@@ -64,12 +64,25 @@ class BotStore(
     private val mutableBots = MutableStateFlow<BotListState>(BotListState.Loading)
     val bots: StateFlow<BotListState> = mutableBots.asStateFlow()
 
-    /** Bumps per `botId` on `bot-items-changed` SSE or local mutations. */
+    /** Bumps per `botId` on `bot-items-changed` SSE, once per coalescing window. */
     private val mutableLedgerTicks = MutableStateFlow<Map<String, Long>>(emptyMap())
     val ledgerTicks: StateFlow<Map<String, Long>> = mutableLedgerTicks.asStateFlow()
 
+    /**
+     * The ledger window's pending work (web `queueBotLedgerInvalidation`): which
+     * bots changed, and which item's log each change named. Guarded by
+     * [ledgerLock] — both SSE pipes deliver the same event.
+     */
+    private val ledgerLock = Any()
+    private val pendingLedgerBots = mutableSetOf<String>()
+    private val pendingItemIds = mutableMapOf<String, MutableSet<String>>()
+
+    /** Item ids the tick last published for each bot, until the open ledger takes them. */
+    private val tickItemIds = mutableMapOf<String, Set<String>>()
+
     private var scheduledJob: Job? = null
     private var refreshJob: Job? = null
+    private var ledgerJob: Job? = null
 
     suspend fun refresh() {
         try {
@@ -100,10 +113,48 @@ class BotStore(
         refreshJob = scope.launch { refresh() }
     }
 
-    fun notifyLedgerChanged(botId: String) {
-        mutableLedgerTicks.update { current ->
-            current + (botId to ((current[botId] ?: 0L) + 1L))
+    /**
+     * A bot's ledger changed (`bot-items-changed`), naming the item whose log
+     * moved when the change is one ([itemId]; web `queueBotLedgerInvalidation`).
+     * Bursts are coalesced over [coalesceDelayMs]: both SSE pipes deliver the
+     * same event, and one change arrives as a burst.
+     */
+    fun notifyLedgerChanged(botId: String, itemId: String? = null) {
+        synchronized(ledgerLock) {
+            pendingLedgerBots += botId
+            if (itemId != null) pendingItemIds.getOrPut(botId) { linkedSetOf() } += itemId
+            if (ledgerJob?.isActive == true) return
+            ledgerJob = scope.launch {
+                delay(coalesceDelayMs)
+                flushLedgerTicks()
+            }
         }
+    }
+
+    /**
+     * Publishes what the ledger window accumulated now (web
+     * `flushBotInvalidations`): one tick per changed bot, and the item ids it
+     * named for the open ledger to refetch. A bot-level change names none.
+     */
+    fun flushLedgerTicks() {
+        synchronized(ledgerLock) {
+            if (pendingLedgerBots.isEmpty()) return
+            val current = mutableLedgerTicks.value
+            mutableLedgerTicks.value = current + pendingLedgerBots.associateWith { (current[it] ?: 0L) + 1L }
+            pendingLedgerBots.forEach { botId -> tickItemIds[botId] = pendingItemIds[botId]?.toSet() ?: emptySet() }
+            pendingLedgerBots.clear()
+            pendingItemIds.clear()
+            ledgerJob = null
+        }
+    }
+
+    /**
+     * The item ids the last tick for [botId] named, taken once: the open ledger
+     * refetches exactly those logs (web `ledgerItemIds`). Empty when the change
+     * was the bot's or its lists', not one item's log.
+     */
+    fun takeLedgerItemIds(botId: String): Set<String> = synchronized(ledgerLock) {
+        tickItemIds.remove(botId) ?: emptySet()
     }
 
     suspend fun createBot(request: CreateBotRequest): BotSummary {

@@ -23,6 +23,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 
 class BotLedgerStateTest {
@@ -233,6 +234,45 @@ class BotLedgerStateTest {
         }
     }
 
+    @Test
+    fun `an item ledger tick refreshes that item's log and keeps the pending patch on top`() = runTest {
+        val gateway = Gateway(itemA, itemB)
+        val vm = BotLedgerViewModel(bot.id, gateway, backgroundScope)
+        vm.refreshNow()
+        vm.loadItemEvents(itemA.id)
+        vm.loadItemEvents(itemB.id)
+        vm.state.first { current ->
+            current.eventsByItem.keys == setOf(itemA.id, itemB.id) && current.eventsByItem.values.none { it.loading }
+        }
+        assertEquals(listOf(itemA.id, itemB.id), gateway.eventReads)
+
+        // The hub says item A's log moved while A's patch has not come back yet.
+        gateway.itemIds = setOf(itemA.id)
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        gateway.beforePatch = { _, _ ->
+            started.complete(Unit)
+            release.await()
+        }
+        val patch = async { vm.patchItem(itemA.id, markDone) }
+        started.await()
+
+        vm.onLedgerTick()
+        advanceUntilIdle()
+
+        // Only the item the event named is read again; B's log is left alone.
+        assertEquals(listOf(itemA.id, itemB.id, itemA.id), gateway.eventReads)
+        // The optimistic patch still rides on top of the older snapshot the tick read.
+        assertEquals("done", vm.state.value.items.first { it.id == itemA.id }.status)
+        assertTrue(itemA.id in vm.state.value.busyItems)
+
+        release.complete(Unit)
+        assertTrue(patch.await())
+        assertEquals("done", gateway.items.first { it.id == itemA.id }.status)
+        assertTrue(vm.state.value.busyItems.isEmpty())
+        assertNull(vm.state.value.actionError)
+    }
+
     private class Gateway(vararg initialItems: BotItem) : BotLedgerGateway {
         var items = initialItems.toList()
         val patchCalls = mutableListOf<String>()
@@ -241,11 +281,21 @@ class BotLedgerStateTest {
         var beforePatch: suspend (String, UpdateBotItemRequest) -> Unit = { _, _ -> }
         var create: suspend (CreateBotItemRequest) -> Unit = { throw IOException("Create rejected") }
 
+        /** The item ids the last ledger tick named (web `ledgerItemIds`). */
+        var itemIds: Set<String> = emptySet()
+
+        /** Every item whose log was read, in order. */
+        val eventReads = mutableListOf<String>()
+
         override suspend fun getBot(botId: String) = readBot()
         override suspend fun listItems(botId: String) = readItems()
         override suspend fun getNeedsYou(botId: String) = emptyList<NeedsYouEntry>()
         override suspend fun listWorkers(botId: String) = emptyList<BotWorker>()
-        override suspend fun listItemEvents(botId: String, itemId: String) = emptyList<BotItemEvent>()
+        override suspend fun listItemEvents(botId: String, itemId: String): List<BotItemEvent> {
+            eventReads += itemId
+            return emptyList()
+        }
+        override fun takeLedgerItemIds(botId: String): Set<String> = itemIds
         override suspend fun createItem(botId: String, request: CreateBotItemRequest) = create(request)
         override suspend fun archiveBot(botId: String) = Unit
         override suspend fun updatePaused(botId: String, paused: Boolean) = bot.copy(state = if (paused) "paused" else "active")

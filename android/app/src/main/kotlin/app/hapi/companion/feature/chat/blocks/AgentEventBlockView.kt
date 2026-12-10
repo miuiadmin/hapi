@@ -28,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
@@ -38,6 +39,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.rememberMessageTimestamp
 import app.hapi.companion.ui.components.FitCentered
@@ -107,10 +109,16 @@ fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
                     // summary under it is not part of it); its 8px of padding
                     // above is in the button's reach, since the row can be one
                     // 16px line.
+                    // What TalkBack says of the fold: the app's own words, so
+                    // it is said in the reader's language (P6f; it was the
+                    // English "Expanded"/"Collapsed" for every locale).
+                    val foldState = stringResource(
+                        if (expanded) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed,
+                    )
                     val header = if (compact.hasSummary) {
                         Modifier
                             .clickable(role = Role.Button) { expanded = !expanded }
-                            .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" }
+                            .semantics { stateDescription = foldState }
                             .testTag("compaction-header-${block.id}")
                     } else {
                         Modifier.testTag("compaction-header-${block.id}")

@@ -8,11 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.text.format.DateUtils
 import android.widget.Toast
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -133,6 +129,9 @@ import app.hapi.companion.ui.components.HapiActionMenuGap
 import app.hapi.companion.ui.components.HapiActionMenuHeading
 import app.hapi.companion.ui.components.HapiActionMenuItem
 import app.hapi.companion.ui.components.HapiBottomSheet
+import app.hapi.companion.ui.components.rememberLoopFraction
+import app.hapi.companion.ui.components.rememberPulseAlpha
+import app.hapi.companion.ui.components.rememberSpinnerTurns
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
@@ -1504,13 +1503,9 @@ private fun Chevron(collapsed: Boolean) {
  */
 @Composable
 private fun breathingAlpha(): Float {
-    val alpha by rememberInfiniteTransition(label = "pulse").animateFloat(
-        initialValue = 1f,
-        targetValue = 0.5f,
-        animationSpec = infiniteRepeatable(tween(1_000), RepeatMode.Reverse),
-        label = "pulse-alpha",
-    )
-    return alpha
+    // P6f: the pulse stops (the dot simply holds its colour) when the device
+    // asks for reduced motion.
+    return rememberPulseAlpha(label = "pulse", easing = FastOutSlowInEasing)
 }
 
 /** A dot that breathes: the in-progress section's, and its buckets'. */
@@ -2048,12 +2043,9 @@ private fun SessionRowHeaderLine(
                 val activity = stringResource(
                     if (row.presence == SessionPresence.Working) R.string.sessions_presence_running else R.string.sessions_presence_background,
                 )
-                val angle by rememberInfiniteTransition(label = "session-activity").animateFloat(
-                    initialValue = 0f,
-                    targetValue = 360f,
-                    animationSpec = infiniteRepeatable(tween(2_000), RepeatMode.Restart),
-                    label = "session-activity-spin",
-                )
+                // P6f: the turn is skipped under reduced motion; the glyph
+                // and its description still say the session is running.
+                val angle = rememberSpinnerTurns(label = "session-activity", periodMillis = 2_000)
                 Icon(
                     imageVector = HapiIcons.Loader,
                     contentDescription = activity,
@@ -2090,12 +2082,8 @@ private fun SessionRowHeaderLine(
 @Composable
 private fun ModelErrorDot() {
     val amber = HapiPalette.amber500
-    val progress by rememberInfiniteTransition(label = "model-error").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1_000), RepeatMode.Restart),
-        label = "model-error-ping",
-    )
+    // P6f: the halo ping is a loop like any other — at rest it is the dot alone.
+    val progress = rememberLoopFraction(label = "model-error", periodMillis = 1_000)
     val label = stringResource(R.string.sessions_item_model_error)
     Box(
         Modifier
@@ -2311,12 +2299,9 @@ private fun JobBar(fraction: Float?, color: Color, modifier: Modifier = Modifier
         // The web's stripes: the color at 38%, cut by faint diagonal bands of
         // the canvas — an 8px tile whose middle third is a band, at −45° —
         // drifting its own width every five seconds.
-        val offset by rememberInfiniteTransition(label = "job-stripes").animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(5_000), RepeatMode.Restart),
-            label = "job-stripes-offset",
-        )
+        // P6f: the stripes hold still under reduced motion (offset 0: the
+        // bands drawn where the tile starts).
+        val offset = rememberLoopFraction(label = "job-stripes", periodMillis = 5_000)
         val canvas = MaterialTheme.hapiTokens.bg
         modifier.drawWithCache {
             val bar = Path().apply { addRoundRect(RoundRect(Rect(Offset.Zero, size), CornerRadius(size.height / 2))) }

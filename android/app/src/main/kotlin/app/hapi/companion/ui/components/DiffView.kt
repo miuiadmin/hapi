@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -199,14 +201,24 @@ fun DiffView(
  * Full-screen virtualized diff viewer for [app.hapi.companion.feature.files.FileViewerScreen].
  * Renders all [files] inside a single viewport-sized [LazyColumn] with zero
  * `IntrinsicSize.Max` measurement passes.
+ *
+ * [listState] is the caller's own (web `file.tsx` restores the page's scroller
+ * from `sessionStorage` once the diff has parsed): the diff body is a list like
+ * the source view's, so it keeps a place of its own. Null keeps the list
+ * stateless, for a diff drawn as a specimen.
  */
 @Composable
 internal fun VirtualizedDiffList(
     files: List<DiffFile>,
     modifier: Modifier = Modifier,
+    listState: LazyListState? = null,
 ) {
     val colors = MaterialTheme.hapi
     val codeWrap = LocalCodeWrap.current
+    // Both branches below are one list: the state is called unconditionally so
+    // the wrap switch moves the rows, not the reader's place.
+    val fallbackListState = rememberLazyListState()
+    val state = listState ?: fallbackListState
     val items = remember(files, colors) {
         buildList<DiffListEntry> {
             for ((fileIndex, file) in files.withIndex()) {
@@ -224,6 +236,7 @@ internal fun VirtualizedDiffList(
 
     if (codeWrap.wrap) {
         LazyColumn(
+            state = state,
             modifier = modifier
                 .fillMaxSize()
                 .clip(RoundedCornerShape(12.dp))
@@ -264,6 +277,7 @@ internal fun VirtualizedDiffList(
                     .horizontalScroll(hScroll),
             ) {
                 LazyColumn(
+                    state = state,
                     modifier = Modifier
                         .width(contentWidth)
                         .fillMaxHeight(),

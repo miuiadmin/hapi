@@ -27,6 +27,10 @@ class ModelCatalogStringsTest {
         "model_catalog_reason_started_before_catalog" to "modelCatalog.reason.startedBeforeCatalog",
         "model_catalog_reason_model_missing" to "modelCatalog.reason.modelMissing",
         "new_session_model_not_listed" to "newSession.claudeModel.notListed",
+        // The page's "read every machine again": the button, what it says while it reads, and its failure.
+        "settings_models_collect_all" to "modelCatalog.recollectAll",
+        "settings_models_collecting_all" to "modelCatalog.recollectingAll",
+        "settings_models_collect_all_failed" to "modelCatalog.readAllError",
     )
 
     /** Sentences the web may not have written yet: compared only where the web has them. */

@@ -31,6 +31,21 @@ data class TerminalExitInfo(val code: Int?, val signal: String?)
  */
 internal const val TERMINAL_EXIT_RETURN_DELAY_MS = 700L
 
+/**
+ * Web `TERMINAL_READY_TIMEOUT_MS` (`useTerminalSocket.ts:5`): how long a
+ * `terminal:create` may go unanswered — the hub accepting the namespace and then
+ * never (or refusing to) open the PTY leaves the screen on "Connecting…"
+ * forever without it.
+ */
+internal const val TERMINAL_READY_TIMEOUT_MS = 15_000L
+
+/**
+ * The sentence the timed-out wait reports (web parity, `useTerminalSocket.ts:167`).
+ * The banner shows the app's translation of this same state — see
+ * `terminal_startup_timeout`.
+ */
+internal const val TERMINAL_STARTUP_TIMEOUT_MESSAGE = "Terminal startup timed out."
+
 /** Session-side gating for the terminal route (web `useSession` + support check). */
 data class TerminalSessionUi(
     /** False while the detail has not loaded — the screen shows no banners yet. */
@@ -105,6 +120,9 @@ interface TerminalFontPrefs {
  *   shows the exited banner for [EXIT_RETURN_DELAY_MS], then hands the screen
  *   back to the chat — the web's `EXIT_NAVIGATION_DELAY_MS` timer, kept in the
  *   view model so a Retry inside that window cancels it.
+ * - A `terminal:create` the hub never answers is the web's
+ *   [TERMINAL_READY_TIMEOUT_MS] deadline: the app waits those 15 s on
+ *   "Connecting…" and then reports the timeout, with Retry already on screen.
  */
 class TerminalViewModel(
     val sessionId: String,
@@ -151,6 +169,14 @@ class TerminalViewModel(
 
     /** Pending web `exitNavTimerRef`: one exit timer per screen. */
     private var exitReturnJob: Job? = null
+
+    /**
+     * Pending web `readyTimerRef`: armed by every `terminal:create`, cancelled by
+     * `terminal:ready`, by any error or disconnect, and by a retry — so a hub
+     * that takes the socket and then never opens the PTY surfaces an error
+     * instead of a screen that waits forever.
+     */
+    private var readyTimeoutJob: Job? = null
 
     private var lastCols: Int? = null
     private var lastRows: Int? = null
@@ -277,9 +303,11 @@ class TerminalViewModel(
                 }
                 state.update { it.copy(status = TerminalStatus.Connecting, exitInfo = null) }
                 gateway.createTerminal(terminalId, lastCols ?: TerminalEmulator.DEFAULT_COLS, lastRows ?: TerminalEmulator.DEFAULT_ROWS)
+                scheduleReadyTimeout()
             }
             is TerminalGatewayEvent.Ready -> {
                 if (event.terminalId != terminalId) return
+                cancelReadyTimeout()
                 state.update { it.copy(status = TerminalStatus.Connected, exitInfo = null) }
             }
             is TerminalGatewayEvent.Output -> {
@@ -290,6 +318,7 @@ class TerminalViewModel(
             }
             is TerminalGatewayEvent.Exit -> {
                 if (event.terminalId != terminalId) return
+                cancelReadyTimeout()
                 // Same marker text the web route writes into xterm.
                 emulator.write(
                     "\r\n[process exited" +
@@ -306,11 +335,15 @@ class TerminalViewModel(
             }
             is TerminalGatewayEvent.TerminalError -> {
                 if (event.terminalId != terminalId) return
+                cancelReadyTimeout()
                 state.update { it.copy(status = TerminalStatus.Error(event.message)) }
             }
-            is TerminalGatewayEvent.ConnectError ->
+            is TerminalGatewayEvent.ConnectError -> {
+                cancelReadyTimeout()
                 state.update { it.copy(status = TerminalStatus.Error(event.message)) }
+            }
             is TerminalGatewayEvent.Disconnected -> {
+                cancelReadyTimeout()
                 // closingByUser disconnects map to idle (web: 'io client disconnect').
                 if (closingByUser) {
                     state.update { it.copy(status = TerminalStatus.Idle) }
@@ -341,8 +374,10 @@ class TerminalViewModel(
     private fun handleRetry() {
         val session = state.value.session
         if (!session.loaded || !session.active || !session.supported || lastCols == null) return
-        // Web clears its exit timer whenever the socket is connecting/connected.
+        // Web clears its exit timer whenever the socket is connecting/connected,
+        // and its ready timer on the re-create below.
         cancelExitReturn()
+        cancelReadyTimeout()
         state.update { it.copy(status = TerminalStatus.Connecting, exitInfo = null) }
         if (gateway.isConnected) {
             // Socket still live (retry after terminal:exit): re-create directly.
@@ -352,6 +387,7 @@ class TerminalViewModel(
                 publishSnapshot()
             }
             gateway.createTerminal(terminalId, lastCols!!, lastRows!!)
+            scheduleReadyTimeout()
         } else {
             connectStarted = true
             gateway.connect()
@@ -373,6 +409,7 @@ class TerminalViewModel(
     private fun beginConnect() {
         connectStarted = true
         cancelExitReturn()
+        cancelReadyTimeout()
         state.update { it.copy(status = TerminalStatus.Connecting, exitInfo = null) }
         gateway.connect()
     }
@@ -382,7 +419,31 @@ class TerminalViewModel(
         gateway.disconnect()
         closingByUser = false
         cancelExitReturn()
+        cancelReadyTimeout()
         state.update { it.copy(status = TerminalStatus.Idle) }
+    }
+
+    /**
+     * Web `emitCreate`'s `readyTimerRef`: a `terminal:create` that is never
+     * answered (`terminal:ready` never lands) reports the timeout instead of
+     * waiting forever — the hub can take the namespace and then stall or refuse
+     * to open the PTY.
+     */
+    private fun scheduleReadyTimeout() {
+        cancelReadyTimeout()
+        readyTimeoutJob = scope.launch {
+            delay(TERMINAL_READY_TIMEOUT_MS)
+            // Still waiting for the PTY: Ready, an error, a retry, or leaving the
+            // screen cancelled this job, and a late timer must not overwrite a
+            // terminal that came up in the meantime.
+            if (state.value.status != TerminalStatus.Connecting) return@launch
+            state.update { it.copy(status = TerminalStatus.Error(TERMINAL_STARTUP_TIMEOUT_MESSAGE)) }
+        }
+    }
+
+    private fun cancelReadyTimeout() {
+        readyTimeoutJob?.cancel()
+        readyTimeoutJob = null
     }
 
     /** Web `exitNavTimerRef.current = setTimeout(goBack, EXIT_NAVIGATION_DELAY_MS)`. */

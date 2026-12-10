@@ -257,14 +257,28 @@ private fun BotRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            text = bot.name,
-            fontSize = 14.sp,
-            color = tokens.fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = bot.name,
+                fontSize = 14.sp,
+                color = tokens.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            // Web keeps the failure reason on the row's `title`; a phone has no hover, so it is a line of its own.
+            if (bot.state == "failed") {
+                bot.lastError?.takeIf { it.isNotBlank() }?.let { reason ->
+                    Text(
+                        text = reason,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.hapi.hint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("bot-row-error-${bot.id}"),
+                    )
+                }
+            }
+        }
         Text(
             text = statusText,
             fontSize = 11.sp,

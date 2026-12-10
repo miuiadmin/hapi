@@ -59,6 +59,7 @@ class BotsUiTest {
             agent = "claude",
             homeChatSessionId = null,
             state = "failed",
+            lastError = "spawn failed",
             machineOnline = true,
         )
 
@@ -77,6 +78,10 @@ class BotsUiTest {
         compose.waitForIdle()
         compose.onNodeWithText("Release Manager").assertIsDisplayed()
         compose.onNodeWithText("3").assertIsDisplayed()
+        // The failure reason the hub sent is on the row, and only on the row of a failed bot.
+        compose.onNodeWithTag("bot-row-error-b2").assertIsDisplayed()
+        compose.onNodeWithText("spawn failed").assertIsDisplayed()
+        compose.onNodeWithTag("bot-row-error-b1").assertDoesNotExist()
         compose.onNodeWithTag("bot-row-b1").performClick()
         assertEquals(listOf("s1"), opened)
 

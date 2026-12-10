@@ -34,6 +34,7 @@ import androidx.navigation.compose.*
 import androidx.navigation.navArgument
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMotion
+import app.hapi.companion.ui.components.rememberReducedMotion
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.ui.components.LocalHapiToasts
@@ -206,13 +207,16 @@ internal fun ChatHost(
     ) {
         NeutralChatSurfaces {
             Box(Modifier.fillMaxSize()) {
+                // P6f: a chat pushed over the thread follows the device's
+                // reduced-motion setting as the pages above it do.
+                val reduced = rememberReducedMotion()
                 NavHost(
                     navigation,
                     startDestination = "thread",
-                    enterTransition = { HapiMotion.pushEnter() },
-                    exitTransition = { HapiMotion.pushExit() },
-                    popEnterTransition = { HapiMotion.popEnter() },
-                    popExitTransition = { HapiMotion.popExit() },
+                    enterTransition = { HapiMotion.pushEnter(reduced) },
+                    exitTransition = { HapiMotion.pushExit(reduced) },
+                    popEnterTransition = { HapiMotion.popEnter(reduced) },
+                    popExitTransition = { HapiMotion.popExit(reduced) },
                 ) {
                     composable("thread") {
                         ChatScreen(

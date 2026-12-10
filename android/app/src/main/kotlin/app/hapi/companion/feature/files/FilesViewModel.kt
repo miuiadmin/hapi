@@ -135,7 +135,8 @@ class FilesStrings(
  * Search debounces the ripgrep-backed `/files` query.
  */
 class FilesViewModel(
-    private val sessionId: String,
+    /** The session whose files these are; the page's scroll memory is keyed on it. */
+    val sessionId: String,
     private val gateway: FilesGateway,
     private val scope: CoroutineScope,
     private val strings: FilesStrings = FilesStrings(),

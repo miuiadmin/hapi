@@ -1,6 +1,8 @@
 package app.hapi.companion.feature.settings
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -23,11 +25,14 @@ import app.hapi.protocol.wire.ModelCatalogStatusResponse
 import app.hapi.protocol.wire.SetModelCatalogModelsShownRequest
 import app.hapi.protocol.wire.UpdateModelCatalogModelRequest
 import app.hapi.protocol.wire.UpdateModelCatalogSourceRequest
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -59,6 +64,8 @@ private class FakeModelCatalogApi(
     var lastDiscoveredSourceId: String? = null
     var lastRecollectedMachineId: String? = null
     var disabledCalled: Boolean = false
+    var recollectAllCalls: Int = 0
+    var recollectAllResult: suspend () -> ModelCatalogStatusResponse = { status }
 
     override suspend fun getModelCatalog(): ModelCatalogStatusResponse = status
     override suspend fun getModelCatalogCalls(machineId: String): ModelCallAuditResponse = calls
@@ -81,6 +88,11 @@ private class FakeModelCatalogApi(
     override suspend fun discoverModelCatalogSource(sourceId: String): ModelCatalogStatusResponse {
         lastDiscoveredSourceId = sourceId
         return status
+    }
+
+    override suspend fun recollectModelCatalog(): ModelCatalogStatusResponse {
+        recollectAllCalls++
+        return recollectAllResult()
     }
 
     override suspend fun recollectModelCatalogMachine(machineId: String): ModelCatalogStatusResponse {
@@ -170,7 +182,101 @@ class ModelCatalogTest {
 
         vm.loadCalls("mach-home")
         assertEquals(1, vm.state.value.callsByMachine["mach-home"]?.response?.calls?.size)
+
+        api.recollectAllResult = { api.status.copy(catalog = api.status.catalog?.copy(revision = 9L)) }
+        vm.recollectAll()
+        assertEquals(1, api.recollectAllCalls)
+        assertEquals(9L, vm.state.value.status?.catalog?.revision)
+        assertFalse(vm.state.value.recollectingAll)
         Unit
+    }
+
+    @Test
+    fun `recollectAll reads every machine and stays busy until the fleet answers`(): Unit = runTest(UnconfinedTestDispatcher()) {
+        val api = FakeModelCatalogApi()
+        val vm = ModelCatalogViewModel(api, backgroundScope, loadOnInit = true)
+        val release = CompletableDeferred<Unit>()
+        api.recollectAllResult = {
+            release.await()
+            api.status.copy(catalog = api.status.catalog?.copy(revision = 9L))
+        }
+
+        vm.recollectAll()
+        assertEquals(1, api.recollectAllCalls)
+        assertTrue(vm.state.value.recollectingAll, "the page reads as pending while the machines answer")
+        assertNull(vm.state.value.recollectAllError)
+        // A second press while the fleet is answering is not a second read.
+        vm.recollectAll()
+        assertEquals(1, api.recollectAllCalls)
+
+        release.complete(Unit)
+        assertEquals(9L, vm.state.value.status?.catalog?.revision)
+        assertFalse(vm.state.value.recollectingAll)
+        assertNull(vm.state.value.recollectAllError)
+    }
+
+    @Test
+    fun `recollectAll reports why the machines could not be read`(): Unit = runTest(UnconfinedTestDispatcher()) {
+        val api = FakeModelCatalogApi()
+        val vm = ModelCatalogViewModel(api, backgroundScope, loadOnInit = false)
+        api.recollectAllResult = { throw IOException("Collect rejected") }
+
+        vm.recollectAll()
+        assertEquals(1, api.recollectAllCalls)
+        assertFalse(vm.state.value.recollectingAll)
+        assertEquals("Collect rejected", vm.state.value.recollectAllError)
+    }
+
+    @Test
+    fun `the page reads every machine again and shows why it could not`() {
+        val api = FakeModelCatalogApi()
+        val collecting = mutableStateOf(false)
+        var collects = 0
+        composeRule.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                SettingsModelsContent(
+                    state = ModelCatalogScreenState(
+                        loading = false,
+                        status = api.status,
+                        selectedCallsMachineId = "mach-home",
+                        recollectingAll = collecting.value,
+                        recollectAllError = "",
+                    ),
+                    onBack = {},
+                    onRetry = {},
+                    onToggleModelShown = { _, _ -> },
+                    onToggleManyShown = { _, _ -> },
+                    onRenameSource = { _, _ -> },
+                    onSetSourceAddress = { _, _ -> },
+                    onSetSourceFastModel = { _, _ -> },
+                    onSetSourceContext1m = { _, _ -> },
+                    onDiscoverSource = {},
+                    onDeleteSource = {},
+                    onAddModel = { _, _, _ -> },
+                    onRenameModel = { _, _ -> },
+                    onDeleteModel = {},
+                    onRecollectMachine = {},
+                    onRecollectAll = { collects++ },
+                    onProbeMachine = {},
+                    onForgetMachine = {},
+                    onAcknowledgeUnreadable = {},
+                    onDisableCatalog = {},
+                    onSelectCallsMachine = {},
+                    onRefreshCalls = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("models-collect-all").performScrollTo().assertIsDisplayed().performClick()
+        assertEquals(1, collects)
+        composeRule.onNodeWithTag("models-collect-all-error").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Reading the machines again did not work").assertIsDisplayed()
+
+        // While the fleet answers, the button says so and takes no second press.
+        collecting.value = true
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Reading…").assertIsDisplayed()
+        composeRule.onNodeWithTag("models-collect-all").assertIsNotEnabled()
     }
 
     @Test
@@ -200,6 +306,7 @@ class ModelCatalogTest {
                     onRenameModel = { _, _ -> },
                     onDeleteModel = {},
                     onRecollectMachine = {},
+                    onRecollectAll = {},
                     onProbeMachine = {},
                     onForgetMachine = {},
                     onAcknowledgeUnreadable = {},

@@ -50,12 +50,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -131,6 +135,7 @@ internal fun TerminalScreen(
                 TerminalGrid(
                     state = state,
                     onGridMeasured = viewModel::onGridMeasured,
+                    linksEnabled = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -210,7 +215,7 @@ private fun StatusDot(status: TerminalStatus) {
 // ------------------------------------------------------------------ banners --
 
 @Composable
-private fun TerminalBanners(state: TerminalUiState, onRetry: () -> Unit) {
+internal fun TerminalBanners(state: TerminalUiState, onRetry: () -> Unit) {
     if (state.session.loaded && !state.session.active) {
         InfoBanner(text = stringResource(R.string.terminal_inactive))
     }
@@ -220,13 +225,22 @@ private fun TerminalBanners(state: TerminalUiState, onRetry: () -> Unit) {
     val status = state.status
     if (status is TerminalStatus.Error && state.session.supported) {
         ErrorBanner(
-            text = status.message,
+            text = terminalErrorText(status.message, stringResource(R.string.terminal_startup_timeout)),
             retryLabel = if (state.session.active) stringResource(R.string.terminal_retry) else null,
             onRetry = onRetry,
         )
     }
     state.exitInfo?.let { exit -> InfoBanner(text = exitBannerText(exit)) }
 }
+
+/**
+ * The view model keeps the web's English sentences (they are the wire's own
+ * words, and the tests assert them); the one sentence the app itself reports —
+ * a `terminal:create` the hub never answered — is the app's to translate, so the
+ * banner says [startupTimeout] in the reader's language instead.
+ */
+internal fun terminalErrorText(message: String, startupTimeout: String): String =
+    if (message == TERMINAL_STARTUP_TIMEOUT_MESSAGE) startupTimeout else message
 
 @Composable
 private fun exitBannerText(exit: TerminalExitInfo): String = when {
@@ -293,11 +307,16 @@ private fun UnsupportedBody(modifier: Modifier = Modifier) {
  * monospace cell grid + auto-scroll with follow-pause (scrolling up
  * stops following; back at the bottom resumes). Pure function of the snapshot,
  * so the agent panel feeds it a synthesized [TerminalUiState].
+ *
+ * [linksEnabled] is the main terminal's: its lines are a shell's own output, so
+ * an address in them opens (web `WebLinksAddon` on `TerminalView`). The agent
+ * terminal panel draws model-run output and keeps plain text.
  */
 @Composable
 internal fun TerminalGrid(
     state: TerminalUiState,
     onGridMeasured: (cols: Int, rows: Int) -> Unit,
+    linksEnabled: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val fontSizeSp = state.fontSizeSp
@@ -341,6 +360,7 @@ internal fun TerminalGrid(
                     line = snapshot.lines[index],
                     fontSizeSp = fontSizeSp,
                     cursorVisible = snapshot.cursorVisible,
+                    linksEnabled = linksEnabled,
                 )
             }
         }
@@ -352,8 +372,23 @@ private fun TerminalLineText(
     line: TerminalSnapshotLine,
     fontSizeSp: Int,
     cursorVisible: Boolean,
+    linksEnabled: Boolean,
 ) {
-    val text = remember(line, cursorVisible) { buildLineAnnotatedString(line, cursorVisible) }
+    // Web `WebLinksAddon`: an address printed by the shell opens where it points.
+    // The handler is read per composition (a share/test surface may swap it).
+    val uriHandler = LocalUriHandler.current
+    val text = remember(line, cursorVisible, uriHandler, linksEnabled) {
+        buildLineAnnotatedString(
+            line = line,
+            cursorVisible = cursorVisible,
+            links = if (linksEnabled) terminalLineLinks(line) else emptyList(),
+            onOpenUrl = if (linksEnabled) {
+                { url -> runCatching { uriHandler.openUri(url) } }
+            } else {
+                null
+            },
+        )
+    }
     Text(
         text = text,
         softWrap = false,
@@ -365,19 +400,91 @@ private fun TerminalLineText(
     )
 }
 
+/** One clickable http(s) address in a line, as offsets into the line's text. */
+internal data class TerminalLineLink(val start: Int, val end: Int, val url: String)
+
+/**
+ * Web `@xterm/addon-web-links` default `urlRegex`, kept verbatim: `http`/`https`
+ * (either case), `://`, then anything but whitespace/quotes/brackets/backslash,
+ * ending on a character that is not sentence punctuation — so `see (https://x/y).`
+ * links the address without the `)` or `.`.
+ */
+private val TERMINAL_URL_PATTERN = Regex(
+    """(https?|HTTPS?):[/]{2}[^\s"'!*(){}|\\^<>`]*[^\s"':,.!?{}|\\^~\[\]`()<>]""",
+)
+
+/**
+ * Every http(s) address on [line], in line-text coordinates — the same ranges
+ * `AnnotatedString` uses, so a link may span the style runs it was split into
+ * (an address with a bold or coloured segment is one link, not three).
+ *
+ * Detection is per rendered line: the web joins wrapped lines before matching,
+ * which a grid of independent rows cannot. A wrapped address therefore links its
+ * first line, where the reader can see and tap it.
+ */
+internal fun terminalLineLinks(line: TerminalSnapshotLine): List<TerminalLineLink> {
+    val text = buildString { line.runs.forEach { append(it.text) } }
+    return TERMINAL_URL_PATTERN.findAll(text)
+        .filter { hasTerminalUrlHost(it.value) }
+        .map { TerminalLineLink(it.range.first, it.range.last + 1, it.value) }
+        .toList()
+}
+
+/**
+ * Web `LinkComputer.isLikelyUrl`: `http:///path` parses to no host and the addon
+ * skips it, so neither does the app. The authority is what sits between `://`
+ * and the path/query/fragment, without any `user@` prefix.
+ */
+private fun hasTerminalUrlHost(url: String): Boolean {
+    val authority = url.substringAfter("://", "")
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+    return authority.substringAfterLast('@').isNotEmpty()
+}
+
 /**
  * Maps emulator runs to styled spans. Defaults follow Material (onSurface /
  * transparent), indexed + RGB colors are absolute (VGA/xterm palette),
  * `inverse` swaps fg/bg, and the cursor renders as a swapped block.
+ *
+ * [onOpenUrl] makes every [terminalLineLinks] address a tappable link over its
+ * whole range; every other character stays the plain text the screen copies.
  */
-private fun buildLineAnnotatedString(line: TerminalSnapshotLine, cursorVisible: Boolean): AnnotatedString =
-    buildAnnotatedString {
-        for (run in line.runs) {
-            pushStyle(runSpanStyle(run, cursorVisible))
-            append(run.text)
-            pop()
-        }
+internal fun buildLineAnnotatedString(
+    line: TerminalSnapshotLine,
+    cursorVisible: Boolean,
+    links: List<TerminalLineLink> = terminalLineLinks(line),
+    onOpenUrl: ((String) -> Unit)? = null,
+): AnnotatedString = buildAnnotatedString {
+    for (run in line.runs) {
+        pushStyle(runSpanStyle(run, cursorVisible))
+        append(run.text)
+        pop()
     }
+    for (link in links) {
+        addLink(
+            LinkAnnotation.Clickable(
+                tag = "terminal-url:${link.url}",
+                styles = TerminalUrlLinkStyles,
+                linkInteractionListener = onOpenUrl?.let { open -> LinkInteractionListener { open(link.url) } },
+            ),
+            link.start,
+            link.end,
+        )
+    }
+}
+
+/**
+ * The web underlines a link under the pointer; with no pointer the underline is
+ * the only affordance a tap needs — and it leaves the VT foreground colour, which
+ * is itself information, untouched.
+ */
+private val TerminalUrlLinkStyles = TextLinkStyles(
+    style = SpanStyle(textDecoration = TextDecoration.Underline),
+    hoveredStyle = SpanStyle(textDecoration = TextDecoration.Underline),
+    pressedStyle = SpanStyle(textDecoration = TextDecoration.Underline),
+)
 
 private fun runSpanStyle(run: TerminalRun, cursorVisible: Boolean): SpanStyle {
     val style = run.style

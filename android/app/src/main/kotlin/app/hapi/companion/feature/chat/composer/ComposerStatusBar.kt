@@ -1,11 +1,6 @@
 package app.hapi.companion.feature.chat.composer
 
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -51,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.ContextUsageIndicator
 import app.hapi.companion.feature.chat.ContextUsageWarning
+import app.hapi.companion.ui.components.rememberPulseAlpha
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
@@ -266,14 +262,9 @@ internal fun ComposerStatusBar(
             pluralStringResource(R.plurals.chat_status_background_tasks, status.backgroundTasks, status.backgroundTasks)
     }
     val dotAlpha = if (word.pulses) {
-        // Tailwind's `animate-pulse`: 1 to 0.5 and back over two seconds.
-        val transition = rememberInfiniteTransition(label = "status-pulse")
-        transition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.5f,
-            animationSpec = infiniteRepeatable(tween(1000, easing = PulseEasing), RepeatMode.Reverse),
-            label = "status-pulse-alpha",
-        ).value
+        // Tailwind's `animate-pulse`: 1 to 0.5 and back over two seconds — a
+        // steady dot when the device asks for reduced motion (P6f).
+        rememberPulseAlpha(label = "status-pulse", easing = PulseEasing)
     } else {
         1f
     }

@@ -315,6 +315,16 @@ class HapiApi internal constructor(
         .callTimeout(callTimeouts.archiveMs, TimeUnit.MILLISECONDS)
         .build()
 
+    /**
+     * Catalog recollect client (180 s total call timeout & read timeout, shares pool & dispatcher).
+     * The hub asks every online machine in turn and answers only once they have all reported,
+     * so this one waits out a whole fleet rather than one machine.
+     */
+    internal val catalogCollectClient: OkHttpClient = client.newBuilder()
+        .readTimeout(maxOf(client.readTimeoutMillis.toLong(), callTimeouts.catalogCollectMs), TimeUnit.MILLISECONDS)
+        .callTimeout(callTimeouts.catalogCollectMs, TimeUnit.MILLISECONDS)
+        .build()
+
     /** Exempt client for large uploads / exports (no call timeout, shares pool & dispatcher). */
     internal val exemptClient: OkHttpClient = client.newBuilder()
         .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -333,6 +343,8 @@ class HapiApi internal constructor(
         VISIBILITY,
         /** Model switches: outlast the hub's 4 s capability wait + 30 s config RPC (40 s). */
         MODEL_SWITCH,
+        /** Recollecting every online machine's model list from the settings page (180 s). */
+        CATALOG_COLLECT,
         /** Large uploads / exports (exempt from callTimeout). */
         EXEMPT,
     }
@@ -346,6 +358,7 @@ class HapiApi internal constructor(
         CallTimeoutTier.ARCHIVE -> archiveClient to callTimeouts.archiveMs
         CallTimeoutTier.VISIBILITY -> visibilityClient to callTimeouts.visibilityMs
         CallTimeoutTier.MODEL_SWITCH -> modelSwitchClient to callTimeouts.modelSwitchMs
+        CallTimeoutTier.CATALOG_COLLECT -> catalogCollectClient to callTimeouts.catalogCollectMs
         CallTimeoutTier.EXEMPT -> exemptClient to null
         CallTimeoutTier.DEFAULT -> {
             if (method.equals("GET", ignoreCase = true)) {
@@ -1420,6 +1433,14 @@ class HapiApi internal constructor(
     override suspend fun discoverModelCatalogSource(sourceId: String): ModelCatalogStatusResponse =
         request("POST", url("api", "model-catalog", "sources", sourceId, "discover").build(), "{}".toJsonBody())
 
+    override suspend fun recollectModelCatalog(): ModelCatalogStatusResponse =
+        request(
+            "POST",
+            url("api", "model-catalog", "collect").build(),
+            "{}".toJsonBody(),
+            tier = CallTimeoutTier.CATALOG_COLLECT,
+        )
+
     override suspend fun recollectModelCatalogMachine(machineId: String): ModelCatalogStatusResponse =
         request("POST", url("api", "model-catalog", "machines", machineId, "collect").build(), "{}".toJsonBody())
 
@@ -2327,6 +2348,7 @@ internal data class HapiCallTimeouts(
     val writeMs: Long = WRITE_CALL_TIMEOUT_MS,
     val modelSwitchMs: Long = MODEL_SWITCH_CALL_TIMEOUT_MS,
     val archiveMs: Long = ARCHIVE_CALL_TIMEOUT_MS,
+    val catalogCollectMs: Long = CATALOG_COLLECT_CALL_TIMEOUT_MS,
     val visibilityMs: Long = VISIBILITY_CALL_TIMEOUT_MS,
 ) {
     companion object {
@@ -2349,6 +2371,16 @@ internal data class HapiCallTimeouts(
         const val MODEL_SWITCH_CALL_TIMEOUT_MS: Long = 40_000L
 
         const val ARCHIVE_CALL_TIMEOUT_MS: Long = 120_000L
+
+        /**
+         * The client's budget for `POST /api/model-catalog/collect`, the page's
+         * "read every machine again": the hub asks each online machine for its
+         * list in turn and answers with the whole status once they have all
+         * reported (web's own 180 s), so a slow machine must not be reported as
+         * no answer at all.
+         */
+        const val CATALOG_COLLECT_CALL_TIMEOUT_MS: Long = 180_000L
+
         const val VISIBILITY_CALL_TIMEOUT_MS: Long = 5_000L
 
         val DEFAULT = HapiCallTimeouts()

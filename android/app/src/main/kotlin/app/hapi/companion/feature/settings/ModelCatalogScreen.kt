@@ -93,6 +93,7 @@ fun SettingsModelsScreen(
         onRenameModel = viewModel::renameModel,
         onDeleteModel = viewModel::deleteModel,
         onRecollectMachine = viewModel::recollectMachine,
+        onRecollectAll = viewModel::recollectAll,
         onProbeMachine = viewModel::probeMachine,
         onForgetMachine = viewModel::forgetMachine,
         onAcknowledgeUnreadable = viewModel::acknowledgeUnreadable,
@@ -131,6 +132,7 @@ internal fun SettingsModelsContent(
     onRenameModel: suspend (String, String?) -> Unit,
     onDeleteModel: suspend (String) -> Unit,
     onRecollectMachine: (String) -> Unit,
+    onRecollectAll: () -> Unit,
     onProbeMachine: (String) -> Unit,
     onForgetMachine: (String) -> Unit,
     onAcknowledgeUnreadable: () -> Unit,
@@ -159,14 +161,45 @@ internal fun SettingsModelsContent(
         modifier = modifier,
     ) {
         status?.let { s ->
-            buildStatusSummaryLine(s)?.let { summary ->
-                Text(
-                    text = summary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.hapi.hint,
-                    modifier = Modifier.testTag("models-status-line"),
-                )
+            val summary = buildStatusSummaryLine(s)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (summary != null) {
+                    Text(
+                        text = summary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.weight(1f).testTag("models-status-line"),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                // The list is what the machines have: read them all again, here and now.
+                if (s.catalog != null) {
+                    HapiButton(
+                        label = stringResource(
+                            if (state.recollectingAll) R.string.settings_models_collecting_all else R.string.settings_models_collect_all,
+                        ),
+                        onClick = onRecollectAll,
+                        enabled = !state.recollectingAll && state.machineBusy == null && !state.refreshing && !state.loading,
+                        size = HapiButtonSize.Small,
+                        variant = HapiButtonVariant.Outline,
+                        modifier = Modifier.testTag("models-collect-all"),
+                    )
+                }
             }
+        }
+
+        if (state.recollectAllError != null) {
+            Text(
+                text = state.recollectAllError.ifEmpty { stringResource(R.string.settings_models_collect_all_failed) },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                modifier = Modifier.testTag("models-collect-all-error"),
+            )
         }
 
         if (state.loading) {

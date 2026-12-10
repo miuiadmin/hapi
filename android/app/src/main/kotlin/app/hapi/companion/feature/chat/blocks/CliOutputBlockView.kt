@@ -25,6 +25,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -71,6 +73,8 @@ fun CliOutputBlockView(block: CliOutputBlock, modifier: Modifier = Modifier) {
     val terminalLabel = stringResource(R.string.cli_output_terminal_label)
     val fromUser = block.source == "user"
     var open by remember { mutableStateOf(false) }
+    val collapsedState = stringResource(R.string.chat_reasoning_state_collapsed)
+    val expandedState = stringResource(R.string.chat_reasoning_state_expanded)
 
     // The wrapper takes the row and lays the card out inside it, wherever
     // the parent would put a smaller child.
@@ -88,6 +92,11 @@ fun CliOutputBlockView(block: CliOutputBlock, modifier: Modifier = Modifier) {
                 .clip(RoundedCornerShape(20.dp))
                 .background(MaterialTheme.hapiTokens.toolCardBg)
                 .clickable(role = Role.Button) { open = true }
+                // P6f: the preview's fold, in the reader's language — the card
+                // is cut short until it is opened.
+                .semantics {
+                    stateDescription = if (collapsed && !open) collapsedState else expandedState
+                }
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {

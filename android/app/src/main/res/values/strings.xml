@@ -457,6 +457,9 @@
     <string name="settings_models_machine_relay_ok">Relay up</string>
     <string name="settings_models_machine_relay_down">Relay down</string>
     <string name="settings_models_machine_action_failed">Could not reach the machine.</string>
+    <string name="settings_models_collect_all">Read all machines again</string>
+    <string name="settings_models_collecting_all">Reading…</string>
+    <string name="settings_models_collect_all_failed">Reading the machines again did not work</string>
     <string name="settings_models_calls_section">Recent calls</string>
     <string name="settings_models_calls_refresh">Refresh</string>
     <string name="settings_models_calls_empty">No remote model calls recorded for this machine.</string>
@@ -1454,6 +1457,9 @@
     <string name="files_viewer_loading_file">Loading file…</string>
     <string name="files_viewer_expand_error">Show full error</string>
     <string name="files_viewer_collapse_error">Collapse error</string>
+    <!-- Web `files.changes.expandError` / `files.changes.collapseError`: the 变更 tab's git error line, folded to one line. -->
+    <string name="files_changes_expand_error">Show full error</string>
+    <string name="files_changes_collapse_error">Collapse error</string>
     <string name="files_viewer_diff_unavailable">Diff unavailable.</string>
     <string name="files_viewer_diff_unavailable_detail">Diff unavailable: %1$s</string>
     <string name="files_viewer_read_failed">Failed to read file.</string>

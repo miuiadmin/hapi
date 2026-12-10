@@ -362,6 +362,21 @@ class BotLedgerTest {
         }
     }
 
+    @Test
+    fun `the sheet names why a failed bot failed`() {
+        val gateway = FakeLedgerGateway(sampleBot().copy(state = "failed", lastError = "spawn failed"))
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val viewModel = BotLedgerViewModel("b1", gateway, scope, initialBot = gateway.bot)
+            runBlocking { viewModel.refreshNow() }
+            mountContent(viewModel)
+            compose.onNodeWithTag("bot-ledger-last-error").assertIsDisplayed()
+            compose.onNodeWithText("· spawn failed").assertIsDisplayed()
+        } finally {
+            scope.cancel()
+        }
+    }
+
     private fun mountContent(
         viewModel: BotLedgerViewModel,
         modifier: Modifier = Modifier,
