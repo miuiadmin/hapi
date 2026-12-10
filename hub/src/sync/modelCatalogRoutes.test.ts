@@ -1764,7 +1764,9 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect(stopped).not.toContain(putAway.id)
 
         // The switch the hub's environment holds stops the sweep without a build (the tick starts it as a job of its own: give it a turn).
-        const sweep = spyOn(Object.getPrototypeOf(engine) as { sweepIdleDshRecycles(): Promise<boolean> }, 'sweepIdleDshRecycles')
+        // On the instance, not the class: every engine of this process shares the prototype, and another engine's tick
+        // would be counted here (CI saw three calls for one tick).
+        const sweep = spyOn(engine as unknown as { sweepIdleDshRecycles(): Promise<boolean> }, 'sweepIdleDshRecycles')
         const tick = () => (engine as unknown as { sweepIdleDshRecycleFromTick(): void }).sweepIdleDshRecycleFromTick()
         const turn = () => new Promise((resolve) => setTimeout(resolve, 20))
         // (The engine of this suite was stopped at the start; the tick only starts its job while it runs.)
