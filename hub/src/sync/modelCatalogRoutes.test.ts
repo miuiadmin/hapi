@@ -1445,4 +1445,121 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         expect(given.find((call) => call.method === 'm-work:spawn-happy-session')!.params.launch).toBeUndefined()
         expect(JSON.stringify(onHome)).not.toMatch(/"apiKey"/)
     }, SLOW)
+
+    it('quietly recycles long-idle outdated dsh sessions one by one when the runner upgrades, respecting cooldown, pty/busy guards and per-build limits', async () => {
+        const { store, engine, gateway } = make()
+        const machines = engine as unknown as { machineCache: { getMachine(machineId: string): Machine } }
+        const machine = machines.machineCache.getMachine('m-work')!
+        machine.metadata!.capabilities = [...BESIDE, MACHINE_CAPABILITIES.StableProcessIdentity]
+        machine.metadata!.startedCliMtimeMs = 200
+        machine.metadata!.installedCliMtimeMs = 200
+        await engine.getModelCatalog().collectMachine('m-work')
+
+        const stopped: string[] = []
+        gateway.rpcGateway.stopRunnerSession = (async (_machineId: string, target: string) => { stopped.push(target); return 'stopped' as const }) as never
+        const spawned: Array<{ sessionId?: string; resumeSessionId?: string }> = []
+        ;(gateway.rpcGateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = (async (method: string, params: unknown) => {
+            if (method === 'm-work:spawn-happy-session') {
+                spawned.push(params as { sessionId?: string; resumeSessionId?: string })
+            }
+            return { type: 'success', sessionId: (params as { sessionId?: string }).sessionId ?? 'spawned' }
+        }) as never
+        engine.forceStopWaits.settleMs = 5
+        engine.forceStopWaits.socketLeaveMs = 50
+        ;(engine as unknown as { waitForSessionActive: (sessionId: string) => Promise<boolean> }).waitForSessionActive = async () => true
+        const cache = engine as unknown as { sessionCache: { refreshSession(sessionId: string): unknown } }
+
+        const makeDsh = (key: string, opts: { startedCliMtimeMs?: number; idleMsAgo: number; pty?: boolean; thinking?: boolean }) => {
+            const created = engine.getOrCreateSession(key, {
+                path: '/tmp/project',
+                host: 'm-work.local',
+                flavor: 'dsh',
+                machineId: 'm-work',
+                startedBy: 'runner',
+                ...(opts.startedCliMtimeMs === undefined ? {} : { startedCliMtimeMs: opts.startedCliMtimeMs }),
+                capabilities: { modelCatalogLaunch: true, modelRelay: true, modelCatalogRoutes: true },
+            }, { requests: {}, completedRequests: {}, ...(opts.pty ? { startingMode: 'pty' } : {}) }, 'default')
+            const row = engine.getSession(created.id)!
+            expect(row.metadata?.startedCliMtimeMs).toBe(opts.startedCliMtimeMs)
+            store.sessions.updateSessionMetadata(row.id, { ...row.metadata!, dshSessionId: `dsh-${key}` }, row.metadataVersion, 'default')
+            cache.sessionCache.refreshSession(row.id)
+            const live = engine.getSession(row.id)!
+            ;(live as { active: boolean; updatedAt: number; thinking: boolean; thinkingAt: number }).active = true
+            ;(live as { updatedAt: number }).updatedAt = now - opts.idleMsAgo
+            ;(live as { thinkingAt: number }).thinkingAt = now - opts.idleMsAgo
+            if (opts.thinking) (live as { thinking: boolean }).thinking = true
+            return live
+        }
+
+        let now = Date.now() + 1_000_000
+        engine.idleDshRecycleConfig.minIdleMs = 120_000
+        engine.idleDshRecycleConfig.cooldownMs = 15_000
+        engine.idleDshRecycleConfig.now = () => now
+
+        // Eligible sessions (oldest-idle first), plus excluded sessions (recently active, busy, pty, already current).
+        // A session that says nothing of its build was started by a wrapper from before the field existed: of an earlier build.
+        const oldestIdle = makeDsh('idle-oldest', { startedCliMtimeMs: 100, idleMsAgo: 300_000 })
+        const newerIdle = makeDsh('idle-newer', { idleMsAgo: 240_000 })
+        const legacyIdle = makeDsh('idle-legacy', { idleMsAgo: 180_000 })
+        makeDsh('idle-too-fresh', { startedCliMtimeMs: 100, idleMsAgo: 30_000 })
+        makeDsh('idle-busy', { startedCliMtimeMs: 100, idleMsAgo: 300_000, thinking: true })
+        makeDsh('idle-pty', { startedCliMtimeMs: 100, idleMsAgo: 300_000, pty: true })
+        makeDsh('idle-current', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+
+        // A machine whose runner says nothing of its build: nothing is compared, nothing is opened again.
+        const runnerMtime = machine.metadata!.startedCliMtimeMs
+        machine.metadata!.startedCliMtimeMs = undefined
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        // A build is installed that the runner has not taken yet: that runner still starts the build it runs.
+        machine.metadata!.startedCliMtimeMs = runnerMtime
+        machine.metadata!.installedCliMtimeMs = 999
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        machine.metadata!.installedCliMtimeMs = 200
+        expect(stopped).toEqual([])
+
+        // First sweep recycles ONLY the longest-idle eligible session (one per cooldown window).
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped).toEqual([oldestIdle.id])
+        expect(spawned).toEqual([expect.objectContaining({ sessionId: oldestIdle.id, resumeSessionId: 'dsh-idle-oldest' })])
+
+        // Simulate the resumed session coming back on the new binary mtime.
+        ;(engine.getSession(oldestIdle.id) as { active: boolean; metadata: { startedCliMtimeMs?: number } }).active = true
+        engine.getSession(oldestIdle.id)!.metadata!.startedCliMtimeMs = 200
+
+        // Immediate sweep inside cooldown does nothing (prevents stampede).
+        now += 5_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped).toEqual([oldestIdle.id])
+
+        // After cooldown elapses, the next eligible session is recycled — the one that says nothing of its build too.
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped).toEqual([oldestIdle.id, newerIdle.id])
+        ;(engine.getSession(newerIdle.id) as { active: boolean; metadata: { startedCliMtimeMs?: number } }).active = true
+        engine.getSession(newerIdle.id)!.metadata!.startedCliMtimeMs = 200
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped).toEqual([oldestIdle.id, newerIdle.id, legacyIdle.id])
+        // It came back on a wrapper that still says nothing (a runner of the build before): not opened again for this build.
+        ;(engine.getSession(legacyIdle.id) as { active: boolean }).active = true
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped).toEqual([oldestIdle.id, newerIdle.id, legacyIdle.id])
+
+        // When the runner upgrades AGAIN to mtime 300, previously recycled sessions become eligible once more.
+        machine.metadata!.startedCliMtimeMs = 300
+        machine.metadata!.installedCliMtimeMs = 300
+        now += 300_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped).toHaveLength(4)
+
+        // On an ad-hoc machine (without StableProcessIdentity), background recycle holds off until
+        // a current-build session is already live in the same home area.
+        machine.metadata!.capabilities = [...BESIDE]
+        machine.metadata!.startedCliMtimeMs = 400
+        machine.metadata!.installedCliMtimeMs = 400
+        now += 300_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        expect(stopped).toHaveLength(4)
+    }, SLOW)
 })

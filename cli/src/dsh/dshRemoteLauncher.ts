@@ -28,6 +28,7 @@ import {
 import { buildDshPromptContent } from './utils/dshPromptContent'
 import { DshReloadGate } from './utils/dshReloadGate'
 import { readDshLaunchFingerprint } from './utils/dshProfileFingerprint'
+import { preflightCatalogOverlayBeforeHandoff, readCatalogOverlayInfo } from './utils/dshOverlayPreflight'
 import {
     classifyDshTurnFailure,
     delayUnlessAborted,
@@ -134,6 +135,8 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
     private retiringPermissionHandler: AcpPermissionHandler | null = null
     /** Path to the model catalog's DSH route overlay when a launch plan is active. */
     private catalogOverlayPath: string | null = null
+    /** `llm-pi-ai` provider names present in the overlay that started the current backend. */
+    private launchedPiAiRoutes: Set<string> = new Set()
     /** Bumped whenever `set-session-config` supplies a new DSH launch plan
      * (the route table and keys on disk/env changed); a dsh process started
      * before that does not know the new routes. */
@@ -549,15 +552,24 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     activated = await this.handoffBackend(signal, canSwitch)
                 } catch (error) {
                     logger.warn('[dsh-acp] fixed route activation failed', error)
+                    this.noteFailedReload('DSH reload for fixed route failed', error)
                 }
-                if (!activated || !canSwitch()) {
+                if (activated && canSwitch()) {
+                    backend = this.backend!
+                    acpSessionId = this.acpSessionId!
+                } else if (this.backend && canSwitch()) {
+                    // The previous process is still there: the reload was refused before anything was closed (the
+                    // route table it was to start with would have made the next process go at once), or its
+                    // candidate could not start. This message runs on that process as any other does, with the
+                    // fixed route as it is; the change is tried again when the hub sends the next plan, not
+                    // in front of every message.
+                    this.pendingCatalogFixedProxy = this.launchedCatalogFixedProxy
+                } else {
                     if (canSwitch()) this.reportUndispatched('DSH could not activate the requested fixed route.')
                     this.session.onThinkingChange(false)
                     if (this.session.queue.size() === 0 && !this.shouldExit) this.session.sendSessionEvent({ type: 'ready' })
                     continue
                 }
-                backend = this.backend!
-                acpSessionId = this.acpSessionId!
             }
 
             const requestedModel = batch.mode.model
@@ -601,23 +613,29 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
                     try {
                         reloaded = await this.handoffBackend(signal, canSwitch)
                     } catch (error) {
-                        const detail = error instanceof Error ? error.message : String(error)
-                        this.session.sendSessionEvent({ type: 'message', message: `DSH model reload failed: ${detail}` })
+                        logger.warn('[dsh-acp] model routes reload failed', error)
+                        this.noteFailedReload('DSH model reload failed', error)
                     }
-                    if (!reloaded || !canSwitch()) {
+                    if (reloaded && canSwitch()) {
+                        backend = this.backend!
+                        acpSessionId = this.acpSessionId!
+                        const applied = await this.applyModelSwitch(backend, acpSessionId, requestedModel)
+                        if (!applied) {
+                            this.opts.onModelRollback?.(this.currentBackendModel)
+                            this.reportUndispatched('DSH could not select the requested model after loading its routes.')
+                            continue
+                        }
+                        batch.mode.model = applied
+                    } else if (this.backend && canSwitch()) {
+                        // The previous process is still there and does not have that model: the message runs on the
+                        // model the session is on, as a switch the live process refused does, and the hub is told.
+                        batch.mode.model = this.currentBackendModel ?? undefined
+                        this.opts.onModelRollback?.(this.currentBackendModel)
+                    } else {
                         if (canSwitch()) this.reportUndispatched('DSH could not activate the requested model routes.')
                         if (this.session.queue.size() <= 1 && !this.shouldExit) this.session.sendSessionEvent({ type: 'ready' })
                         continue
                     }
-                    backend = this.backend!
-                    acpSessionId = this.acpSessionId!
-                    const applied = await this.applyModelSwitch(backend, acpSessionId, requestedModel)
-                    if (!applied) {
-                        this.opts.onModelRollback?.(this.currentBackendModel)
-                        this.reportUndispatched('DSH could not select the requested model after loading its routes.')
-                        continue
-                    }
-                    batch.mode.model = applied
                 } else {
                     const applied = await this.applyModelSwitch(backend, acpSessionId, requestedModel)
                     if (applied) {
@@ -879,6 +897,17 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         this.messageBuffer.addMessage(message, 'status')
     }
 
+    /** A reload that did not happen, said in the transcript: what failed, and whether the previous process goes on serving. */
+    private noteFailedReload(what: string, error: unknown): void {
+        const detail = error instanceof Error ? error.message : String(error)
+        const status = this.backend
+            ? 'Continuing on the previous DSH process.'
+            : 'Kept the DSH session ID; reconnect will retry that same session.'
+        const notice = `${what}: ${detail}. ${status}`
+        this.session.sendSessionEvent({ type: 'message', message: notice })
+        this.messageBuffer.addMessage(notice, 'status')
+    }
+
     private createBackend(env: NodeJS.ProcessEnv): NonNullable<DshRemoteLauncher['backend']> {
         const bridge = this.questionBridge
         const token = bridge ? randomUUID() : null
@@ -1125,6 +1154,18 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
         )
         this.launchedCatalogSeq = catalogSeq
         this.launchedCatalogFixedProxy = catalogFixedProxy
+        if (this.catalogOverlayPath) {
+            try {
+                const info = await readCatalogOverlayInfo(this.catalogOverlayPath)
+                this.launchedPiAiRoutes = new Set(info.piAiProviders.keys())
+            } catch {
+                // Not one that can be read here: nothing is known of its routes, so a later handoff checks
+                // the process's route only by what the catalog names.
+                this.launchedPiAiRoutes = new Set()
+            }
+        } else {
+            this.launchedPiAiRoutes = new Set()
+        }
         if (generation) this.reloadGate?.clearCandidateFailure(generation)
         this.launchedCatalogRevision = catalogRevision
         this.pendingHandoffSessionId = null
@@ -1197,6 +1238,14 @@ export class DshRemoteLauncher extends RemoteLauncherBase {
             gate.noteCandidateFailure(generation)
             throw new Error('The current DSH cannot safely close and flush this session')
         }
+        // The route table the next process would start with, read before this one is closed: one that would
+        // make that process go at once is refused here, and the old session stays live (the caller says so).
+        await preflightCatalogOverlayBeforeHandoff({
+            targetOverlayPath: this.catalogOverlayPath,
+            launchedPiAiRoutes: this.launchedPiAiRoutes,
+            activeModel: this.currentBackendModel ?? old.getSessionModelsMetadata(id)?.currentModelId ?? null,
+            env,
+        })
 
         const statusMessage = 'DSH profile changed; reloading the session…'
         this.session.sendSessionEvent({ type: 'message', message: statusMessage })

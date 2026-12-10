@@ -129,6 +129,7 @@ export function buildSessionMetadata(options: {
     // build says in it whether it can take the hub's plan, and must not look, for a moment, like a
     // wrapper from before the catalog.
     const { capabilities: capabilityOverrides, ...otherOverrides } = options.metadataOverrides ?? {}
+    const startedCliMtimeMs = options.startedBy === 'runner' ? getInstalledCliMtimeMs() : undefined
 
     return {
         path: options.workingDirectory,
@@ -147,7 +148,10 @@ export function buildSessionMetadata(options: {
         // PID. It never reads the marker of a terminal session, so skip the
         // probe there (on Windows it is a synchronous PowerShell spawn).
         ...(options.startedBy === 'runner'
-            ? { hostStartMarker: getProcessStartMarker(process.pid) ?? undefined }
+            ? {
+                hostStartMarker: getProcessStartMarker(process.pid) ?? undefined,
+                ...(typeof startedCliMtimeMs === 'number' && Number.isFinite(startedCliMtimeMs) ? { startedCliMtimeMs } : {}),
+            }
             : {}),
         startedBy: options.startedBy,
         lifecycleState: 'running',

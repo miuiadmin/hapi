@@ -3133,4 +3133,277 @@ describe('DshRemoteLauncher', () => {
             expect(ready).toHaveLength(1)
         })
     })
+
+    describe('catalog overlay preflight before handoff', () => {
+        it('keeps the live child alive when the pending overlay omits the active llm-pi-ai catalog provider, then recovers once repaired', async () => {
+            const tempDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-overlay-preflight-'))
+            const profileDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-profile-preflight-'))
+            profileDirs.push(profileDir)
+            process.env.HAPI_DSH_PROFILE_DIR = profileDir
+            const catalogOverlay = join(tempDir, 'catalog-dsh-overlay.yml')
+            const ACTIVE_ROUTE = 'hapi-8a1cdb8b'
+            const ACTIVE_MODEL = JSON.stringify([ACTIVE_ROUTE, 'deepseek-v4-flash-aipm'])
+            const NEW_MODEL = JSON.stringify(['super', 'glm-5.4'])
+
+            writeFileSync(catalogOverlay, [
+                '- id: llm-pi-ai',
+                '  config:',
+                '    providers:',
+                `      ${ACTIVE_ROUTE}:`,
+                '        api: anthropic-messages',
+                '        baseURL: https://example.invalid',
+                '        apiKeyEnv: HAPI_TEST_PREFLIGHT_KEY',
+                '      super:',
+                '        api: anthropic-messages',
+                '        baseURL: https://example.invalid/super',
+                '        apiKeyEnv: HAPI_TEST_PREFLIGHT_KEY',
+            ].join('\n'), { mode: 0o600 })
+            const previousKey = process.env.HAPI_TEST_PREFLIGHT_KEY
+            process.env.HAPI_TEST_PREFLIGHT_KEY = 'test-token'
+
+            try {
+                harness.supportsResume = true
+                harness.modelOption = { id: 'model', category: 'model', currentValue: ACTIVE_MODEL }
+                harness.modelsMetadata = {
+                    availableModels: [{ modelId: ACTIVE_MODEL }],
+                    currentModelId: ACTIVE_MODEL,
+                }
+
+                let ready = false
+                const queue = createQueue()
+                const session = createSession(queue)
+                const launcher = new DshRemoteLauncher(session as never, {
+                    catalogOverlayPath: catalogOverlay,
+                    onReady: () => { ready = true },
+                })
+                const done = launcher.launch()
+
+                await vi.waitFor(() => expect(ready).toBe(true), { timeout: 3000 })
+
+                // Simulate a broken overlay update that omits the active provider `hapi-8a1cdb8b`,
+                // paired with a fixed-route toggle that forces handoffBackend() before dispatch.
+                writeFileSync(catalogOverlay, [
+                    '- id: llm-pi-ai',
+                    '  config:',
+                    '    providers:',
+                    '      super:',
+                    '        api: anthropic-messages',
+                    '        baseURL: https://example.invalid/super',
+                    '        apiKeyEnv: HAPI_TEST_PREFLIGHT_KEY',
+                ].join('\n'), { mode: 0o600 })
+                launcher.updateCatalogLaunch({ overlayPath: catalogOverlay, revision: 2, fixedProxy: true })
+
+                // The message that asked for it is not lost either: it runs on the previous process, with the fixed route as it is.
+                const eventsBefore = sessionEventMessages(session).length
+                queue.push('toggle turn', {})
+                await vi.waitFor(() => expect(
+                    sessionEventMessages(session).some((msg) => msg.includes('DSH reload for fixed route failed: Updated DSH route table omits active provider "hapi-8a1cdb8b". Continuing on the previous DSH process.'))
+                ).toBe(true), { timeout: 3000 })
+                await vi.waitFor(() => expect(harness.prompts).toHaveLength(1), { timeout: 3000 })
+                expect(harness.prompts[0]).toEqual([{ type: 'text', text: 'toggle turn' }])
+                expect(sessionEventMessages(session).slice(eventsBefore).some((msg) => msg.includes('was not sent'))).toBe(false)
+                expect(harness.backends[0].prompt).toHaveBeenCalledTimes(1)
+
+                // Crucial invariant: the old child was NOT closed or disconnected!
+                expect(harness.backends).toHaveLength(1)
+                expect(harness.backends[0].closeSessionForHandoff).not.toHaveBeenCalled()
+                expect(harness.backends[0].disconnect).not.toHaveBeenCalled()
+
+                // The next plain message is not held up by the refused change again (the change is tried when the hub sends its next plan).
+                queue.push('still works on old process', {})
+                await vi.waitFor(() => expect(harness.prompts).toHaveLength(2))
+                expect(harness.backends[0].prompt).toHaveBeenCalledTimes(2)
+
+                // Once the hub supplies a repaired overlay (with the active former route included),
+                // the fingerprint changes (cooldown bypassed) and handoff succeeds cleanly.
+                writeFileSync(catalogOverlay, [
+                    '- id: llm-pi-ai',
+                    '  config:',
+                    '    providers:',
+                    `      ${ACTIVE_ROUTE}:`,
+                    '        api: anthropic-messages',
+                    '        baseURL: https://example.invalid',
+                    '        apiKeyEnv: HAPI_TEST_PREFLIGHT_KEY',
+                    '      super:',
+                    '        api: anthropic-messages',
+                    '        baseURL: https://example.invalid/super',
+                    '        apiKeyEnv: HAPI_TEST_PREFLIGHT_KEY',
+                ].join('\n'), { mode: 0o600 })
+                launcher.updateCatalogLaunch({ overlayPath: catalogOverlay, revision: 3, fixedProxy: true })
+                harness.modelsMetadata = {
+                    availableModels: [{ modelId: ACTIVE_MODEL }, { modelId: NEW_MODEL }],
+                    currentModelId: ACTIVE_MODEL,
+                }
+                queue.push('now switch after repair', { model: NEW_MODEL })
+                queue.close()
+                await done
+
+                expect(harness.backends).toHaveLength(2)
+                expect(harness.backends[0].closeSessionForHandoff).toHaveBeenCalledTimes(1)
+                expect(harness.setConfigOptionCalls).toContainEqual({
+                    sessionId: 'dsh-session-1',
+                    configId: 'model',
+                    value: NEW_MODEL,
+                })
+            } finally {
+                if (previousKey === undefined) delete process.env.HAPI_TEST_PREFLIGHT_KEY
+                else process.env.HAPI_TEST_PREFLIGHT_KEY = previousKey
+                rmSync(tempDir, { recursive: true, force: true })
+            }
+        })
+
+        it('keeps the live child alive when the target overlay declares a missing credential env var for the active provider', async () => {
+            const tempDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-overlay-key-'))
+            const profileDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-profile-key-'))
+            profileDirs.push(profileDir)
+            process.env.HAPI_DSH_PROFILE_DIR = profileDir
+            const catalogOverlay = join(tempDir, 'catalog-dsh-overlay.yml')
+            const ACTIVE_ROUTE = 'hapi-8a1cdb8b'
+            const ACTIVE_MODEL = JSON.stringify([ACTIVE_ROUTE, 'deepseek-v4-flash-aipm'])
+
+            writeFileSync(catalogOverlay, [
+                '- id: llm-pi-ai',
+                '  config:',
+                '    providers:',
+                `      ${ACTIVE_ROUTE}:`,
+                '        api: anthropic-messages',
+                '        baseURL: https://example.invalid',
+                '        apiKeyEnv: HAPI_TEST_PRESENT_KEY',
+            ].join('\n'), { mode: 0o600 })
+            const previousKey = process.env.HAPI_TEST_PRESENT_KEY
+            process.env.HAPI_TEST_PRESENT_KEY = 'ok-key'
+            delete process.env.HAPI_TEST_MISSING_KEY
+
+            try {
+                harness.supportsResume = true
+                harness.modelOption = { id: 'model', category: 'model', currentValue: ACTIVE_MODEL }
+                harness.modelsMetadata = {
+                    availableModels: [{ modelId: ACTIVE_MODEL }],
+                    currentModelId: ACTIVE_MODEL,
+                }
+
+                let ready = false
+                const queue = createQueue()
+                const session = createSession(queue)
+                const launcher = new DshRemoteLauncher(session as never, {
+                    catalogOverlayPath: catalogOverlay,
+                    onReady: () => { ready = true },
+                })
+                const done = launcher.launch()
+
+                await vi.waitFor(() => expect(ready).toBe(true), { timeout: 3000 })
+
+                writeFileSync(catalogOverlay, [
+                    '- id: llm-pi-ai',
+                    '  config:',
+                    '    providers:',
+                    `      ${ACTIVE_ROUTE}:`,
+                    '        api: anthropic-messages',
+                    '        baseURL: https://example.invalid',
+                    '        apiKeyEnv: HAPI_TEST_MISSING_KEY',
+                ].join('\n'), { mode: 0o600 })
+                launcher.updateCatalogLaunch({ overlayPath: catalogOverlay, revision: 2, fixedProxy: true })
+
+                queue.push('blocked by missing key env', {})
+                await vi.waitFor(() => expect(
+                    sessionEventMessages(session).some((msg) => msg.includes('Missing credential environment variable "HAPI_TEST_MISSING_KEY"') && msg.includes('Continuing on the previous DSH process'))
+                ).toBe(true), { timeout: 3000 })
+
+                expect(harness.backends).toHaveLength(1)
+                expect(harness.backends[0].closeSessionForHandoff).not.toHaveBeenCalled()
+                // The message itself is not lost: it ran on the previous process.
+                await vi.waitFor(() => expect(harness.prompts).toHaveLength(1), { timeout: 3000 })
+                expect(sessionEventMessages(session).some((msg) => msg.includes('was not sent'))).toBe(false)
+
+                queue.close()
+                await done
+            } finally {
+                if (previousKey === undefined) delete process.env.HAPI_TEST_PRESENT_KEY
+                else process.env.HAPI_TEST_PRESENT_KEY = previousKey
+                rmSync(tempDir, { recursive: true, force: true })
+            }
+        })
+
+        it('a model only the new route table has, whose table would drop the provider the session is on: the message runs on the model the session is on, the hub is told, nothing is closed — and the switch goes through once the table is repaired', async () => {
+            const tempDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-overlay-model-'))
+            const profileDir = mkdtempSync(join(tmpdir(), 'hapi-dsh-profile-model-'))
+            profileDirs.push(profileDir)
+            process.env.HAPI_DSH_PROFILE_DIR = profileDir
+            const catalogOverlay = join(tempDir, 'catalog-dsh-overlay.yml')
+            const ACTIVE_ROUTE = 'hapi-8a1cdb8b'
+            const ACTIVE_MODEL = JSON.stringify([ACTIVE_ROUTE, 'deepseek-v4-flash-aipm'])
+            const NEW_MODEL = JSON.stringify(['super', 'glm-5.4'])
+            const tableWith = (...routes: string[]) => [
+                '- id: llm-pi-ai',
+                '  config:',
+                '    providers:',
+                ...routes.flatMap((route) => [
+                    `      ${route}:`,
+                    '        api: anthropic-messages',
+                    `        baseURL: https://example.invalid/${route}`,
+                    '        apiKeyEnv: HAPI_TEST_MODEL_KEY',
+                ]),
+            ].join('\n')
+
+            writeFileSync(catalogOverlay, tableWith(ACTIVE_ROUTE, 'super'), { mode: 0o600 })
+            const previousKey = process.env.HAPI_TEST_MODEL_KEY
+            process.env.HAPI_TEST_MODEL_KEY = 'test-token'
+
+            try {
+                harness.supportsResume = true
+                harness.modelOption = { id: 'model', category: 'model', currentValue: ACTIVE_MODEL }
+                // The live process knows its own model only; the new one is on the route table the hub just wrote.
+                harness.modelsMetadata = {
+                    availableModels: [{ modelId: ACTIVE_MODEL }],
+                    currentModelId: ACTIVE_MODEL,
+                }
+
+                let ready = false
+                const rollbacks: Array<string | null | undefined> = []
+                const queue = createQueue()
+                const session = createSession(queue)
+                const launcher = new DshRemoteLauncher(session as never, {
+                    catalogOverlayPath: catalogOverlay,
+                    onReady: () => { ready = true },
+                    onModelRollback: (model) => { rollbacks.push(model) },
+                })
+                const done = launcher.launch()
+
+                await vi.waitFor(() => expect(ready).toBe(true), { timeout: 3000 })
+
+                // The hub's new table drops the provider the session is on (the state v29.208 left behind, 2026-12-10).
+                writeFileSync(catalogOverlay, tableWith('super'), { mode: 0o600 })
+                launcher.updateCatalogLaunch({ overlayPath: catalogOverlay, revision: 2 })
+
+                queue.push('ask for the new model', { model: NEW_MODEL })
+                await vi.waitFor(() => expect(
+                    sessionEventMessages(session).some((msg) => msg.includes('DSH model reload failed: Updated DSH route table omits active provider "hapi-8a1cdb8b". Continuing on the previous DSH process.'))
+                ).toBe(true), { timeout: 3000 })
+                await vi.waitFor(() => expect(harness.prompts).toHaveLength(1), { timeout: 3000 })
+
+                // Ran on the previous process, on the model the session was on; the hub is told that is where it is.
+                expect(harness.backends).toHaveLength(1)
+                expect(harness.backends[0].closeSessionForHandoff).not.toHaveBeenCalled()
+                expect(rollbacks).toEqual([ACTIVE_MODEL])
+                expect(harness.setConfigOptionCalls).toEqual([])
+                expect(sessionEventMessages(session).some((msg) => msg.includes('was not sent'))).toBe(false)
+
+                // The repaired table reaches the wrapper: the same ask reloads, resumes, and switches.
+                writeFileSync(catalogOverlay, tableWith(ACTIVE_ROUTE, 'super'), { mode: 0o600 })
+                launcher.updateCatalogLaunch({ overlayPath: catalogOverlay, revision: 3 })
+                queue.push('and now the new model', { model: NEW_MODEL })
+                queue.close()
+                await done
+
+                expect(harness.backends).toHaveLength(2)
+                expect(harness.backends[0].closeSessionForHandoff).toHaveBeenCalledTimes(1)
+                expect(harness.setConfigOptionCalls).toContainEqual({ sessionId: 'dsh-session-1', configId: 'model', value: NEW_MODEL })
+                expect(harness.prompts[1]).toEqual([{ type: 'text', text: 'and now the new model' }])
+            } finally {
+                if (previousKey === undefined) delete process.env.HAPI_TEST_MODEL_KEY
+                else process.env.HAPI_TEST_MODEL_KEY = previousKey
+                rmSync(tempDir, { recursive: true, force: true })
+            }
+        })
+    })
 })

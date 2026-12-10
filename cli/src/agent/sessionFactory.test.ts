@@ -632,6 +632,19 @@ describe('bootstrapExistingSession', () => {
         expect(getProcessStartMarkerMock).not.toHaveBeenCalled()
         expect(metadata.hostPid).toBe(process.pid)
         expect(metadata).not.toHaveProperty('hostStartMarker')
+        expect(metadata).not.toHaveProperty('startedCliMtimeMs')
+    })
+
+    it('records startedCliMtimeMs on runner-started sessions so the hub can detect older wrapper builds', () => {
+        const metadata = buildSessionMetadata({
+            flavor: 'dsh',
+            startedBy: 'runner',
+            workingDirectory: '/tmp/project',
+            machineId: 'machine-1',
+            now: 123
+        })
+
+        expect(metadata.startedCliMtimeMs).toBe(1_700_000_000_000)
     })
 })
 

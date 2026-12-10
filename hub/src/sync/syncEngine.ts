@@ -619,8 +619,19 @@ export class SyncEngine {
      * the process ends; not kept across a restart of the hub.
      */
     private readonly plannedProcesses = new Set<string>()
-    /** dsh sessions whose process of an earlier build this hub's run opened again on the installed build (once each; see `earlierDshProcess`). */
-    private readonly dshProcessesReplaced = new Set<string>()
+    /** dsh sessions whose process of an earlier build this hub's run already attempted to open again for the given target build key (once per build; see `earlierDshProcess`). */
+    private readonly dshProcessesReplaced = new Map<string, string>()
+    /** Coalesces an active DSH recycle so a message or model pick waits for it instead of racing teardown. */
+    private readonly inFlightDshRecycles = new Map<string, Promise<boolean>>()
+    private idleDshRecycleInFlight = false
+    private lastIdleDshRecycleAt = 0
+    private stopped = false
+    /** Tunable thresholds for background idle DSH rolling recycle. */
+    readonly idleDshRecycleConfig = {
+        minIdleMs: 120_000,
+        cooldownMs: 15_000,
+        now: () => Date.now(),
+    }
     /** The token of the last plan a session's process took, per session: a token minted for a push nothing took is withdrawn, unless a plan carrying it was taken in the same moment. */
     private readonly tokensDelivered = new Map<string, string>()
     /** Where every gateway the catalog has had lives, and which machines held its key — by id, kept across the catalog being switched off, so that a gateway read again under a new id is known for the old one. */
@@ -963,6 +974,7 @@ export class SyncEngine {
     }
 
     stop(): void {
+        this.stopped = true
         this.automaticTitleSuggestionService.stop()
         this.titleTurnCompletedIds.clear()
         if (this.inactivityTimer) {
@@ -3841,6 +3853,21 @@ export class SyncEngine {
         if (this.botSweepTick % 12 === 0) this.botServiceInstance.sweep()
     }
 
+    /**
+     * On the inactivity tick: one long-idle dsh conversation that still runs
+     * in a process of an earlier build is opened again on the installed one
+     * (`sweepIdleDshRecycles`), so that it is of the build installed now
+     * before anyone writes to it. Not waited for, and one at a time.
+     */
+    private sweepIdleDshRecycleFromTick(): void {
+        // An engine built without its constructor (a test that seeds what the tick reaches for) has none of this,
+        // and one that was stopped is not looked at any more.
+        if (this.idleDshRecycleConfig === undefined || this.stopped) return
+        void this.startWhenWritable('idleDshRecycles', async () => {
+            await this.sweepIdleDshRecycles()
+        })
+    }
+
     private expireInactive(): void {
         // The database is asked first, without waiting. Held by another process, this tick stands back altogether: a
         // write of its own would wait on the lock for five seconds, with the whole hub; and asked, the gate knows from
@@ -3891,6 +3918,7 @@ export class SyncEngine {
         // Same cadence as the scheduled-message scan above: one hub timer drives both.
         this.runSessionTaskTick()
         void this.startWhenWritable('opencodeClears', () => this.reconcileOpenCodeClears())
+        this.sweepIdleDshRecycleFromTick()
         this.reconcileDerivedToolWork()
         // Telemetry maintenance (P0) rides the same 5s tick: hub-plane queue
         // flush, dirty-bucket rollup, throttled retention sweep and the L3
@@ -4094,6 +4122,8 @@ export class SyncEngine {
         )
         // A dsh session still running in a process of an earlier build is opened again on the installed build before
         // the message: that process is short of models, and the next one is not. One that stays as it was is written to as before.
+        const inflightRecycle = this.inFlightDshRecycles.get(sessionId)
+        if (inflightRecycle) await inflightRecycle.catch(() => false)
         const earlier = await this.earlierDshProcess(sessionId)
         if (earlier) await this.reopenEarlierDshProcess(earlier)
         if (!duplicateOfInvoked && !this.sessionCache.getSession(sessionId)?.thinking) {
@@ -4326,15 +4356,67 @@ export class SyncEngine {
     }
 
     /**
-     * A dsh session that runs in a process of an earlier build, on a machine
-     * whose own routes another tool wrote and whose runner writes them back
-     * beside the catalog's. Such a process cannot be given the machine's own
-     * routes beside the catalog's (`modelCatalogRoutes` is what it did not
-     * say), so its list is short of models; a process the runner starts now is
-     * not. Null when the session's process is one to keep: not a dsh session a
+     * A dsh session that runs in a process of an earlier build than the one
+     * its machine's runner is of now. Two things make a process one of an
+     * earlier build: it did not say that it takes the machine's own routes
+     * beside the catalog's (`modelCatalogRoutes`), so its list is short of
+     * models on a machine whose own routes another tool wrote — or its
+     * wrapper was started from another build of the CLI than the runner runs
+     * (`startedCliMtimeMs` of the session against the runner's; a session
+     * that says nothing of it was started by a wrapper that could not say it,
+     * which is every one from before the field existed). A process the runner
+     * starts now is of the build installed now, and takes what the hub plans.
+     * Null when the session's process is one to keep: not a dsh session a
      * runner started and the hub may plan for, already of this build, opened
-     * once in this hub's run, a terminal of the user's own, or on a machine
-     * whose runner cannot.
+     * again for this build already in this hub's run, a terminal of the
+     * user's own, or on a machine where a new process may wait for a
+     * permission given by hand.
+     */
+    private isSessionWrapperOlderThanRunner(session: Session): boolean {
+        const machineId = session.metadata?.machineId
+        if (!machineId) return false
+        const machine = this.getMachineByNamespace(machineId, session.namespace)
+        if (!machine?.active) return false
+        const sessionMtime = session.metadata?.startedCliMtimeMs
+        const runnerMtime = machine.metadata?.startedCliMtimeMs
+        // The runner says nothing of its build: nothing to compare the session's with.
+        if (typeof runnerMtime !== 'number' || !Number.isFinite(runnerMtime)) return false
+        // Of the runner's build: kept. (A session that says nothing of its build is not kept by that.)
+        if (typeof sessionMtime === 'number' && Number.isFinite(sessionMtime) && sessionMtime === runnerMtime) return false
+        // A build is installed that the runner has not taken yet: that runner still starts the build it runs, so
+        // a session is not opened again on it until the runner is of the installed build.
+        const installedMtime = machine.metadata?.installedCliMtimeMs
+        if (typeof installedMtime === 'number' && Number.isFinite(installedMtime) && installedMtime !== runnerMtime) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * What a session is opened again for, as far as this hub's run is
+     * concerned: the build its machine's runner is of. A session is opened
+     * again once per such build — whatever came of it — so that a process
+     * of the build installed now that did not say so is not opened again and
+     * again; the next build of the runner is another matter.
+     */
+    private targetDshRecycleKey(session: Session): string {
+        const machineId = session.metadata?.machineId
+        const machine = machineId ? this.getMachineByNamespace(machineId, session.namespace) : undefined
+        const runnerMtime = machine?.metadata?.startedCliMtimeMs
+        return typeof runnerMtime === 'number' && Number.isFinite(runnerMtime)
+            ? String(runnerMtime)
+            : 'routes'
+    }
+
+    /**
+     * A dsh session whose process is of an earlier build (see
+     * `isSessionWrapperOlderThanRunner`, and the short list of one that did
+     * not say it takes the machine's own routes beside the catalog's), on a
+     * machine where the hub opens a session again. Null for a process to
+     * keep: not a dsh session a runner started and the hub may plan for, of
+     * this build, opened again for this build already in this hub's run, a
+     * terminal of the user's own, or on a machine where that may wait for a
+     * permission given by hand.
      */
     private async earlierDshProcess(sessionId: string): Promise<Session | null> {
         const session = this.sessionCache.getSession(sessionId)
@@ -4342,11 +4424,15 @@ export class SyncEngine {
         if (!session?.active || !metadata || metadata.flavor !== 'dsh' || !metadata.machineId) return null
         const capabilities = metadata.capabilities
         // One a runner started takes the hub's plan; one started from a terminal is not the runner's to open again.
-        if (capabilities?.modelCatalogLaunch !== true || capabilities.modelCatalogRoutes === true) return null
+        if (capabilities?.modelCatalogLaunch !== true) return null
         // A terminal the user typed in is not replaced under their hands.
         if (session.agentState?.startingMode === 'pty') return null
-        if (this.dshProcessesReplaced.has(sessionId)) return null
-        if (!await this.modelCatalog.wantsNewDshProcess(metadata.machineId)) return null
+        const targetKey = this.targetDshRecycleKey(session)
+        if (this.dshProcessesReplaced.get(sessionId) === targetKey) return null
+        const needsBesideUpgrade = capabilities.modelCatalogRoutes !== true
+            && await this.modelCatalog.wantsNewDshProcess(metadata.machineId)
+        const needsBuildUpgrade = this.isSessionWrapperOlderThanRunner(session)
+        if (!needsBesideUpgrade && !needsBuildUpgrade) return null
         return this.newDshProcessNeedsNoByHandPermission(session) ? session : null
     }
 
@@ -4365,12 +4451,20 @@ export class SyncEngine {
      */
     private newDshProcessNeedsNoByHandPermission(session: Session): boolean {
         const machineId = session.metadata!.machineId!
-        if (this.getMachineByNamespace(machineId, session.namespace)?.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.StableProcessIdentity) === true) return true
+        const machine = this.getMachineByNamespace(machineId, session.namespace)
+        if (machine?.metadata?.capabilities?.includes(MACHINE_CAPABILITIES.StableProcessIdentity) === true) return true
         const area = homeAreaOf(session.metadata?.path)
         if (area === null) return false
-        return this.sessionCache.getSessions().some((other) => other.id !== session.id && other.active === true
-            && other.metadata?.machineId === machineId && other.metadata?.flavor === 'dsh'
-            && other.metadata?.capabilities?.modelCatalogRoutes === true && homeAreaOf(other.metadata?.path) === area)
+        const targetMtime = typeof machine?.metadata?.startedCliMtimeMs === 'number' && Number.isFinite(machine.metadata.startedCliMtimeMs)
+            ? machine.metadata.startedCliMtimeMs
+            : null
+        return this.sessionCache.getSessions().some((other) => {
+            if (other.id === session.id || other.active !== true) return false
+            if (other.metadata?.machineId !== machineId || other.metadata?.flavor !== 'dsh') return false
+            if (other.metadata?.capabilities?.modelCatalogRoutes !== true || homeAreaOf(other.metadata?.path) !== area) return false
+            if (targetMtime !== null) return other.metadata?.startedCliMtimeMs === targetMtime
+            return true
+        })
     }
 
     /** Nothing under way in the session that ending its process would cut: no turn, no request to answer, no job of its own running. */
@@ -4391,16 +4485,17 @@ export class SyncEngine {
     private async endEarlierDshProcess(session: Session): Promise<boolean> {
         const sessionId = session.id
         const namespace = session.namespace
-        if (!this.dshProcessIsIdle(session)) return false
+        const live = this.sessionCache.getSession(sessionId)
+        if (!live?.active || !this.dshProcessIsIdle(live)) return false
         if (this.historyActionsInFlight.has(sessionId) || this.archivedForkPending(sessionId, namespace) || this.openCodeRewindPending(sessionId)) return false
         if (this.resolveLocalResumeTarget(sessionId, namespace).type !== 'success') return false
-        // Once in this hub's run, whatever comes of it: a process that is of the installed build and did not say so is not helped by another.
-        this.dshProcessesReplaced.add(sessionId)
+        // Once per runner build in this hub's run, whatever comes of it.
+        this.dshProcessesReplaced.set(sessionId, this.targetDshRecycleKey(live))
         const state: ForceStopUnderWay = { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false }
         this.stops.stopping.set(sessionId, state)
         let ended = false
         try {
-            ended = await this.endSessionProcess(sessionId, namespace, session.metadata!, state)
+            ended = await this.endSessionProcess(sessionId, namespace, live.metadata!, state)
             if (ended) {
                 state.processEnded = true
                 await this.settleEndedProcess(sessionId, state)
@@ -4430,8 +4525,53 @@ export class SyncEngine {
     }
 
     /** Ends the process of a dsh session of an earlier build and opens the session again on the installed build (see `endEarlierDshProcess`). Whether the session runs again. */
-    private async reopenEarlierDshProcess(session: Session): Promise<boolean> {
-        return await this.endEarlierDshProcess(session) && await this.resumeEndedSession(session)
+    private reopenEarlierDshProcess(session: Session): Promise<boolean> {
+        const existing = this.inFlightDshRecycles.get(session.id)
+        if (existing) return existing
+        const run = (async () => {
+            return await this.endEarlierDshProcess(session) && await this.resumeEndedSession(session)
+        })().finally(() => {
+            if (this.inFlightDshRecycles.get(session.id) === run) {
+                this.inFlightDshRecycles.delete(session.id)
+            }
+        })
+        this.inFlightDshRecycles.set(session.id, run)
+        return run
+    }
+
+    /**
+     * Background low-concurrency rolling recycle: when a runner upgrades,
+     * quietly reopen one long-idle outdated DSH session per cooldown window so
+     * existing conversations pick up the new wrapper build before the user
+     * even sends the next message.
+     */
+    async sweepIdleDshRecycles(): Promise<boolean> {
+        if (this.idleDshRecycleInFlight) return false
+        const now = this.idleDshRecycleConfig.now()
+        if (now - this.lastIdleDshRecycleAt < this.idleDshRecycleConfig.cooldownMs) return false
+        this.idleDshRecycleInFlight = true
+        try {
+            const candidates = this.sessionCache.getSessions()
+                .filter((session) => {
+                    if (!session.active || session.metadata?.flavor !== 'dsh') return false
+                    if (!this.dshProcessIsIdle(session) || session.derivedToolWork === true) return false
+                    const lastWorkAt = Math.max(session.thinkingAt || 0, session.updatedAt || 0)
+                    if (now - lastWorkAt < this.idleDshRecycleConfig.minIdleMs) return false
+                    if (this.stops.stopping.has(session.id) || this.inFlightDshRecycles.has(session.id)) return false
+                    if (this.historyActionsInFlight.has(session.id) || this.archivedForkPending(session.id, session.namespace) || this.openCodeRewindPending(session.id)) return false
+                    return true
+                })
+                .sort((a, b) => Math.max(a.thinkingAt || 0, a.updatedAt || 0) - Math.max(b.thinkingAt || 0, b.updatedAt || 0))
+            for (const session of candidates) {
+                const eligible = await this.earlierDshProcess(session.id)
+                if (!eligible) continue
+                this.lastIdleDshRecycleAt = this.idleDshRecycleConfig.now()
+                return await this.reopenEarlierDshProcess(eligible)
+            }
+            return false
+        } finally {
+            this.idleDshRecycleInFlight = false
+        }
     }
 
     /** One more Abort, and a moment for the agent to show that it stopped. */
@@ -6953,6 +7093,11 @@ export class SyncEngine {
     ): Promise<void> {
         let session = this.sessionCache.getSession(sessionId)
         if (this.openCodeRewindPending(sessionId)) throw new Error('OpenCode rewind requires reconciliation')
+        const inflightRecycle = this.inFlightDshRecycles.get(sessionId)
+        if (inflightRecycle) {
+            await inflightRecycle.catch(() => false)
+            session = this.sessionCache.getSession(sessionId)
+        }
         // A model picked for a dsh session that still runs in a process of an earlier build, on a machine whose runner
         // writes its own routes back beside the catalog's: the session is opened again on the installed build first —
         // that process is short of models and the next one is not — and the pick is for the process that comes.
