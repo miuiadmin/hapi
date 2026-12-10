@@ -74,15 +74,30 @@ export async function readCatalogOverlayInfo(overlayPath: string): Promise<Catal
 }
 
 /**
- * Validate a pending catalog DSH overlay BEFORE closing the running DSH child:
- * - ensures the overlay file exists and parses cleanly;
- * - if the overlay replaces `llm-pi-ai` and the live session is currently on a
- *   `llm-pi-ai` route (either a `hapi-*` catalog route or a route that was in
- *   the launched overlay's `llm-pi-ai` table), verifies that route is still
- *   present and its `apiKeyEnv` (when declared) is populated in `env`.
+ * The route the session is on, and what a table that is to start the next
+ * process must say of it: null when the table decides nothing about that
+ * route (`null` too when the session is on no route the table replaces).
+ */
+export type ActiveRouteKind = 'catalog' | 'own'
+
+/**
+ * Validate a pending catalog DSH overlay BEFORE closing the running DSH child.
  *
- * Throwing here prevents tearing down a working session only for the replacement
- * `dsh` process to exit immediately with `no adapter registered for provider`.
+ * dsh opens a session on the provider it last ran on, by name: a table that
+ * replaces `llm-pi-ai` without that provider makes the next process go at once
+ * ("no adapter registered for provider …") — and the session is left with no
+ * process. So, when the table replaces `llm-pi-ai` and the session is on a
+ * route that table decides about, the route must still be in it.
+ *
+ * What the table decides about a route:
+ * - one of the catalog's (`hapi-…`, by its name): this wrapper gives the dsh
+ *   child its key, in the variable the table names — that variable must be set
+ *   when the table names one;
+ * - one of the machine's own routes (another tool wrote it, the launched table
+ *   carried it): dsh reads its key itself, from where its profile says —
+ *   nothing is asked of the environment for it.
+ *
+ * Throwing here keeps the running process alive (the caller goes on with it).
  */
 export async function preflightCatalogOverlayBeforeHandoff(params: {
     targetOverlayPath: string | null
@@ -98,14 +113,16 @@ export async function preflightCatalogOverlayBeforeHandoff(params: {
     const activeRoute = parsedModel?.route ?? null
     if (!activeRoute) return info
 
-    const isKnownPiAiRoute = sourceIdOfCatalogRoute(activeRoute) !== null || params.launchedPiAiRoutes.has(activeRoute)
-    if (!isKnownPiAiRoute) return info
+    const kind: ActiveRouteKind | null = sourceIdOfCatalogRoute(activeRoute) !== null
+        ? 'catalog'
+        : params.launchedPiAiRoutes.has(activeRoute) ? 'own' : null
+    if (kind === null) return info
 
     const provider = info.piAiProviders.get(activeRoute)
     if (!provider) {
         throw new Error(`Updated DSH route table omits active provider "${activeRoute}"`)
     }
-    if (provider.apiKeyEnv && !params.env[provider.apiKeyEnv]) {
+    if (kind === 'catalog' && provider.apiKeyEnv && !params.env[provider.apiKeyEnv]) {
         throw new Error(`Missing credential environment variable "${provider.apiKeyEnv}" for active provider "${activeRoute}"`)
     }
     return info
