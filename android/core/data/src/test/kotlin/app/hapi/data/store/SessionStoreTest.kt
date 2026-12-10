@@ -1,10 +1,13 @@
 package app.hapi.data.store
 
 import app.hapi.data.sse.SseSubscriptionKey
+import app.hapi.protocol.wire.PendingRequest
+import app.hapi.protocol.wire.SessionSummaryMetadata
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -35,6 +38,21 @@ class SessionStoreTest {
             server.shutdown()
         }
     }
+
+    /**
+     * A row with work on it: a turn, a permission asked for, background tasks,
+     * and the tool call the hub saw in the tail — everything the archived look
+     * has to clear.
+     */
+    private fun busySummary(id: String, updatedAt: Long, active: Boolean = true) = summary(id, updatedAt = updatedAt, active = active).copy(
+        thinking = active,
+        derivedToolWork = active,
+        pendingRequestsCount = if (active) 1 else 0,
+        pendingRequestKinds = if (active) listOf("permission") else emptyList(),
+        pendingRequests = if (active) listOf(PendingRequest(id = "r1", kind = "permission", tool = "Bash", since = 1)) else emptyList(),
+        backgroundTaskCount = if (active) 2 else 0,
+        metadata = SessionSummaryMetadata(path = "/repo/$id", lifecycleState = if (active) "running" else null),
+    )
 
     // ------------------------------------------------------------ refresh --
 
@@ -334,17 +352,60 @@ class SessionStoreTest {
     }
 
     @Test
-    fun `archive removes optimistically and restores on failure`() = runStoreTest { store, server ->
-        server.enqueueJson(sessionsResponseJson(summary("s1", updatedAt = 900), summary("s2", updatedAt = 100)))
+    fun `archive keeps the row in place wearing the archived look`() = runStoreTest { store, server ->
+        server.enqueueJson(
+            sessionsResponseJson(
+                summary("s1", updatedAt = 900, active = true),
+                busySummary("s2", updatedAt = 100),
+            )
+        )
         store.refresh()
 
         server.enqueueJson("""{"ok":true}""")
         store.archiveSession("s2")
-        assertEquals(listOf("s1"), store.sessions.value.map { it.id })
 
-        server.enqueueJson("""{"error":"session_inactive"}""", code = 409)
+        // Web `showPendingArchives`: the row does not vanish while the hub is
+        // answering — it takes the look the hub will report once the agent has
+        // stopped. Everything the row used to offer work with is cleared.
+        assertEquals(listOf("s1", "s2"), store.sessions.value.map { it.id })
+        val row = store.sessions.value.first { it.id == "s2" }
+        assertFalse(row.active)
+        assertFalse(row.thinking)
+        assertEquals(false, row.derivedToolWork)
+        assertEquals(0, row.pendingRequestsCount)
+        assertTrue(row.pendingRequestKinds.isEmpty(), "no request mark is left to answer")
+        assertTrue(row.pendingRequests.isEmpty())
+        assertEquals(0, row.backgroundTaskCount)
+        assertEquals("archived", row.metadata?.lifecycleState)
+        // The other row is untouched.
+        assertTrue(store.sessions.value.first { it.id == "s1" }.active)
+    }
+
+    @Test
+    fun `a session update overwrites the optimistic archive look`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(busySummary("s1", updatedAt = 900, active = true)))
+        store.refresh()
+
+        server.enqueueJson("""{"ok":true}""")
+        store.archiveSession("s1")
+        assertEquals("archived", store.sessions.value.single().metadata?.lifecycleState)
+
+        // The hub still has the session (the agent outlived the archive, or the
+        // archive was refused and its answer never came): its own payload is
+        // the truth, and simply lands over the look.
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(session("s1", active = true))))
+        assertTrue(store.sessions.value.single().active, "server truth wins over the in-flight look")
+    }
+
+    @Test
+    fun `a refused archive puts the row back exactly as it was`() = runStoreTest { store, server ->
+        server.enqueueJson(sessionsResponseJson(busySummary("s1", updatedAt = 900, active = true)))
+        store.refresh()
+        val before = store.sessions.value.single()
+
+        server.enqueueJson("""{"error":"boom"}""", code = 500)
         assertFailsWith<Exception> { store.archiveSession("s1") }
-        assertEquals(listOf("s1"), store.sessions.value.map { it.id }, "failed archive restores the row")
+        assertEquals(before, store.sessions.value.single(), "nothing of the archive survives a refusal")
     }
 
     // ------------------------------------------- rename / delete / reopen --

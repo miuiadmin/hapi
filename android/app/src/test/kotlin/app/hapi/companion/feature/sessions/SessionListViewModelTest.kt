@@ -2524,4 +2524,43 @@ class SessionListViewModelTest {
         assertTrue("archive:s1" in sessions.calls.value)
         viewModel.archivingSessionIds.first { it.isEmpty() }
     }
+
+    // ------------------------------------------- P6q: the archive in place --
+
+    @Test
+    fun `a row whose archive is in flight reads as archived instead of leaving the list`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        // Both rows still belong to a CLI (`isLiveLifecycleState`), so both are
+        // archivable before the archive leaves.
+        sessions.set(
+            summary("live", active = true, updatedAt = 900, lifecycleState = "running"),
+            summary("gone", active = false, updatedAt = 500, name = "Old chat", lifecycleState = "running"),
+        )
+        val groupKey = SessionDirectoryGroups.keyOf(summary("live"))
+        val before = viewModel.uiState.first { it.rows.size == 2 }
+        assertEquals(2, before.archivableGroupCounts[groupKey])
+
+        // What the store writes the moment the archive leaves (`archivedLook`):
+        // the row stays, now inactive, `archived` and the most recent by clock.
+        sessions.set(
+            summary("live", active = true, updatedAt = 900, lifecycleState = "running"),
+            summary("gone", active = false, updatedAt = 1_000, name = "Old chat", lifecycleState = "archived"),
+        )
+
+        val state = viewModel.uiState.first { state -> state.rows.any { it.id == "gone" && it.summary.metadata?.lifecycleState == "archived" } }
+        assertEquals(listOf("live", "gone"), state.rows.map { it.id }, "the row is still there")
+        // In its directory group the archived row is last, whatever its time.
+        val group = state.sections.first { it.key == groupKey }
+        assertEquals(listOf("live", "gone"), group.rows.map { it.id })
+        // And it no longer offers the archive: only the live row counts.
+        assertEquals(1, state.archivableGroupCounts[groupKey])
+
+        // The Archived lens shows it, the Active lens does not — server truth
+        // never needs to remove a row for the filters to agree.
+        viewModel.setStatusFilter(SessionListStatus.Archived)
+        assertEquals(listOf("gone"), viewModel.uiState.first { rows -> rows.rows.map { it.id } == listOf("gone") }.rows.map { it.id })
+
+        viewModel.setStatusFilter(SessionListStatus.Active)
+        assertEquals(listOf("live"), viewModel.uiState.first { rows -> rows.rows.map { it.id } == listOf("live") }.rows.map { it.id })
+    }
 }

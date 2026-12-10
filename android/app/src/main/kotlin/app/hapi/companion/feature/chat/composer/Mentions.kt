@@ -40,6 +40,27 @@ sealed interface MentionSuggestion {
         override val description: String,
         override val insertText: String,
     ) : MentionSuggestion
+
+    /**
+     * The "expand / fold the inactive sessions" row the two-segment session
+     * list puts between its halves (web `session:inactive-toggle`,
+     * `buildSessionMentionSuggestions`): picking it folds the segment the
+     * operator just looked at instead of inserting anything — [insertText] is
+     * empty, and [expanded] says which way the row currently points (the
+     * dropdown reads the row's own word for it).
+     *
+     * It is an ordinary row of the list, so the keyboard index counts it: the
+     * first inactive session sits one past it, not where the active segment
+     * ended (web's `selectedIndex` walks the same array).
+     */
+    data class ActionRow(
+        override val key: String,
+        val expanded: Boolean,
+    ) : MentionSuggestion {
+        override val label: String get() = ""
+        override val description: String get() = ""
+        override val insertText: String get() = ""
+    }
 }
 
 /**
@@ -530,4 +551,80 @@ object Mentions {
         limit: Int = SESSION_LIMIT,
     ): List<MentionSuggestion.SessionMention> =
         matchSessionsForMention(sessions, query, excludeId, limit).map(::sessionSuggestion)
+
+    // ------------------------------------------------ two-segment shortlist --
+
+    /** The action row that expands / folds the inactive half (web `session:inactive-toggle`). */
+    const val INACTIVE_TOGGLE_KEY: String = "session:inactive-toggle"
+
+    /**
+     * Ranked mention pool with no cap: the sidebar-deduped sessions that carry
+     * conversation content, the current session left out, ordered as the web
+     * orders them (its `matchSessionsForMention` called with `limit:
+     * Infinity`) — active first, then by score. Unlike
+     * [matchSessionsForMention] an empty query keeps archived sessions: they
+     * are part of what the inactive half lists.
+     */
+    internal fun rankSessionsForMention(
+        sessions: List<SessionSummary>,
+        query: String,
+        excludeId: String? = null,
+    ): List<SessionSummary> {
+        val normalized = query.trim().lowercase()
+        class Scored(val session: SessionSummary, val score: Long)
+        val scored = ArrayList<Scored>()
+        for (session in deduplicateSessionsByAgentId(sessions, excludeId)) {
+            if (excludeId != null && session.id == excludeId) continue
+            // Empty stubs are not reference targets, regardless of their title.
+            if (session.hasConversationContent != true) continue
+            val score = if (normalized.isEmpty()) {
+                session.updatedAt
+            } else {
+                if (!sessionMatchesQuery(session, normalized)) continue
+                scoreMatchedSession(session, normalized)
+            }
+            scored += Scored(session, score)
+        }
+        return scored
+            .sortedWith(compareByDescending<Scored> { it.session.active }.thenByDescending { it.score })
+            .map { it.session }
+    }
+
+    /**
+     * The dropdown's session rows in two halves (web
+     * `buildSessionMentionSuggestions`): up to [SESSION_LIMIT] active
+     * sessions, then — when there are inactive ones — the action row that
+     * expands or folds them, and, while unfolded, up to [SESSION_LIMIT]
+     * inactive ones. Each half is cut on its own, so a crowd of active
+     * sessions can never crowd out the inactive ones. File hits follow the
+     * whole thing (the caller appends them).
+     */
+    fun buildSessionMentionSuggestions(
+        sessions: List<SessionSummary>,
+        query: String,
+        excludeId: String? = null,
+        inactiveCollapsed: Boolean,
+    ): List<MentionSuggestion> {
+        val matches = rankSessionsForMention(sessions, query, excludeId)
+        val active = matches.filter { it.active }.take(SESSION_LIMIT)
+        val inactive = matches.filter { !it.active }.take(SESSION_LIMIT)
+        val rows: MutableList<MentionSuggestion> = active.map(::sessionSuggestion).toMutableList()
+        if (inactive.isEmpty()) return rows
+        rows += MentionSuggestion.ActionRow(key = INACTIVE_TOGGLE_KEY, expanded = !inactiveCollapsed)
+        if (!inactiveCollapsed) rows += inactive.map(::sessionSuggestion)
+        return rows
+    }
+
+    /**
+     * The row a keyboard walk lands on at [index]. Every row of the list
+     * counts — the folding action row included — which is what keeps a walk
+     * from being off by one as soon as the list has one (web's
+     * `selectedIndex` walks the same array, action rows and all).
+     */
+    fun suggestionAt(suggestions: List<MentionSuggestion>, index: Int): MentionSuggestion? =
+        suggestions.getOrNull(index)
+
+    /** Where the folding action row sits in the list (its keyboard index), or -1 when there is none. */
+    fun inactiveToggleIndex(suggestions: List<MentionSuggestion>): Int =
+        suggestions.indexOfFirst { it.key == INACTIVE_TOGGLE_KEY }
 }

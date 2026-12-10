@@ -102,6 +102,9 @@ object SessionListFilters {
     private fun hasSessionTitleSignal(meta: SessionSummaryMetadata): Boolean {
         if (!meta.name.isNullOrBlank()) return true
         if (!meta.summary?.text.isNullOrBlank()) return true
+        // Web `hasSessionTitleSignal` reads the prompt title too: a session named
+        // only by its first prompt is not the auto-created "New session" stub.
+        if (!meta.promptTitle.isNullOrBlank()) return true
         return false
     }
 

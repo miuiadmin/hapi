@@ -806,6 +806,17 @@
     <string name="sessions_item_scheduled_many">予約メッセージ %1$d 件あり</string>
     <string name="sessions_item_tasks_one">タスク 1 件</string>
     <string name="sessions_item_tasks_many">タスク %1$d 件</string>
+    <string name="sessions_item_scheduled_fires">%1$s に実行</string>
+    <string name="sessions_item_scheduled_next">次回 %1$s · 他 %2$d 件</string>
+    <string name="sessions_item_scheduled_will_fire">時刻になると実行されます。</string>
+    <string name="sessions_item_tasks_due_now">時間になりました</string>
+    <string name="sessions_item_tasks_next_run">次回 %1$s</string>
+    <string name="sessions_item_tasks_waiting">エージェントがメッセージを取り込むのを待っています</string>
+    <string name="sessions_time_soon">まもなく</string>
+    <string name="sessions_time_in_less_than_minute">1分以内</string>
+    <string name="sessions_time_in_minutes">%1$d分後</string>
+    <string name="sessions_time_in_hours">%1$d時間後</string>
+    <string name="sessions_time_in_days">%1$d日後</string>
     <string name="sessions_search_hint">セッションを検索</string>
     <string name="sessions_search_open">セッションを検索</string>
     <string name="sessions_search_close">検索を閉じる</string>
@@ -1141,6 +1152,9 @@
     <string name="chat_scratchlist_mode_hint">送信ボタンを押すと、チャットには送られず、スクラッチリストに追加されます。終了するにはメモのアイコンをもう一度タップしてください。</string>
     <string name="chat_composer_abort">中止</string>
     <string name="chat_mention_suggestions">メンション候補</string>
+    <string name="chat_mentions_inactive_sessions">非アクティブなセッション</string>
+    <string name="chat_mentions_inactive_show">タップで展開</string>
+    <string name="chat_mentions_inactive_fold">タップで折りたたむ</string>
     <string name="chat_send_steer">現在のターンに割り込んで送信</string>
     <string name="chat_steered_badge">割り込み送信済み</string>
     <string name="chat_steered_badge_hint">実行中のターンに割り込んで送信しました</string>

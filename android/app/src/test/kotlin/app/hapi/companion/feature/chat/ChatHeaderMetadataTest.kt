@@ -107,4 +107,24 @@ class ChatHeaderMetadataTest {
     fun `a live session stays quiet even while it is read again`() {
         assertNull(inactiveSessionBanner(active = true, archived = false, canResume = true, checking = true))
     }
+
+    @Test
+    fun `a model's stored encoding is not what the header shows`() {
+        // Web `sessionModelLabel.ts`: the value is read for the model it names
+        // first — dsh stores its own (route, model) pair, a Claude session sits on
+        // a catalog value (`src_…:model`) until its process claims it — and only
+        // then looked up for a friendly label. The encoding itself is never shown.
+        assertEquals("made-up-model", sessionModelLabel("""["hapi-0a1b2c3d","made-up-model"]"""))
+        assertEquals("made-up-model", sessionModelLabel("""["deepseek-official","made-up-model"]"""))
+        assertEquals("made-up-model", sessionModelLabel("src_0a1b2c3d:made-up-model"))
+        // A known alias behind the prefix gets its label, as a bare alias does.
+        assertEquals("Opus", sessionModelLabel("src_0a1b2c3d:opus"))
+        assertEquals("Opus", sessionModelLabel("opus"))
+        // A value that only looks like an encoding is shown as it is.
+        assertEquals("""["only-one"]""", sessionModelLabel("""["only-one"]"""))
+        assertEquals("src_NOTANID:made-up-model", sessionModelLabel("src_NOTANID:made-up-model"))
+        assertEquals("made-up-model[1m]", sessionModelLabel("made-up-model[1m]"))
+        assertNull(sessionModelLabel("   "))
+        assertNull(sessionModelLabel(null))
+    }
 }

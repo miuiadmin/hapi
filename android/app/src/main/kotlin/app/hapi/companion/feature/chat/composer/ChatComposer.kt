@@ -190,6 +190,13 @@ internal fun ChatComposer(
     mentionSuggestions: List<MentionSuggestion> = emptyList(),
     onMentionSelected: (MentionSuggestion) -> ComposerInputValue? = { null },
     /**
+     * The mention list's own action row ("Inactive sessions", P6q): picking it
+     * folds or unfolds the inactive half instead of inserting anything (web
+     * `suggestion.action.onSelect`). Without a handler the row still shows —
+     * it reports its state — but tapping it does nothing.
+     */
+    onMentionAction: () -> Unit = {},
+    /**
      * Pending scheduled-send pick (B-M16b); non-null tints the clock, shows the
      * "Scheduled · …" capsule (its × clears the pick), disables the attach
      * button (web `hasSchedule`) and makes the next Send resolve
@@ -408,6 +415,7 @@ internal fun ChatComposer(
                     MentionDropdown(
                         suggestions = mentionSuggestions,
                         onSelect = { inputHandle.adopt(onMentionSelected(it)) },
+                        onAction = onMentionAction,
                         modifier = Modifier.padding(bottom = 6.dp),
                     )
                 }
@@ -1520,48 +1528,76 @@ private fun SkillSuggestionDropdown(
  * `@` mention rows above the input (B-M16a, web `Autocomplete.tsx` twin):
  * session chips (`@<title>` + `Session · <id8> [· active]`) ahead of file hits
  * (`@<fileName>` + path); tap swaps the active word for the insert text.
+ *
+ * P6q: the session half comes in two segments (active, then inactive) and the
+ * row between them is an action — P6q's `MentionSuggestion.ActionRow` — that
+ * folds or unfolds the inactive half, exactly as the web's `▸ / ▾ Inactive
+ * sessions` row does. It is a row of this list like any other, so its index
+ * counts wherever the list is walked.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MentionDropdown(
     suggestions: List<MentionSuggestion>,
     onSelect: (MentionSuggestion) -> Unit,
+    onAction: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val mentionSuggestionsDescription = stringResource(R.string.chat_mention_suggestions)
+    val inactiveLabel = stringResource(R.string.chat_mentions_inactive_sessions)
+    val inactiveShowHint = stringResource(R.string.chat_mentions_inactive_show)
+    val inactiveFoldHint = stringResource(R.string.chat_mentions_inactive_fold)
     SuggestionPopup(modifier.semantics { contentDescription = mentionSuggestionsDescription }) {
         LazyColumn(modifier = Modifier.heightIn(max = 240.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
             itemsIndexed(suggestions, key = { _, suggestion -> suggestion.key }) { index, suggestion ->
                 if (index > 0) HorizontalDivider(color = MaterialTheme.hapi.divider, modifier = Modifier.padding(start = 50.dp))
+                val action = suggestion as? MentionSuggestion.ActionRow
+                val label = if (action != null) inactiveLabel else suggestion.label
+                val description = if (action != null) {
+                    if (action.expanded) inactiveFoldHint else inactiveShowHint
+                } else {
+                    suggestion.description
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 56.dp)
-                        .combinedClickable(onClick = { onSelect(suggestion) })
+                        .combinedClickable(onClick = { if (action != null) onAction() else onSelect(suggestion) })
+                        .semantics {
+                            if (action != null) contentDescription = "$label · $description"
+                        }
+                        .testTag(if (action != null) "mention-inactive-toggle" else "mention-row")
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 ) {
-                    // web: a session is `MessageIcon`, a file `FileIcon`.
+                    // web: a session is `MessageIcon`, a file `FileIcon`, and the
+                    // folding row wears `▾` (expanded) / `▸` (folded).
                     Icon(
-                        imageVector = if (suggestion is MentionSuggestion.SessionMention) HapiIcons.Message else HapiIcons.File,
+                        imageVector = when {
+                            action != null -> if (action.expanded) HapiIcons.ChevronDown else HapiIcons.Chevron
+                            suggestion is MentionSuggestion.SessionMention -> HapiIcons.Message
+                            else -> HapiIcons.File
+                        },
                         contentDescription = null,
                         tint = MaterialTheme.hapi.textSecondary,
                         modifier = Modifier.size(20.dp),
                     )
                     Column(modifier = Modifier.padding(start = 14.dp)) {
                         Text(
-                            text = suggestion.label,
+                            text = label,
                             style = HapiTypography.rowTitle,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            text = suggestion.description,
-                            style = HapiTypography.rowSubtitle,
-                            color = MaterialTheme.hapi.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.MiddleEllipsis,
-                        )
+                        if (description.isNotEmpty()) {
+                            Text(
+                                text = description,
+                                style = HapiTypography.rowSubtitle,
+                                color = MaterialTheme.hapi.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.MiddleEllipsis,
+                            )
+                        }
                     }
                 }
             }

@@ -1162,6 +1162,12 @@ fun reduceTimeline(
                             }
                         }
 
+                        // A Codex `exec_command_end` carries the command and how
+                        // long it ran (web `commandExecution`): the tool's own
+                        // duration, unlike anything the hub's clocks can tell.
+                        val command = toolCommandExecution(c.content)
+                        val existing = toolBlocksById[c.toolUseId]
+
                         val block = ensureToolBlock(
                             blocks, toolBlocksById, c.toolUseId,
                             ToolBlockSeed(
@@ -1171,8 +1177,8 @@ fun reduceTimeline(
                                 model = msg.model,
                                 localId = msg.localId,
                                 meta = msg.meta,
-                                name = permissionEntry?.toolName ?: "Tool",
-                                input = permissionEntry?.input ?: JsonNull,
+                                name = permissionEntry?.toolName ?: if (command != null) "CodexBash" else "Tool",
+                                input = existing?.tool?.input ?: permissionEntry?.input ?: command?.input ?: JsonNull,
                                 description = null,
                                 permission = permission,
                                 // NOTE: no agentTimestamp seed here — execStartedAt must
@@ -1184,7 +1190,12 @@ fun reduceTimeline(
                             result = c.content,
                             completedAt = msg.createdAt.toDouble(),
                             execCompletedAt = msg.agentTimestamp?.toDouble(),
-                            state = if (c.isError) ToolState.ERROR else ToolState.COMPLETED,
+                            executionDurationMs = command?.durationMs ?: block.tool.executionDurationMs,
+                            // A result-only command never showed a start: the hub
+                            // clock it arrived on is not one (`startUnavailable`).
+                            startUnavailable = if (command != null && existing == null) true else block.tool.startUnavailable,
+                            startedAt = if (command != null && existing == null) null else block.tool.startedAt,
+                            state = if (c.isError || command?.failed == true) ToolState.ERROR else ToolState.COMPLETED,
                         )
                     }
 

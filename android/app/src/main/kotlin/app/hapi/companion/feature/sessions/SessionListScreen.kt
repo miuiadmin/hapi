@@ -54,7 +54,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TooltipBox
+import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.rememberTooltipState
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -67,6 +71,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -173,9 +178,21 @@ import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.TodoProgress
 import app.hapi.protocol.wire.formatCompactElapsed
 import app.hapi.protocol.wire.formatJobQuantity
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import app.hapi.companion.feature.settings.RestartSessionDialog
+import app.hapi.companion.feature.settings.SingleRestartState
+import app.hapi.companion.feature.settings.SingleSessionRestart
+import app.hapi.companion.feature.settings.SingleSessionRestartGateway
+import app.hapi.companion.feature.settings.restartMenuDisabledReason
+import app.hapi.protocol.wire.SessionRestartOutcomes
+import app.hapi.protocol.wire.SessionRestartResponse
+import app.hapi.protocol.wire.SessionRestartRun
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 
@@ -252,6 +269,19 @@ fun SessionListScreen(
      * it too unless the history supports a fork.
      */
     onForkSession: ((row: SessionRowUi) -> Unit)? = null,
+    /**
+     * `POST /api/sessions/:id/restart` (web `api.restartSession`): an active
+     * row's process ended and the session opened again on the build its
+     * machine's runner starts now. Null ⇒ no restart row — a page without the
+     * hub's routes (tests, previews).
+     */
+    restartSession: (suspend (String) -> SessionRestartResponse)? = null,
+    /**
+     * `GET /api/maintenance/sessions/restart-all`: the run of the moment here.
+     * The restart row stands down while one is going — the hub refuses a second
+     * run, and a single restart would race the run's own end→resume of the row.
+     */
+    currentRestartRun: (suspend () -> SessionRestartRun?)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val botListState by viewModel.botListState.collectAsState()
@@ -262,6 +292,27 @@ fun SessionListScreen(
     val contentSearchActive = isContentSearchActive(state.searchMode, state.searchQuery)
     val showBotsSection = !state.isTextQueryActive && !state.hasActiveFilters && state.activeMachineFilter == null
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
+    // One session onto the build its machine's runner starts now (web `useSessionRestart`), kept per page: the row menu
+    // opens the question and the one dialog says what came of it. A page without the hub's routes has no machine and
+    // so no row.
+    val restartScope = rememberCoroutineScope()
+    val restartMachine = remember(restartSession, currentRestartRun) {
+        if (restartSession == null || currentRestartRun == null) {
+            null
+        } else {
+            SingleSessionRestart(
+                gateway = object : SingleSessionRestartGateway {
+                    override suspend fun restart(sessionId: String): SessionRestartResponse =
+                        restartSession.invoke(sessionId)
+
+                    override suspend fun currentRun(): SessionRestartRun? = currentRestartRun.invoke()
+                },
+                scope = restartScope,
+            )
+        }
+    }
+    val restartFlow = remember(restartMachine) { restartMachine?.state ?: MutableStateFlow(SingleRestartState()) }
+    val restartState by restartFlow.collectAsState()
     // Said into the app's toasts, as the web's are (web `addToast`); what the web reports to its
     // failure dialog — an archive or a reopen that failed — goes to the app's one queue of those.
     val toasts = LocalHapiToasts.current
@@ -542,6 +593,9 @@ fun SessionListScreen(
                                 // Seed the Cursor reopen gate before the menu
                                 // opens (web probes on menu open).
                                 viewModel.beginCursorReopenProbe(row.summary)
+                                // And the restart gate: a run of every session
+                                // going here is why the restart row is not offered.
+                                restartMachine?.probeRun()
                                 menuAt = at.takeIf { it != Offset.Unspecified }
                                 sheetRow = row
                             },
@@ -733,6 +787,23 @@ fun SessionListScreen(
                     }
                 }
             }
+            // Web `SessionActionMenu:611-626` beside Archive: an active row onto the build its machine's runner starts
+            // now. A run of every session going here disables it with the reason instead of hiding it.
+            if (summary.active && restartMachine != null) {
+                val reason = restartMenuDisabledReason(restartState)
+                HapiActionMenuItem(
+                    text = stringResource(R.string.restart_one_menu),
+                    icon = HapiIcons.Refresh,
+                    enabled = reason == null,
+                    hint = reason,
+                    modifier = Modifier.testTag("session-menu-restart"),
+                    onClick = {
+                        restartMachine.ask(row.id)
+                        close()
+                    },
+                )
+                HapiActionMenuGap()
+            }
             // Like the web, a CLI-owned session can still be archived while its connection is down.
             val lifecycle = summary.metadata?.lifecycleState
             if (summary.active || lifecycle == "running" || lifecycle == "idle") {
@@ -779,6 +850,25 @@ fun SessionListScreen(
                 )
             }
         }
+    }
+    if (restartMachine != null) {
+        // The question the restart row asked, and what the hub said came of it (web `RestartSessionDialog`: the same
+        // dialog on the conversation's own page).
+        val restartName = state.rows.firstOrNull { it.id == restartState.sessionId }?.title
+            ?: restartState.sessionId.takeLast(6)
+        RestartSessionDialog(
+            state = restartState,
+            sessionName = restartName,
+            onConfirm = {
+                restartScope.launch {
+                    val answer = restartMachine.start() ?: return@launch
+                    // The row now says a different process: ask the hub for the list rather than wait for the next poll
+                    // (web `invalidateQueries(sessions)`), and leave the indicator to the operator's own pulls.
+                    if (answer.outcome == SessionRestartOutcomes.RESTARTED) viewModel.refresh(showIndicator = false)
+                }
+            },
+            onDismiss = restartMachine::dismiss,
+        )
     }
     // The web's group actions menu (`GroupActionMenu`), on a long-press of the header.
     groupMenu?.let { target ->
@@ -2065,8 +2155,12 @@ internal enum class RequestKind { Permission, Input }
  * @property todos todos still to do, "2/5" by a bulb; all done shows nothing.
  * @property scheduledCount messages waiting to be sent at their hour: the
  * clock mark, in the detailed status mode only.
+ * @property nextScheduledAt when the soonest of those fires (web
+ * `SessionRowSummary`'s schedule tooltip); null when the hub did not say.
  * @property tasks repeat or queued tasks the hub runs: the repeat mark, in
  * the detailed status mode only.
+ * @property nextTaskRunAt when the soonest of those runs (web
+ * `formatTaskTooltipDetail`); null when the hub did not say.
  */
 internal data class SessionRowMarks(
     val running: Boolean,
@@ -2077,7 +2171,9 @@ internal data class SessionRowMarks(
     val pendingCount: Int,
     val todos: TodoProgress?,
     val scheduledCount: Int,
+    val nextScheduledAt: Long?,
     val tasks: Int,
+    val nextTaskRunAt: Long?,
 ) {
     /** At rest, unread is a dot in the foreground color — unless a request mark stands in its place. */
     val unreadDot: Boolean get() = !running && emphasizeUnread && requestKind == null
@@ -2110,8 +2206,139 @@ internal fun sessionRowMarks(row: SessionRowUi, detailedStatus: Boolean, inRunni
         pendingCount = if (!explained && pendingSomething) summary.pendingRequestsCount else 0,
         todos = summary.todoProgress?.takeIf { it.completed != it.total },
         scheduledCount = if (detailedStatus) summary.futureScheduledMessageCount else 0,
+        // The mark says when the next one fires only where it is drawn (the
+        // detailed status mode), like the counts above and the web's tooltip.
+        nextScheduledAt = if (detailedStatus) summary.nextScheduledAt else null,
         tasks = if (detailedStatus) summary.activeTaskCount else 0,
+        nextTaskRunAt = if (detailedStatus) summary.nextTaskRunAt else null,
     )
+}
+
+// --------------------------------------------------------- mark timing --
+
+/**
+ * A moment still ahead, as a row says it (web `formatFutureRelativeTime`,
+ * `lib/scheduledTime.ts`): a countdown under a week, the instant itself past
+ * that — a date a week out is read better than "in 9d".
+ */
+internal sealed interface FutureMoment {
+    /** Due, or already past: the hub never promises the past, so this is "about now". */
+    data object Soon : FutureMoment
+    data object UnderMinute : FutureMoment
+    data class InMinutes(val count: Long) : FutureMoment
+    data class InHours(val count: Long) : FutureMoment
+    data class InDays(val count: Long) : FutureMoment
+
+    /** A week or more away; [atMs] is milliseconds (a seconds value is widened first, as on the web). */
+    data class OnInstant(val atMs: Long) : FutureMoment
+}
+
+/** `formatFutureRelativeTime`'s arithmetic, ceilings and all. */
+internal fun futureMoment(nowMs: Long, atMs: Long): FutureMoment {
+    val ms = if (atMs < 1_000_000_000_000L) atMs * 1000 else atMs
+    val delta = ms - nowMs
+    if (delta <= 0) return FutureMoment.Soon
+    if (delta < 60_000) return FutureMoment.UnderMinute
+    val minutes = (delta + 59_999) / 60_000
+    if (minutes < 60) return FutureMoment.InMinutes(minutes)
+    val hours = (minutes + 59) / 60
+    if (hours < 24) return FutureMoment.InHours(hours)
+    val days = (hours + 23) / 24
+    if (days < 7) return FutureMoment.InDays(days)
+    return FutureMoment.OnInstant(ms)
+}
+
+/**
+ * The web's `formatScheduledFireLabel`: the countdown, then the clock time —
+ * unless the countdown already is the instant (a week or more away).
+ */
+internal fun fireLabel(relative: String, absolute: String): String =
+    if (relative == absolute) relative else "$relative · $absolute"
+
+/**
+ * What a mark says to a screen reader: its own word, and when the thing it
+ * counts down to happens, when the hub said (web `title`/tooltip body).
+ */
+internal fun markDescription(label: String, whenLabel: String?): String =
+    if (whenLabel == null) label else "$label · $whenLabel"
+
+/** Web `formatTaskTooltipDetail`'s three answers, over the hub's `nextTaskRunAt`. */
+internal sealed interface TaskMarkTime {
+    /** Due but not sent: the machine may be away, or the session closed — still "due", not "failed". */
+    data object DueNow : TaskMarkTime
+
+    /** Nothing scheduled: the task waits on the agent taking a prompt. */
+    data object Waiting : TaskMarkTime
+
+    data class Next(val atMs: Long) : TaskMarkTime
+}
+
+/** The hub never reports a next run in the past; one that is due reads as due. */
+internal fun taskMarkTime(nextTaskRunAt: Long?, nowMs: Long): TaskMarkTime = when {
+    nextTaskRunAt == null -> TaskMarkTime.Waiting
+    nextTaskRunAt <= nowMs -> TaskMarkTime.DueNow
+    else -> TaskMarkTime.Next(nextTaskRunAt)
+}
+
+/** A future moment in the list's words (`session.time.*` on the web). */
+@Composable
+private fun futureMomentLabel(moment: FutureMoment): String = when (moment) {
+    FutureMoment.Soon -> stringResource(R.string.sessions_time_soon)
+    FutureMoment.UnderMinute -> stringResource(R.string.sessions_time_in_less_than_minute)
+    is FutureMoment.InMinutes -> stringResource(R.string.sessions_time_in_minutes, moment.count.toInt())
+    is FutureMoment.InHours -> stringResource(R.string.sessions_time_in_hours, moment.count.toInt())
+    is FutureMoment.InDays -> stringResource(R.string.sessions_time_in_days, moment.count.toInt())
+    is FutureMoment.OnInstant -> instantLabel(moment.atMs)
+}
+
+/** Web `formatScheduledTime`: the locale's month/day, hour and minute of [atMs]. */
+private fun instantLabel(atMs: Long): String =
+    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, Locale.getDefault()).format(Date(atMs))
+
+/** `formatScheduledFireLabel` over the row's minute tick: "in 5m · Jun 16, 1:45 PM". */
+@Composable
+private fun fireLabelOf(nowMs: Long, atMs: Long): String {
+    val moment = futureMoment(nowMs, atMs)
+    // The clock half reads the same seconds-or-milliseconds value the countdown did.
+    val ms = if (atMs < 1_000_000_000_000L) atMs * 1000 else atMs
+    return fireLabel(futureMomentLabel(moment), instantLabel(ms))
+}
+
+/**
+ * One hint-colored mark after the title (clock, repeat): its spoken label is
+ * the count and — this is the P6q addition — when the next one fires, which
+ * a long press also spells out in the web's own bubble (the detailed status
+ * mode is the only mode these marks exist in anyway).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionMarkIcon(
+    imageVector: ImageVector,
+    description: String,
+    header: String,
+    detail: String,
+    tint: Color,
+    tag: String,
+) {
+    TooltipBox(
+        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+        tooltip = {
+            PlainTooltip {
+                Column {
+                    Text(text = header, style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium))
+                    Text(text = detail, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 2.dp))
+                }
+            }
+        },
+        state = rememberTooltipState(),
+    ) {
+        Icon(
+            imageVector = imageVector,
+            contentDescription = description,
+            tint = tint,
+            modifier = Modifier.size(14.dp).testTag(tag),
+        )
+    }
 }
 
 /**
@@ -2440,27 +2667,51 @@ private fun SessionRowHeaderLine(
         // Both in the hint color, 14px, and only in the detailed status mode.
         if (marks.scheduledCount > 0) {
             Spacer(modifier = Modifier.width(8.dp))
-            Icon(
+            // One, or a count (web `session.item.scheduledMessage` / `scheduledMessages`).
+            val label = stringResource(
+                if (marks.scheduledCount > 1) R.string.sessions_item_scheduled_many else R.string.sessions_item_scheduled_one,
+                if (marks.scheduledCount > 1) marks.scheduledCount else 0,
+            )
+            // P6q: the mark carries when the soonest one fires (web
+            // `formatScheduledTooltipDetail`) — spoken with the count, and
+            // spelled out in the long-press bubble.
+            val whenLabel = marks.nextScheduledAt?.let { fireLabelOf(now, it) }
+            val detail = whenLabel?.let { when_ ->
+                if (marks.scheduledCount > 1) {
+                    stringResource(R.string.sessions_item_scheduled_next, when_, marks.scheduledCount - 1)
+                } else {
+                    stringResource(R.string.sessions_item_scheduled_fires, when_)
+                }
+            } ?: stringResource(R.string.sessions_item_scheduled_will_fire)
+            SessionMarkIcon(
                 imageVector = HapiIcons.Schedule,
-                // One, or a count (web `session.item.scheduledMessage` / `scheduledMessages`).
-                contentDescription = stringResource(
-                    if (marks.scheduledCount > 1) R.string.sessions_item_scheduled_many else R.string.sessions_item_scheduled_one,
-                    if (marks.scheduledCount > 1) marks.scheduledCount else 0,
-                ),
+                description = markDescription(label, whenLabel),
+                header = label,
+                detail = detail,
                 tint = hint,
-                modifier = Modifier.size(14.dp).testTag("session-scheduled"),
+                tag = "session-scheduled",
             )
         }
         if (marks.tasks > 0) {
             Spacer(modifier = Modifier.width(8.dp))
-            Icon(
+            val label = stringResource(
+                if (marks.tasks == 1) R.string.sessions_item_tasks_one else R.string.sessions_item_tasks_many,
+                if (marks.tasks == 1) 0 else marks.tasks,
+            )
+            // Web `formatTaskTooltipDetail`: the next run, "due now", or the
+            // task waiting on the agent to take a prompt.
+            val due = when (val time = taskMarkTime(marks.nextTaskRunAt, now)) {
+                TaskMarkTime.DueNow -> stringResource(R.string.sessions_item_tasks_due_now)
+                TaskMarkTime.Waiting -> stringResource(R.string.sessions_item_tasks_waiting)
+                is TaskMarkTime.Next -> stringResource(R.string.sessions_item_tasks_next_run, fireLabelOf(now, time.atMs))
+            }
+            SessionMarkIcon(
                 imageVector = HapiIcons.TaskRepeat,
-                contentDescription = stringResource(
-                    if (marks.tasks == 1) R.string.sessions_item_tasks_one else R.string.sessions_item_tasks_many,
-                    if (marks.tasks == 1) 0 else marks.tasks,
-                ),
+                description = if (marks.nextTaskRunAt == null) label else markDescription(label, due),
+                header = label,
+                detail = due,
                 tint = hint,
-                modifier = Modifier.size(14.dp).testTag("session-tasks"),
+                tag = "session-tasks",
             )
         }
         // What trails: `text-xs`, 8px apart, at the end of the line.

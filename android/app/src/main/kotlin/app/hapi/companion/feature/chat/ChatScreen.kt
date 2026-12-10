@@ -121,7 +121,10 @@ import app.hapi.companion.feature.chat.voice.VoiceAudioRoute
 import app.hapi.companion.feature.chat.voice.VoiceStatusBar
 import app.hapi.companion.feature.settings.ChatShortcutAction
 import app.hapi.companion.feature.settings.ChatShortcuts
+import app.hapi.companion.feature.settings.RestartSessionDialog
+import app.hapi.companion.feature.settings.SingleRestartState
 import app.hapi.companion.feature.settings.VoiceInputMode
+import app.hapi.companion.feature.settings.restartMenuDisabledReason
 import app.hapi.companion.feature.chat.composer.displayedPermissionMode
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
@@ -898,6 +901,7 @@ internal fun ChatScreen(
                     // The concise view's switch in the settings page and this menu item are one stored preference.
                     val conciseView = LocalChatSettings.current.conciseView
                     val menuState by viewModel.sessionMenuState.collectAsState()
+                    val restartState by viewModel.restart.collectAsState()
                     SessionOverflowMenu(
                         active = state.header.active,
                         linkedPr = linkedPr,
@@ -976,6 +980,15 @@ internal fun ChatScreen(
                         sessionPinned = menuState.pinned,
                         sessionGlobalPinned = menuState.globalPinned,
                         onSetPinMode = if (menuState.available) viewModel::setSessionPinMode else null,
+                        // Web `SessionHeader:736`: one session onto the build its machine's runner starts now, in the
+                        // session's own menu; the ask is not offered while a run of every session is going here.
+                        onRestartSession = if (viewModel.restartAvailable && state.header.active) {
+                            viewModel::askRestart
+                        } else {
+                            null
+                        },
+                        restartDisabledReason = restartMenuDisabledReason(restartState),
+                        onMenuOpen = viewModel::probeRestartRun,
                         onArchive = if (state.header.canArchive) {
                             { sessionActions.archiveTitle = state.header.title }
                         } else null,
@@ -1119,6 +1132,7 @@ internal fun ChatScreen(
                             onSkillSelected = viewModel::selectSkill,
                             mentionSuggestions = mentionSuggestions,
                             onMentionSelected = viewModel::selectMentionSuggestion,
+                            onMentionAction = viewModel::toggleMentionInactiveCollapsed,
                             pendingSchedule = pendingSchedule,
                             onScheduleSelected = viewModel::setPendingSchedule,
                             onClearSchedule = { viewModel.setPendingSchedule(null) },
@@ -1698,6 +1712,17 @@ internal fun SessionActionsDialogs(
             archiveInFlight = archiving,
         )
     }
+    if (viewModel.restartAvailable) {
+        // The question and the answer it got (web `SessionHeader:719-742` draws `RestartSessionDialog` beside the other
+        // session dialogs): both pages that carry this header get it from here.
+        val restart by viewModel.restart.collectAsState()
+        RestartSessionDialog(
+            state = restart,
+            sessionName = state.header.name ?: state.header.title,
+            onConfirm = viewModel::startRestart,
+            onDismiss = viewModel::dismissRestart,
+        )
+    }
     if (actions.exportOpen && sessionExport != null) {
         SessionExportDialog(
             sessionId = viewModel.sessionId,
@@ -1736,12 +1761,21 @@ internal fun SessionActionsMenuButton(
     onReopen: () -> Unit,
     reopenDisabledReason: String? = null,
     reopenHint: String? = null,
+    /** Where this session's restart is (the conversation's model); the default offers no row. */
+    restart: SingleRestartState = SingleRestartState(),
+    /** The question's ask; null ⇒ no "Restart session" row on this page either. */
+    onRestart: (() -> Unit)? = null,
+    /** The menu opened: the host asks the hub whether a run of every session is going. */
+    onRestartMenuOpen: (() -> Unit)? = null,
 ) {
     SessionOverflowMenu(
         active = header.active,
         onRename = { actions.renameOpen = true },
         onReopen = onReopen,
         onDelete = { actions.deleteTitle = header.title },
+        onRestartSession = onRestart,
+        restartDisabledReason = restartMenuDisabledReason(restart),
+        onMenuOpen = onRestartMenuOpen,
         onArchive = if (header.canArchive) ({ actions.archiveTitle = header.title }) else null,
         onExport = if (sessionExport != null) ({ actions.exportOpen = true }) else null,
         onOpenTrace = if (developerMode) ({ actions.openTraceOpen = true }) else null,
@@ -1769,6 +1803,16 @@ internal fun SessionOverflowMenu(
     onRename: () -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
+    /**
+     * "Restart session" (web `SessionActionMenu:611-626`): the session's process
+     * ended and the session opened again on the build its machine's runner starts
+     * now. Null ⇒ no row — an inactive session, or a page with no restart routes.
+     */
+    onRestartSession: (() -> Unit)? = null,
+    /** Why the restart row is not offered: a run of every session is going, or this session's ask is on its way. */
+    restartDisabledReason: String? = null,
+    /** The menu opened: a host asks the hub what it wants to know before a row can be offered (the restart gate). */
+    onMenuOpen: (() -> Unit)? = null,
     /** null ⇒ session is not archivable. */
     onArchive: (() -> Unit)? = null,
     /** null ⇒ hidden (no export support / tests). */
@@ -1820,7 +1864,10 @@ internal fun SessionOverflowMenu(
     HeaderAction(
         icon = HapiIcons.MoreVertical,
         contentDescription = stringResource(R.string.chat_session_actions),
-        onClick = { open = true },
+        onClick = {
+            open = true
+            onMenuOpen?.invoke()
+        },
     )
     HapiActionMenu(expanded = open, onDismissRequest = { open = false }) {
         if (linkedPr != null) {
@@ -2043,6 +2090,23 @@ internal fun SessionOverflowMenu(
                 onClick = {
                     open = false
                     onExport()
+                },
+            )
+            HapiActionMenuGap()
+        }
+        // Web `SessionActionMenu:611-626`: the row sits beside Archive — where the things that happen to this session
+        // are — and stands down with its reason while a run of every session is going here. The web draws it only for an
+        // active session and never for one whose ask is already on its way.
+        if (active && (onRestartSession != null || restartDisabledReason != null)) {
+            HapiActionMenuItem(
+                text = stringResource(R.string.restart_one_menu),
+                icon = HapiIcons.Refresh,
+                enabled = restartDisabledReason == null,
+                hint = restartDisabledReason,
+                modifier = Modifier.testTag("chat-menu-restart"),
+                onClick = {
+                    open = false
+                    onRestartSession?.invoke()
                 },
             )
             HapiActionMenuGap()
@@ -2695,6 +2759,21 @@ internal fun chatNoticeToast(context: Context, notice: ChatNotice): HapiToastWor
         is ChatNotice.ArchiveRefused, is ChatNotice.ReopenRefused -> null
         is ChatNotice.BotArchiveFailed -> failed(R.string.sessions_bot_home_archive_failed, notice.botName)
         is ChatNotice.CancelQueuedFailed -> failed(R.string.chat_notice_cancel_failed, notice.detail)
+        // Web `attachment.uploadFailed`: the chip keeps the file and its retry; the toast says the file did not go.
+        ChatNotice.AttachmentUploadFailed -> HapiToastWords(
+            title = context.getString(R.string.chat_attachment_upload_failed),
+            body = context.getString(R.string.chat_attachment_upload_failed_hint),
+        )
+        // Web `queuedMessages.retryFailed`: a retry of a row whose delivery was unknown has its
+        // own title, and the page's own sentence for why there was nothing to retry.
+        is ChatNotice.RetryQueuedFailed -> HapiToastWords(
+            title = context.getString(R.string.chat_notice_retry_failed),
+            body = when (notice.reason) {
+                ChatNotice.RetryQueuedFailed.Reason.MISSING -> context.getString(R.string.chat_notice_retry_missing)
+                ChatNotice.RetryQueuedFailed.Reason.UNAVAILABLE -> context.getString(R.string.chat_notice_retry_unavailable)
+                null -> notice.detail ?: context.getString(R.string.dialog_error_default)
+            },
+        )
         // Web `queuedMessages.steerFailed`, `deliverNowFailed`: the title, and the hub's reason under it.
         is ChatNotice.SteerFailed -> failed(R.string.chat_notice_steer_failed, notice.detail)
         ChatNotice.DeliverNowUnavailable -> says(R.string.chat_notice_deliver_now_unavailable)

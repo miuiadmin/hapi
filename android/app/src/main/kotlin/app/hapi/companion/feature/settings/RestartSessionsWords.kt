@@ -2,15 +2,15 @@ package app.hapi.companion.feature.settings
 
 import androidx.annotation.StringRes
 import app.hapi.companion.R
+import app.hapi.data.api.ApiError
 import app.hapi.protocol.wire.SessionRestartCodes
 import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.protocol.wire.SessionRestartRunResult
 import app.hapi.protocol.wire.SessionRestartStatuses
 
 /**
- * What the restart dialog says of a run, in the operator's language — the
- * native twin of `RestartSessionsDialog.tsx`'s `SKIP_WORDS` /
- * `restartResultWords` / `statusClass`.
+ * What the restart dialogs say of a run — the operator's language for every
+ * code the hub can name — the native twin of `web/src/lib/restartWords.ts`.
  *
  * The hub's `code` is what a page can say in its own language; its `reason` is
  * its own sentence, shown only where this version has no words for the code
@@ -51,7 +51,142 @@ internal val RESTART_SKIP_WORDS: Map<String, Int> = linkedMapOf(
     "runner_build_changed" to R.string.restart_all_skip_runner_build_changed,
     "over_cap" to R.string.restart_all_skip_over_cap,
     "not_idle" to R.string.restart_all_skip_not_idle,
+    // 2026-12-11 audit: the tables in `hub/src/sync/restartPlan.ts` (the two codes a run adds for the rows it never
+    // started) and `restartBlockedBy` / `restartSessionOnce` (the single-session gates, `session_not_found` included)
+    // name seven more, and p6p had words for none of them — a Chinese page showed the bare code.
+    "restart_too_soon" to R.string.restart_all_skip_restart_too_soon,
+    "run_cancelled" to R.string.restart_all_skip_run_cancelled,
+    "run_timed_out" to R.string.restart_all_skip_run_timed_out,
+    "busy" to R.string.restart_all_skip_busy,
+    "no_machine" to R.string.restart_all_skip_no_machine,
+    "end_in_flight" to R.string.restart_all_skip_end_in_flight,
+    "session_not_found" to R.string.restart_all_skip_session_not_found,
 )
+
+/**
+ * The seven codes above that the plan's own table ([SessionRestartCodes.SKIP_CODES])
+ * does not carry: the single-session gates and the two a run writes for the
+ * sessions it never started (web `RESTART_SKIP_CODES`'s tail).
+ */
+internal val RESTART_SINGLE_SESSION_CODES: List<String> = listOf(
+    "restart_too_soon",
+    "run_cancelled",
+    "run_timed_out",
+    "busy",
+    "no_machine",
+    "end_in_flight",
+    "session_not_found",
+)
+
+/**
+ * The ten codes a row that failed can carry — `restartSessionOnce`'s outcomes,
+ * the refusals `restartSessionNow` throws, the route's own
+ * `invalid_permission_mode`, and the code a run writes when a restart threw
+ * something else (web `RESTART_FAILURE_CODES`).
+ *
+ * Before p6q a failed row showed `result.reason`, which is English prose with
+ * an internal id and a millisecond count in it (`session X was restarted 1200 ms
+ * ago; …`). The words are here instead, and the hub's sentence stays available
+ * for a code this version has not learned yet.
+ */
+internal val RESTART_FAILED_WORDS: Map<String, Int> = linkedMapOf(
+    "restart_too_soon" to R.string.restart_all_failed_restart_too_soon,
+    "restart_disabled" to R.string.restart_all_failed_restart_disabled,
+    "restart_in_flight_failed" to R.string.restart_all_failed_restart_in_flight_failed,
+    "restart_failed" to R.string.restart_all_failed_restart_failed,
+    "mark_not_written" to R.string.restart_all_failed_mark_not_written,
+    "process_end_refused" to R.string.restart_all_failed_process_end_refused,
+    "socket_left" to R.string.restart_all_failed_socket_left,
+    "process_not_ended" to R.string.restart_all_failed_process_not_ended,
+    "session_not_resumed" to R.string.restart_all_failed_session_not_resumed,
+    "invalid_permission_mode" to R.string.restart_all_failed_invalid_permission_mode,
+)
+
+/** The codes the restart endpoints answer with (web `restartErrorText`'s `byCode`). */
+internal val RESTART_ERROR_WORDS: Map<String, Int> = linkedMapOf(
+    "namespace_forbidden" to R.string.restart_error_namespace_forbidden,
+    "restart_disabled" to R.string.restart_error_restart_disabled,
+    "run_in_progress" to R.string.restart_error_run_in_progress,
+    "run_not_found" to R.string.restart_error_run_not_found,
+    "run_not_running" to R.string.restart_error_run_not_running,
+    "body_too_large" to R.string.restart_error_body_too_large,
+    "invalid_permission_mode" to R.string.restart_error_invalid_permission_mode,
+    "restart_too_soon" to R.string.restart_error_restart_too_soon,
+    "session_not_found" to R.string.restart_error_session_not_found,
+    "unauthorized" to R.string.restart_error_unauthorized,
+)
+
+/**
+ * The statuses whose words stand in when the hub gave no code this version
+ * knows: the status says what the caller can do about it (wait, look at the
+ * hub, or nothing at all), which is more than a bare "it did not work".
+ */
+internal val RESTART_ERROR_STATUS: Map<Int, Int> = linkedMapOf(
+    400 to R.string.restart_error_bad_request,
+    401 to R.string.restart_error_unauthorized,
+    403 to R.string.restart_error_namespace_forbidden,
+    404 to R.string.restart_error_session_not_found,
+    409 to R.string.restart_error_run_in_progress,
+    429 to R.string.restart_error_restart_too_soon,
+    500 to R.string.restart_error_server,
+    502 to R.string.restart_error_server,
+    503 to R.string.restart_error_restart_disabled,
+)
+
+/**
+ * What a refused restart said: the hub's code when it gave one, and the status
+ * it came with. Either may be null — a request that never got through has
+ * neither, and a code the hub wrote as English prose (`Session not found`) is
+ * not one this app has words for, so the status speaks for it.
+ */
+data class RestartRefusal(val code: String? = null, val status: Int? = null)
+
+/** The refusal a thrown answer is, or an empty one when it was not the hub's answer at all. */
+internal fun restartRefusal(error: Throwable): RestartRefusal =
+    if (error is ApiError) RestartRefusal(code = error.code, status = error.status) else RestartRefusal()
+
+/**
+ * The words of a code, in the order a page knows them: a code a row fails with
+ * (`restart_too_soon`, `session_not_resumed`), then one a session is left alone
+ * with (`busy_turn`, `busy`), then the endpoints' own (`run_not_found`). A code
+ * this version has not learned falls through to the status, and to the plain
+ * sentence when the hub gave neither.
+ */
+@StringRes
+internal fun restartRefusalWords(refusal: RestartRefusal?): Int {
+    val code = refusal?.code
+    if (code != null) {
+        RESTART_FAILED_WORDS[code]?.let { return it }
+        RESTART_SKIP_WORDS[code]?.let { return it }
+        RESTART_ERROR_WORDS[code]?.let { return it }
+    }
+    return refusal?.status?.let { RESTART_ERROR_STATUS[it] } ?: R.string.restart_all_error
+}
+
+/**
+ * Why the batch dialog could not start, watch or stop a run — in the operator's
+ * language, by the refusal's code and then its status. A run that could not be
+ * watched is not a run that failed: the hub's run goes on, and the sentence
+ * says so (the dialog offers to keep watching it).
+ */
+@StringRes
+internal fun restartFailureWords(kind: RestartFailure, refusal: RestartRefusal?): Int = when {
+    kind == RestartFailure.CANCEL -> refusal.wordsOrNull() ?: R.string.restart_error_cancel
+    kind == RestartFailure.WATCH -> refusal.wordsOrNull() ?: R.string.restart_error_watch
+    else -> refusal.wordsOrNull() ?: R.string.restart_all_error
+}
+
+/** The words a refusal names, or null when this version has none for it. */
+@StringRes
+private fun RestartRefusal?.wordsOrNull(): Int? {
+    val code = this?.code
+    if (code != null) {
+        RESTART_FAILED_WORDS[code]?.let { return it }
+        RESTART_SKIP_WORDS[code]?.let { return it }
+        RESTART_ERROR_WORDS[code]?.let { return it }
+    }
+    return this?.status?.let { RESTART_ERROR_STATUS[it] }
+}
 
 /**
  * What a row of the run says under its session's name: why it was left alone,
@@ -80,7 +215,8 @@ internal fun restartRowLine(
                 ?: hubWords?.let(RestartRowLine::HubWords)
                 ?: RestartRowLine.Words(R.string.restart_all_skip_other)
         }
-        SessionRestartStatuses.FAILED -> hubWords?.let(RestartRowLine::HubWords)
+        SessionRestartStatuses.FAILED -> RESTART_FAILED_WORDS[gate]?.let { RestartRowLine.Words(it) }
+            ?: hubWords?.let(RestartRowLine::HubWords)
         else -> null
     }
 }

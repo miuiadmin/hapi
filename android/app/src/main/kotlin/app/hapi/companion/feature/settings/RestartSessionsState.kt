@@ -6,6 +6,8 @@ import app.hapi.data.api.isSessionRestartRunNotRunning
 import app.hapi.data.api.sessionRestartRunInProgressId
 import app.hapi.protocol.wire.SessionRestartAllRequest
 import app.hapi.protocol.wire.SessionRestartCancelResponse
+import app.hapi.protocol.wire.SessionRestartCodes
+import app.hapi.protocol.wire.SessionRestartResponse
 import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.protocol.wire.SessionRestartRunResult
 import app.hapi.protocol.wire.SessionRestartRunStarted
@@ -76,6 +78,13 @@ data class RestartSessionsState(
     /** The machines this ask is about; null = every session the plan would restart. */
     val machineIds: List<String>? = null,
     val error: RestartFailure? = null,
+    /**
+     * What the failed ask said, when it said anything: the hub's code and the
+     * status it came with, which is what the dialog reads for its sentence (a
+     * bare "it did not work" says nothing about what to do next — 2026-12-11
+     * audit, the web's `restartErrorText`).
+     */
+    val refusal: RestartRefusal? = null,
     /** A cancel is on its way: the button says so and takes no second click. */
     val cancelling: Boolean = false,
 ) {
@@ -244,6 +253,7 @@ class RestartSessionsMachine(
             mutableState.value = mutableState.value.copy(
                 stage = RestartStage.CANCELLED,
                 error = RestartFailure.CANCEL,
+                refusal = restartRefusal(thrown),
                 cancelling = false,
             )
         }
@@ -259,6 +269,39 @@ class RestartSessionsMachine(
     /** Ends the polling when the page that owns this machine goes away. */
     fun close() {
         stopWatching()
+    }
+
+    /**
+     * The page stopped asking and the operator asked it to keep watching (web
+     * `settings.machines.restartAll.keepWatching`): the hub's run never stopped,
+     * so the page picks it up again — the run it last read, or the one this
+     * namespace is on when it never read one.
+     */
+    fun resumeWatching() {
+        val runId = mutableState.value.run?.runId
+        mutableState.value = mutableState.value.copy(error = null, refusal = null)
+        if (runId != null) {
+            mutableState.value = mutableState.value.copy(stage = RestartStage.RUNNING)
+            watch(runId)
+            return
+        }
+        mutableState.value = mutableState.value.copy(stage = RestartStage.RUNNING, run = null)
+        scope.launch {
+            val current = try {
+                gateway.currentRun()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (thrown: Exception) {
+                mutableState.value = mutableState.value.copy(error = RestartFailure.WATCH, refusal = restartRefusal(thrown))
+                return@launch
+            }
+            if (current != null) {
+                watch(current.runId)
+            } else {
+                // Nothing is running here any more: the watch has nothing to follow, and saying so is the whole answer.
+                mutableState.value = mutableState.value.copy(stage = RestartStage.DONE)
+            }
+        }
     }
 
     private suspend fun begin(
@@ -290,6 +333,7 @@ class RestartSessionsMachine(
             mutableState.value = mutableState.value.copy(
                 stage = refusalStage,
                 error = if (isSessionRestartOwnerOnly(thrown)) RestartFailure.OWNER_ONLY else RestartFailure.START,
+                refusal = restartRefusal(thrown),
             )
         }
     }
@@ -308,12 +352,12 @@ class RestartSessionsMachine(
                 } catch (thrown: Exception) {
                     // Signed out (401) or the hub cannot say what it is running (503): asking again asks the same.
                     if (isSessionRestartPollFatal(thrown)) {
-                        mutableState.value = mutableState.value.copy(error = RestartFailure.WATCH)
+                        mutableState.value = mutableState.value.copy(error = RestartFailure.WATCH, refusal = restartRefusal(thrown))
                         return@launch
                     }
                     failures += 1
                     if (failures >= pollRetries) {
-                        mutableState.value = mutableState.value.copy(error = RestartFailure.WATCH)
+                        mutableState.value = mutableState.value.copy(error = RestartFailure.WATCH, refusal = restartRefusal(thrown))
                         return@launch
                     }
                     delay(pollMs)
@@ -345,3 +389,154 @@ internal val RESTART_RUN_STATUSES: List<String> = listOf(
     SessionRestartStatuses.SKIPPED,
     SessionRestartStatuses.FAILED,
 )
+
+// ------------------------------------------------- one session at a time --
+
+/**
+ * Where one session's restart is: nothing open ([IDLE]), asking ([CONFIRM]),
+ * the ask on its way ([STARTING]), or the hub has answered ([SETTLED] —
+ * [SingleRestartState.outcome] says what came of it) — the native twin of the
+ * web's `SingleSessionRestartStage` (`web/src/hooks/useSessionRestart.ts`).
+ */
+enum class SingleRestartStage {
+    IDLE,
+    CONFIRM,
+    STARTING,
+    SETTLED,
+}
+
+/**
+ * One session's restart: the session it is about, what the hub said, why the
+ * page could not ask, and whether a run of "restart every session" is under way
+ * here (the hub refuses a second run and would make a single restart race the
+ * run's own end→resume of the same session, so the page does not ask then).
+ */
+data class SingleRestartState(
+    val stage: SingleRestartStage = SingleRestartStage.IDLE,
+    /** The session the ask is about; empty while nothing is open. */
+    val sessionId: String = "",
+    /** What the hub said the restart came to. */
+    val outcome: SessionRestartResponse? = null,
+    /** Why the ask was refused, by code and then status (never a toast: the dialog that asked says it). */
+    val error: RestartRefusal? = null,
+    /** A run is under way in this namespace: the menu says why the entry is not offered. */
+    val busy: Boolean = false,
+    /** Whether [busy] has been answered at least once: the menu only claims "free" after an answer. */
+    val gateAnswered: Boolean = false,
+) {
+    /** The dialog is up: asking, on its way, or settled. */
+    val showing: Boolean get() = stage != SingleRestartStage.IDLE
+}
+
+/**
+ * Transport seam over one session's restart (a fake in JVM tests): the route
+ * that ends a process and opens the session again, and the one that says
+ * whether a run of every session is going — the only way a page can know,
+ * since a single restart would otherwise race that run's own work here.
+ */
+interface SingleSessionRestartGateway {
+    /** `POST /api/sessions/:id/restart` — 200 with what came of it; a refusal is thrown as the hub's status. */
+    suspend fun restart(sessionId: String): SessionRestartResponse
+
+    /** `GET /api/maintenance/sessions/restart-all` — the run of the moment in this namespace, or null. */
+    suspend fun currentRun(): SessionRestartRun?
+}
+
+/**
+ * One session onto the build its machine's runner starts now — web
+ * `useSessionRestart`, whose whole state lives here so the chat page and the
+ * list's row menu say the same thing about it.
+ *
+ * A restart answers with what came of it rather than with a request that
+ * failed: `skipped` carries the gate that left the session alone (`busy`,
+ * `permission_needed`, `not_dsh`, …), and a refusal the hub threw arrives as
+ * the status it came with (409/429/502/503). Either is said where the question
+ * was asked; nothing of it is a toast.
+ */
+class SingleSessionRestart(
+    private val gateway: SingleSessionRestartGateway,
+    private val scope: CoroutineScope,
+) {
+    private val mutableState = MutableStateFlow(SingleRestartState())
+
+    val state: StateFlow<SingleRestartState> = mutableState.asStateFlow()
+
+    /** Opens the question; a second ask about another session starts from nothing of the first. */
+    fun ask(sessionId: String) {
+        mutableState.value = SingleRestartState(
+            stage = SingleRestartStage.CONFIRM,
+            sessionId = sessionId,
+            busy = mutableState.value.busy,
+            gateAnswered = mutableState.value.gateAnswered,
+        )
+        probeRun()
+    }
+
+    /**
+     * Asks the hub whether a run of every session is going, so the menu can say
+     * why the entry is not offered (the web asks when the confirm opens; the
+     * native menu is a long-press away, so it is asked when the menu opens).
+     * A hub that cannot answer leaves the entry offered rather than hidden.
+     */
+    fun probeRun() {
+        scope.launch {
+            val run = try {
+                gateway.currentRun()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                return@launch
+            }
+            mutableState.value = mutableState.value.copy(busy = run?.isRunning == true, gateAnswered = true)
+        }
+    }
+
+    /**
+     * Sends the ask. Returns what came of it, or null when nothing was sent —
+     * a run of every session is under way here, or the hub refused it.
+     */
+    suspend fun start(): SessionRestartResponse? {
+        val asking = mutableState.value
+        if (asking.stage != SingleRestartStage.CONFIRM) return null
+        mutableState.value = asking.copy(stage = SingleRestartStage.STARTING, outcome = null, error = null)
+        val running = try {
+            gateway.currentRun()?.isRunning == true
+        } catch (cancellation: CancellationException) {
+            mutableState.value = mutableState.value.copy(stage = SingleRestartStage.CONFIRM)
+            throw cancellation
+        } catch (_: Exception) {
+            // A hub that cannot say is not one to hold the ask back: its own refusal is the answer, and it has words.
+            false
+        }
+        if (running) {
+            mutableState.value = mutableState.value.copy(stage = SingleRestartStage.CONFIRM, busy = true, gateAnswered = true)
+            return null
+        }
+        return try {
+            val answer = gateway.restart(asking.sessionId)
+            mutableState.value = mutableState.value.copy(stage = SingleRestartStage.SETTLED, outcome = answer, error = null)
+            answer
+        } catch (cancellation: CancellationException) {
+            mutableState.value = mutableState.value.copy(stage = SingleRestartStage.CONFIRM)
+            throw cancellation
+        } catch (thrown: Exception) {
+            // Said under the question that asked, which stays open so the reader can try again or close it. A 429
+            // (`restart_too_soon`) is one of these: the dialog says a session is restarted every 30 s and says how long,
+            // and no toast is raised for a refusal the question itself can carry (2026-12-11 audit).
+            val refusal = restartRefusal(thrown)
+            mutableState.value = mutableState.value.copy(
+                stage = SingleRestartStage.CONFIRM,
+                outcome = null,
+                error = refusal,
+                busy = refusal.code == SessionRestartCodes.RUN_IN_PROGRESS || mutableState.value.busy,
+            )
+            null
+        }
+    }
+
+    /** Closes the dialog; the run gate it last read is kept, so the menu does not flip back open on a stale read. */
+    fun dismiss() {
+        val current = mutableState.value
+        mutableState.value = SingleRestartState(busy = current.busy, gateAnswered = current.gateAnswered)
+    }
+}

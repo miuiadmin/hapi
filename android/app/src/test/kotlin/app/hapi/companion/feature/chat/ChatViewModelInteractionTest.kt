@@ -7,6 +7,9 @@ import app.hapi.companion.feature.chat.composer.ChatDrafts
 import app.hapi.companion.feature.chat.composer.ComposerSegment
 import app.hapi.companion.feature.chat.composer.ComposerSegments
 import app.hapi.companion.feature.chat.composer.ComposerSelection
+import app.hapi.companion.feature.chat.composer.InMemoryMentionPrefs
+import app.hapi.companion.feature.chat.composer.Mentions
+import app.hapi.companion.feature.chat.composer.MentionPrefs
 import app.hapi.companion.feature.chat.composer.MentionSuggestion
 import app.hapi.companion.feature.chat.composer.InMemoryRecentSkills
 import app.hapi.companion.feature.chat.composer.PendingSchedule
@@ -764,6 +767,8 @@ private class InteractionHarness(
     screenDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     wireDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     sseTransport: SseTransport = okTransport(),
+    /** The composer's mention fold (P6q); null = unfolded, nothing written. */
+    mentionPrefs: MentionPrefs? = null,
 ) {
     val api = RecordingChatApi()
     val scope = ownScope ?: testScope.backgroundScope
@@ -806,6 +811,7 @@ private class InteractionHarness(
         now = clock,
         localIdGenerator = { "local-${++localIdCounter}" },
         abortedSends = stopped,
+        mentionPrefs = mentionPrefs,
     )
 
     suspend fun window() = messageWindows.open(IX_SESSION)
@@ -1215,11 +1221,18 @@ class ChatViewModelInteractionTest {
     fun `a send with files stays a failed row - its preview lives on the row`() = runTest {
         val harness = InteractionHarness(this, detail(active = false))
         harness.api.sendFailures += ApiError(409, code = "session_inactive")
-        harness.api.resumeFailure = ApiError(503, code = "no_machine_online", body = """{"error":"No machine online","code":"no_machine_online"}""")
+        // The pick brings the stopped session back (the hub refuses uploads to an
+        // inactive one), so its resume is the one scripted to succeed…
+        harness.api.resumeResult = ResumeSessionResponse(sessionId = IX_SESSION)
         harness.viewModel.start()
         harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
         harness.viewModel.attachments.add(preparedShot())
         harness.awaitAttachmentsReady()
+        // …and the send finds it stopped again (the process died meanwhile): the
+        // resume that send asks for is the one that fails, and the row stays failed.
+        harness.sessionStore.setDetail(detail(active = false))
+        harness.api.resumeResult = null
+        harness.api.resumeFailure = ApiError(503, code = "no_machine_online", body = """{"error":"No machine online","code":"no_machine_online"}""")
         harness.viewModel.setComposerText("see the screenshot")
         harness.viewModel.sendMessage()
 
@@ -4730,9 +4743,11 @@ class ChatViewModelInteractionTest {
         id: String,
         name: String? = "Peer chat",
         hasContent: Boolean = true,
+        /** P6q: the mention list ranks the active half ahead of the inactive one; most tests only want one segment. */
+        active: Boolean = false,
     ): SessionSummary = SessionSummary(
         id = id,
-        active = false,
+        active = active,
         updatedAt = 200,
         hasConversationContent = hasContent,
         metadata = name?.let {
@@ -4744,7 +4759,7 @@ class ChatViewModelInteractionTest {
     fun `at-query merges session rows ahead of file hits and searches files once`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "codex"))
         harness.sessionStore.summaries.value = listOf(
-            peerSummary("sess-peer-01"),
+            peerSummary("sess-peer-01", active = true),
             // Current session and empty stubs are never mentionable.
             peerSummary(IX_SESSION, name = "this chat"),
             peerSummary("sess-husk", name = "Husk", hasContent = false),
@@ -4780,7 +4795,7 @@ class ChatViewModelInteractionTest {
     @Test
     fun `file mentions fire only for codex and copilot flavors`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "claude"))
-        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01"))
+        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01", active = true))
         harness.viewModel.start()
 
         harness.viewModel.setComposerText("@peer")
@@ -4794,7 +4809,7 @@ class ChatViewModelInteractionTest {
     @Test
     fun `file RPC failure degrades silently to session-only rows`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "copilot"))
-        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01"))
+        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01", active = true))
         harness.api.fileSearchFailure = RuntimeException("hub says no")
         harness.viewModel.start()
 
@@ -4808,7 +4823,7 @@ class ChatViewModelInteractionTest {
     @Test
     fun `selecting a mention replaces the word and closes the dropdown`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "claude"))
-        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01"))
+        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01", active = true))
         harness.viewModel.start()
 
         harness.viewModel.setComposerText("check @peer")
@@ -4824,7 +4839,7 @@ class ChatViewModelInteractionTest {
     @Test
     fun `mid-word prefix never queries or fires the file RPC`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "codex"))
-        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01"))
+        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01", active = true))
         harness.viewModel.start()
 
         harness.viewModel.setComposerText("foo@peer")
@@ -4837,7 +4852,7 @@ class ChatViewModelInteractionTest {
     @Test
     fun `mention detection follows the caret instead of the text tail`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "codex"))
-        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01"))
+        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01", active = true))
         harness.viewModel.start()
 
         // Draft whose tail is plain text — tail-only detection would miss it.
@@ -4861,7 +4876,7 @@ class ChatViewModelInteractionTest {
     @Test
     fun `selecting a mention mid-draft swaps that word and rests the caret after it`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "claude"))
-        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01"))
+        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01", active = true))
         harness.viewModel.start()
 
         harness.viewModel.onComposerChange("a @peer b", 7, 7)
@@ -4946,7 +4961,7 @@ class ChatViewModelInteractionTest {
     @Test
     fun `query change drops the previous query's file rows before the new RPC settles`() = runTest {
         val harness = InteractionHarness(this, detail(flavor = "codex"))
-        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01"))
+        harness.sessionStore.summaries.value = listOf(peerSummary("sess-peer-01", active = true))
         harness.api.fileSearchResult = FileSearchResponse(
             success = true,
             files = listOf(
@@ -4975,6 +4990,39 @@ class ChatViewModelInteractionTest {
             listOf(Triple(IX_SESSION, "peer", 50), Triple(IX_SESSION, "Peer", 50)),
             harness.api.fileSearchCalls.value,
         )
+    }
+
+    @Test
+    fun `the mention list folds its inactive half and the action row flips the fold`() = runTest {
+        val prefs = InMemoryMentionPrefs()
+        val harness = InteractionHarness(this, mentionPrefs = prefs)
+        harness.sessionStore.summaries.value = listOf(
+            peerSummary("sess-active", name = "Busy peer").copy(active = true),
+            peerSummary("sess-idle", name = "Quiet peer"),
+        )
+        harness.viewModel.start()
+
+        harness.viewModel.setComposerText("@")
+        // Two segments split apart by the folding row (web `buildSessionMentionSuggestions`):
+        // the active session, the action, then the inactive one.
+        val open = harness.viewModel.mentionSuggestions.first { rows -> rows.any { it is MentionSuggestion.ActionRow } }
+        assertEquals(3, open.size)
+        assertEquals("sess-active", (open[0] as MentionSuggestion.SessionMention).id)
+        val toggle = open[1] as MentionSuggestion.ActionRow
+        assertEquals(Mentions.INACTIVE_TOGGLE_KEY, toggle.key)
+        assertTrue(toggle.expanded)
+        assertEquals("sess-idle", (open[2] as MentionSuggestion.SessionMention).id)
+
+        // Picking the row never inserts: the draft is left alone...
+        val before = harness.viewModel.currentComposerInput()
+        val after = harness.viewModel.selectMentionSuggestion(toggle)
+        assertEquals(before, after)
+        assertEquals("@", harness.viewModel.composer.value.text)
+
+        // ...and the choice refolds the list (and is written for the next composer).
+        val folded = harness.viewModel.mentionSuggestions.first { rows -> rows.size == 2 }
+        assertFalse((folded[1] as MentionSuggestion.ActionRow).expanded, "the row now points at unfolding")
+        assertTrue(prefs.inactiveCollapsed.first(), "the fold outlives this composer")
     }
 
     // ------------------------------------------------------------ dictation --

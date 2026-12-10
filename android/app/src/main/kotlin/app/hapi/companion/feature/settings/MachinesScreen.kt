@@ -93,6 +93,7 @@ fun MachinesScreen(
         onStart = { includeBusy -> scope.launch { viewModel.restart.start(includeBusy) } },
         onCancel = { scope.launch { viewModel.restart.cancel() } },
         onRetryFailed = { scope.launch { viewModel.restart.retryFailed() } },
+        onResumeWatching = viewModel.restart::resumeWatching,
         onDismiss = viewModel.restart::dismiss,
     )
 }
@@ -120,6 +121,7 @@ internal fun MachinesScreenContent(
     onStart: (Boolean) -> Unit = {},
     onCancel: () -> Unit = {},
     onRetryFailed: () -> Unit = {},
+    onResumeWatching: () -> Unit = {},
     onDismiss: () -> Unit = {},
 ) {
     // The restart controls stand down while a run of this page's own is open (web `restart.stage === 'idle'`).
@@ -156,6 +158,7 @@ internal fun MachinesScreenContent(
         onStart = onStart,
         onCancel = onCancel,
         onRetryFailed = onRetryFailed,
+        onResumeWatching = onResumeWatching,
         onDismiss = onDismiss,
     )
 }

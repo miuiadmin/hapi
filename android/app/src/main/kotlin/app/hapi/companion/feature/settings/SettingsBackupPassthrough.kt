@@ -9,7 +9,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-/** The 54 distinct entries in Web's `lib/settingsTransfer.ts` v1, not every `hapi*` key. */
+/**
+ * The 54 distinct entries in Web's `lib/settingsTransfer.ts` v1, not every
+ * `hapi*` key — plus the P6q mention fold, kept under the web's own
+ * localStorage key so a backup of either client can carry it.
+ */
 internal enum class WebSettingsKey(val storageKey: String, val webOnly: Boolean = false) {
     APPEARANCE("hapi-appearance"),
     COLOR_THEME("hapi-color-theme"),
@@ -81,6 +85,14 @@ internal enum class WebSettingsKey(val storageKey: String, val webOnly: Boolean 
     FUE_SCRATCHLIST_TOGGLE("hapi.fue.v1.scratchlist-toggle"),
     FUE_COMPOSER_TERMINAL_TO_AGENT("hapi.fue.v1.composer-terminal-to-agent"),
     FUE_SESSION_TITLE_LOCK("hapi.fue.v1.session-title-lock"),
+
+    /**
+     * P6q: the `@` list's inactive fold (web `useMentionInactiveCollapsed`).
+     * Native now, so a backup carries the fold both ways: present as `true`
+     * when folded, absent when unfolded, exactly as the web's localStorage key
+     * behaves.
+     */
+    MENTION_INACTIVE_COLLAPSED("hapi-mention-inactive-collapsed"),
 }
 
 internal fun JsonObject.string(key: String): String? = (get(key) as? JsonPrimitive)

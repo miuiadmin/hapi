@@ -30,6 +30,8 @@ import app.hapi.companion.feature.sessions.SessionListScreen
 import app.hapi.companion.feature.sessions.SessionListUiState
 import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.feature.sessions.SessionViewMenu
+import app.hapi.protocol.wire.SessionRestartResponse
+import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.companion.feature.sessions.machineStripFor
 import app.hapi.companion.feature.sessions.status
 import app.hapi.data.store.BotListState
@@ -86,6 +88,15 @@ fun HomeScreen(
      * — simply draws no badges.
      */
     fuePrefs: FuePrefs? = null,
+    /**
+     * `POST /api/sessions/:id/restart` (web `api.restartSession`), for an active
+     * row's "Restart session": its process ended and the session opened again on
+     * the build its machine's runner starts now. Null ⇒ the row menu has no such
+     * row (tests and previews without a hub's routes).
+     */
+    restartSession: (suspend (String) -> SessionRestartResponse)? = null,
+    /** `GET /api/maintenance/sessions/restart-all`: the run of the moment, which the restart row stands down for. */
+    currentRestartRun: (suspend () -> SessionRestartRun?)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val botListState by viewModel.botListState.collectAsState()
@@ -219,6 +230,8 @@ fun HomeScreen(
                     onNewSession = onNewSession,
                     onBrowse = onBrowse,
                     onForkSession = if (viewModel.sessionForkAvailable) viewModel::requestSessionFork else null,
+                    restartSession = restartSession,
+                    currentRestartRun = currentRestartRun,
                 )
             }
         }

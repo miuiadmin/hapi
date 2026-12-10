@@ -60,6 +60,7 @@ import app.hapi.companion.feature.chat.InSessionMatchMemoryCache
 import app.hapi.companion.feature.chat.attachments.AttachmentPreparer
 import app.hapi.companion.feature.chat.blocks.fetchGeneratedMediaFile
 import app.hapi.companion.feature.chat.composer.AudioRecordStreamingSource
+import app.hapi.companion.feature.chat.composer.DataStoreMentionPrefs
 import app.hapi.companion.feature.chat.composer.DeepgramRealtimeDictationEngine
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.HapiDictationApi
@@ -683,6 +684,10 @@ fun HapiNavigation() {
                         runnerSkewChrome = hubGraph.runnerSkewChrome,
                         sessionExport = hubGraph.sessionExportSupport,
                         fuePrefs = graph.fuePrefs,
+                        // An active row's restart from its long-press menu (web `useSessionRestart`), and the run it
+                        // stands down for.
+                        restartSession = hubGraph.session.api::restartSession,
+                        currentRestartRun = hubGraph.session.api::getCurrentSessionRestartRun,
                     )
                     SessionListForkHost(listModel) { openChatFromHub(hubGraph, it) }
                 }
@@ -1208,6 +1213,11 @@ fun HapiNavigation() {
                         sessionExport = hubGraph.sessionExportSupport,
                         developerMode = developerMode,
                         onReopen = chatModel::reopenSession,
+                        // The web draws the session's own header on this route (`files.tsx:554`), so the restart row and
+                        // its reason are the conversation's, not a copy of them.
+                        restart = chatModel.restart.collectAsState().value,
+                        onRestart = chatModel::askRestart,
+                        onRestartMenuOpen = chatModel::probeRestartRun,
                     )
                     SessionActionsDialogs(
                         actions = sessionActions,
@@ -1674,6 +1684,8 @@ fun HapiNavigation() {
                         // sidebar's menu is the same web action menu.
                         sessionExport = wideHubGraph.sessionExportSupport,
                         fuePrefs = graph.fuePrefs,
+                        restartSession = wideHubGraph.session.api::restartSession,
+                        currentRestartRun = wideHubGraph.session.api::getCurrentSessionRestartRun,
                     )
                     SessionListForkHost(sidebarVm) { sessionId ->
                         openChatFromHub(wideHubGraph, sessionId) {
@@ -2158,6 +2170,10 @@ private class ChatViewModelHolder(
         agentQuotas = hubGraph.session.api::getMachineAgentQuotas,
         onSyncCodex = hubGraph.session.api::syncCodexSession,
         onSyncPi = hubGraph.session.api::importPiSessions,
+        // One session onto the build its machine's runner starts now (web `useSessionRestart`), and the run of every
+        // session that the menu row stands down for.
+        restartSession = hubGraph.session.api::restartSession,
+        currentRestartRun = hubGraph.session.api::getCurrentSessionRestartRun,
         sharedFeatures = hubGraph.features,
         refreshFeatures = hubGraph::refreshFeatures,
         // The hub-wide sessionSummaryInChat flag follows the shared
@@ -2172,6 +2188,7 @@ private class ChatViewModelHolder(
         hubKey = hubGraph.hubUrl,
         inSessionMatchCache = chatInSessionMatchCache,
         catalogEditor = catalogEditor,
+        mentionPrefs = DataStoreMentionPrefs(appContext.hapiDataStore),
         initialTarget = initialTarget?.takeUnless { targetState?.get<Boolean>(CHAT_TARGET_CONSUMED) == true },
     )
 

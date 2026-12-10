@@ -143,6 +143,76 @@ class SessionRowTest {
         assertEquals(0, standard.tasks)
     }
 
+    // ------------------------------------------------ P6q: mark timing --
+
+    @Test
+    fun `the scheduled and task marks carry when the next one fires`() {
+        val now = 1_000_000L
+        val detailed = sessionRowMarks(
+            row(summary(scheduled = 3, tasks = 2).copy(
+                nextScheduledAt = now + 5 * minute,
+                nextTaskRunAt = now + 2 * 60 * minute,
+            )),
+            detailedStatus = true,
+            inRunningSection = false,
+        )
+        assertEquals(now + 5 * minute, detailed.nextScheduledAt)
+        assertEquals(now + 2 * 60 * minute, detailed.nextTaskRunAt)
+
+        // The standard status mode draws neither mark, so it carries neither time.
+        val standard = sessionRowMarks(
+            row(summary(scheduled = 3, tasks = 2).copy(nextScheduledAt = now, nextTaskRunAt = now)),
+            detailedStatus = false,
+            inRunningSection = false,
+        )
+        assertNull(standard.nextScheduledAt)
+        assertNull(standard.nextTaskRunAt)
+    }
+
+    @Test
+    fun `a future moment is a countdown under a week and an instant past it`() {
+        // Epoch milliseconds, like the hub's `nextScheduledAt` (a short value
+        // would be read as whole seconds, as the web reads it).
+        val now = 1_600_000_000_000L
+        assertEquals(FutureMoment.Soon, futureMoment(now, now))
+        assertEquals(FutureMoment.Soon, futureMoment(now, now - 1))
+        assertEquals(FutureMoment.UnderMinute, futureMoment(now, now + 59_999))
+        // Ceilings, as the web's Math.ceil: 60s away is "in 1m", not "in 1m" only after 60s exactly.
+        assertEquals(FutureMoment.InMinutes(1), futureMoment(now, now + 60_000))
+        assertEquals(FutureMoment.InMinutes(2), futureMoment(now, now + 60_001))
+        assertEquals(FutureMoment.InMinutes(59), futureMoment(now, now + 59 * minute))
+        assertEquals(FutureMoment.InHours(1), futureMoment(now, now + 60 * minute))
+        assertEquals(FutureMoment.InHours(23), futureMoment(now, now + 23 * 60 * minute))
+        assertEquals(FutureMoment.InDays(1), futureMoment(now, now + 24 * 60 * minute))
+        assertEquals(FutureMoment.InDays(6), futureMoment(now, now + 6 * 24 * 60 * minute))
+        // A week out is a date, not "in 7d" — and the seconds form is widened first.
+        assertEquals(FutureMoment.OnInstant(now + 7 * 24 * 60 * minute), futureMoment(now, now + 7 * 24 * 60 * minute))
+        assertEquals(FutureMoment.OnInstant(1_700_000_000_000), futureMoment(now, 1_700_000_000), "whole seconds are widened first")
+    }
+
+    @Test
+    fun `a fire label is the countdown and the clock, unless they read the same`() {
+        assertEquals("in 5m · Jun 16, 1:45 PM", fireLabel("in 5m", "Jun 16, 1:45 PM"))
+        assertEquals("Jun 23, 9:00 AM", fireLabel("Jun 23, 9:00 AM", "Jun 23, 9:00 AM"))
+    }
+
+    @Test
+    fun `a mark's spoken label carries the mark's word and when it fires`() {
+        assertEquals("3 scheduled messages pending · in 5m", markDescription("3 scheduled messages pending", "in 5m"))
+        assertEquals("1 task", markDescription("1 task", null))
+    }
+
+    @Test
+    fun `a task mark reads as next, due or waiting`() {
+        val now = 1_000_000L
+        assertEquals(TaskMarkTime.Waiting, taskMarkTime(null, now))
+        // The hub never reports the past, so a time at or behind now is "due",
+        // not a broken promise (its machine may be away).
+        assertEquals(TaskMarkTime.DueNow, taskMarkTime(now, now))
+        assertEquals(TaskMarkTime.DueNow, taskMarkTime(now - 1, now))
+        assertEquals(TaskMarkTime.Next(now + minute), taskMarkTime(now + minute, now))
+    }
+
     @Test
     fun `todos count while any is left`() {
         assertEquals(TodoProgress(2, 5), sessionRowMarks(row(summary(todos = TodoProgress(2, 5))), false, false).todos)

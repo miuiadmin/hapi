@@ -3,6 +3,7 @@ package app.hapi.companion.feature.chat
 import app.hapi.companion.feature.newsession.FlavorModelOptions
 import app.hapi.protocol.catalog.ClaudeModels
 import app.hapi.protocol.catalog.Flavors
+import app.hapi.protocol.catalog.ModelCatalog
 
 /**
  * The one item the header's second line shows after the agent (web
@@ -25,11 +26,19 @@ data class HeaderSecondary(
 internal fun selectHeaderSecondary(available: List<HeaderSecondary>): HeaderSecondary? =
     HeaderSecondary.Kind.entries.firstNotNullOfOrNull { kind -> available.firstOrNull { it.kind == kind } }
 
-/** Web `getSessionModelLabel`'s text: a known model's name, else its id. */
+/**
+ * Web `getSessionModelLabel`'s text: the model a stored value names — never
+ * what only says where it runs. A dsh session stores its model as dsh's own
+ * `(route, model)` pair and a Claude session sits on a catalog value
+ * (`src_…:model`) until its process claims it, so the name is taken out first
+ * (`sessionModelName`, web `sessionModelLabel.ts`) and only then looked up for
+ * a friendly label; the raw encoding is what the header must not show.
+ */
 internal fun sessionModelLabel(model: String?): String? {
     val explicit = model?.trim().orEmpty()
     if (explicit.isEmpty()) return null
-    return FlavorModelOptions.agyModelLabel(explicit) ?: ClaudeModels.label(explicit) ?: explicit
+    val name = ModelCatalog.sessionModelName(explicit)
+    return FlavorModelOptions.agyModelLabel(name) ?: ClaudeModels.label(name) ?: name
 }
 
 /**

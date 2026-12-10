@@ -466,6 +466,20 @@ data class ChatToolCall(
     val createdAt: Long,
     val startedAt: Double? = null,
     val completedAt: Double? = null,
+    /**
+     * Native command duration (web `executionDurationMs`): a Codex
+     * `exec_command_end` reports how long the command itself ran, independent
+     * of when its result reached the hub. It wins over every clock-derived
+     * span (`toolDurationMs`).
+     */
+    val executionDurationMs: Double? = null,
+    /**
+     * Web `startUnavailable`: a result-only command never showed an invocation
+     * timestamp, so subtracting its creation time from its end would be a
+     * made-up span — the card shows nothing rather than that
+     * (`toolDurationMs`).
+     */
+    val startUnavailable: Boolean = false,
     val execStartedAt: Double? = null,
     val execCompletedAt: Double? = null,
     val description: String?,

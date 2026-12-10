@@ -20,6 +20,14 @@ data class SessionMetadata(
     val host: String,
     val name: String? = null,
     /**
+     * `metadata.promptTitle` (`MetadataSchema`): the title the hub makes out of
+     * the session's first prompt for a session the agent never named. The last
+     * source of a session's title before the path tail and the id
+     * (`getSessionTitle`, `shared/src/sessionTitle.ts`): the chat header, the
+     * list row and the share card all read it from here.
+     */
+    val promptTitle: String? = null,
+    /**
      * `metadata.titleLocked` (`MetadataSchema`): the operator locked the title
      * so agent activity cannot rename the session. Written via
      * `PATCH /api/sessions/:id {titleLocked}` (the rename dialog's padlock) and

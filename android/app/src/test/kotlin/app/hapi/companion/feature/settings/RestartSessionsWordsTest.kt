@@ -35,10 +35,11 @@ class RestartSessionsWordsTest {
     )
 
     @Test
-    fun `every one of the twenty reasons has words of its own`() {
-        // `RestartSkipReason`: a skip the page has no words for would show the hub's English instead.
-        assertEquals(20, RESTART_SKIP_WORDS.size)
-        assertEquals(SessionRestartCodes.SKIP_CODES, RESTART_SKIP_WORDS.keys)
+    fun `every one of the twenty-seven reasons has words of its own`() {
+        // `RestartSkipReason` plus the seven p6q added (the single-session gates and the two a run writes for the rows it
+        // never started): a skip the page has no words for would show the hub's English instead.
+        assertEquals(27, RESTART_SKIP_WORDS.size)
+        assertEquals(SessionRestartCodes.SKIP_CODES + RESTART_SINGLE_SESSION_CODES, RESTART_SKIP_WORDS.keys)
         for ((code, id) in RESTART_SKIP_WORDS) {
             val line = restartRowLine(row(status = SessionRestartStatuses.SKIPPED, code = code))
             assertEquals(RestartRowLine.Words(id), line, "$code should be said in the page's own words")

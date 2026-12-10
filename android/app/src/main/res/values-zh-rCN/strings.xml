@@ -641,6 +641,17 @@
     <string name="sessions_item_scheduled_many">%1$d 条定时消息待发送</string>
     <string name="sessions_item_tasks_one">1 个任务</string>
     <string name="sessions_item_tasks_many">%1$d 个任务</string>
+    <string name="sessions_item_scheduled_fires">%1$s 发送</string>
+    <string name="sessions_item_scheduled_next">下次 %1$s · 另有 %2$d 条</string>
+    <string name="sessions_item_scheduled_will_fire">到时会自动发送。</string>
+    <string name="sessions_item_tasks_due_now">已到时间</string>
+    <string name="sessions_item_tasks_next_run">下次 %1$s</string>
+    <string name="sessions_item_tasks_waiting">等待代理接走消息后再继续</string>
+    <string name="sessions_time_soon">即将</string>
+    <string name="sessions_time_in_less_than_minute">不到1分钟</string>
+    <string name="sessions_time_in_minutes">%1$d分钟后</string>
+    <string name="sessions_time_in_hours">%1$d小时后</string>
+    <string name="sessions_time_in_days">%1$d天后</string>
     <string name="sessions_search_hint">搜索会话</string>
     <string name="sessions_search_open">搜索会话</string>
     <string name="sessions_search_close">关闭搜索</string>
@@ -1150,6 +1161,9 @@
     <string name="chat_scratchlist_mode_hint">发送会存入草稿夹而不是发到对话。再次点击便签图标可退出。</string>
     <string name="chat_composer_abort">中止</string>
     <string name="chat_mention_suggestions">提及建议</string>
+    <string name="chat_mentions_inactive_sessions">非活跃会话</string>
+    <string name="chat_mentions_inactive_show">点按展开</string>
+    <string name="chat_mentions_inactive_fold">点按折叠</string>
     <string name="chat_send_steer">发送并插入当前回合</string>
     <string name="chat_schedule_send">定时发送</string>
     <string name="chat_schedule_capsule">定时发送 · %1$s</string>

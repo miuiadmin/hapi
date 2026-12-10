@@ -313,18 +313,38 @@ class MachinesRestartScreenTest {
     }
 
     @Test
-    fun `a poll that stopped for good says the sessions could not be restarted`() {
+    fun `a poll that stopped for good says the run went on without the page, and offers to keep watching`() {
+        // P6q: a page that lost the run is not a run that failed — the hub is still restarting sessions. The sentence is
+        // about the page (and about what to do next), and the way back in is the run's, not a cancel the page cannot see.
         mount(
             restart = RestartSessionsState(
                 stage = RestartStage.RUNNING,
                 run = run("running", row("restarted", "s1")),
                 error = RestartFailure.WATCH,
+                refusal = RestartRefusal(),
             ),
         )
 
         compose.onNodeWithTag("restart-error").assertIsDisplayed()
         assertTrue(
-            compose.onAllNodesWithText(word(R.string.restart_all_error)).fetchSemanticsNodes().isNotEmpty(),
+            compose.onAllNodesWithText(word(R.string.restart_error_watch)).fetchSemanticsNodes().isNotEmpty(),
+        )
+        compose.onNodeWithTag("restart-keep-watching").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a start the hub refused says what the hub said, by code`() {
+        // A code the page knows is a sentence the reader can act on; the bare code and the hub's English are not.
+        mount(
+            restart = RestartSessionsState(
+                stage = RestartStage.CONFIRM,
+                error = RestartFailure.START,
+                refusal = RestartRefusal(code = "run_in_progress", status = 409),
+            ),
+        )
+
+        assertTrue(
+            compose.onAllNodesWithText(word(R.string.restart_error_run_in_progress)).fetchSemanticsNodes().isNotEmpty(),
         )
     }
 

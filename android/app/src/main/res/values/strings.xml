@@ -640,6 +640,17 @@
     <string name="sessions_item_scheduled_many">%1$d scheduled messages pending</string>
     <string name="sessions_item_tasks_one">1 task</string>
     <string name="sessions_item_tasks_many">%1$d tasks</string>
+    <string name="sessions_item_scheduled_fires">Fires %1$s</string>
+    <string name="sessions_item_scheduled_next">Next %1$s · +%2$d more</string>
+    <string name="sessions_item_scheduled_will_fire">Will fire when due.</string>
+    <string name="sessions_item_tasks_due_now">Due now</string>
+    <string name="sessions_item_tasks_next_run">Next %1$s</string>
+    <string name="sessions_item_tasks_waiting">Waiting for the agent to take a prompt</string>
+    <string name="sessions_time_soon">soon</string>
+    <string name="sessions_time_in_less_than_minute">in &lt;1m</string>
+    <string name="sessions_time_in_minutes">in %1$dm</string>
+    <string name="sessions_time_in_hours">in %1$dh</string>
+    <string name="sessions_time_in_days">in %1$dd</string>
     <string name="sessions_search_hint">Search sessions</string>
     <string name="sessions_search_open">Search sessions</string>
     <string name="sessions_search_close">Close search</string>
@@ -1156,6 +1167,9 @@
     <string name="chat_scratchlist_mode_hint">Send adds to the scratchlist instead of the chat. Tap the note icon again to leave.</string>
     <string name="chat_composer_abort">Abort</string>
     <string name="chat_mention_suggestions">Mention suggestions</string>
+    <string name="chat_mentions_inactive_sessions">Inactive sessions</string>
+    <string name="chat_mentions_inactive_show">Tap to unfold</string>
+    <string name="chat_mentions_inactive_fold">Tap to fold</string>
     <string name="chat_send_steer">Send &amp; steer into current turn</string>
     <string name="chat_schedule_send">Schedule send</string>
     <string name="chat_schedule_capsule">Scheduled · %1$s</string>

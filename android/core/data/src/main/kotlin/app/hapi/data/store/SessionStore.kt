@@ -64,7 +64,11 @@ interface SessionListStore {
     /** `PUT /sessions/:id/pin`, optimistic. [mode] is `none|project|global`. */
     suspend fun setPinMode(sessionId: String, mode: String)
 
-    /** `POST /sessions/:id/archive`, optimistic removal. */
+    /**
+     * `POST /sessions/:id/archive`, optimistic in place: the row takes the
+     * archived look (web `archivedSessionLook`) instead of vanishing, and
+     * goes back to what it was when the hub refuses.
+     */
     suspend fun archiveSession(sessionId: String)
 
     /** `PATCH /sessions/:id` rename, optimistic `metadata.name`; rolls forward on failure. */
@@ -377,21 +381,72 @@ class SessionStore(
         }
     }
 
+    /**
+     * `POST /sessions/:id/archive`, optimistic **in place** (web
+     * `showPendingArchives` + `archivedSessionLook`,
+     * `web/src/lib/sessionArchiveLook.ts`):
+     * the row does not vanish while the hub is answering — it takes the look
+     * the hub will report once the agent has stopped (`active = false`, no
+     * turn, no pending work, no background tasks, `lifecycleState =
+     * archived`). Reading as archived is what lands it at the end of its
+     * directory group (the list groups archived rows last) and what makes the
+     * row stop offering "archive" / the busy confirmation the moment the
+     * operator asked for it.
+     *
+     * The optimistic write lives in the cache itself, so server truth simply
+     * wins over it: an SSE `session-updated` patch (or a refetch) overwrites
+     * whatever it carries, and a refused archive puts the row back the way it
+     * was — unless the hub already moved it in between, in which case the
+     * hub's row is the one worth keeping.
+     */
     override suspend fun archiveSession(sessionId: String) {
-        val removed = _sessions.value.firstOrNull { it.id == sessionId }
-        updateSummaries { list -> list.filter { it.id != sessionId } }
+        val previous = _sessions.value.firstOrNull { it.id == sessionId }
+        val optimistic = previous?.archivedLook()
+        updateSummaries { list ->
+            val index = list.indexOfFirst { it.id == sessionId }
+            if (index < 0 || optimistic == null) return@updateSummaries list
+            list.toMutableList().also { it[index] = optimistic }
+        }
         try {
             api.archiveSession(sessionId)
         } catch (error: Exception) {
-            if (removed != null) {
+            if (previous != null) {
                 updateSummaries { list ->
-                    if (list.any { it.id == sessionId }) list
-                    else sortSessionSummaries(list + removed)
+                    val index = list.indexOfFirst { it.id == sessionId }
+                    when {
+                        // Gone meanwhile: the refetch/SSE session-removed owns it.
+                        index < 0 -> list
+                        // Still exactly our optimistic row: nothing of the hub's
+                        // landed, so the archive did not happen — restore it.
+                        list[index] == optimistic -> sortSessionSummaries(
+                            list.toMutableList().also { it[index] = previous },
+                        )
+                        // The hub (or a refetch) already wrote this row: keep its truth.
+                        else -> list
+                    }
                 }
             }
             throw error
         }
     }
+
+    /**
+     * The look of a session whose archive the hub has not confirmed yet (web
+     * `archivedSessionLook`): what the hub will report once the agent has
+     * stopped — inactive, no turn, no pending work, no running counters, and
+     * the `archived` lifecycle the groups sort on. `attachedJob` is left
+     * alone, as the web leaves it.
+     */
+    private fun SessionSummary.archivedLook(): SessionSummary = copy(
+        active = false,
+        thinking = false,
+        derivedToolWork = false,
+        pendingRequestsCount = 0,
+        pendingRequestKinds = emptyList(),
+        pendingRequests = emptyList(),
+        backgroundTaskCount = 0,
+        metadata = metadata?.copy(lifecycleState = LIFECYCLE_ARCHIVED),
+    )
 
     override suspend fun renameSession(sessionId: String, name: String) = renameSession(sessionId, name, null)
 
@@ -747,6 +802,9 @@ class SessionStore(
     private companion object {
         /** `INVALIDATION_BATCH_MS` in the web reference. */
         const val REFRESH_BATCH_MS: Long = 16
+
+        /** `SESSION_LIFECYCLE_ARCHIVED` (`shared/src/sessionLifecycle.ts`). */
+        const val LIFECYCLE_ARCHIVED: String = "archived"
     }
 }
 

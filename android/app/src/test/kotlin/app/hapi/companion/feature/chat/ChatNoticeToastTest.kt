@@ -127,4 +127,43 @@ class ChatNoticeToastTest {
             assertNotNull(chatNoticeToast(context, notice), "$notice")
         }
     }
+
+    @Test
+    fun `a retry of an unknown delivery has its own toast, and the cancel keeps its own words`() {
+        // web `queuedMessages.retryFailed` + `retryMissing` / `retryUnavailable`:
+        // nothing was cancelled here, so the retry does not borrow the cancel's toast.
+        says(
+            "Retry failed",
+            "The message is no longer available",
+            chatNoticeToast(context, ChatNotice.RetryQueuedFailed(reason = ChatNotice.RetryQueuedFailed.Reason.MISSING)),
+        )
+        says(
+            "Retry failed",
+            "The agent is still resolving this delivery",
+            chatNoticeToast(context, ChatNotice.RetryQueuedFailed(reason = ChatNotice.RetryQueuedFailed.Reason.UNAVAILABLE)),
+        )
+        // The hub's or the network's own sentence under the same title when it has no code of its own.
+        says("Retry failed", "HTTP 500: x", chatNoticeToast(context, ChatNotice.RetryQueuedFailed(detail = "HTTP 500: x")))
+        says(
+            "Retry failed",
+            "Operation failed. Please try again.",
+            chatNoticeToast(context, ChatNotice.RetryQueuedFailed()),
+        )
+        // web `queuedMessages.cancelFailed`: the cancel still says what it always said.
+        says(
+            "Could not cancel — the message is still there",
+            "HTTP 500: x",
+            chatNoticeToast(context, ChatNotice.CancelQueuedFailed("HTTP 500: x")),
+        )
+    }
+
+    @Test
+    fun `a file the hub would not take says the upload failed, not that a session did`() {
+        // web `attachment.uploadFailed`: the chip keeps the file and its retry.
+        says(
+            "Upload failed",
+            "The file stayed on your device — tap the chip to try again.",
+            chatNoticeToast(context, ChatNotice.AttachmentUploadFailed),
+        )
+    }
 }

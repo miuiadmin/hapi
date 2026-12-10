@@ -152,6 +152,7 @@ object SummaryPatching {
             path = metadata.path,
             machineId = metadata.machineId,
             summary = metadata.summary?.let { SummaryText(it.text) },
+            promptTitle = metadata.promptTitle,
             flavor = metadata.flavor,
             worktree = metadata.worktree,
             agentSessionId = summaryAgentSessionId(metadata),

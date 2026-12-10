@@ -67,6 +67,12 @@ data class SessionSummaryMetadata(
     val machineId: String? = null,
     /** Summary text only — no `updatedAt` in the list projection. */
     val summary: SummaryText? = null,
+    /**
+     * `metadata.promptTitle`: the title the hub makes out of the first prompt —
+     * the list row's title when the agent never named the session (web
+     * `getSessionTitle` reads it between `summary` and `path`).
+     */
+    val promptTitle: String? = null,
     val flavor: String? = null,
     val worktree: WorktreeMetadata? = null,
     val agentSessionId: String? = null,

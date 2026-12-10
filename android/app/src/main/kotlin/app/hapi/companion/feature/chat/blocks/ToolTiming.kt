@@ -77,7 +77,9 @@ internal fun ToolGroupTiming(tools: List<ToolCallBlock>, modifier: Modifier = Mo
 /** Web `getToolGroupTiming` (`durationMs`): null while any tool is pending or has not started. */
 internal fun toolGroupTimingMs(tools: List<ToolCallBlock>, nowMs: Long): Long? {
     if (tools.isEmpty()) return null
-    // (Android's reducer does not carry `startUnavailable`: a group always has a start.)
+    // The group's own span keeps its assumption that every member has a start:
+    // the members a `startUnavailable` command adds do not move the header, and
+    // each of those shows no duration of its own.
     val started = tools.filter { it.tool.state != ToolState.PENDING }
         .mapNotNull { it.tool.startedAt?.toLong() ?: it.tool.createdAt }
     val startedAt = started.minOrNull() ?: return null
@@ -91,24 +93,34 @@ internal fun toolGroupTimingMs(tools: List<ToolCallBlock>, nowMs: Long): Long? {
 }
 
 /**
- * Web `getToolTimingDetails` over `toolDurationMs`, with the two wire fields
- * Android's reducer does not carry yet (`executionDurationMs`,
- * `startUnavailable`) left out: a tool that finished is its start-to-end span,
- * the exec pair's when both ends are known; a running one is live from its
- * start; a pending one is unknown.
+ * Web `getToolTimingDetails` over `toolDurationMs`: a tool that finished is
+ * the duration its own record gives it — a Codex command's `durationMs`
+ * first, whatever the delivery clocks did — else its start-to-end span, the
+ * exec pair's when both ends are known; a result-only command whose start was
+ * never seen has no duration at all (`startUnavailable`, rather than a made-up
+ * span from its creation time); a running one is live from its start; a
+ * pending one is unknown.
  */
 internal fun toolDurationMs(tool: ChatToolCall, nowMs: Long): Long? {
     if (tool.state == ToolState.PENDING) return null
     val active = tool.state == ToolState.RUNNING
     val hasExecPair = tool.execStartedAt != null && tool.execCompletedAt != null
     val end = (if (hasExecPair) tool.execCompletedAt else tool.completedAt)?.toLong()
-    if (!active && end != null) {
+    if (!active) {
+        if (end == null) return null
+        // Web `toolDurationMs`: the validated native duration, then the
+        // nothing-to-subtract case, then the two clocks — both from the same
+        // pair, never one of each.
+        tool.executionDurationMs?.let { return Math.round(it) }
+        if (tool.startUnavailable) return null
         val start = (if (hasExecPair) tool.execStartedAt else tool.startedAt ?: tool.createdAt.toDouble())?.toLong()
         val duration = end - (start ?: return null)
         return duration.takeIf { it >= 0 }
     }
-    val startedAt = if (active || !hasExecPair) tool.startedAt ?: tool.createdAt.toDouble() else tool.execStartedAt
-    return if (active) startedAt?.toLong()?.let { maxOf(0L, nowMs - it) } else null
+    val startedAt = if (tool.startUnavailable) null else {
+        if (active || !hasExecPair) tool.startedAt ?: tool.createdAt.toDouble() else tool.execStartedAt
+    }
+    return startedAt?.toLong()?.let { maxOf(0L, nowMs - it) }
 }
 
 /**

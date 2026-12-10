@@ -2,6 +2,7 @@ package app.hapi.companion.feature.chat
 
 import androidx.annotation.MainThread
 import app.hapi.companion.feature.chat.attachments.AttachmentPolicy
+import app.hapi.companion.feature.chat.attachments.ComposerAttachmentFailure
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
 import app.hapi.companion.feature.chat.attachments.ComposerAttachments
 import app.hapi.companion.feature.chat.attachments.ScratchlistPromoter
@@ -21,6 +22,7 @@ import app.hapi.companion.feature.chat.composer.contextUsageDetails
 import app.hapi.companion.feature.chat.composer.AGENT_QUOTA_REFRESH_MS
 import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshots
 import app.hapi.companion.feature.chat.composer.composerQuotaBuckets
+import app.hapi.companion.feature.chat.composer.MentionPrefs
 import app.hapi.companion.feature.chat.composer.MentionSuggestion
 import app.hapi.companion.feature.chat.composer.Mentions
 import app.hapi.companion.feature.chat.composer.ComposerEdit
@@ -69,6 +71,9 @@ import app.hapi.companion.feature.sessions.inactiveSessionCanResume
 import app.hapi.companion.feature.sessions.isCursorChatStoreProbeApplicable
 import app.hapi.companion.feature.sessions.resolveCursorReopenGate
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
+import app.hapi.companion.feature.settings.SingleRestartState
+import app.hapi.companion.feature.settings.SingleSessionRestart
+import app.hapi.companion.feature.settings.SingleSessionRestartGateway
 import app.hapi.companion.feature.settings.ChatPrefs
 import app.hapi.companion.feature.settings.ChatSettings
 import app.hapi.companion.feature.settings.ToolCardDisplayMode
@@ -118,6 +123,9 @@ import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupingOptions
 import app.hapi.protocol.chat.UserTextBlock
 import app.hapi.protocol.chat.ThreadGoal
+import app.hapi.protocol.wire.SessionRestartOutcomes
+import app.hapi.protocol.wire.SessionRestartResponse
+import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.aggregateResponseGroups
 import app.hapi.protocol.chat.buildConversationOutline
@@ -1047,6 +1055,28 @@ sealed interface ChatNotice {
      */
     data class BotArchiveFailed(val botName: String) : ChatNotice
     data class CancelQueuedFailed(val detail: String?) : ChatNotice
+
+    /**
+     * Retrying a row whose delivery the hub could not make out failed (web
+     * `queuedMessages.retryFailed`, `useRetryIndeterminateMessage`): a toast of
+     * its own — not the cancel's — because nothing was cancelled here, and the
+     * row may even be gone. [reason] is the page's own sentence for the hub's
+     * code; [detail] is what the hub or the network said, shown under the
+     * title when there is no page sentence.
+     */
+    /**
+     * A picked file the hub would not take (web `attachment.uploadFailed`): the
+     * chip keeps its bytes and offers its own retry, and the toast says the file
+     * did not go — never that a session failed to come back, which the resume
+     * gate says itself.
+     */
+    data object AttachmentUploadFailed : ChatNotice
+
+    data class RetryQueuedFailed(val reason: Reason? = null, val detail: String? = null) : ChatNotice {
+        /** Why there was nothing to retry (web `retryMissing` / `retryUnavailable`). */
+        enum class Reason { MISSING, UNAVAILABLE }
+    }
+
     data class SteerFailed(val detail: String?) : ChatNotice
 
     /** "Send now" found no runner to take the row; it stays where it is (web `queuedMessages.deliverNowUnavailable`). */
@@ -1401,6 +1431,16 @@ class ChatViewModel(
     private val agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
     private val onSyncCodex: (suspend (app.hapi.protocol.wire.CodexDesktopSyncRequest) -> app.hapi.protocol.wire.CodexDesktopScriptResponse)? = null,
     private val onSyncPi: (suspend (app.hapi.protocol.wire.PiImportSessionsRequest) -> app.hapi.protocol.wire.PiImportSessionsResponse)? = null,
+    /**
+     * `POST /api/sessions/:id/restart` (web `api.restartSession`): this session onto the build its machine's runner
+     * starts now. Null ⇒ the ⋮ menu carries no restart row (tests and previews without a hub's routes).
+     */
+    private val restartSession: (suspend (String) -> SessionRestartResponse)? = null,
+    /**
+     * `GET /api/maintenance/sessions/restart-all` (web `getCurrentSessionRestartRun`): the run of the moment in this
+     * namespace — the gate the restart row says its reason with, since a single restart would race that run's own work.
+     */
+    private val currentRestartRun: (suspend () -> SessionRestartRun?)? = null,
     private val pipelineDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val pipelineIntervalMs: Long = PIPELINE_INTERVAL_MS,
     private val draftSaveDebounceMs: Long = DRAFT_SAVE_DEBOUNCE_MS,
@@ -1475,6 +1515,12 @@ class ChatViewModel(
      * holder passes the token lookup; null never may (tests, previews).
      */
     private val catalogEditor: (suspend () -> Boolean)? = null,
+    /**
+     * The composer's mention fold (web `useMentionInactiveCollapsed`): whether
+     * the `@` list's inactive half is folded, kept across screens and
+     * launches. Null (tests, previews) reads as unfolded and writes nothing.
+     */
+    private val mentionPrefs: MentionPrefs? = null,
     initialTarget: ChatOpenTarget? = null,
 ) {
     // The holder's scope is a Default worker scope, NOT the coordinator's
@@ -2067,6 +2113,64 @@ class ChatViewModel(
      */
     val attachments = ComposerAttachments(api = api, sessionId = sessionId, scope = scope)
 
+    init {
+        // A pick on a stopped session resumes it before the upload (the hub's
+        // upload route refuses an inactive one) and moves the tray with it; the
+        // reasons it could not are said here, in the page's own words.
+        attachments.beforeUpload = { resumeForAttachmentUpload() }
+        attachments.onUploadFailed = { _, reason ->
+            // An inactive session is already said by the resume gate, with the
+            // page's sentence for what kept it from coming back; the upload's
+            // own failure is news of its own (web `attachment.uploadFailed`).
+            if (reason == ComposerAttachmentFailure.UploadFailed) notice(ChatNotice.AttachmentUploadFailed)
+        }
+    }
+
+    /**
+     * The hub's upload route wants a live session: a pick on a stopped one
+     * brings it back first (web `resolveSessionId` ahead of the upload) and
+     * moves the tray and the draft to the id the hub hands back — a resume may
+     * supersede the session, and uploads, later deletes and the parked draft
+     * must follow it (the `resumeAndRetry` move, without the renavigation: the
+     * pick is still uploading here, and its chip lives in this tray).
+     *
+     * Returns null when the upload may go, or why it may not — the same surface
+     * as a resume that did not happen for a send.
+     */
+    private suspend fun resumeForAttachmentUpload(): ComposerAttachmentFailure? {
+        if (currentSessionState().active) return null
+        val detail = currentDetail()
+        // Web `resolveSessionId` refuses the resume before the POST when the
+        // session cannot come back at all (cursor store gone — #1084).
+        if (!inactiveSessionCanResume(
+                active = false,
+                metadata = detail?.metadata,
+                userMessageCount = awaitWindowStore().state.value.messages.count { !it.isQueuedForInvocation },
+                cursorChatOnDisk = (cursorChatStoreProbe.value as? CursorChatStoreProbe.Loaded)?.onDisk,
+            )
+        ) {
+            notice(ChatNotice.ResumeFailed(ResumeFailure.SessionInactive))
+            return ComposerAttachmentFailure.SessionInactive
+        }
+        val target = try {
+            api.resumeSession(sessionId, detail?.permissionMode).sessionId
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            sendReopenFailure.value = true
+            notice(ChatNotice.ResumeFailed(resumeFailure(error)))
+            return ComposerAttachmentFailure.SessionInactive
+        }
+        // The session is back: reflect it locally and refresh the list row.
+        sessionStore.updateDetailLocal(sessionId) { it.copy(active = true) }
+        sessionStore.scheduleRefresh()
+        if (target != sessionId) {
+            attachments.retarget(target)
+            carryComposerDraftsTo(target)
+        }
+        return null
+    }
+
     /**
      * Moved whenever the user touched the composer: typed, or changed its files
      * (web `userEditGeneration` / `userAttachmentGeneration`, which a send's
@@ -2234,6 +2338,33 @@ class ChatViewModel(
 
     /** [archivingSessions] as the delete prompt reads it: this session's archive, while it is out. */
     val archiveInFlight: StateFlow<Set<String>> = archivingSessions.asStateFlow()
+
+    /**
+     * This conversation onto the build its machine's runner starts now — web
+     * `useSessionRestart`, whose whole state lives in the machine: the question,
+     * the ask, and what the hub said came of it (`skipped` with its gate is an
+     * answer, not a failure). Null transport ⇒ the menu has no restart row.
+     */
+    private val restartMachine: SingleSessionRestart? =
+        if (restartSession == null || currentRestartRun == null) {
+            null
+        } else {
+            SingleSessionRestart(
+                gateway = object : SingleSessionRestartGateway {
+                    override suspend fun restart(sessionId: String): SessionRestartResponse =
+                        restartSession.invoke(sessionId)
+
+                    override suspend fun currentRun(): SessionRestartRun? = currentRestartRun.invoke()
+                },
+                scope = scope,
+            )
+        }
+
+    /** Where this session's restart is: nothing open, asking, on its way, or the hub has answered. */
+    val restart: StateFlow<SingleRestartState> = restartMachine?.state ?: MutableStateFlow(SingleRestartState())
+
+    /** Whether this page can restart the session at all (a hub's routes are wired under it). */
+    val restartAvailable: Boolean get() = restartMachine != null
     private val translateTogglePending = AtomicBoolean(false)
     private var featuresRequested = false
 
@@ -3205,8 +3336,20 @@ class ChatViewModel(
             if (query == null) {
                 flowOf(emptyList())
             } else {
-                val sessionFlow = sessionStore.sessions
-                    .map { sessions -> Mentions.sessionSuggestions(sessions, query, excludeId = sessionId) }
+                val sessionFlow = combine(
+                    sessionStore.sessions,
+                    // The folding action row follows the operator's fold hot (web's
+                    // `hapi-mention-inactive-collapsed` hook): folding it while the
+                    // dropdown is open takes effect on the next emission.
+                    mentionPrefs?.inactiveCollapsed ?: flowOf(false),
+                ) { sessions, inactiveCollapsed ->
+                    Mentions.buildSessionMentionSuggestions(
+                        sessions = sessions,
+                        query = query,
+                        excludeId = sessionId,
+                        inactiveCollapsed = inactiveCollapsed,
+                    )
+                }.distinctUntilChanged()
                 val fileFlow = sessionStore.sessionDetail(sessionId)
                     .map { detail -> detail?.metadata?.flavor }
                     .distinctUntilChanged()
@@ -3235,6 +3378,17 @@ class ChatViewModel(
             }
         }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /**
+     * The mention fold as this composer last saw it (web `useMentionInactiveCollapsed`'s
+     * state): [toggleMentionInactiveCollapsed] flips this, the list itself
+     * reads the store's flow (so another composer's fold lands here too).
+     */
+    private val mentionFold = MutableStateFlow(false)
+
+    init {
+        mentionPrefs?.let { prefs -> scope.launch { prefs.inactiveCollapsed.collect { mentionFold.value = it } } }
+    }
 
     /**
      * Entry count feeding the session-delete dialog's scratchlist warning
@@ -5052,11 +5206,35 @@ class ChatViewModel(
 
     /** Session picks are one atom. File mentions still insert the flavor's literal text. */
     fun selectMentionSuggestion(suggestion: MentionSuggestion): ComposerInputValue {
+        // The list's own action row never inserts: it folds or unfolds the
+        // inactive half (web: the suggestion's `action.onSelect`), leaving the
+        // draft exactly as it is.
+        if (suggestion is MentionSuggestion.ActionRow) {
+            toggleMentionInactiveCollapsed()
+            return composerDraft.value
+        }
         val segment = when (suggestion) {
             is MentionSuggestion.SessionMention -> ComposerSegments.session(suggestion.id, suggestion.title)
             is MentionSuggestion.FileMention -> ComposerSegments.plain(suggestion.insertText)
+            is MentionSuggestion.ActionRow -> ComposerSegments.plain("") // handled above
         }
         return setComposerEdit(suggestion = true) { current -> ComposerSegments.applySuggestion(current.edit, segment) }
+    }
+
+    /**
+     * Flips the mention list's inactive fold (web `setMentionInactiveCollapsed(!collapsed)`):
+     * the dropdown re-emits with the other half showing, and the choice is
+     * written for the next composer. Without a store (tests, previews) there
+     * is nothing to flip.
+     */
+    fun toggleMentionInactiveCollapsed() {
+        val prefs = mentionPrefs ?: return
+        // The fold the last emission had it at, so two taps in a row flip twice
+        // instead of both reading the same stale value (the web's hook holds
+        // the state; a store read per tap would not).
+        val next = !mentionFold.value
+        mentionFold.value = next
+        scope.launch { prefs.setInactiveCollapsed(next) }
     }
 
     /**
@@ -6850,6 +7028,59 @@ class ChatViewModel(
         }
     }
 
+    // ------------------------------------------------- restart this session --
+
+    /** Opens the question the ⋮ menu's "Restart session" row asks (web `restart.ask`). */
+    fun askRestart() {
+        restartMachine?.ask(sessionId)
+    }
+
+    /**
+     * The ⋮ menu was opened: ask the hub whether a run of every session is going
+     * here, so the row can say why it is not offered (the web asks when its
+     * confirm opens; a native menu is a long-press away, so it is asked there).
+     */
+    fun probeRestartRun() {
+        restartMachine?.probeRun()
+    }
+
+    /** Closes the dialog; the hub's own work (if any) is its own. */
+    fun dismissRestart() {
+        restartMachine?.dismiss()
+    }
+
+    /**
+     * Sends the ask, and asks again for the session's row and the list when the
+     * session was restarted: the process under this conversation is a different
+     * one now, and the page should not wait for the next poll to notice (web
+     * `queryClient.invalidateQueries` on both keys).
+     *
+     * A refusal — 403/404/409/429 — is said by the dialog that asked, in the
+     * operator's language and by the code the hub gave, and never as a toast:
+     * `429 restart_too_soon` is a sentence about waiting.
+     */
+    fun startRestart() {
+        val machine = restartMachine ?: return
+        scope.launch {
+            val answer = machine.start() ?: return@launch
+            if (answer.outcome != SessionRestartOutcomes.RESTARTED) return@launch
+            try {
+                sessionStore.loadSessionDetail(sessionId)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // The row is the hub's; a read that failed changes nothing of what the restart came to.
+            }
+            try {
+                sessionStore.refresh()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // As above: the list is refreshed by the next event if this one did not land.
+            }
+        }
+    }
+
     // ------------------------------------------------- history fork/rewind --
 
     /**
@@ -7473,13 +7704,21 @@ class ChatViewModel(
                 if (response.status == "retried" || response.status == "already-queued") {
                     response.localId?.let { awaitWindowStore().markRequeued(listOf(it)) }
                 } else if (response.status == "not-found") {
+                    // The hub has nothing of this row: it goes, and the toast says
+                    // why there was nothing to retry — in the page's words.
                     awaitWindowStore().removeMessage(messageId)
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Message is no longer available")))
+                    _events.tryEmit(
+                        ChatEvent.Notice(ChatNotice.RetryQueuedFailed(reason = ChatNotice.RetryQueuedFailed.Reason.MISSING)),
+                    )
                 } else if (response.status == "retry-unavailable") {
-                    _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed("Delivery is still being resolved")))
+                    _events.tryEmit(
+                        ChatEvent.Notice(ChatNotice.RetryQueuedFailed(reason = ChatNotice.RetryQueuedFailed.Reason.UNAVAILABLE)),
+                    )
                 }
             } catch (error: Exception) {
-                _events.tryEmit(ChatEvent.Notice(ChatNotice.CancelQueuedFailed(error.message)))
+                // Neither a cancel nor a delivery of this device's own: the retry's
+                // toast, with whatever the hub or the network said.
+                _events.tryEmit(ChatEvent.Notice(ChatNotice.RetryQueuedFailed(detail = error.message)))
             } finally {
                 queuedOpPending.value = false
             }
@@ -10203,6 +10442,10 @@ class ChatViewModel(
         val metadata = detail.metadata ?: return null
         metadata.name?.takeIf { it.isNotEmpty() }?.let { return it }
         metadata.summary?.text?.takeIf { it.isNotEmpty() }?.let { return it }
+        // Web `getSessionTitle`: the hub's title from the session's first prompt
+        // sits between the agent's own summary and the path's tail — the chat
+        // header and the share card both read the cascade from here.
+        metadata.promptTitle?.takeIf { it.isNotEmpty() }?.let { return it }
         return metadata.path.split('/').lastOrNull { it.isNotEmpty() }
     }
 

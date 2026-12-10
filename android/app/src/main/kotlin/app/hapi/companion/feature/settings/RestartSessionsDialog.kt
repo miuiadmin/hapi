@@ -58,6 +58,8 @@ internal fun RestartSessionsDialog(
     onStart: (includeBusy: Boolean) -> Unit,
     onCancel: () -> Unit,
     onRetryFailed: () -> Unit,
+    /** The page stopped asking and the operator asked it to pick the run up again (web `keepWatching`). */
+    onResumeWatching: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     // Kept across asks, as the web's `useState` is: the operator's choice of a second ask is the first one's.
@@ -70,6 +72,9 @@ internal fun RestartSessionsDialog(
             onInterruptBusyChange = { interruptBusy = it },
             starting = state.stage == RestartStage.STARTING,
             ownerOnly = state.error == RestartFailure.OWNER_ONLY,
+            // A start the hub refused says which refusal it was (409 run in progress, 503 switched off, …): the confirm
+            // that asked is where it is read, and it is not a run that failed (2026-12-11 audit).
+            refusal = state.refusal.takeIf { state.error != null && state.error != RestartFailure.OWNER_ONLY },
             onStart = { onStart(interruptBusy) },
             onDismiss = onDismiss,
         )
@@ -83,6 +88,7 @@ internal fun RestartSessionsDialog(
         machineName = machineName,
         onCancel = onCancel,
         onRetryFailed = onRetryFailed,
+        onResumeWatching = onResumeWatching,
         onDismiss = onDismiss,
     )
 }
@@ -95,6 +101,8 @@ private fun RestartConfirm(
     onInterruptBusyChange: (Boolean) -> Unit,
     starting: Boolean,
     ownerOnly: Boolean,
+    /** What the hub said when it refused the start; null when there is nothing to add to the confirm. */
+    refusal: RestartRefusal? = null,
     onStart: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -133,6 +141,16 @@ private fun RestartConfirm(
                         color = errorColor(),
                         modifier = Modifier.testTag("restart-owner-only"),
                     )
+                } else if (refusal != null) {
+                    // Any other refusal, in the operator's language and by the code the hub gave (`run_in_progress`,
+                    // `restart_disabled`, `body_too_large`, …), with the status standing in for a code this version has
+                    // not learned.
+                    Text(
+                        text = stringResource(restartFailureWords(RestartFailure.START, refusal)),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = errorColor(),
+                        modifier = Modifier.testTag("restart-start-error"),
+                    )
                 }
             }
         },
@@ -170,6 +188,7 @@ private fun RestartProgress(
     machineName: (String) -> String?,
     onCancel: () -> Unit,
     onRetryFailed: () -> Unit,
+    onResumeWatching: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val hint = MaterialTheme.hapi.hint
@@ -201,10 +220,12 @@ private fun RestartProgress(
                         modifier = Modifier.padding(top = 8.dp).testTag("restart-cancelled-note"),
                     )
                 }
-                if (state.error != null && state.error != RestartFailure.OWNER_ONLY) {
-                    // An error, not a state of the run: kept under the rows the failures are still in.
+                val error = state.error
+                if (error != null && error != RestartFailure.OWNER_ONLY) {
+                    // An error, not a state of the run: kept under the rows the failures are still in, and said by the
+                    // refusal's code and then its status — a run this page lost track of is not a run that failed.
                     Text(
-                        text = stringResource(R.string.restart_all_error),
+                        text = stringResource(restartFailureWords(error, state.refusal)),
                         style = MaterialTheme.typography.bodyMedium,
                         color = errorColor(),
                         modifier = Modifier.padding(top = 8.dp).testTag("restart-error"),
@@ -213,7 +234,15 @@ private fun RestartProgress(
             }
         },
         footer = {
-            if (state.watching) {
+            if (state.watching && state.error != null) {
+                // The page stopped asking, the hub did not stop working: the way back in is to ask again, not to cancel
+                // a run the page can no longer see (web `keepWatching`).
+                HapiDialogDismissButton(
+                    label = stringResource(R.string.restart_all_keep_watching),
+                    onClick = onResumeWatching,
+                    modifier = Modifier.testTag("restart-keep-watching"),
+                )
+            } else if (state.watching) {
                 HapiDialogDismissButton(
                     label = stringResource(
                         if (state.cancelling) R.string.restart_all_cancelling else R.string.restart_all_cancel,

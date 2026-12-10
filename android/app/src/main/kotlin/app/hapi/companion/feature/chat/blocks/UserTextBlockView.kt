@@ -48,12 +48,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.style.TextOverflow
@@ -99,6 +102,7 @@ import app.hapi.protocol.wire.isSessionTaskMessageLocalId
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import java.util.Locale
+import kotlin.math.roundToLong
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -366,8 +370,14 @@ private fun SessionOnlyPromptText(text: String, style: TextStyle) {
     }
     val anchor = LocalSearchWordAnchor.current
     var coordinates by remember(annotated) { mutableStateOf<LayoutCoordinates?>(null) }
+    // Web `LazyRainbowText`: a prompt's special words come out coloured letter by
+    // letter. Lazy in the web's sense — a prompt without one of them costs a
+    // lowercase scan and nothing else — and only the words this bubble draws are
+    // coloured (the preview it shows, never the whole message behind "view full").
+    val drawn = highlighted?.text ?: annotated
+    val rainbow = remember(drawn) { withRainbowWords(drawn) }
     Text(
-        text = highlighted?.text ?: annotated,
+        text = rainbow,
         style = style,
         onTextLayout = { result ->
             val first = highlighted?.first
@@ -786,6 +796,119 @@ private fun UserTextBlockPreview() {
                 ),
             )
             }
+        }
+    }
+}
+
+// ------------------------------------------------------------- rainbow words --
+
+/**
+ * Web `LazyRainbowText`'s `RAINBOW_WORDS`, verbatim and in its order: the words
+ * a prompt has coloured letter by letter. The order is the web's because the
+ * scan below is one alternation — the first word of the list that matches at a
+ * position wins, exactly as `new RegExp(words.join('|'), 'gi')` decides it.
+ */
+internal val PromptRainbowWords: List<String> = listOf(
+    "ultrathink",
+    "fuck",
+    "step by step",
+    "ELI5",
+    "lgtm",
+    "impl it",
+    "pls fix",
+    "stop changing",
+    "用中文",
+    "我说了",
+    "别又",
+    "为什么又",
+    "根本不",
+    "还是报错",
+    "大哥",
+    "求你",
+    "就改这里",
+    "弱智",
+)
+
+/** Web `escapeRegExp`: nothing in a word is a metacharacter of the alternation. */
+private fun escapeRegExp(word: String): String =
+    word.replace(Regex("""[.*+?^$(){}|\[\]\\]""")) { "\\" + it.value }
+
+private val RainbowWordPattern: Regex by lazy {
+    Regex(PromptRainbowWords.joinToString("|") { escapeRegExp(it) }, RegexOption.IGNORE_CASE)
+}
+
+/** Web `hasAnySpecialWord`: the quick lower-case test that keeps a plain prompt out of the scan. */
+internal fun promptHasRainbowWord(text: String): Boolean {
+    val lower = text.lowercase()
+    return PromptRainbowWords.any { lower.contains(it.lowercase()) }
+}
+
+/** Web's `RAINBOW_PATTERN.exec` loop: where the special words sit in [text], case-insensitively and in order. */
+internal fun promptRainbowRanges(text: String): List<IntRange> =
+    RainbowWordPattern.findAll(text).map { it.range }.toList()
+
+/**
+ * The web's `rainbow-wave` stops (`index.css`), red → orange → yellow → green →
+ * cyan → blue → magenta → red again, as `0xAARRGGBB`.
+ */
+internal val PromptRainbowStops: List<Long> = listOf(
+    0xFFFF5555, 0xFFFFAA00, 0xFFFFFF55, 0xFF55FF55, 0xFF55FFFF, 0xFF5555FF, 0xFFFF55FF, 0xFFFF5555,
+)
+
+/** One letter of a special word: the span it takes in the text, and the colour the wave gives it. */
+data class PromptRainbowSpan(val start: Int, val end: Int, val color: Long)
+
+/**
+ * The wave's colour at [position] (a fraction of the two-second cycle), between
+ * the two stops it falls between — what CSS interpolates inside `rainbow-wave`.
+ */
+internal fun promptRainbowColorAt(position: Float): Long {
+    val cycle = ((position % 1f) + 1f) % 1f
+    val scaled = cycle * (PromptRainbowStops.size - 1)
+    val index = scaled.toInt().coerceIn(0, PromptRainbowStops.size - 2)
+    val t = scaled - index
+    val from = PromptRainbowStops[index]
+    val to = PromptRainbowStops[index + 1]
+    fun channel(shift: Int): Long {
+        val a = (from shr shift) and 0xFF
+        val b = (to shr shift) and 0xFF
+        return (a + (b - a) * t).roundToLong() shl shift
+    }
+    return channel(24) or channel(16) or channel(8) or channel(0)
+}
+
+/**
+ * The letters of the words [promptRainbowRanges] found, each with its colour:
+ * the web staggers every letter of a word around the cycle (`colorDelay =
+ * i / totalLetters * 2s`), so a word is a small travelling wave rather than one
+ * flat colour. [phase] moves the whole wave (0 = the web's first frame).
+ */
+internal fun promptRainbowSpans(text: String, phase: Float = 0f): List<PromptRainbowSpan> {
+    val spans = ArrayList<PromptRainbowSpan>()
+    for (range in promptRainbowRanges(text)) {
+        val length = range.last - range.first + 1
+        for (offset in 0 until length) {
+            val position = (phase + offset.toFloat() / length) % 1f
+            val at = range.first + offset
+            spans += PromptRainbowSpan(at, at + 1, promptRainbowColorAt(position))
+        }
+    }
+    return spans
+}
+
+/**
+ * Web `LazyRainbowText`'s `processChildrenForRainbow`: the text with its special
+ * words coloured, every other character — and every link, match highlight and
+ * style already on it — left as it was.
+ */
+internal fun withRainbowWords(base: AnnotatedString, phase: Float = 0f): AnnotatedString {
+    if (!promptHasRainbowWord(base.text)) return base
+    val spans = promptRainbowSpans(base.text, phase)
+    if (spans.isEmpty()) return base
+    return buildAnnotatedString {
+        append(base)
+        for (span in spans) {
+            addStyle(SpanStyle(color = Color(span.color), fontWeight = FontWeight.SemiBold), span.start, span.end)
         }
     }
 }

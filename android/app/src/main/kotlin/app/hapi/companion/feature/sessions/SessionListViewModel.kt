@@ -2932,11 +2932,13 @@ class SessionListViewModel(
         /** Web `useCursorChatStoreStatus` staleness window — re-probe after this. */
         const val CURSOR_PROBE_STALE_MS: Long = 5_000
 
-        /** `getSessionTitle` (`web/src/lib/sessionTitle.ts`). */
+        /** `getSessionTitle` (`web/src/lib/sessionTitle.ts`): name → summary → prompt title → path tail → id prefix. */
         fun sessionTitle(summary: SessionSummary): String {
             val metadata = summary.metadata
             metadata?.name?.takeIf { it.isNotEmpty() }?.let { return it }
             metadata?.summary?.text?.takeIf { it.isNotEmpty() }?.let { return it }
+            // The hub's own title from the session's first prompt, ahead of what the path says.
+            metadata?.promptTitle?.takeIf { it.isNotEmpty() }?.let { return it }
             metadata?.path?.let { path ->
                 val tail = path.split('/').lastOrNull { it.isNotEmpty() }
                 if (tail != null) return tail

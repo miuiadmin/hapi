@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import app.hapi.companion.di.DataStoreSessionGroupDisplayPrefs
 import app.hapi.companion.feature.chat.composer.DataStoreDictationPrefs
+import app.hapi.companion.feature.chat.composer.DataStoreMentionPrefs
 import app.hapi.companion.feature.directorybrowser.DataStoreDirectoryBrowserPrefs
 import app.hapi.companion.feature.files.DirectorySortPrefs
 import app.hapi.companion.feature.files.MarkdownPreviewPrefs
@@ -122,6 +123,9 @@ internal class SettingsBackupGateway(
             // Acknowledged first-sighting badges (web `useFue` writes '1'): only the
             // acknowledged ones are present, as on the web.
             for (feature in DataStoreFuePrefs.read(prefs)) put(fueKey(feature), "1")
+            // P6q: the `@` list's inactive fold — `true` when folded, absent when
+            // unfolded, as the web's localStorage key has it.
+            if (DataStoreMentionPrefs.readInactiveCollapsed(prefs)) put(MENTION_INACTIVE_COLLAPSED, "true")
             put(DIRECTORY_SORT, SettingsBackupValueCodecs.directorySort(DirectorySortPrefs.read(prefs)))
             put(SHOW_HIDDEN, if (prefs[DataStoreDirectoryBrowserPrefs.SHOW_HIDDEN_KEY] == true) "1" else "0")
             if (groupDisplay.names.isNotEmpty() || groupDisplay.pinned.isNotEmpty()) {
@@ -230,6 +234,7 @@ internal class SettingsBackupGateway(
                     for (feature in FueFeature.entries) if (settings[fueKey(feature)] == "1") add(feature)
                 },
             )
+            DataStoreMentionPrefs.writeInactiveCollapsed(prefs, settings[MENTION_INACTIVE_COLLAPSED] == "true")
             DataStoreSessionGroupDisplayPrefs.write(prefs, hubUrl, groups)
             prefs.setOrRemove(MachineLabelStore.LABELS_KEY, machineLabels)
             SettingsBackupPassthrough.write(prefs, residual)

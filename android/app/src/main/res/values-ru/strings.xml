@@ -638,6 +638,17 @@
     <string name="sessions_item_scheduled_many">Ожидает отложенных сообщений: %1$d</string>
     <string name="sessions_item_tasks_one">1 задача</string>
     <string name="sessions_item_tasks_many">Задач: %1$d</string>
+    <string name="sessions_item_scheduled_fires">Сработает %1$s</string>
+    <string name="sessions_item_scheduled_next">Следующее %1$s · ещё +%2$d</string>
+    <string name="sessions_item_scheduled_will_fire">Сработает по наступлении срока.</string>
+    <string name="sessions_item_tasks_due_now">Время пришло</string>
+    <string name="sessions_item_tasks_next_run">Следующий запуск: %1$s</string>
+    <string name="sessions_item_tasks_waiting">Ждёт, пока агент примет сообщение</string>
+    <string name="sessions_time_soon">скоро</string>
+    <string name="sessions_time_in_less_than_minute">через &lt;1 мин</string>
+    <string name="sessions_time_in_minutes">через %1$d мин</string>
+    <string name="sessions_time_in_hours">через %1$d ч</string>
+    <string name="sessions_time_in_days">через %1$d дн</string>
     <string name="sessions_search_hint">Поиск сессий</string>
     <string name="sessions_search_open">Поиск сессий</string>
     <string name="sessions_search_close">Закрыть поиск</string>
@@ -1147,6 +1158,9 @@
     <string name="chat_scratchlist_mode_hint">Отправка добавит текст в заметки, а не в чат. Нажмите значок заметки ещё раз, чтобы выйти.</string>
     <string name="chat_composer_abort">Прервать</string>
     <string name="chat_mention_suggestions">Предложения упоминаний</string>
+    <string name="chat_mentions_inactive_sessions">Неактивные сессии</string>
+    <string name="chat_mentions_inactive_show">Нажмите, чтобы развернуть</string>
+    <string name="chat_mentions_inactive_fold">Нажмите, чтобы свернуть</string>
     <string name="chat_send_steer">Отправить и вклиниться в текущий ход</string>
     <string name="chat_schedule_send">Отложенная отправка</string>
     <string name="chat_schedule_capsule">Запланировано · %1$s</string>
