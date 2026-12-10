@@ -102,6 +102,8 @@ import app.hapi.companion.feature.chat.attachments.CameraCapture
 import app.hapi.companion.feature.chat.attachments.ClipboardAttachments
 import app.hapi.companion.feature.chat.attachments.ClipboardClipItem
 import app.hapi.companion.feature.chat.attachments.PrepareResult
+import app.hapi.companion.feature.chat.blocks.EarlierHistoryStatus
+import app.hapi.companion.feature.chat.blocks.LocalEarlierHistory
 import app.hapi.companion.feature.chat.composer.ChatComposer
 
 import app.hapi.companion.feature.sessions.relativeTimeLabel
@@ -1176,6 +1178,14 @@ internal fun ChatScreen(
         CompositionLocalProvider(
             LocalMarkdownRenderCache provides viewModel.markdownCache,
             LocalChatMedia provides media,
+            // Web `useHappyChatStatus()` as an opened tool group reads it: the
+            // group whose activity starts below the loaded window asks for the
+            // page before it, and its tail says whether that page is on its way.
+            LocalEarlierHistory provides EarlierHistoryStatus(
+                canLoadEarlier = state.hasMore && !state.isSyncingTail,
+                loadingEarlier = state.isLoadingOlder,
+                onLoadEarlier = viewModel::loadOlder,
+            ),
             LocalMarkdownLinkHandler provides rememberChatLinkHandler(
                 onOpenFile = onOpenFile,
                 onOpenSession = { onOpenSession(it, null) },
@@ -1672,6 +1682,10 @@ internal fun SessionActionsDialogs(
         // Web SessionHeader reads the list row, not the conversation detail, for attached jobs.
         val runningJob by viewModel.runningAttachedJob.collectAsState()
         val hasRunningAttachedJob = runningJob?.isRunning == true
+        // Web `isArchiving` over `sessionArchiveMutationKey(sessionId)`: the
+        // prompt of a session whose archive is still on its way cannot confirm
+        // the delete until that archive has an answer.
+        val archiving by viewModel.archiveInFlight.collectAsState()
         DeleteSessionDialog(
             sessionTitle = title,
             scratchlistCount = scratchlistCount,
@@ -1680,6 +1694,8 @@ internal fun SessionActionsDialogs(
             onConfirm = { viewModel.deleteSession(homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { actions.deleteTitle = null },
             onClearStaleJob = { job -> viewModel.clearStaleSessionJob(job) },
+            sessionId = viewModel.sessionId,
+            archiveInFlight = archiving,
         )
     }
     if (actions.exportOpen && sessionExport != null) {
@@ -2242,7 +2258,46 @@ internal fun ChatTitle(
                     .weight(1f, fill = false)
                     .testTag("chat-header-secondary"),
             )
+            // Web `SessionHeader.tsx:559`: beside the model name while a config
+            // change is on its way — the change lands when the task finishes.
+            if (header.modelChangePending && secondary?.kind == HeaderSecondary.Kind.MODEL && !isOffline && !reconnecting) {
+                ModelChangingStatus(hint)
+            }
         }
+    }
+}
+
+/**
+ * Web `ModelChangingStatus` (`SessionHeader.tsx:176-184`): a 12dp dot turning
+ * in the hint colour and the words "Changing…", the web's `title` said to a
+ * screen reader as the pair's description (the web's tooltip has no touch
+ * equivalent, and TalkBack reads the description on focus).
+ */
+@Composable
+internal fun ModelChangingStatus(hint: Color) {
+    val tooltip = stringResource(R.string.chat_header_model_changing_tooltip)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        modifier = Modifier
+            .testTag("chat-header-model-changing")
+            .semantics(mergeDescendants = true) { contentDescription = tooltip },
+    ) {
+        // web: `h-2.5 w-2.5 animate-spin rounded-full border border-current
+        // border-r-transparent` — 12dp of ring, the turning end open.
+        CircularProgressIndicator(
+            color = hint,
+            trackColor = hint.copy(alpha = 0.25f),
+            strokeWidth = 1.5.dp,
+            modifier = Modifier.size(12.dp),
+        )
+        Text(
+            stringResource(R.string.chat_header_model_changing),
+            style = LocalHapiTypeStyles.current.caption,
+            color = hint,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 

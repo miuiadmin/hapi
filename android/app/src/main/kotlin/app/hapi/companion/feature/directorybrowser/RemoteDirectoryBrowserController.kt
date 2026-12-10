@@ -158,6 +158,23 @@ object RemoteDirectoryPath {
 }
 
 /**
+ * The machine the browse page opens on (web `WorkspaceBrowser`'s machine effect): the one it was handed, then the one
+ * the new-session form used last (web reads `hapi:lastMachineId` from localStorage, the app its
+ * [app.hapi.companion.feature.newsession.NewSessionPrefs.lastMachineId]), then the first machine that can be browsed
+ * at all — one that reports no workspace root has nothing to list, so it is not a place to open on while another
+ * machine is — and the first machine of any kind only when none can be browsed.
+ */
+internal fun openingMachine(
+    machines: List<Machine>,
+    initialMachineId: String?,
+    rememberedMachineId: String?,
+): Machine? =
+    machines.firstOrNull { it.id == initialMachineId }
+        ?: machines.firstOrNull { it.id == rememberedMachineId }
+        ?: machines.firstOrNull { RemoteDirectoryPath.browseRoots(it).isNotEmpty() }
+        ?: machines.firstOrNull()
+
+/**
  * The directory browser page's state, as the web's `WorkspaceBrowser` keeps it: the machine and the root chosen, the
  * folder open and how the listing went. Consumers provide the machine list-directory request and decide what the
  * chosen folder is used for. Navigation is lexically confined to the roots; the runner performs the canonical
@@ -187,15 +204,21 @@ class RemoteDirectoryBrowserController(
 
     /**
      * Opens the page on [machines] (the web mounts `WorkspaceBrowser` with an `initialMachineId`): that machine when it
-     * is among them, else the first; its first root is listed.
+     * is among them, else the one the new-session form used last ([rememberedMachineId]), else the first browsable
+     * one; its first root is listed.
      */
-    fun open(machines: List<Machine>, initialMachineId: String? = null, machinesLoading: Boolean = false) {
+    fun open(
+        machines: List<Machine>,
+        initialMachineId: String? = null,
+        machinesLoading: Boolean = false,
+        rememberedMachineId: String? = null,
+    ) {
         close()
         mutableState.value = RemoteDirectoryBrowserState(
             open = true,
             machines = machines,
             machinesLoading = machinesLoading,
-            machineId = firstMachine(machines, initialMachineId)?.id,
+            machineId = firstMachine(machines, initialMachineId, rememberedMachineId)?.id,
             includeHidden = includeHiddenProvider(),
         )
         correctRoot()
@@ -263,8 +286,11 @@ class RemoteDirectoryBrowserController(
         refresh()
     }
 
-    private fun firstMachine(machines: List<Machine>, initialMachineId: String?): Machine? =
-        machines.firstOrNull { it.id == initialMachineId } ?: machines.firstOrNull()
+    private fun firstMachine(
+        machines: List<Machine>,
+        initialMachineId: String?,
+        rememberedMachineId: String? = null,
+    ): Machine? = openingMachine(machines, initialMachineId, rememberedMachineId)
 
     private fun switchTo(machine: Machine?) {
         loadJob?.cancel()

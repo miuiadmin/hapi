@@ -63,6 +63,10 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
@@ -546,8 +550,21 @@ private fun Modifier.pressable(enabled: Boolean = true, role: Role? = null, onCl
         }
 
 /**
+ * Web `useFileMenuTrigger`'s `onContextMenu`: a **mouse's secondary button** opens the row's menu,
+ * a touch's long press does — and the two never blur into each other. A drag or a touch press that
+ * happens to last long is not a right click, and a right click is not a tap (the press is consumed
+ * before [detectTapGestures] can call it one).
+ */
+internal fun isFileMenuSecondaryClick(
+    eventType: PointerEventType,
+    pointerType: PointerType,
+    secondaryPressed: Boolean,
+): Boolean = eventType == PointerEventType.Press && pointerType == PointerType.Mouse && secondaryPressed
+
+/**
  * A row that opens on a tap and, when [onLongPress] is given, reports the menu on a long press —
- * with the place in the window the finger holds, so the menu can start there as the web's does.
+ * with the place in the window the finger holds, so the menu can start there as the web's does —
+ * or at the pointer on a mouse's right click (web `useFileMenuTrigger` `onContextMenu`).
  */
 private fun Modifier.rowPress(onClick: () -> Unit, onLongPress: ((x: Int, y: Int) -> Unit)? = null): Modifier = composed {
     var origin by remember { mutableStateOf(Offset.Zero) }
@@ -557,6 +574,22 @@ private fun Modifier.rowPress(onClick: () -> Unit, onLongPress: ((x: Int, y: Int
                 onTap = { onClick() },
                 onLongPress = onLongPress?.let { report -> { place: Offset -> report((origin.x + place.x).toInt(), (origin.y + place.y).toInt()) } },
             )
+        }
+        // Innermost of the row's pointer nodes, so the secondary press is consumed on the way out
+        // (Main pass runs inner → outer) before detectTapGestures reads it as a down: a right click
+        // opens the menu and never also opens the file. Mouse only — a touch long press is the other
+        // trigger, and a drag is neither.
+        .pointerInput(onLongPress) {
+            if (onLongPress == null) return@pointerInput
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Main)
+                    val change = event.changes.firstOrNull() ?: continue
+                    if (!isFileMenuSecondaryClick(event.type, change.type, event.buttons.isSecondaryPressed)) continue
+                    event.changes.forEach { it.consume() }
+                    onLongPress((origin.x + change.position.x).toInt(), (origin.y + change.position.y).toInt())
+                }
+            }
         }
         .semantics {
             this.role = Role.Button

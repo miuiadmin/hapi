@@ -86,6 +86,7 @@ import app.hapi.companion.feature.settings.isWideSettings
 import app.hapi.companion.feature.settings.settingsCategoryRoute
 import app.hapi.companion.feature.settings.RenameMachineGateway
 import app.hapi.companion.feature.settings.MachinesViewModel
+import app.hapi.companion.feature.settings.SessionRestartGateway
 import app.hapi.companion.feature.settings.SettingsChatScreen
 import app.hapi.companion.feature.settings.SettingsModelsScreen
 import app.hapi.companion.feature.settings.SettingsVoiceAdvancedScreen
@@ -171,6 +172,10 @@ import app.hapi.companion.feature.terminal.TerminalViewModel
 import app.hapi.data.auth.AuthTerminalReason
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.wire.PasskeySummary
+import app.hapi.protocol.wire.SessionRestartAllRequest
+import app.hapi.protocol.wire.SessionRestartCancelResponse
+import app.hapi.protocol.wire.SessionRestartRun
+import app.hapi.protocol.wire.SessionRestartRunStarted
 import app.hapi.protocol.wire.SessionListOrder
 import kotlinx.serialization.json.JsonObject
 import java.util.Base64
@@ -762,6 +767,8 @@ fun HapiNavigation() {
                 factory = viewModelFactory { MachinesViewModelHolder(hubGraph) },
             )
             var modelConfigStates by remember(hubGraph) { mutableStateOf(emptyMap<String, String>()) }
+            // Web `getNamespaceFromToken(token) === 'default'`: the restart controls are the owner's alone.
+            var isOwner by remember(hubGraph) { mutableStateOf(false) }
             LaunchedEffect(hubGraph, navRoute.value) {
                 if (navRoute.value == Routes.SETTINGS_MACHINES) {
                     modelConfigStates = try {
@@ -772,6 +779,9 @@ fun HapiNavigation() {
                         // This auxiliary badge is hidden when the query fails (web: no retry).
                         emptyMap()
                     }
+                    isOwner = isOwnerNamespace(settingsAuthValue(hubGraph))
+                    // A run another page left going in this namespace is one this page keeps watching.
+                    holder.viewModel.restart.resumeCurrentRun()
                 }
             }
             MachinesScreen(
@@ -781,6 +791,7 @@ fun HapiNavigation() {
                 onOpenModelConfig = if (modelConfigStates.isEmpty()) null else {
                     { navController.navigate(Routes.SETTINGS_MODELS) { launchSingleTop = true } }
                 },
+                isOwner = isOwner,
             )
         }
 
@@ -1828,13 +1839,22 @@ private fun HomeBrowseRoute(
         val store = hubGraph.machineStore
         var refreshing = true
         showHidden.value = graph.directoryBrowserPrefs.readShowHidden()
+        // Web `WorkspaceBrowser` reads `hapi:lastMachineId` on mount: the page opens on the machine the new-session
+        // form used last (`NewSessionPrefs.lastMachineId`), falling back to the first browsable machine when that name
+        // no longer exists — a stale id is not an error, it is just a machine that is not here.
+        val rememberedMachineId = try {
+            graph.newSessionPrefs.readPrefs().lastMachineId
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: Exception) {
+            null
+        }
         fun applyMachines() {
             val machines = store.machines.value
             val current = controller.state.value
             val loading = refreshing && machines.isEmpty()
             if (!current.open || (current.machineId == null && machines.isNotEmpty())) {
-                val firstRoot = machines.firstOrNull { RemoteDirectoryPath.workspaceRoots(it).isNotEmpty() }
-                controller.open(machines, initialMachineId = firstRoot?.id, machinesLoading = loading)
+                controller.open(machines, machinesLoading = loading, rememberedMachineId = rememberedMachineId)
             } else if (current.machines != machines || current.machinesLoading != loading) {
                 controller.setMachines(machines, loading = loading)
             }
@@ -2457,9 +2477,26 @@ private class MachinesViewModelHolder(hubGraph: HubGraph) : ViewModel() {
             }
         },
         scope = scope,
+        sessionStore = hubGraph.sessionStore,
+        // The five restart endpoints (web `useSessionRestartAll`'s `api`): a run the hub carries
+        // out itself, watched by asking it how it goes.
+        restartGateway = object : SessionRestartGateway {
+            override suspend fun runAll(request: SessionRestartAllRequest): SessionRestartRunStarted =
+                hubGraph.session.api.runSessionRestartAll(request)
+
+            override suspend fun currentRun(): SessionRestartRun? =
+                hubGraph.session.api.getCurrentSessionRestartRun()
+
+            override suspend fun run(runId: String): SessionRestartRun =
+                hubGraph.session.api.getSessionRestartRun(runId)
+
+            override suspend fun cancelRun(runId: String): SessionRestartCancelResponse =
+                hubGraph.session.api.cancelSessionRestartRun(runId)
+        },
     )
 
     override fun onCleared() {
+        viewModel.restart.close()
         scope.cancel()
     }
 }

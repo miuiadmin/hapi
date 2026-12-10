@@ -3,6 +3,7 @@ package app.hapi.companion.feature.settings
 import androidx.annotation.StringRes
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,14 +24,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiButton
+import app.hapi.companion.ui.components.HapiButtonSize
+import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
@@ -43,6 +49,12 @@ import kotlinx.coroutines.launch
  * from the live machine store, tap-a-name inline rename with the web save
  * semantics (unchanged draft = no request, empty name = back to hostname,
  * failure keeps the editor open with an inline error).
+ *
+ * P6p: for the hub's owner the page also counts the sessions that are online
+ * ("N online sessions") and offers to restart them — all of them from the
+ * header, one machine's from its row — through the run dialog below. Anyone
+ * else sees neither the line nor the button, as on the web, and the hub's own
+ * `403` stays the real enforcement.
  */
 @Composable
 fun MachinesScreen(
@@ -57,19 +69,127 @@ fun MachinesScreen(
     modelConfigStates: Map<String, String> = emptyMap(),
     /** Opens the model settings page from a badge (web navigates to `/settings/models`); null leaves the badge inert. */
     onOpenModelConfig: (() -> Unit)? = null,
+    /** Whether this account is the hub's owner (`ns: "default"`): the web's gate for the restart controls. */
+    isOwner: Boolean = false,
 ) {
     val machines by viewModel.machines.collectAsState()
+    val online by viewModel.online.collectAsState()
+    val restart by viewModel.restart.state.collectAsState()
+    val scope = rememberCoroutineScope()
+
+    MachinesScreenContent(
+        machines = machines,
+        online = online,
+        restart = restart,
+        isOwner = isOwner,
+        onBack = onBack,
+        onRename = viewModel::rename,
+        modelConfigStates = modelConfigStates,
+        onOpenModelConfig = onOpenModelConfig,
+        machineName = viewModel::machineName,
+        sessionName = viewModel::sessionName,
+        onAskAll = { viewModel.restart.ask() },
+        onAskMachine = { machineId -> viewModel.restart.ask(listOf(machineId)) },
+        onStart = { includeBusy -> scope.launch { viewModel.restart.start(includeBusy) } },
+        onCancel = { scope.launch { viewModel.restart.cancel() } },
+        onRetryFailed = { scope.launch { viewModel.restart.retryFailed() } },
+        onDismiss = viewModel.restart::dismiss,
+    )
+}
+
+/**
+ * The page as it is drawn, with every fact handed in: the machines, the
+ * sessions that are online, the run (if one is up) and whether this account is
+ * the hub's owner. [MachinesScreen] collects those from its view model; a test
+ * (or a preview) hands them over as they are.
+ */
+@Composable
+internal fun MachinesScreenContent(
+    machines: List<Machine>,
+    online: OnlineSessions,
+    restart: RestartSessionsState,
+    isOwner: Boolean,
+    onBack: () -> Unit,
+    onRename: suspend (machineId: String, draft: String) -> RenameOutcome,
+    modelConfigStates: Map<String, String> = emptyMap(),
+    onOpenModelConfig: (() -> Unit)? = null,
+    machineName: (String) -> String? = { null },
+    sessionName: (String) -> String? = { null },
+    onAskAll: () -> Unit = {},
+    onAskMachine: (String) -> Unit = {},
+    onStart: (Boolean) -> Unit = {},
+    onCancel: () -> Unit = {},
+    onRetryFailed: () -> Unit = {},
+    onDismiss: () -> Unit = {},
+) {
+    // The restart controls stand down while a run of this page's own is open (web `restart.stage === 'idle'`).
+    val idle = restart.stage == RestartStage.IDLE
 
     SettingsPage(
         title = stringResource(R.string.settings_machines),
         onBack = onBack,
         description = stringResource(R.string.settings_machines_summary),
     ) {
+        if (isOwner) {
+            RestartAllHeader(
+                onlineCount = online.total,
+                enabled = online.total > 0 && idle,
+                onRestartAll = onAskAll,
+            )
+        }
         MachineListContent(
             machines = machines,
-            onRename = viewModel::rename,
+            onRename = onRename,
             modelConfigStates = modelConfigStates,
             onOpenModelConfig = onOpenModelConfig,
+            onlineOf = online::countFor,
+            onRestartMachine = if (isOwner && idle) onAskMachine else null,
+        )
+    }
+
+    RestartSessionsDialog(
+        state = restart,
+        // What this ask would take: the page's online sessions, or one machine's.
+        onlineCount = restart.machineIds?.sumOf { machineId -> online.countFor(machineId) } ?: online.total,
+        machineName = machineName,
+        sessionName = sessionName,
+        onStart = onStart,
+        onCancel = onCancel,
+        onRetryFailed = onRetryFailed,
+        onDismiss = onDismiss,
+    )
+}
+
+/**
+ * The page's head line and its button (web `settings.machines.restartAll.onlineCount`
+ * + `.button`): what the button would take is said before the confirm is, so the
+ * count is never the first thing the operator sees of it. The line is the page's
+ * status line (`role="status"`), and the button stands down while a run is open.
+ */
+@Composable
+private fun RestartAllHeader(onlineCount: Int, enabled: Boolean, onRestartAll: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.restart_all_online_count, onlineCount),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("restart-online-count")
+                // The web's `role="status"`: a count that changes as sessions come and go says itself, politely.
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        HapiButton(
+            label = stringResource(R.string.restart_all_button),
+            onClick = onRestartAll,
+            enabled = enabled,
+            variant = HapiButtonVariant.Outline,
+            size = HapiButtonSize.Small,
+            modifier = Modifier.testTag("restart-all-button"),
         )
     }
 }
@@ -81,6 +201,10 @@ internal fun MachineListContent(
     onRename: suspend (machineId: String, draft: String) -> RenameOutcome,
     modelConfigStates: Map<String, String> = emptyMap(),
     onOpenModelConfig: (() -> Unit)? = null,
+    /** How many of a machine's sessions are online (web `onlineOf`); the row's restart button takes that many. */
+    onlineOf: (String) -> Int = { 0 },
+    /** Asks about one machine's sessions (web `askRestart({ machineIds: [machine.id] })`); null hides the button. */
+    onRestartMachine: ((String) -> Unit)? = null,
 ) {
     SettingsSection(title = stringResource(R.string.machines_your)) {
         if (machines.isEmpty()) {
@@ -100,6 +224,8 @@ internal fun MachineListContent(
                         onRename = onRename,
                         modelConfigState = modelConfigStates[machine.id],
                         onOpenModelConfig = onOpenModelConfig,
+                        onlineCount = onlineOf(machine.id),
+                        onRestart = onRestartMachine?.let { ask -> { ask(machine.id) } },
                     )
                 }
             }
@@ -124,6 +250,10 @@ internal fun MachineRow(
     modelConfigState: String? = null,
     /** Opens the model settings page from the badge; null leaves it inert (web navigates to `/settings/models`). */
     onOpenModelConfig: (() -> Unit)? = null,
+    /** How many of this machine's sessions are online: what its restart button would take. */
+    onlineCount: Int = 0,
+    /** Asks about this machine's sessions; null hides the button (a non-owner, or a run already open). */
+    onRestart: (() -> Unit)? = null,
 ) {
     var editing by rememberSaveable(machine.id) { mutableStateOf(false) }
     var draft by rememberSaveable(machine.id) { mutableStateOf("") }
@@ -216,6 +346,17 @@ internal fun MachineRow(
                 modelConfigState?.let { state ->
                     ModelConfigBadge(state = state, onOpen = onOpenModelConfig)
                 }
+            }
+            // One machine's sessions only: the same dialog, asked about this machine (web `MachineRow`).
+            if (onRestart != null && onlineCount > 0) {
+                HapiButton(
+                    label = stringResource(R.string.restart_all_machine_button),
+                    onClick = onRestart,
+                    enabled = !saving,
+                    variant = HapiButtonVariant.Outline,
+                    size = HapiButtonSize.Small,
+                    modifier = Modifier.testTag("restart-machine-button"),
+                )
             }
         }
         if (editing && error) {

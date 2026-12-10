@@ -138,6 +138,16 @@ internal fun SettingsShortcutsContent(
                             style = MaterialTheme.typography.bodyLarge,
                             color = tokens.fg,
                         )
+                        // Web `shortcuts.tsx:56-58`: the three effort rows say what they do —
+                        // "Cycle reasoning effort" is the name, not the action. The sentence
+                        // shows whether or not a key is bound (the row is where it is bound).
+                        shortcutActionDescriptionRes(action)?.let { descriptionRes ->
+                            Text(
+                                text = stringResource(descriptionRes),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.hapi.hint,
+                            )
+                        }
                         if (binding != null && ChatShortcuts.isComposerOnly(binding)) {
                             Text(
                                 text = stringResource(R.string.settings_shortcuts_composer_only),
@@ -196,6 +206,18 @@ internal fun SettingsShortcutsContent(
             )
         }
     }
+}
+
+/**
+ * The sentence under an action's name (web `settings.shortcuts.description.*`): only the three
+ * reasoning-effort actions have one — the web prints them for `effort`, `effortDecrease` and
+ * `effortIncrease` and for nothing else.
+ */
+private fun shortcutActionDescriptionRes(action: ChatShortcutAction): Int? = when (action) {
+    ChatShortcutAction.EFFORT -> R.string.settings_shortcuts_description_effort
+    ChatShortcutAction.EFFORT_DECREASE -> R.string.settings_shortcuts_description_effort_decrease
+    ChatShortcutAction.EFFORT_INCREASE -> R.string.settings_shortcuts_description_effort_increase
+    else -> null
 }
 
 private fun shortcutActionLabelRes(action: ChatShortcutAction): Int = when (action) {

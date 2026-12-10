@@ -1757,6 +1757,7 @@
     <string name="machines_rename">重命名 %1$s</string>
     <string name="machines_name_hint">使用主机名</string>
     <string name="machines_rename_error">重命名失败。</string>
+    <string name="machines_restart_owner_only">只有 hub 所有者能重启全部会话。</string>
 
     <!-- Dictation settings (provider + language override) -->
     <string name="settings_section_dictation">语音输入</string>
@@ -2317,4 +2318,11 @@
     <string name="chat_warning_older_load_failed">加载历史消息失败，请点按重试</string>
     <string name="chat_warning_sync_failed">消息同步失败，请稍后重试</string>
     <string name="chat_attachment_uploading_percent">上传中 %1$d%%</string>
+    <string name="chat_header_model_changing">更改中…</string>
+    <string name="chat_header_model_changing_tooltip">当前任务完成后将更改模型。</string>
+    <string name="chat_group_loading_earlier">正在补加载更早的工具活动…</string>
+    <string name="chat_group_history_unavailable">更早的工具活动已不可用。</string>
+    <string name="sessions_archive_all_failed">%1$d/%2$d 个会话未归档。</string>
+    <string name="sessions_delete_waiting_for_archive">等待归档完成…</string>
+    <string name="sessions_delete_waiting_for_archive_description">归档尚未完成，暂时无法删除。请等待归档完成后再确认删除。</string>
 </resources>

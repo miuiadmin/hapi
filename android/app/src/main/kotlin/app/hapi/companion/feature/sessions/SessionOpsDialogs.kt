@@ -473,7 +473,16 @@ internal fun ArchiveSessionDialog(
  * block, the second prompt still open to try again. Nothing of the session is
  * deleted by the clearing.
  *
+ * While an archive of this same session is still on its way (web
+ * `isArchiving` over `sessionArchiveMutationKey`), Delete cannot be confirmed:
+ * the button reads "Waiting for archive to finish…" and stands disabled, and
+ * the description says archiving is still in progress — deleting under a
+ * running archive races the two requests on the hub. It clears with the
+ * archive's own answer, refusal included.
+ *
  * @param onClearStaleJob Removes the record of the stale job the hub named (web `api.clearStaleSessionJob`); throws when the hub refused. Null keeps the second prompt away.
+ * @param sessionId The session this prompt is about, looked up in [archiveInFlight] (web `props.sessionId`).
+ * @param archiveInFlight Sessions whose archive has not been answered yet (web `useIsMutating` over the session's archive key); empty keeps the prompt as it was.
  */
 @Composable
 fun DeleteSessionDialog(
@@ -485,6 +494,8 @@ fun DeleteSessionDialog(
     botName: String? = null,
     hasRunningAttachedJob: Boolean = false,
     onClearStaleJob: (suspend (AttachedJob) -> Unit)? = null,
+    sessionId: String = "",
+    archiveInFlight: Set<String> = emptySet(),
 ) {
     var pending by remember { mutableStateOf(false) }
     var refusal by remember { mutableStateOf<DialogRefusal?>(null) }
@@ -495,6 +506,9 @@ fun DeleteSessionDialog(
     // The clearing answered `job_changed`: the delete prompt says that instead of its description (web `jobChanged`).
     var jobChanged by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // Web `isArchiving`: this session's archive is still on its way, so a delete
+    // confirmed now would race it on the hub.
+    val isArchiving = sessionId.isNotEmpty() && sessionId in archiveInFlight
 
     blockedJob?.let { job ->
         HapiAlertDialog(
@@ -539,7 +553,7 @@ fun DeleteSessionDialog(
                             }
                         }
                     },
-                    enabled = !clearing,
+                    enabled = !clearing && !isArchiving,
                     variant = HapiButtonVariant.Destructive,
                 )
             },
@@ -564,11 +578,12 @@ fun DeleteSessionDialog(
             }
             val jobWarning = if (hasRunningAttachedJob) stringResource(R.string.sessions_delete_attached_job) else null
             val botWarning = botName?.let { stringResource(R.string.sessions_bot_home_delete_warning, it) }
-            // Web: `jobChanged ? t('dialog.delete.jobChanged') : props.description` — the job's news stands alone.
-            val description = if (jobChanged) {
-                stringResource(R.string.sessions_delete_job_changed)
-            } else {
-                listOfNotNull(base, scratchlistWarning, jobWarning, botWarning).joinToString(" ")
+            // Web: `isArchiving ? t('dialog.delete.waitingForArchiveDescription')
+            // : jobChanged ? t('dialog.delete.jobChanged') : props.description`.
+            val description = when {
+                isArchiving -> stringResource(R.string.sessions_delete_waiting_for_archive_description)
+                jobChanged -> stringResource(R.string.sessions_delete_job_changed)
+                else -> listOfNotNull(base, scratchlistWarning, jobWarning, botWarning).joinToString(" ")
             }
             // The web's description sits 8px under the title and reads from the left.
             Box(Modifier.padding(top = 8.dp)) {
@@ -587,10 +602,17 @@ fun DeleteSessionDialog(
         },
         confirmButton = {
             HapiDialogConfirmButton(
-                // Web: `isPending ? 'dialog.delete.confirming' : 'dialog.delete.confirm'`.
-                stringResource(if (pending) R.string.sessions_delete_pending else R.string.sessions_action_delete),
+                // Web: `isArchiving ? 'dialog.delete.waitingForArchive' :
+                // 'dialog.delete.confirm'` (and `confirming` while it is out).
+                stringResource(
+                    when {
+                        isArchiving -> R.string.sessions_delete_waiting_for_archive
+                        pending -> R.string.sessions_delete_pending
+                        else -> R.string.sessions_action_delete
+                    },
+                ),
                 onClick = {
-                    if (pending) return@HapiDialogConfirmButton
+                    if (pending || isArchiving) return@HapiDialogConfirmButton
                     pending = true
                     refusal = null
                     jobChanged = false
@@ -621,7 +643,9 @@ fun DeleteSessionDialog(
                         }
                     }
                 },
-                enabled = !pending,
+                // Web `isConfirmDisabled={isArchiving}` (its `isPending` is the
+                // delete's own, and never true while waiting for an archive).
+                enabled = !pending && !isArchiving,
                 variant = HapiButtonVariant.Destructive,
             )
         },

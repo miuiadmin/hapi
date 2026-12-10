@@ -251,6 +251,9 @@ internal fun SettingsDisplayContent(
             SettingsDivider()
             ChoiceRow(
                 label = stringResource(R.string.settings_display_status_mode),
+                // Web `display.tsx:199`: the group's long sentence lists every hint the
+                // detailed mode adds — "Standard"/"Detailed" alone say nothing about which.
+                description = stringResource(R.string.settings_display_status_mode_description),
                 options = SessionListStatusMode.entries.map {
                     ChoiceOption(label = stringResource(statusModeLabelRes(it)), value = it)
                 },
@@ -554,7 +557,10 @@ private fun StepperRow(
     )
 }
 
-/** One-of-N choice under its label, in the web's grid (`SettingsChoiceGroup`). */
+/**
+ * One-of-N choice under its label, in the web's grid (`SettingsChoiceGroup`), with the group's own
+ * sentence under the label when it has one (web `SettingsChoiceGroup`'s `description` prop).
+ */
 @Composable
 private fun <T> ChoiceRow(
     label: String,
@@ -562,6 +568,7 @@ private fun <T> ChoiceRow(
     selected: T,
     onSelect: (T) -> Unit,
     columns: Int = 2,
+    description: String? = null,
 ) {
     SettingsChoiceGroup(
         label = label,
@@ -569,6 +576,7 @@ private fun <T> ChoiceRow(
         selected = selected,
         onSelect = onSelect,
         columns = columns,
+        description = description,
     )
 }
 

@@ -35,7 +35,19 @@ internal sealed interface SessionActionFailure {
     /** The request did not get through at all (web `requestFailureMessage` says what the page says of that). */
     val neverAnswered: Boolean
 
-    data class Archive(override val sessionId: String, override val message: String?, override val neverAnswered: Boolean = false) : SessionActionFailure
+    /**
+     * An archive the hub refused. A group's Archive all that only partly
+     * landed carries how many of how many ([failed] of [total], web
+     * `dialog.archiveAll.failed`); a single row's leaves both 0 and says the
+     * hub's own sentence.
+     */
+    data class Archive(
+        override val sessionId: String,
+        override val message: String?,
+        override val neverAnswered: Boolean = false,
+        val failed: Int = 0,
+        val total: Int = 0,
+    ) : SessionActionFailure
     data class Reopen(override val sessionId: String, override val message: String?, override val neverAnswered: Boolean = false) : SessionActionFailure
 }
 
@@ -77,8 +89,15 @@ internal class SessionActionFailures {
  */
 @Composable
 internal fun SessionActionFailureDialog(failure: SessionActionFailure, onClose: () -> Unit) {
-    val description = failure.message
-        ?: stringResource(if (failure.neverAnswered) R.string.request_unreachable else R.string.dialog_error_default)
+    // Web `ProjectGroupRow`: a partly-landed Archive all says how many of how
+    // many the hub did not confirm — the rows already read as archived, so one
+    // row's sentence would speak for all of them.
+    val batch = (failure as? SessionActionFailure.Archive)?.takeIf { it.total > 0 }
+    val description = when {
+        batch != null -> stringResource(R.string.sessions_archive_all_failed, batch.failed, batch.total)
+        else -> failure.message
+            ?: stringResource(if (failure.neverAnswered) R.string.request_unreachable else R.string.dialog_error_default)
+    }
     HapiAlertDialog(
         onDismissRequest = onClose,
         title = {

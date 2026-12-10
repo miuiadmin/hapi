@@ -1776,6 +1776,7 @@
     <string name="machines_rename">Rename %1$s</string>
     <string name="machines_name_hint">Use hostname</string>
     <string name="machines_rename_error">Could not rename this machine.</string>
+    <string name="machines_restart_owner_only">Only the hub owner can restart every session.</string>
 
     <!-- Dictation settings (provider + language override) -->
     <string name="settings_section_dictation">Dictation</string>
@@ -2336,4 +2337,11 @@
     <string name="chat_warning_older_load_failed">Failed to load older messages. Tap to retry.</string>
     <string name="chat_warning_sync_failed">Failed to synchronize messages. Tap to retry.</string>
     <string name="chat_attachment_uploading_percent">Uploading %1$d%%</string>
+    <string name="chat_header_model_changing">Changing…</string>
+    <string name="chat_header_model_changing_tooltip">The model will change when the current task finishes.</string>
+    <string name="chat_group_loading_earlier">Loading earlier tool activity…</string>
+    <string name="chat_group_history_unavailable">Earlier tool activity is unavailable.</string>
+    <string name="sessions_archive_all_failed">%1$d of %2$d sessions not archived.</string>
+    <string name="sessions_delete_waiting_for_archive">Waiting for archive to finish…</string>
+    <string name="sessions_delete_waiting_for_archive_description">Archiving is still in progress. Wait for it to finish, then confirm deletion.</string>
 </resources>

@@ -317,6 +317,12 @@ fun SessionListScreen(
                 // Reported for the failure dialog rather than a toast: the row that started it may be gone by now.
                 is SessionListError.ArchiveFailed ->
                     failures.report(SessionActionFailure.Archive(error.sessionId, error.message, error.neverAnswered))
+                // Web `ProjectGroupRow`: a group's Archive all says how many of
+                // how many the hub did not confirm ("2 of 3 sessions not archived").
+                is SessionListError.ArchiveAllFailed ->
+                    failures.report(
+                        SessionActionFailure.Archive(error.sessionId, null, error.neverAnswered, error.failed, error.total),
+                    )
                 is SessionListError.ReopenFailed ->
                     failures.report(SessionActionFailure.Reopen(error.sessionId, error.message, error.neverAnswered))
                 // The web says nothing of these: the next refresh, or the row's own dot, tells.
@@ -922,6 +928,9 @@ fun SessionListScreen(
         val summary = summaries.firstOrNull { it.id == target.id } ?: target.summary
         val hasRunningAttachedJob = summary.attachedJob?.isRunning == true
         val homeBot = botOwningSession(bots, target.id)
+        // Web `useIsMutating` over this session's archive key: a delete cannot be
+        // confirmed while the row's own archive is still on its way.
+        val archiving by viewModel.archivingSessionIds.collectAsState()
         DeleteSessionDialog(
             sessionTitle = SessionListViewModel.sessionTitle(summary),
             botName = homeBot?.name,
@@ -929,6 +938,8 @@ fun SessionListScreen(
             onConfirm = { viewModel.deleteSession(target.id, homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { deleteRow = null },
             onClearStaleJob = { job -> viewModel.clearStaleSessionJob(target.id, job) },
+            sessionId = target.id,
+            archiveInFlight = archiving,
         )
     }
     if (exportRow != null && sessionExport != null) {

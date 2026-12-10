@@ -22,11 +22,13 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -48,6 +50,7 @@ import app.hapi.companion.feature.chat.TranscriptCardTarget
 import app.hapi.companion.feature.chat.toolCardPresentation
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.theme.HapiPalette
+import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
@@ -69,6 +72,42 @@ import kotlinx.coroutines.delay
 @Composable
 fun ToolGroupBlockView(block: ToolGroupBlock, basePath: String?, modifier: Modifier = Modifier) =
     ToolGroupBlockView(block, basePath, modifier, target = null)
+
+/**
+ * How many backward pages an opened group asks for at most before it says the
+ * earlier activity is unavailable: the web's effect has no such bound (the
+ * window's `hasMoreMessages` is its only stop), but a group that keeps landing
+ * pages without reaching its own first tool must not turn one tap into an
+ * endless read.
+ */
+private const val EARLIER_PAGE_ATTEMPTS = 6
+
+/**
+ * What the thread's own paging says to an opened group that starts at the
+ * oldest loaded message (web `ToolGroupCard`'s `useHappyChatStatus()`:
+ * `hasMoreMessages`, `isLoadingMoreMessages`, `loadOlderMessagesPreservingScroll`).
+ *
+ * A group the grouping could only cut at the window's beginning needs the
+ * pages before it; the card asks for them once it is open, and its tail says
+ * which of the two things is true meanwhile — the page is on its way, or there
+ * is nothing older left to ask for.
+ */
+data class EarlierHistoryStatus(
+    /** The hub still has pages before the loaded window (`status.hasMoreMessages`). */
+    val canLoadEarlier: Boolean = false,
+    /** A backward page is on its way (`status.isLoadingMoreMessages`). */
+    val loadingEarlier: Boolean = false,
+    /** Asks for one page before the window (web `loadOlderMessagesPreservingScroll`). */
+    val onLoadEarlier: () -> Unit = {},
+)
+
+/**
+ * The thread's paging, for the groups whose activity starts below the loaded
+ * window. Null (previews, the card drawn where no thread pages — a share
+ * preview, an inspector) means the host has no such answer to give: the group
+ * then neither asks nor claims anything about the activity before it.
+ */
+val LocalEarlierHistory = staticCompositionLocalOf<EarlierHistoryStatus?> { null }
 
 @Composable
 internal fun ToolGroupBlockView(
@@ -103,6 +142,46 @@ internal fun ToolGroupBlockView(
         if (exploration) null else groupHeaderSubtitle(block, resources)?.let { block.tools.size }
     }
     val summary = block.summary
+    val earlier = LocalEarlierHistory.current
+    // Web `ToolGroupCard`'s two flags: the card is fetching the pages before
+    // this group, or it asked and there were none left. Only a group the
+    // grouping cut at the window's beginning needs them; a page that lands
+    // moves the group off that boundary (a new id), which resets both.
+    var askedPages by remember(block.id) { mutableIntStateOf(0) }
+    var earlierUnavailable by remember(block.id) { mutableStateOf(false) }
+    // Web `block.needsOlderHistory` and its `historyState` say the same thing
+    // ('needs-older-history'); either one is enough to ask.
+    val startsAtTheBoundary = block.needsOlderHistory || block.historyState == "needs-older-history"
+    val needsEarlier = expanded && startsAtTheBoundary && earlier != null
+    LaunchedEffect(needsEarlier, earlier?.loadingEarlier, earlier?.canLoadEarlier) {
+        val status = earlier
+        if (!needsEarlier || status == null) {
+            askedPages = 0
+            earlierUnavailable = false
+            return@LaunchedEffect
+        }
+        // A backward page of its own is on its way: the tail says so, and
+        // nothing is asked twice over it.
+        if (status.loadingEarlier) return@LaunchedEffect
+        if (!status.canLoadEarlier || askedPages >= EARLIER_PAGE_ATTEMPTS) {
+            // Asked, and the window has nothing more before it.
+            earlierUnavailable = true
+            return@LaunchedEffect
+        }
+        // The web's effect asks again while the group still starts at the
+        // boundary: the page that landed did not reach back to its first tool.
+        earlierUnavailable = false
+        askedPages += 1
+        status.onLoadEarlier()
+    }
+    // Web `ToolGroupCard.tsx:420-431`: at the tail of an opened body — the
+    // page is on its way, or what the group needs is not there.
+    val earlierHint = when {
+        !expanded || !startsAtTheBoundary || earlier == null -> null
+        earlier.loadingEarlier -> R.string.chat_group_loading_earlier
+        earlierUnavailable -> R.string.chat_group_history_unavailable
+        else -> null
+    }
     // What TalkBack says of the fold, in the reader's language (P6f).
     val foldState = stringResource(
         if (expanded) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed,
@@ -192,6 +271,18 @@ internal fun ToolGroupBlockView(
                                 inspection?.openTool(tool.id)
                             }
                         }
+                    }
+                    // Web `mt-3 text-xs text-[var(--app-hint)]`: the group's own
+                    // word about the activity before it (12px under the last row).
+                    earlierHint?.let { words ->
+                        Text(
+                            stringResource(words),
+                            style = LocalHapiTypeStyles.current.caption,
+                            color = MaterialTheme.hapi.hint,
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .testTag("tool-group-earlier-history"),
+                        )
                     }
                 }
             }

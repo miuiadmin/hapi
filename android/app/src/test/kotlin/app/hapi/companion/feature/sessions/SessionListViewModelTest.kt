@@ -89,8 +89,14 @@ private class FakeSessionStore : SessionListStore {
     }
 
     var archiveFailure: Exception? = null
+    /** Sessions whose archive the hub refuses while the rest land (the batch tests). */
+    var archiveFailIds: Set<String> = emptySet()
+    /** When set, every archive waits here before it answers (an archive in flight). */
+    var archiveGate: CompletableDeferred<Unit>? = null
     override suspend fun archiveSession(sessionId: String) {
         record("archive:$sessionId")
+        archiveGate?.await()
+        if (sessionId in archiveFailIds) throw RuntimeException("archive exploded")
         archiveFailure?.let { throw it }
     }
 
@@ -2456,5 +2462,66 @@ class SessionListViewModelTest {
         assertTrue(viewModel.uiState.first { true }.smoothIndicators)
         smooth.value = false
         assertFalse(viewModel.uiState.first { !it.smoothIndicators }.smoothIndicators)
+    }
+
+    // ------------------------------------------------ P6p: batch + in flight --
+
+    @Test
+    fun `a group archive that only partly lands says how many of how many`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1", active = true), summary("s2", active = true), summary("s3", active = true))
+        val groupKey = SessionDirectoryGroups.keyOf(summary("s1", active = true))
+        viewModel.uiState.first { it.archivableGroupCounts.isNotEmpty() }
+        // Two of the three rows the group's Archive all takes the hub refuses.
+        sessions.archiveFailIds = setOf("s2", "s3")
+
+        var seen: SessionListError? = null
+        val collector = launch { seen = viewModel.errors.first() }
+        viewModel.archiveDirectoryGroup(groupKey)
+        collector.join()
+
+        // Web `dialog.archiveAll.failed`: one sentence about the batch, not one
+        // row's refusal standing in for the rest.
+        val error = seen
+        assertTrue(error is SessionListError.ArchiveAllFailed)
+        assertEquals(2, (error as SessionListError.ArchiveAllFailed).failed)
+        assertEquals(3, error.total)
+        assertTrue("archive:s1" in sessions.calls.value, "the row that landed was still asked for")
+        // Every mark is dropped once the batch settled, so no delete prompt stays held.
+        viewModel.archivingSessionIds.first { it.isEmpty() }
+    }
+
+    @Test
+    fun `a session's archive is in flight until its own answer lands`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+        val gate = CompletableDeferred<Unit>()
+        sessions.archiveGate = gate
+
+        viewModel.archiveSession("s1")
+        // The delete prompt of that row reads this before the hub has answered.
+        assertEquals(setOf("s1"), viewModel.archivingSessionIds.first { it.isNotEmpty() })
+
+        gate.complete(Unit)
+        viewModel.archivingSessionIds.first { it.isEmpty() }
+        sessions.archiveGate = null
+    }
+
+    @Test
+    fun `a refused archive drops the mark with its own answer`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(summary("s1"))
+        sessions.archiveFailIds = setOf("s1")
+
+        var seen: SessionListError? = null
+        val collector = launch { seen = viewModel.errors.first() }
+        viewModel.archiveSession("s1")
+        collector.join()
+
+        // The refusal is the answer: it is said, and it drops the mark, so the
+        // delete prompt can be confirmed again.
+        assertTrue(seen is SessionListError.ArchiveFailed)
+        assertTrue("archive:s1" in sessions.calls.value)
+        viewModel.archivingSessionIds.first { it.isEmpty() }
     }
 }

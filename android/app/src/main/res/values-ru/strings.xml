@@ -1778,6 +1778,7 @@
     <string name="machines_rename">Переименовать %1$s</string>
     <string name="machines_name_hint">Использовать имя хоста</string>
     <string name="machines_rename_error">Не удалось переименовать эту машину.</string>
+    <string name="machines_restart_owner_only">Перезапускать все сессии может только владелец хаба.</string>
 
     <!-- Dictation settings (provider + language override) -->
     <string name="settings_section_dictation">Диктовка</string>
@@ -2338,4 +2339,11 @@
     <string name="chat_warning_older_load_failed">Не удалось загрузить старые сообщения. Нажмите для повтора.</string>
     <string name="chat_warning_sync_failed">Не удалось синхронизировать сообщения. Нажмите для повтора.</string>
     <string name="chat_attachment_uploading_percent">Загрузка %1$d%%</string>
+    <string name="chat_header_model_changing">Изменение…</string>
+    <string name="chat_header_model_changing_tooltip">Модель изменится, когда текущая задача завершится.</string>
+    <string name="chat_group_loading_earlier">Загрузка более ранней активности инструментов…</string>
+    <string name="chat_group_history_unavailable">Более ранняя активность инструментов недоступна.</string>
+    <string name="sessions_archive_all_failed">Не удалось архивировать %1$d из %2$d сессий.</string>
+    <string name="sessions_delete_waiting_for_archive">Ожидание завершения архивации…</string>
+    <string name="sessions_delete_waiting_for_archive_description">Архивирование ещё продолжается. Дождитесь его завершения, затем подтвердите удаление.</string>
 </resources>

@@ -136,6 +136,10 @@ internal fun AgentTerminalPanel(
                         fontSizeSp = viewModel.fontSizeSp,
                     ),
                     onGridMeasured = viewModel::onGridMeasured,
+                    // The same copy entry as the terminal screen: the agent panel's
+                    // output is read and quoted just as often, and the row is part
+                    // of the grid, so both surfaces get it from one place.
+                    copyActions = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),

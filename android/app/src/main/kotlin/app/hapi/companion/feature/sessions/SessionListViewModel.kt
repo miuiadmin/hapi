@@ -874,6 +874,24 @@ class SessionListViewModel(
     /** Reopen succeeded — navigate into this (possibly superseding) session id. */
     val reopened: SharedFlow<String> = _reopened.asSharedFlow()
 
+    /**
+     * Sessions whose `POST /sessions/:id/archive` is on its way to the hub
+     * (web `sessionArchiveMutationKey(sessionId)` read through
+     * `useIsMutating`): the row's own spinner and the delete confirmation's
+     * "Waiting for archive to finish…" both read this one set, so a delete
+     * never runs over an archive the hub has not answered yet. Entries go on
+     * the way out and off again in `finally` — a refusal clears it, which is
+     * what lets the delete prompt be confirmed once the archive did not happen.
+     */
+    private val archivingIds = MutableStateFlow<Set<String>>(emptySet())
+    val archivingSessionIds: StateFlow<Set<String>> = archivingIds.asStateFlow()
+
+    /** Marks [sessionId]'s archive as in flight, returning the mark's own release. */
+    private fun markArchiving(sessionId: String): AutoCloseable {
+        archivingIds.update { it + sessionId }
+        return AutoCloseable { archivingIds.update { it - sessionId } }
+    }
+
     private val _archived = MutableSharedFlow<ArchivedSession>(extraBufferCapacity = 4)
 
     /**
@@ -1758,29 +1776,43 @@ class SessionListViewModel(
         }
         if (targets.isEmpty()) return
         scope.launch {
-            var firstFailure: Throwable? = null
-            var succeeded = 0
-            targets.forEach { summary ->
-                try {
-                    sessionStore.archiveSession(summary.id)
-                    succeeded += 1
-                    _archived.tryEmit(ArchivedSession(summary.id, sessionTitle(summary)))
-                } catch (c: CancellationException) {
-                    throw c
-                } catch (error: Exception) {
-                    if (firstFailure == null) firstFailure = error
+            // Every row of the group is being archived at once (web's
+            // `Promise.allSettled` over per-session mutation keys): each is in
+            // flight for its own delete prompt until its own answer lands.
+            val marks = targets.map { markArchiving(it.id) }
+            try {
+                var firstFailure: Throwable? = null
+                var succeeded = 0
+                targets.forEach { summary ->
+                    try {
+                        sessionStore.archiveSession(summary.id)
+                        succeeded += 1
+                        _archived.tryEmit(ArchivedSession(summary.id, sessionTitle(summary)))
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (error: Exception) {
+                        if (firstFailure == null) firstFailure = error
+                    }
                 }
-            }
-            val failed = targets.size - succeeded
-            if (failed > 0 && firstFailure != null) {
-                val err = firstFailure as Exception
-                _errors.tryEmit(
-                    SessionListError.ArchiveFailed(
-                        targets.first().id,
-                        formatArchiveError(err),
-                        hubNeverAnswered(err),
-                    ),
-                )
+                val failed = targets.size - succeeded
+                if (failed > 0 && firstFailure != null) {
+                    val err = firstFailure as Exception
+                    // Web `dialog.archiveAll.failed`: the failure dialog says how
+                    // many of how many the hub did not confirm — the rows already
+                    // read as archived, so one hub sentence would speak for one
+                    // row of several.
+                    _errors.tryEmit(
+                        SessionListError.ArchiveAllFailed(
+                            targets.first().id,
+                            failed = failed,
+                            total = targets.size,
+                            message = formatArchiveError(err),
+                            neverAnswered = hubNeverAnswered(err),
+                        ),
+                    )
+                }
+            } finally {
+                marks.forEach { it.close() }
             }
         }
     }
@@ -1955,6 +1987,8 @@ class SessionListViewModel(
     fun archiveSession(sessionId: String) {
         val title = sessionStore.sessions.value.firstOrNull { it.id == sessionId }?.let(::sessionTitle)
         scope.launch {
+            // The delete prompt of this row (anywhere in the app) waits on it.
+            val archiving = markArchiving(sessionId)
             try {
                 sessionStore.archiveSession(sessionId)
                 _archived.tryEmit(ArchivedSession(sessionId, title ?: sessionId))
@@ -1973,6 +2007,8 @@ class SessionListViewModel(
                     throw cancellation
                 } catch (_: Exception) {
                 }
+            } finally {
+                archiving.close()
             }
         }
     }
@@ -2002,6 +2038,9 @@ class SessionListViewModel(
      */
     suspend fun archiveSessionConfirmed(sessionId: String, linkedBot: BotSummary?) {
         runOnScope(scope) {
+            // One confirmation, one mark: the archive's refusal still clears it
+            // (the `finally`), which is what lets a delete be confirmed after it.
+            val archiving = markArchiving(sessionId)
             try {
                 sessionStore.archiveSession(sessionId)
                 archiveBotAfterSessionRemoval(linkedBot)
@@ -2018,6 +2057,8 @@ class SessionListViewModel(
                     throw cancellation
                 } catch (_: Exception) {
                 }
+            } finally {
+                archiving.close()
             }
         }
     }
@@ -2969,6 +3010,22 @@ sealed interface SessionListError {
 
     /** [message] is the hub's sentence when it gave one (web `formatArchiveError`); [neverAnswered] when the request did not get through at all. */
     data class ArchiveFailed(override val sessionId: String, override val message: String?, val neverAnswered: Boolean = false) : SessionListError
+
+    /**
+     * A group's Archive all only partly landed (web `ProjectGroupRow`'s
+     * `Promise.allSettled`): [failed] of [total] sessions the hub did not
+     * confirm, said as the web's `dialog.archiveAll.failed` — "n of M
+     * sessions not archived" — rather than one row's refusal standing in for
+     * the rest. [sessionId] is the first target, as the one-click archive's is.
+     */
+    data class ArchiveAllFailed(
+        override val sessionId: String,
+        val failed: Int,
+        val total: Int,
+        override val message: String? = null,
+        val neverAnswered: Boolean = false,
+    ) : SessionListError
+
     /** [message] is the hub's sentence when it gave one ([formatReopenError]); [neverAnswered] when the request did not get through at all. */
     data class ReopenFailed(override val sessionId: String, override val message: String?, val neverAnswered: Boolean = false) : SessionListError
 

@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -139,6 +140,9 @@ internal fun TerminalScreen(
                     state = state,
                     onGridMeasured = viewModel::onGridMeasured,
                     linksEnabled = true,
+                    // Selecting the web's xterm canvas has no twin in a grid of rows: copy what is
+                    // on screen, or the whole buffer, from the strip above it.
+                    copyActions = true,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -314,6 +318,14 @@ private fun UnsupportedBody(modifier: Modifier = Modifier) {
  * [linksEnabled] is the main terminal's: its lines are a shell's own output, so
  * an address in them opens (web `WebLinksAddon` on `TerminalView`). The agent
  * terminal panel draws model-run output and keeps plain text.
+ *
+ * The output is not a canvas here, so what the web gets by dragging across the
+ * xterm screen comes two ways: each line sits in its own [SelectionContainer]
+ * (a long press selects and copies within that line), and [copyActions] puts the
+ * [TerminalCopyActions] row above the grid — "copy what is on screen" and "copy
+ * the whole buffer". Both read a frozen snapshot, so a running command cannot
+ * move what was copied, and neither touches the follow-pause: the copy row is a
+ * fixed strip, and the grid keeps its own scroll state.
  */
 @Composable
 internal fun TerminalGrid(
@@ -321,6 +333,10 @@ internal fun TerminalGrid(
     onGridMeasured: (cols: Int, rows: Int) -> Unit,
     linksEnabled: Boolean = false,
     modifier: Modifier = Modifier,
+    /** Show the [TerminalCopyActions] row (the terminal screen and the agent panel both do). */
+    copyActions: Boolean = false,
+    /** Make every line selectable on its own (long press a line to select and copy from it). */
+    selectionEnabled: Boolean = true,
 ) {
     val fontSizeSp = state.fontSizeSp
     val textMeasurer = rememberTextMeasurer()
@@ -346,25 +362,57 @@ internal fun TerminalGrid(
     // 8dp horizontal line padding (TerminalLineText) is subtracted from the
     // measured width before the char-count floor division.
     val horizontalChromePx = with(LocalDensity.current) { 8.dp.toPx() }
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .onSizeChanged { size ->
-                if (cellSize.width <= 0 || cellSize.height <= 0) return@onSizeChanged
-                val cols = ((size.width - horizontalChromePx) / cellSize.width)
-                    .toInt().coerceAtLeast(1)
-                val rows = (size.height / cellSize.height).toInt().coerceAtLeast(1)
-                if (cols > 0 && rows > 0) onGridMeasured(cols, rows)
-            },
-    ) {
-        LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-            items(count = snapshot.lines.size, key = { index -> index }) { index ->
-                TerminalLineText(
-                    line = snapshot.lines[index],
-                    fontSizeSp = fontSizeSp,
-                    cursorVisible = snapshot.cursorVisible,
-                    linksEnabled = linksEnabled,
-                )
+    // Read when a copy button is tapped, not when it is composed: the window the reader sees is the
+    // one to copy, whatever the last layout pass was. A grid that has not laid out yet has no window
+    // to report, and then the whole buffer is what "visible" means.
+    val visibleRange = {
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val first = visible.firstOrNull()?.index ?: 0
+        val last = visible.lastOrNull()?.index ?: snapshot.lines.lastIndex.coerceAtLeast(0)
+        first..last
+    }
+    Column(modifier = modifier.fillMaxSize()) {
+        if (copyActions) {
+            TerminalCopyActions(
+                snapshot = snapshot,
+                visibleRange = visibleRange,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .onSizeChanged { size ->
+                    if (cellSize.width <= 0 || cellSize.height <= 0) return@onSizeChanged
+                    val cols = ((size.width - horizontalChromePx) / cellSize.width)
+                        .toInt().coerceAtLeast(1)
+                    val rows = (size.height / cellSize.height).toInt().coerceAtLeast(1)
+                    if (cols > 0 && rows > 0) onGridMeasured(cols, rows)
+                },
+        ) {
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                items(count = snapshot.lines.size, key = { index -> index }) { index ->
+                    if (selectionEnabled) {
+                        // One container per line: a grid row is where a selection starts and ends,
+                        // since a LazyColumn cannot select across the rows it may not even keep.
+                        SelectionContainer(Modifier.testTag("terminal-line-selectable")) {
+                            TerminalLineText(
+                                line = snapshot.lines[index],
+                                fontSizeSp = fontSizeSp,
+                                cursorVisible = snapshot.cursorVisible,
+                                linksEnabled = linksEnabled,
+                            )
+                        }
+                    } else {
+                        TerminalLineText(
+                            line = snapshot.lines[index],
+                            fontSizeSp = fontSizeSp,
+                            cursorVisible = snapshot.cursorVisible,
+                            linksEnabled = linksEnabled,
+                        )
+                    }
+                }
             }
         }
     }

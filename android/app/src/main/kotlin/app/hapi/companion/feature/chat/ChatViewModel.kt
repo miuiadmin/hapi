@@ -566,6 +566,13 @@ data class ChatHeaderUi(
      * session, and for one whose metadata has not loaded yet.
      */
     val branchSource: ConversationBranchMetadata? = null,
+    /**
+     * A model (or other session-config) change is on its way to the hub (web
+     * `isModelChanging` beside the model name in `SessionHeader.tsx:559,594`):
+     * the meta line says "Changing…" with a turning dot until the hub takes it,
+     * and the change itself lands when the running task finishes.
+     */
+    val modelChangePending: Boolean = false,
 )
 
 /** Server-backed actions and their optimistic state, independent of transcript sampling. */
@@ -2076,6 +2083,16 @@ class ChatViewModel(
     private val configOpPending = MutableStateFlow(false)
 
     /**
+     * A session-config change is on its way to the hub (web `configOpPending`
+     * and, in the header, `useIsMutating(sessionModelMutationKey)`): the one
+     * latch every row of the settings sheet reads, and — beside the model name
+     * — the header's own "Changing…" (web `SessionHeader.tsx:176-184`). While
+     * it is up the sheet's rows stand disabled ([SessionConfigUi.pending]); the
+     * header says the change will land when the current task finishes.
+     */
+    val configChangeInFlight: StateFlow<Boolean> = configOpPending.asStateFlow()
+
+    /**
      * The terminal→remote hand-over's progress ([switchToRemoteMode]): the
      * busy latch the sheet's button waits on, whether its landing stayed
      * unconfirmed, and what the hub said of the last one that failed — the
@@ -2205,6 +2222,18 @@ class ChatViewModel(
 
     private val skillFetch = MutableStateFlow<SkillFetch>(SkillFetch.Idle)
     private val sessionOpPending = MutableStateFlow(false)
+
+    /**
+     * This conversation's archive while it is on its way to the hub (web
+     * `sessionArchiveMutationKey(sessionId)` as `useIsMutating` reads it in
+     * `DeleteSessionDialog.tsx:29-77`): the delete prompt of the same session
+     * stands unconfirmable and says archiving is still in progress, and an
+     * archive the hub refuses clears the mark with its own answer.
+     */
+    private val archivingSessions = MutableStateFlow<Set<String>>(emptySet())
+
+    /** [archivingSessions] as the delete prompt reads it: this session's archive, while it is out. */
+    val archiveInFlight: StateFlow<Set<String>> = archivingSessions.asStateFlow()
     private val translateTogglePending = AtomicBoolean(false)
     private var featuresRequested = false
 
@@ -2362,6 +2391,8 @@ class ChatViewModel(
         val machineLabels: Map<String, String> = emptyMap(),
         /** The page that failed and whose Retry re-issues it (web `pageLoadError`). */
         val pageLoadError: ChatPageLoadError? = null,
+        /** A session-config change is on its way (web `isModelChanging` in the header). */
+        val configChangePending: Boolean = false,
     )
 
     /** What [chatPrefs] holds; the defaults while there is no store. */
@@ -2395,6 +2426,10 @@ class ChatViewModel(
                 locateTarget,
                 machineStore.machineLabels,
                 mutablePageLoadError,
+                // The header's "Changing…" (web `isModelChanging`) is part of the
+                // sampled frame: a config change on its way flips it on, and its
+                // answer — confirmed or rolled back — flips it off.
+                configOpPending,
             ) { values: Array<Any?> -> pipelineInputs(values) }
         }
         // The web samples pipeline runs through React batching; here: emit the
@@ -6723,6 +6758,8 @@ class ChatViewModel(
     suspend fun archiveSession(linkedBot: BotSummary?) {
         runOnScope(scope) {
             if (!sessionOpPending.compareAndSet(expect = false, update = true)) return@runOnScope
+            // The delete prompt of this session waits on the archive it can see.
+            archivingSessions.update { it + sessionId }
             try {
                 try {
                     sessionStore.archiveSession(sessionId)
@@ -6755,6 +6792,7 @@ class ChatViewModel(
                     sessionStore.scheduleRefresh()
                 }
             } finally {
+                archivingSessions.update { it - sessionId }
                 sessionOpPending.value = false
             }
         }
@@ -9597,6 +9635,7 @@ class ChatViewModel(
             locateTarget = values[12] as LocateTarget?,
             machineLabels = values[13] as Map<String, String>,
             pageLoadError = values[14] as ChatPageLoadError?,
+            configChangePending = values[15] as Boolean,
         )
     }
 
@@ -10155,6 +10194,7 @@ class ChatViewModel(
             machineId = detail?.metadata?.machineId ?: summary?.metadata?.machineId,
             canArchive = (detail?.active ?: summary?.active ?: false) ||
                 isLiveLifecycleState(detail?.metadata?.lifecycleState ?: summary?.metadata?.lifecycleState),
+            modelChangePending = inputs.configChangePending,
         )
     }
 

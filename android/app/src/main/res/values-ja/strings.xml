@@ -271,6 +271,7 @@
     <string name="machines_rename">%1$s の名前を変更</string>
     <string name="machines_name_hint">ホスト名を使用</string>
     <string name="machines_rename_error">このマシンの名前を変更できませんでした。</string>
+    <string name="machines_restart_owner_only">すべてのセッションを再起動できるのはハブの所有者だけです。</string>
 
     <string name="settings_section_about">アプリについて</string>
     <string name="settings_category_about_summary">公式サイト、バージョン、設定バックアップ</string>
@@ -2315,4 +2316,11 @@
     <string name="chat_warning_older_load_failed">過去のメッセージの読み込みに失敗しました。タップして再試行してください。</string>
     <string name="chat_warning_sync_failed">メッセージの同期に失敗しました。タップして再試行してください。</string>
     <string name="chat_attachment_uploading_percent">アップロード中 %1$d%%</string>
+    <string name="chat_header_model_changing">変更中…</string>
+    <string name="chat_header_model_changing_tooltip">現在のタスクが完了するとモデルが変更されます。</string>
+    <string name="chat_group_loading_earlier">以前のツールアクティビティを読み込み中…</string>
+    <string name="chat_group_history_unavailable">以前のツールアクティビティを取得できません。</string>
+    <string name="sessions_archive_all_failed">%2$d 件中 %1$d 件のセッションをアーカイブできませんでした。</string>
+    <string name="sessions_delete_waiting_for_archive">アーカイブの完了を待っています…</string>
+    <string name="sessions_delete_waiting_for_archive_description">アーカイブがまだ進行中です。完了するまで待ってから、削除を確認してください。</string>
 </resources>

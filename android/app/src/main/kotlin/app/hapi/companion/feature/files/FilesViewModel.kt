@@ -7,6 +7,7 @@ import app.hapi.protocol.wire.FileSearchItem
 import app.hapi.protocol.wire.GitCommandResponse
 import app.hapi.protocol.wire.SessionSummary
 import java.util.Base64
+import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -157,6 +158,12 @@ class FilesViewModel(
     private val tabSource: Flow<FilesTab> = emptyFlow(),
     /** Persistence hook invoked on user-driven tab changes. */
     private val onTabChanged: suspend (FilesTab) -> Unit = {},
+    /**
+     * The language names sort in (web `useTranslation().locale` handed to
+     * `sortDirectoryEntries`): the app's own locale unless a caller says
+     * otherwise, read at every sort so a language switch re-reads it.
+     */
+    private val localeProvider: () -> Locale = { Locale.getDefault() },
 ) {
     private val changesState = MutableStateFlow(ChangesUiState())
     val changes: StateFlow<ChangesUiState> = changesState.asStateFlow()
@@ -405,7 +412,9 @@ class FilesViewModel(
         sortState.value = sort
         rebuildBrowse()
         if (latestResults.isNotEmpty()) {
-            searchState.update { it.copy(results = DirectorySortLogic.sortSearchItems(latestResults, sort)) }
+            searchState.update {
+                it.copy(results = DirectorySortLogic.sortSearchItems(latestResults, sort, localeProvider()))
+            }
         }
     }
 
@@ -464,7 +473,7 @@ class FilesViewModel(
             node.error != null -> out += BrowseRow.Error(path, depth, node.error)
             else -> {
                 val visible = node.entries.orEmpty()
-                    .sortedWith(DirectorySortLogic.entriesComparator(sortState.value))
+                    .sortedWith(DirectorySortLogic.entriesComparator(sortState.value, localeProvider()))
                 // Web: an open folder with no folder and no file in it says so, at the children's indent.
                 if (visible.isEmpty()) out += BrowseRow.Empty(path, depth)
                 for (entry in visible) {
@@ -505,7 +514,7 @@ class FilesViewModel(
                 searchState.update {
                     it.copy(
                         loading = false,
-                        results = DirectorySortLogic.sortSearchItems(latestResults, sortState.value),
+                        results = DirectorySortLogic.sortSearchItems(latestResults, sortState.value, localeProvider()),
                         error = null,
                         searched = true,
                         pathSearch = response.pathSearch == true,

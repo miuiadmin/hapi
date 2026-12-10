@@ -28,6 +28,13 @@ import app.hapi.protocol.wire.UpdateBotRequest
 import app.hapi.protocol.wire.UpdateModelCatalogModelRequest
 import app.hapi.protocol.wire.UpdateModelCatalogSourceRequest
 import app.hapi.protocol.wire.SessionReadStateRequest
+import app.hapi.protocol.wire.SessionRestartAllRequest
+import app.hapi.protocol.wire.SessionRestartCancelResponse
+import app.hapi.protocol.wire.SessionRestartCurrentRun
+import app.hapi.protocol.wire.SessionRestartRequest
+import app.hapi.protocol.wire.SessionRestartResponse
+import app.hapi.protocol.wire.SessionRestartRun
+import app.hapi.protocol.wire.SessionRestartRunStarted
 import app.hapi.protocol.wire.SessionReadStateResponse
 import app.hapi.data.auth.HubUrls
 import app.hapi.protocol.wire.AgentAvailabilityResponse
@@ -847,6 +854,72 @@ class HapiApi internal constructor(
     override suspend fun switchSession(sessionId: String) {
         request<Unit>("POST", url("api", "sessions", sessionId, "switch").build(), EMPTY_JSON)
     }
+
+    // ------------------------------------------------------- restart a session --
+    // 2026-12-10, web `web/src/api/client.ts` (`restartSession` … `cancelSessionRestartRun`).
+    // A restart of one session is answered with what it came to (200, or the refusal's own status
+    // and body — a session left alone is not a failure); a restart of many is a run the hub carries
+    // out itself and this only watches. The hub's own budget for one session is 90 s, so the writes
+    // are exempt from the client's callTimeout, as the web's `timeoutMs: null` is.
+
+    /**
+     * `POST /api/sessions/:id/restart` — the session's process is ended and the
+     * session opened again in a process of the build its machine's runner starts
+     * now. `includeBusy` is the operator's word that a turn in flight goes too.
+     */
+    suspend fun restartSession(
+        sessionId: String,
+        request: SessionRestartRequest = SessionRestartRequest(),
+    ): SessionRestartResponse =
+        this.request(
+            "POST",
+            url("api", "sessions", sessionId, "restart").build(),
+            request.toJsonBody(),
+            tier = CallTimeoutTier.EXEMPT,
+        )
+
+    /**
+     * `POST /api/maintenance/sessions/restart-all` — starts a run (202) and
+     * answers the run to watch, not the work done. Owner only: anyone else gets
+     * `403 namespace_forbidden`; a second run while one is going gets
+     * `409 run_in_progress` with the running run's id (see
+     * [sessionRestartRunInProgressId]).
+     */
+    suspend fun runSessionRestartAll(
+        request: SessionRestartAllRequest = SessionRestartAllRequest(),
+    ): SessionRestartRunStarted =
+        this.request(
+            "POST",
+            url("api", "maintenance", "sessions", "restart-all").build(),
+            request.toJsonBody(),
+            tier = CallTimeoutTier.EXEMPT,
+        )
+
+    /**
+     * `GET /api/maintenance/sessions/restart-all` — the run of the moment in
+     * this namespace, or null. A page opens with it: a run another page left
+     * going is one this page keeps watching rather than a second confirm.
+     */
+    suspend fun getCurrentSessionRestartRun(): SessionRestartRun? =
+        request<SessionRestartCurrentRun>("GET", url("api", "maintenance", "sessions", "restart-all").build()).current
+
+    /** `GET /api/maintenance/sessions/restart-all/:runId` — one run, running or finished; 404 once the hub drops it. */
+    suspend fun getSessionRestartRun(runId: String): SessionRestartRun =
+        request("GET", url("api", "maintenance", "sessions", "restart-all", runId).build())
+
+    /**
+     * `POST /api/maintenance/sessions/restart-all/:runId/cancel` — stops a run
+     * from starting anything more. What is in flight is not interrupted (it is
+     * ending a process, and half of that is worse than none), which is why the
+     * answer says `cancelling`.
+     */
+    suspend fun cancelSessionRestartRun(runId: String): SessionRestartCancelResponse =
+        request(
+            "POST",
+            url("api", "maintenance", "sessions", "restart-all", runId, "cancel").build(),
+            EMPTY_JSON,
+            tier = CallTimeoutTier.EXEMPT,
+        )
 
     /**
      * `POST /api/sessions/:id/resume`. The returned `sessionId` may differ
