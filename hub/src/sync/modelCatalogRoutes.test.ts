@@ -1485,6 +1485,8 @@ describe('the hub with a machine that has dsh routes of its own', () => {
             cache.sessionCache.refreshSession(row.id)
             const live = engine.getSession(row.id)!
             ;(live as { active: boolean; updatedAt: number; thinking: boolean; thinkingAt: number }).active = true
+            // Seen with nothing going on since then, by the sweep's own account.
+            ;(engine as unknown as { dshIdleSince: Map<string, number> }).dshIdleSince.set(row.id, now - opts.idleMsAgo)
             ;(live as { updatedAt: number }).updatedAt = now - opts.idleMsAgo
             ;(live as { thinkingAt: number }).thinkingAt = now - opts.idleMsAgo
             if (opts.thinking) (live as { thinking: boolean }).thinking = true
@@ -1636,5 +1638,31 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         now += 15_000
         expect(await engine.sweepIdleDshRecycles()).toBe(true)
         expect(spawned).toContainEqual(expect.objectContaining({ sessionId: after.id, resumeSessionId: 'dsh-idle-after-the-stuck-one' }))
+
+        // How long a session has been idle is not read off its keepalives (they come every ten seconds, idle or not): a session
+        // heard of this moment is long idle all the same, and one whose turn ended just now is not — though its row says
+        // nothing changed for hours.
+        machine.metadata!.startedCliMtimeMs = 600
+        machine.metadata!.installedCliMtimeMs = 600
+        now += 15_000
+        const idleSince = (engine as unknown as { dshIdleSince: Map<string, number> }).dshIdleSince
+        // (The others are of this build now, so that these two are the ones in question.)
+        type SeenRow = { id: string; metadata?: { flavor?: string; startedCliMtimeMs?: number } }
+        const seenRows = (engine as unknown as { sessionCache: { getSessions(): SeenRow[] } }).sessionCache
+        for (const other of seenRows.getSessions()) {
+            if (other.metadata?.flavor === 'dsh') other.metadata!.startedCliMtimeMs = 600
+        }
+        const heardOfNow = makeDsh('idle-heard-of-now', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        ;(engine.getSession(heardOfNow.id) as { thinkingAt: number }).thinkingAt = now
+        const justIdle = makeDsh('idle-just-now', { startedCliMtimeMs: 200, idleMsAgo: 300_000 })
+        idleSince.set(justIdle.id, now - 10_000)
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped.at(-1)).toBe(heardOfNow.id)
+        expect(spawned).toContainEqual(expect.objectContaining({ sessionId: heardOfNow.id, resumeSessionId: 'dsh-idle-heard-of-now' }))
+        now += 15_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(false)
+        now += 130_000
+        expect(await engine.sweepIdleDshRecycles()).toBe(true)
+        expect(stopped.at(-1)).toBe(justIdle.id)
     }, SLOW)
 })

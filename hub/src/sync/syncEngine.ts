@@ -633,6 +633,13 @@ export class SyncEngine {
     private lastIdleDshRecycleAt = 0
     private stopped = false
     /**
+     * When the sweep of idle dsh sessions (`sweepIdleDshRecycles`) first saw each dsh session with nothing
+     * going on. A keepalive says when a session was heard of, not when it last did something — `thinkingAt`
+     * is the keepalive's own time, and comes every ten seconds — so how long a session has been idle is
+     * kept here, from what the sweep sees, and not read off the row.
+     */
+    private readonly dshIdleSince = new Map<string, number>()
+    /**
      * The sweep that opens long-idle dsh sessions of an earlier build again while nobody writes to them
      * (`sweepIdleDshRecycles`): how long a session must have been idle, how long between two, how long one
      * sweep may take before it is let go of (what it waits for is bounded on the other side, and a wait that
@@ -4632,17 +4639,33 @@ export class SyncEngine {
     }
 
     private async sweepIdleDshRecycleOnce(now: number): Promise<boolean> {
-        const candidates = this.sessionCache.getSessions()
+        const dshSessions = this.sessionCache.getSessions().filter((session) => session.active && session.metadata?.flavor === 'dsh')
+        const running = this.store.sessionJobs.getPrimaryRunningBySessionIds(dshSessions.map((session) => session.id))
+        const seen = new Set<string>()
+        for (const session of dshSessions) {
+            seen.add(session.id)
+            // A keepalive tells when a session was heard of, not when it last did something: so the sweep keeps its own
+            // account of how long a session has had nothing going on, from what it sees on its rounds.
+            const busy = session.thinking
+                || Object.keys(session.agentState?.requests ?? {}).length > 0
+                || session.derivedToolWork === true
+                || running.has(session.id)
+            if (busy) this.dshIdleSince.delete(session.id)
+            else if (!this.dshIdleSince.has(session.id)) this.dshIdleSince.set(session.id, now)
+        }
+        for (const sessionId of this.dshIdleSince.keys()) {
+            if (!seen.has(sessionId)) this.dshIdleSince.delete(sessionId)
+        }
+        const candidates = dshSessions
             .filter((session) => {
-                if (!session.active || session.metadata?.flavor !== 'dsh') return false
                 if (!this.dshProcessIsIdle(session) || session.derivedToolWork === true) return false
-                const lastWorkAt = Math.max(session.thinkingAt || 0, session.updatedAt || 0)
-                if (now - lastWorkAt < this.idleDshRecycleConfig.minIdleMs) return false
+                // Idle for that long by what the row says of itself, and by what the sweep has seen: one round at least.
+                if (now - this.lastDshWorkAt(session, now) < this.idleDshRecycleConfig.minIdleMs) return false
                 if (this.stops.stopping.has(session.id) || this.inFlightDshRecycles.has(session.id)) return false
                 if (this.historyActionsInFlight.has(session.id) || this.archivedForkPending(session.id, session.namespace) || this.openCodeRewindPending(session.id)) return false
                 return true
             })
-            .sort((a, b) => Math.max(a.thinkingAt || 0, a.updatedAt || 0) - Math.max(b.thinkingAt || 0, b.updatedAt || 0))
+            .sort((a, b) => this.lastDshWorkAt(a, now) - this.lastDshWorkAt(b, now))
         for (const session of candidates) {
             const eligible = await this.earlierDshProcess(session.id)
             if (!eligible) continue
@@ -4657,6 +4680,11 @@ export class SyncEngine {
             )
         }
         return false
+    }
+
+    /** When a dsh session last did something, as far as the sweep can tell: the later of what its row says and of when it was first seen with nothing going on. */
+    private lastDshWorkAt(session: Session, now: number): number {
+        return Math.max(session.updatedAt || 0, this.dshIdleSince.get(session.id) ?? now)
     }
 
     /**
