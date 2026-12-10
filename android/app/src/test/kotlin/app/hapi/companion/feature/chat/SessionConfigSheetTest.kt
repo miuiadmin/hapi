@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.chat
 
 import androidx.compose.material3.Surface
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
@@ -19,6 +20,10 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.protocol.catalog.CatalogOption
+import app.hapi.protocol.catalog.CodexCollaborationMode
+import app.hapi.protocol.catalog.CopilotAgentMode
+import app.hapi.protocol.wire.PiModelSummary
+import app.hapi.protocol.wire.PiSelectedModelRef
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -282,5 +287,231 @@ class SessionConfigSheetTest {
         compose.waitForIdle()
         compose.onAllNodesWithText("B two").assertCountEquals(0)
         compose.onNodeWithText("A one").assertIsDisplayed()
+    }
+
+    // -------------------------------------------------------- pi's models --
+
+    private fun piConfig(modelOptions: List<CatalogOption>?, model: String?): SessionConfigUi = SessionConfigUi(
+        flavor = "pi",
+        active = true,
+        controlledByUser = false,
+        permissionMode = "default",
+        permissionModes = emptyList(),
+        model = model,
+        modelOptions = modelOptions,
+        modelOptionsLoading = false,
+        effort = null,
+        effortOptions = null,
+    )
+
+    @Test
+    fun `pi models sit under their provider and the pick posts the provider with the model`() {
+        val models = listOf(
+            PiModelSummary(provider = "pi", modelId = "0.5-pro", name = "Pi Pro"),
+            PiModelSummary(provider = "other", modelId = "0.5-pro", name = "Other Pro"),
+        )
+        val selected = SessionConfigSections.piSelectedModel(models, null, PiSelectedModelRef("other", "0.5-pro"))
+        val picked = mutableListOf<Pair<String, String>>()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    SessionConfigSheetContent(
+                        config = piConfig(SessionConfigSections.piModelOptions(models, selected), "0.5-pro"),
+                        onSetPermissionMode = {},
+                        onSetModel = {},
+                        onSetEffort = {},
+                        onSetPiModel = { provider, modelId -> picked += provider to modelId },
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        // Each provider heads its row; the same id under both is two rows, so
+        // the pair — not the id — is what a row says.
+        compose.onNodeWithText("Pi").assertIsDisplayed()
+        compose.onNodeWithText("Other").assertIsDisplayed()
+        compose.onAllNodesWithText("0.5-pro").assertCountEquals(0) // both rows are named
+        // The ref's provider is the selected row, not the same-id row of the other.
+        compose.onNodeWithText("Other Pro").assertIsSelected()
+        compose.onNodeWithText("Pi Pro").assertIsNotSelected()
+
+        compose.onNodeWithText("Pi Pro").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("pi" to "0.5-pro"), picked)
+    }
+
+    @Test
+    fun `a pi session without a catalog shows no model section at all`() {
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    SessionConfigSheetContent(
+                        config = piConfig(modelOptions = null, model = "0.5-pro"),
+                        onSetPermissionMode = {},
+                        onSetModel = {},
+                        onSetEffort = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Model").assertDoesNotExist()
+    }
+
+    // ------------------------------------------------------ the two modes --
+
+    private fun modeConfig(
+        flavor: String,
+        active: Boolean = true,
+        controlledByUser: Boolean = false,
+        collaborationMode: String? = null,
+        copilotAgentMode: String? = null,
+    ) = SessionConfigUi(
+        flavor = flavor,
+        active = active,
+        controlledByUser = controlledByUser,
+        permissionMode = "default",
+        permissionModes = emptyList(),
+        model = null,
+        modelOptions = null,
+        modelOptionsLoading = false,
+        effort = null,
+        effortOptions = null,
+        collaborationMode = collaborationMode,
+        copilotAgentMode = copilotAgentMode,
+    )
+
+    @Test
+    fun `a running codex session picks its collaboration mode`() {
+        val picked = mutableListOf<CodexCollaborationMode>()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    SessionConfigSheetContent(
+                        config = modeConfig("codex", collaborationMode = "plan"),
+                        onSetPermissionMode = {},
+                        onSetModel = {},
+                        onSetEffort = {},
+                        onSetCollaborationMode = { picked += it },
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Collaboration mode").assertIsDisplayed()
+        compose.onNodeWithTag("chat-config-collaboration-plan").assertIsSelected()
+        compose.onNodeWithTag("chat-config-collaboration-default").assertIsNotSelected()
+
+        compose.onNodeWithTag("chat-config-collaboration-default").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(CodexCollaborationMode.Default), picked)
+    }
+
+    @Test
+    fun `a codex session with no recorded mode stands on Default`() {
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    SessionConfigSheetContent(
+                        config = modeConfig("codex"),
+                        onSetPermissionMode = {},
+                        onSetModel = {},
+                        onSetEffort = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("chat-config-collaboration-default").assertIsSelected()
+        compose.onNodeWithTag("chat-config-collaboration-plan").assertIsNotSelected()
+    }
+
+    @Test
+    fun `a running copilot session picks its agent mode`() {
+        val picked = mutableListOf<CopilotAgentMode>()
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    SessionConfigSheetContent(
+                        config = modeConfig("copilot", copilotAgentMode = "autopilot"),
+                        onSetPermissionMode = {},
+                        onSetModel = {},
+                        onSetEffort = {},
+                        onSetCopilotAgentMode = { picked += it },
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        compose.onNodeWithText("Agent mode").assertIsDisplayed()
+        compose.onNodeWithTag("chat-config-agent-mode-autopilot").assertIsSelected()
+        compose.onNodeWithTag("chat-config-agent-mode-interactive").assertIsNotSelected()
+        // A copilot session never shows the codex section, and the other way round.
+        compose.onNodeWithText("Collaboration mode").assertDoesNotExist()
+
+        compose.onNodeWithTag("chat-config-agent-mode-plan").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(CopilotAgentMode.Plan), picked)
+    }
+
+    @Test
+    fun `the mode rows are withheld while the codex session is inactive or driven from a terminal`() {
+        // One gate, two ways to fail it: the sheet draws neither the section nor its rows.
+        val config = mutableStateOf(modeConfig("codex", active = false, collaborationMode = "plan"))
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    SessionConfigSheetContent(
+                        config = config.value,
+                        onSetPermissionMode = {},
+                        onSetModel = {},
+                        onSetEffort = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Collaboration mode").assertDoesNotExist()
+        compose.onNodeWithTag("chat-config-collaboration-plan").assertDoesNotExist()
+
+        // The terminal owns it: still nothing.
+        config.value = modeConfig("codex", controlledByUser = true, collaborationMode = "plan")
+        compose.waitForIdle()
+        compose.onNodeWithText("Collaboration mode").assertDoesNotExist()
+
+        // Running and under remote control: the rows are back, on the session's mode.
+        config.value = modeConfig("codex", collaborationMode = "plan")
+        compose.waitForIdle()
+        compose.onNodeWithTag("chat-config-collaboration-plan").assertIsSelected()
+    }
+
+    @Test
+    fun `the agent mode rows answer to the same gate`() {
+        val config = mutableStateOf(modeConfig("copilot", active = false, copilotAgentMode = "plan"))
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false, oled = false) {
+                Surface {
+                    SessionConfigSheetContent(
+                        config = config.value,
+                        onSetPermissionMode = {},
+                        onSetModel = {},
+                        onSetEffort = {},
+                    )
+                }
+            }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Agent mode").assertDoesNotExist()
+
+        config.value = modeConfig("copilot", controlledByUser = true, copilotAgentMode = "plan")
+        compose.waitForIdle()
+        compose.onNodeWithText("Agent mode").assertDoesNotExist()
+
+        config.value = modeConfig("copilot", copilotAgentMode = "plan")
+        compose.waitForIdle()
+        compose.onNodeWithTag("chat-config-agent-mode-plan").assertIsSelected()
     }
 }

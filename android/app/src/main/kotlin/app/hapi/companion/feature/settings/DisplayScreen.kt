@@ -84,6 +84,9 @@ fun SettingsDisplayScreen(
         onSetKeepUnreadSessionsVisible = viewModel::setKeepUnreadSessionsVisible,
         onSetCompactRows = viewModel::setCompactRows,
         onSetShowPresenceBadge = viewModel::setShowPresenceBadge,
+        onSetSmoothIndicators = { enabled ->
+            graph.scope.launch { graph.displayPrefs.update { it.copy(smoothIndicators = enabled) } }
+        },
         onSetEagerLoading = viewModel::setEagerLoading,
         onSetBaselineMode = viewModel::setBaselineMode,
         onSetAppBadgeEnabled = { enabled ->
@@ -130,6 +133,7 @@ internal fun SettingsDisplayContent(
     onSetKeepUnreadSessionsVisible: (Boolean) -> Unit = {},
     onSetCompactRows: (Boolean) -> Unit = {},
     onSetShowPresenceBadge: (Boolean) -> Unit = {},
+    onSetSmoothIndicators: (Boolean) -> Unit = {},
     onSetEagerLoading: (Boolean) -> Unit = {},
     onSetBaselineMode: (Boolean) -> Unit = {},
     onSetAppBadgeEnabled: (Boolean) -> Unit = {},
@@ -221,6 +225,14 @@ internal fun SettingsDisplayContent(
                 description = stringResource(R.string.settings_display_show_presence_badge_description),
                 checked = settings.showPresenceBadge,
                 onCheckedChange = onSetShowPresenceBadge,
+            )
+            SettingsDivider()
+            SettingsSwitchRow(
+                label = stringResource(R.string.settings_display_smooth_indicators),
+                description = stringResource(R.string.settings_display_smooth_indicators_description),
+                checked = settings.smoothIndicators,
+                onCheckedChange = onSetSmoothIndicators,
+                modifier = Modifier.testTag("settings-smooth-indicators"),
             )
             SettingsDivider()
             SwitchRow(

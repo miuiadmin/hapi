@@ -162,6 +162,8 @@
     <string name="settings_display_keep_unread_description">展开项目时，未读会话不受预览数量限制。收起项目会隐藏所有会话。</string>
     <string name="settings_display_compact_rows">紧凑行</string>
     <string name="settings_display_compact_rows_description">更小的图标和更紧凑的行间距，隐藏项目副标题行</string>
+    <string name="settings_display_smooth_indicators">列表动画平滑</string>
+    <string name="settings_display_smooth_indicators_description">在低频心跳步进之间补帧,让加载动画更流畅(GPU 合成;关闭可获得最省电的表现)</string>
     <string name="settings_display_show_presence_badge">头像角标在线状态</string>
     <string name="settings_display_show_presence_badge_description">在会话图标的角落显示在线状态徽章（运行中/等待/已停止）</string>
     <string name="settings_display_eager_loading">积极加载</string>
@@ -459,6 +461,15 @@
     <string name="settings_models_machine_relay_ok">中继在线</string>
     <string name="settings_models_machine_relay_down">中继断开</string>
     <string name="settings_models_machine_action_failed">无法操作该机器。</string>
+    <string name="settings_models_flavor_claude">Claude Code</string>
+    <string name="settings_models_flavor_dsh">DSH</string>
+    <string name="settings_models_agent_status_managed">就绪</string>
+    <string name="settings_models_agent_status_routes">就绪 · 带着自己的路由</string>
+    <string name="settings_models_agent_status_legacy">保留机器上原有的配置</string>
+    <string name="settings_models_agent_status_unconfigured">这台机器上还没配置</string>
+    <string name="settings_models_agent_status_unsupported">这台机器上用不了</string>
+    <string name="settings_models_agent_status_old_runner">hapi 要升级</string>
+    <string name="settings_models_agent_status_not_collected">还没读取</string>
     <string name="settings_models_collect_all">重新读取所有机器</string>
     <string name="settings_models_collecting_all">读取中…</string>
     <string name="settings_models_collect_all_failed">重新读取机器失败</string>
@@ -564,7 +575,17 @@
     <string name="sessions_section_pinned">置顶会话</string>
     <string name="sessions_section_sessions">会话</string>
     <string name="sessions_filter_all">全部</string>
+    <string name="sessions_filter_loading_scratchlist">正在加载草稿夹会话…</string>
+    <string name="sessions_filter_error_scratchlist">无法加载草稿夹会话。</string>
+    <string name="sessions_filter_retry">重试</string>
     <string name="sessions_filter_unknown_machine">未知机器</string>
+    <string name="sessions_machine_health_load">负载 (1 分钟) %1$s</string>
+    <string name="sessions_machine_health_disk">存储占用 %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_uptime">已运行 %1$s</string>
+    <string name="sessions_machine_health_status_healthy">健康 — 还可运行更多代理</string>
+    <string name="sessions_machine_health_status_elevated">偏高 — 新代理可能变慢</string>
+    <string name="sessions_machine_health_status_high">高压 — 避免在此继续启动</string>
+    <string name="sessions_machine_health_status_unknown">指标不可用</string>
     <string name="sessions_offline_banner">离线 — 显示缓存的会话</string>
     <string name="sessions_status_connecting">连接中…</string>
     <string name="sessions_status_reconnecting">重连中…</string>
@@ -620,6 +641,10 @@
     <string name="sessions_search_close">关闭搜索</string>
     <string name="sessions_search_no_results">没有匹配“%1$s”的会话</string>
     <string name="sessions_search_no_results_hint">换个关键词，或清除搜索。</string>
+    <string name="sessions_search_no_results_exclude">排除“%1$s”后没有剩下的会话</string>
+    <string name="sessions_search_scope_default">默认</string>
+    <string name="sessions_search_scope_exclude">排除</string>
+    <string name="sessions_search_scope_toggle">搜索范围</string>
     <!-- web `sessions.search.scope.*` / `sessions.search.content.*` -->
     <string name="sessions_search_scope_metadata">会话信息</string>
     <string name="sessions_search_scope_content">消息正文</string>

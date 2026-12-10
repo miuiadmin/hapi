@@ -38,7 +38,8 @@ internal enum class WebSettingsKey(val storageKey: String, val webOnly: Boolean 
     SESSION_EXPORT_FORMAT("hapi.sessionExportFormat"),
     APP_BADGE("hapi-app-badge-enabled"),
     KEEP_UNREAD("hapi-keep-unread-sessions-visible"),
-    SMOOTH_LIST_INDICATORS("hapi-smooth-list-indicators", webOnly = true),
+    /** Native since P6h (`DisplaySettings.smoothIndicators`): a real key, exported and imported like the rest. */
+    SMOOTH_LIST_INDICATORS("hapi-smooth-list-indicators"),
     PIN_IN_PROGRESS("hapi-pin-in-progress-sessions"),
     SESSION_STATUS_MODE("hapi-session-list-status-mode"),
     SESSION_STATUS("hapi-session-list-status"),

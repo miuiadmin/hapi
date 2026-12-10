@@ -78,6 +78,9 @@ internal class SettingsBackupGateway(
             put(KEEP_UNREAD, display.keepUnreadSessionsVisible.toString())
             put(COMPACT_ROWS, display.compactRows.toString())
             put(SHOW_PRESENCE_BADGE, display.showPresenceBadge.toString())
+            // P6h: the smooth-indicators switch is native now, so its Web key is
+            // a real one (written here, not kept as an opaque residual).
+            put(SMOOTH_LIST_INDICATORS, display.smoothIndicators.toString())
             put(EAGER_LOADING, display.eagerLoading.toString())
             put(BASELINE_LOADING, display.baselineMode.toString())
             put(SESSION_STATUS_MODE, display.sessionListStatusMode.storageKey)
@@ -144,6 +147,7 @@ internal class SettingsBackupGateway(
             keepUnreadSessionsVisible = bool(KEEP_UNREAD, defaultDisplay.keepUnreadSessionsVisible),
             compactRows = bool(COMPACT_ROWS),
             showPresenceBadge = bool(SHOW_PRESENCE_BADGE, defaultDisplay.showPresenceBadge),
+            smoothIndicators = bool(SMOOTH_LIST_INDICATORS, defaultDisplay.smoothIndicators),
             eagerLoading = bool(EAGER_LOADING),
             baselineMode = bool(BASELINE_LOADING),
             sessionListStatusMode = SessionListStatusMode.fromStorageKey(settings[SESSION_STATUS_MODE]),

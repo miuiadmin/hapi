@@ -46,6 +46,8 @@ import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
@@ -291,7 +293,15 @@ private fun blockMargins(node: Node, inLooseItem: Boolean = false, first: Boolea
 private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolean) {
     when (node) {
         is Paragraph -> MarkdownInlineText(node)
-        is Heading -> MarkdownInlineText(node, style = headingStyle(node.level))
+        // Web `markdown-text.tsx` renders h1–h6 as real `<h1>`–`<h6>` elements,
+        // so a reader is told a section starts here. Only the role is added:
+        // the type stays the one `headingStyle` already picked, and the block
+        // stays its own node — nothing is merged into the paragraphs around it.
+        is Heading -> MarkdownInlineText(
+            node,
+            style = headingStyle(node.level),
+            modifier = Modifier.semantics { heading() },
+        )
         is BlockQuote -> MarkdownBlockQuote(node, parsed)
         is BulletList -> MarkdownList(node, ordered = false, parsed = parsed)
         is OrderedList -> MarkdownList(node, ordered = true, parsed = parsed)
@@ -667,6 +677,7 @@ private fun MarkdownInlineText(
     parent: Node,
     style: TextStyle = LocalTextStyle.current,
     textAlign: TextAlign? = null,
+    modifier: Modifier = Modifier,
 ) {
     val handler = LocalMarkdownLinkHandler.current
     val colors = MaterialTheme.hapi
@@ -695,13 +706,15 @@ private fun MarkdownInlineText(
     val laidOut: (TextLayoutResult) -> Unit = { result ->
         codeBoxes = ctx.codeRuns.flatMap { run -> codeBoxes(result, run, emPx) }
     }
+    // The caller's modifier carries what the block is (a heading), the drawn boxes its look.
+    val textModifier = modifier.then(drawCodeBoxes)
     if (ctx.images.isEmpty()) {
         Text(
             text = annotated,
             style = resolvedStyle,
             inlineContent = codePads,
             onTextLayout = laidOut,
-            modifier = drawCodeBoxes,
+            modifier = textModifier,
         )
         return
     }
@@ -716,7 +729,7 @@ private fun MarkdownInlineText(
             style = resolvedStyle,
             inlineContent = codePads + imageContent,
             onTextLayout = laidOut,
-            modifier = drawCodeBoxes,
+            modifier = textModifier,
         )
     }
 }

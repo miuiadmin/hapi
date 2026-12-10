@@ -122,6 +122,7 @@ import app.hapi.companion.feature.chat.composer.displayedPermissionMode
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.companion.feature.chat.composer.effortStatusLabel
+import app.hapi.companion.feature.chat.composer.modeStatusLabel
 import app.hapi.companion.feature.chat.composer.parkDraftEligible
 import app.hapi.companion.feature.chat.composer.restoreUnsentDictationText
 import app.hapi.companion.feature.chat.share.ShareTurnDialog
@@ -189,6 +190,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -1026,11 +1028,27 @@ internal fun ChatScreen(
                                 backgroundTasks = state.header.backgroundTaskCount,
                                 restoring = reopenPending,
                                 contextUsage = state.contextUsage,
+                                contextDetails = state.contextDetails,
                                 quotaBuckets = viewModel.agentQuotaBuckets.collectAsState().value,
                                 effortLabel = effortStatusLabel(configState.flavor, configState.effort),
                                 fastMode = configState.flavor == "codex" &&
                                     SessionConfigSections.isFastServiceTier(configState.serviceTier),
+                                // Web `collaborationModeLabel` / `copilotAgentModeLabel`: the
+                                // mode the session runs in, in blue, beside its settings.
+                                modeLabel = modeStatusLabel(
+                                    configState.flavor,
+                                    configState.collaborationMode,
+                                    configState.copilotAgentMode,
+                                ),
                                 permissionMode = permissionMode,
+                                // The word names the requests waiting on the user; a tap goes
+                                // to one of them (web `onPendingRequestClick`).
+                                pendingTargets = state.header.pendingTargets,
+                                pendingClick = if (state.header.pendingTargets.isEmpty()) {
+                                    null
+                                } else {
+                                    { requestId -> viewModel.openLocateTarget(ChatOpenTarget(pendingRequestId = requestId)) }
+                                },
                                 // The EN chip (web `StatusBar.inputTranslation`): the
                                 // ViewModel's badge carries what the web's hook does —
                                 // visibility (a provider, or a session already on),
@@ -1375,6 +1393,9 @@ internal fun ChatScreen(
             onSwitchToRemote = viewModel::switchToRemoteMode,
             // The sheet gives way to the catalog page (web closes its settings on the tap).
             onShowMoreModels = onShowMoreModels?.let { open -> { configSheetOpen = false; open() } },
+            onSetPiModel = viewModel::setPiModel,
+            onSetCollaborationMode = viewModel::setCollaborationMode,
+            onSetCopilotAgentMode = viewModel::setCopilotAgentMode,
         )
     }
     if (outlineSheetOpen) {
@@ -1971,7 +1992,7 @@ internal fun HeaderAction(
 }
 
 @Composable
-private fun ChatTitle(
+internal fun ChatTitle(
     header: ChatHeaderUi,
     reconnecting: Boolean,
     isOffline: Boolean = false,
@@ -1981,12 +2002,15 @@ private fun ChatTitle(
     Column(Modifier.heightIn(min = 48.dp).then(if (reconnecting) Modifier.clickable(onClick = retry) else Modifier),
         verticalArrangement = Arrangement.Center) {
         // web header title: text-base font-semibold (16/24, weight 600).
+        // The page's one heading: the conversation's name is what a screen
+        // reader (and TalkBack's heading navigation) reads the page as.
         Text(
             header.title,
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.semantics { heading() }.testTag("chat-title-heading"),
         )
         // web (phone): one metadata line under the title —
         // `flex-nowrap items-center gap-2 text-xs text-[var(--app-hint)]` — the

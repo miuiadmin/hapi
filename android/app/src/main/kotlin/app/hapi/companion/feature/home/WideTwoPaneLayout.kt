@@ -33,6 +33,14 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -90,6 +98,13 @@ val WIDE_PANE_RESIZER_WIDTH = 12.dp
 
 /** Which rail a resize handle moves. */
 enum class WidePaneSide { SIDEBAR, FILES_PANEL }
+
+/**
+ * One nudge of the handle's custom action, in dp — the web's keyboard step on
+ * its separator (`useSidebarResize.ts` `SIDEBAR_RESIZE_KEYBOARD_STEP` = 16px),
+ * which is how an assistive technology resizes the column without dragging.
+ */
+const val WIDE_PANE_RESIZE_STEP_DP = 16
 
 /** The rail's width inside its own range (web `clamp` in `useSidebarResize`). */
 fun clampWidePaneWidth(side: WidePaneSide, widthDp: Int): Int = when (side) {
@@ -230,12 +245,17 @@ fun WideWorkspaceScaffold(
         filesPanelDp = widths.filesPanelWidthDp ?: defaultWidePaneWidth(WidePaneSide.FILES_PANEL, screenWidthDp),
         panelShown = panel != null,
     )
+    // The web names each column for a reader: `<nav aria-label="Sessions">`
+    // (`a11y.nav.sessions`) and the files panel `<aside>` beside it.
+    val sessionsPaneTitle = stringResource(R.string.sessions_section_sessions)
+    val filesPaneTitle = stringResource(R.string.files_title)
     Row(Modifier.fillMaxSize()) {
         Box(
             Modifier
                 .width(resolved.sidebarDp.dp)
                 .fillMaxHeight()
-                .testTag(WIDE_SIDEBAR_TAG),
+                .testTag(WIDE_SIDEBAR_TAG)
+                .semantics { paneTitle = sessionsPaneTitle },
         ) {
             sidebar()
         }
@@ -257,7 +277,8 @@ fun WideWorkspaceScaffold(
                 Modifier
                     .width(resolved.filesPanelDp.dp)
                     .fillMaxHeight()
-                    .testTag(WIDE_FILES_PANEL_TAG),
+                    .testTag(WIDE_FILES_PANEL_TAG)
+                    .semantics { paneTitle = filesPaneTitle },
             ) {
                 panel()
             }
@@ -275,6 +296,15 @@ fun WideWorkspaceScaffold(
  * scrolls, because a horizontal `draggable` claims nothing until the finger
  * travels sideways past the touch slop. The rail a handle grows is the one it is
  * moved away from — the sidebar sits to its left, the files panel to its right.
+ *
+ * For a reader, the web's separator is an ARIA window splitter
+ * (`role="separator"`, `aria-orientation="vertical"`, `aria-valuenow/min/max`
+ * and its own label). Compose has no separator role, so the same surface is a
+ * named control that reports where the rail stands in its range
+ * ([progressBarRangeInfo] + [stateDescription]) and can be moved without a
+ * drag: the widen/narrow custom actions do what the web's arrow keys do,
+ * [WIDE_PANE_RESIZE_STEP_DP] at a time. The actions are semantics only — the
+ * horizontal `draggable` below keeps every touch.
  */
 @Composable
 private fun WidePaneResizer(
@@ -298,11 +328,43 @@ private fun WidePaneResizer(
         return grown.toInt()
     }
 
+    val range = when (side) {
+        WidePaneSide.SIDEBAR -> WIDE_SIDEBAR_RESIZE_MIN_DP..WIDE_SIDEBAR_RESIZE_MAX_DP
+        WidePaneSide.FILES_PANEL -> WIDE_FILES_PANEL_RESIZE_MIN_DP..WIDE_FILES_PANEL_RESIZE_MAX_DP
+    }
+    val label = stringResource(
+        when (side) {
+            WidePaneSide.SIDEBAR -> R.string.wide_sidebar_resize_label
+            WidePaneSide.FILES_PANEL -> R.string.wide_files_resize_label
+        },
+    )
+    val widthState = stringResource(R.string.wide_pane_width_dp, widthDp)
+    val widenLabel = stringResource(R.string.wide_pane_widen)
+    val narrowLabel = stringResource(R.string.wide_pane_narrow)
+
     Box(
         Modifier
             .testTag(tag)
             .width(WIDE_PANE_RESIZER_WIDTH)
             .fillMaxHeight()
+            .semantics {
+                contentDescription = label
+                stateDescription = widthState
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = widthDp.toFloat(),
+                    range = range.first.toFloat()..range.last.toFloat(),
+                )
+                customActions = listOf(
+                    CustomAccessibilityAction(widenLabel) {
+                        widths.onDragEnd(side, widthDp + WIDE_PANE_RESIZE_STEP_DP)
+                        true
+                    },
+                    CustomAccessibilityAction(narrowLabel) {
+                        widths.onDragEnd(side, widthDp - WIDE_PANE_RESIZE_STEP_DP)
+                        true
+                    },
+                )
+            }
             .draggable(
                 state = rememberDraggableState { delta ->
                     travelledPx += delta

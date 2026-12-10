@@ -6,12 +6,39 @@ import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
 
 /**
+ * How the metadata search treats a row its words match (web
+ * `SessionSearchMode`, `SessionList.tsx:231`): keep the matching rows
+ * ([DEFAULT]) or every row but those ([EXCLUDE]). Orthogonal to the scope of
+ * the search box — the content scope's rows come from the hub, so the web
+ * hides this control there and so does Android.
+ */
+enum class SessionSearchMatchMode { DEFAULT, EXCLUDE }
+
+/**
  * Sidebar visibility rules — port of `prepareSidebarSessions` and friends from
  * `web/src/components/SessionList.tsx` (session dedup by agent id plus
  * empty-stub hiding). Pure Kotlin so JVM tests cover the semantics without
  * Compose.
  */
 object SessionListFilters {
+
+    /**
+     * Web `sessionMatchesSearchMode` (`SessionList.tsx:948`): a blank query
+     * matches everything either way, and [SessionSearchMatchMode.EXCLUDE] is
+     * simply the negation of the metadata match. No ranking is implied — the
+     * web's relevance index exists only for the default mode, so exclusion
+     * keeps the list's own order.
+     */
+    fun sessionMatchesSearchMode(
+        session: SessionSummary,
+        query: String,
+        machineLabel: String,
+        mode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
+    ): Boolean {
+        if (query.isEmpty()) return true
+        val matches = SessionListSearch.sessionMatchesQuery(session, query, machineLabel)
+        return if (mode == SessionSearchMatchMode.EXCLUDE) !matches else matches
+    }
 
     /**
      * Dedup identity: `flavor:agentSessionId`, or null when the session has no

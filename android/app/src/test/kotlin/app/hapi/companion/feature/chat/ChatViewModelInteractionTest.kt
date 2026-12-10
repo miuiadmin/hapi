@@ -43,6 +43,8 @@ import app.hapi.data.store.SessionScratchlist
 import app.hapi.data.store.StoreSyncTargets
 import app.hapi.protocol.catalog.ClaudeModels
 import app.hapi.protocol.catalog.ModelCatalog
+import app.hapi.protocol.catalog.CodexCollaborationMode
+import app.hapi.protocol.catalog.CopilotAgentMode
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.window.MessageStatus
 import app.hapi.protocol.window.buildOptimisticMessage
@@ -137,6 +139,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 
 private const val IX_SESSION = "sess-1"
@@ -464,6 +468,21 @@ private class RecordingChatApi : ChatSessionApi {
         configFailure?.let { throw it }
     }
 
+    override suspend fun setPiModel(sessionId: String, provider: String, modelId: String) {
+        configCalls.value = configCalls.value + "piModel:$provider:$modelId"
+        configFailure?.let { throw it }
+    }
+
+    override suspend fun setCollaborationMode(sessionId: String, mode: String) {
+        configCalls.value = configCalls.value + "collaboration:$mode"
+        configFailure?.let { throw it }
+    }
+
+    override suspend fun setCopilotAgentMode(sessionId: String, mode: String) {
+        configCalls.value = configCalls.value + "agentMode:$mode"
+        configFailure?.let { throw it }
+    }
+
     override suspend fun getSessionCodexModels(sessionId: String): CodexModelsResponse {
         codexModelCalls.value = codexModelCalls.value + "session:$sessionId"
         sessionCodexFailure?.let { throw it }
@@ -625,6 +644,8 @@ private fun detail(
     machineId: String? = null,
     /** A session several clients may drive at once: it lists Codex models from its own app server. */
     sharedBySeveralClients: Boolean = false,
+    collaborationMode: String? = null,
+    copilotAgentMode: String? = null,
 ): Session = Session(
     id = id,
     namespace = "default",
@@ -644,6 +665,8 @@ private fun detail(
     model = model,
     effort = effort,
     permissionMode = permissionMode,
+    collaborationMode = collaborationMode,
+    copilotAgentMode = copilotAgentMode,
 )
 
 private fun bashRequest(command: String = "rm -rf build") = AgentStateRequest(
@@ -2595,6 +2618,161 @@ class ChatViewModelInteractionTest {
     // -------------------------------------------------------------- config --
 
     @Test
+    fun `pi's model pick posts the provider with the model and moves the session optimistically`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "pi", model = "0.5-pro"))
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        harness.viewModel.setPiModel("other", "0.5-pro")
+        harness.api.configCalls.first { it.isNotEmpty() }
+        // The pair goes, never the bare id: two providers may offer the same model.
+        assertEquals(listOf("piModel:other:0.5-pro"), harness.api.configCalls.value)
+        assertEquals("0.5-pro", harness.sessionStore.currentDetail(IX_SESSION)?.model)
+    }
+
+    @Test
+    fun `a pi pick the hub refused is said as unconfirmed with a way to ask again`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "pi", model = "0.5-pro"))
+        harness.api.configFailure = ApiError(409, code = "apply_failed")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        var notice: ChatNotice? = null
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            notice = harness.viewModel.events.filterIsInstance<ChatEvent.Notice>().first().notice
+        }
+        harness.viewModel.setPiModel("other", "0.5-flash")
+        collector.join()
+
+        val said = assertIs<ChatNotice.ChangeNotConfirmed>(notice)
+        assertEquals(DialogRefusal.Said("apply_failed"), said.refusal)
+        // Rolled forward to server truth, not left on the pick that did not land.
+        assertEquals("0.5-pro", harness.sessionStore.currentDetail(IX_SESSION)?.model)
+
+        harness.api.configFailure = null
+        said.retry()
+        harness.api.configCalls.first { it.size == 2 }
+        assertEquals(listOf("piModel:other:0.5-flash", "piModel:other:0.5-flash"), harness.api.configCalls.value)
+    }
+
+    @Test
+    fun `a running codex session posts its collaboration mode and flips the record optimistically`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "codex", collaborationMode = "default"))
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        harness.viewModel.setCollaborationMode(CodexCollaborationMode.Plan)
+        harness.api.configCalls.first { it.isNotEmpty() }
+        assertEquals(listOf("collaboration:plan"), harness.api.configCalls.value)
+        assertEquals("plan", harness.sessionStore.currentDetail(IX_SESSION)?.collaborationMode)
+
+        // And back: an explicit Default is a post of its own, not a silence.
+        harness.viewModel.setCollaborationMode(CodexCollaborationMode.Default)
+        harness.api.configCalls.first { it.size == 2 }
+        assertEquals(listOf("collaboration:plan", "collaboration:default"), harness.api.configCalls.value)
+        assertEquals("default", harness.sessionStore.currentDetail(IX_SESSION)?.collaborationMode)
+    }
+
+    @Test
+    fun `the collaboration mode is refused while the session is inactive or driven from a terminal`() = runTest {
+        // Web SessionChat.tsx:3158: the callback is withheld then, so the sheet has no rows and no post goes.
+        val inactive = InteractionHarness(this, detail(flavor = "codex", active = false))
+        inactive.viewModel.start()
+        inactive.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        inactive.viewModel.setCollaborationMode(CodexCollaborationMode.Plan)
+        testScheduler.runCurrent()
+        assertTrue(inactive.api.configCalls.value.isEmpty())
+
+        val terminal = InteractionHarness(
+            this,
+            detail(flavor = "codex", agentState = AgentState(controlledByUser = true)),
+        )
+        terminal.viewModel.start()
+        terminal.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        terminal.viewModel.setCollaborationMode(CodexCollaborationMode.Plan)
+        testScheduler.runCurrent()
+        assertTrue(terminal.api.configCalls.value.isEmpty())
+
+        // The other flavor never takes one, whatever it says.
+        val copilot = InteractionHarness(this, detail(flavor = "copilot"))
+        copilot.viewModel.start()
+        copilot.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        copilot.viewModel.setCollaborationMode(CodexCollaborationMode.Plan)
+        testScheduler.runCurrent()
+        assertTrue(copilot.api.configCalls.value.isEmpty())
+    }
+
+    @Test
+    fun `a running copilot session posts its agent mode`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "copilot", copilotAgentMode = "interactive"))
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        harness.viewModel.setCopilotAgentMode(CopilotAgentMode.Autopilot)
+        harness.api.configCalls.first { it.isNotEmpty() }
+        assertEquals(listOf("agentMode:autopilot"), harness.api.configCalls.value)
+        assertEquals("autopilot", harness.sessionStore.currentDetail(IX_SESSION)?.copilotAgentMode)
+    }
+
+    @Test
+    fun `the agent mode is refused for a codex session and for an inactive one`() = runTest {
+        val codex = InteractionHarness(this, detail(flavor = "codex"))
+        codex.viewModel.start()
+        codex.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        codex.viewModel.setCopilotAgentMode(CopilotAgentMode.Plan)
+        testScheduler.runCurrent()
+        assertTrue(codex.api.configCalls.value.isEmpty())
+
+        val inactive = InteractionHarness(this, detail(flavor = "copilot", active = false))
+        inactive.viewModel.start()
+        inactive.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+        inactive.viewModel.setCopilotAgentMode(CopilotAgentMode.Plan)
+        testScheduler.runCurrent()
+        assertTrue(inactive.api.configCalls.value.isEmpty())
+    }
+
+    @Test
+    fun `the line above the composer carries the pending requests oldest first, each with its line`() = runTest {
+        val harness = InteractionHarness(
+            this,
+            detail(
+                agentState = AgentState(
+                    requests = mapOf(
+                        "req-b" to AgentStateRequest(
+                            tool = "Bash",
+                            arguments = buildJsonObject { put("command", "pnpm test") },
+                            createdAt = 20,
+                        ),
+                        "req-a" to AgentStateRequest(
+                            tool = "AskUserQuestion",
+                            arguments = buildJsonObject {
+                                putJsonArray("questions") {
+                                    addJsonObject { put("question", "Which branch?") }
+                                    addJsonObject { put("question", "And the tag?") }
+                                }
+                            },
+                            createdAt = 5,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { "loadDetail:$IX_SESSION" in it }
+
+        val targets = harness.viewModel.uiState.first { it.header.pendingTargets.size == 2 }.header.pendingTargets
+        // The transcript's order: the older question first, then the approval.
+        assertEquals(listOf("req-a", "req-b"), targets.map { it.id })
+        assertEquals(listOf("input", "permission"), targets.map { it.kind })
+        assertEquals("Which branch?", targets[0].detail)
+        // Two questions in the one request: the line says how many follow the first.
+        assertEquals(1, targets[0].moreCount)
+        assertEquals("pnpm test", targets[1].detail)
+        // No usage in this thread: nothing for the figure's tap to open.
+        assertNull(harness.viewModel.uiState.value.contextDetails)
+    }
+
+    @Test
     fun `permission mode switch applies optimistically and rolls back to server truth on error`() = runTest {
         val harness = InteractionHarness(this, detail(permissionMode = "default"))
         harness.api.configFailure = ApiError(409, code = "apply_failed")
@@ -3080,6 +3258,46 @@ class ChatViewModelInteractionTest {
         harness.viewModel.setEffort(null)
         harness.api.configCalls.first { "effort:null" in it }
         assertNull(harness.sessionStore.currentDetail(IX_SESSION)?.effort)
+    }
+
+    @Test
+    fun `the pi sheet lists the catalog's models under their provider, marking the ref's row`() = runTest {
+        val piDetail = detail(flavor = "pi", model = "0.5-pro").copy(
+            metadata = SessionMetadata(
+                path = "/repo/app", host = "devbox", flavor = "pi",
+                piSelectedModel = PiSelectedModelRef(provider = "other", modelId = "0.5-pro"),
+            ),
+        )
+        val harness = InteractionHarness(this, piDetail)
+        harness.api.piModelsResult = PiModelsResponse(
+            success = true,
+            availableModels = listOf(
+                PiModelSummary(provider = "pi", modelId = "0.5-pro", name = "Pi Pro"),
+                PiModelSummary(provider = "other", modelId = "0.5-pro", name = "Other Pro"),
+            ),
+        )
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+
+        harness.viewModel.loadModelOptions()
+        val config = harness.viewModel.config.first { it.modelOptions != null }
+        // One heading per provider, the provider's id riding along for the post.
+        assertEquals(listOf("Pi", "Other"), config.modelOptions?.map { it.group })
+        assertEquals(listOf("pi", "other"), config.modelOptions?.map { it.sourceId })
+        // The ref's provider is the marked row, not the same-id row of the other.
+        assertEquals(listOf(false, true), config.modelOptions?.map { it.isCurrent })
+    }
+
+    @Test
+    fun `a pi session whose catalog failed has no model section`() = runTest {
+        val harness = InteractionHarness(this, detail(flavor = "pi", model = "0.5-pro"))
+        harness.api.piModelsResult = PiModelsResponse(success = false, error = "not ready")
+        harness.viewModel.start()
+        harness.sessionStore.calls.first { calls -> calls.any { it.startsWith("loadDetail") } }
+
+        harness.viewModel.loadModelOptions()
+        // Nothing listed, nothing hidden behind a wrong list: the section is gone (web parity).
+        assertNull(harness.viewModel.config.value.modelOptions)
     }
 
     /**

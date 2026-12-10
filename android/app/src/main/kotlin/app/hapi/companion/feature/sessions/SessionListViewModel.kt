@@ -194,9 +194,40 @@ data class MachineFilterUi(
     val label: String,
     val sessionCount: Int,
     val unnamed: Boolean = false,
-    /** Runner-reported CPU/RAM, null when absent or the machine is unknown. */
+    /** Runner-reported CPU/RAM/load/disk, null when absent or the machine is unknown. */
     val health: MachineHealthUi.Presentation? = null,
 )
+
+/**
+ * The "Has scratchlist" lens's read of the hub (web
+ * `useScratchlistSessionIds`: `isLoading` + `error` + the ids). The lens is
+ * only read while it is on, so the states say what the list may draw:
+ *
+ * - [Idle] — the lens is off (or the hub offers no such read): nothing is
+ *   filtered and nothing is said.
+ * - [Loading] — the read is in flight: the list draws no rows and a quiet
+ *   line, never the "no matches" empty state (the ids are not known yet, so
+ *   "nothing matches" would be a lie).
+ * - [Failed] — the read failed: same, with the reason and a retry.
+ * - [Ready] — the ids; the lens filters by them.
+ *
+ * A hub switch starts a new ViewModel, so this resets with it; switching the
+ * lens off resets it too, and switching it back on reads again.
+ */
+sealed interface ScratchlistStatus {
+    data object Idle : ScratchlistStatus
+    data object Loading : ScratchlistStatus
+    data object Failed : ScratchlistStatus
+    data class Ready(val sessionIds: Set<String>) : ScratchlistStatus
+
+    /** The ids, when the read has settled with an answer. */
+    val ids: Set<String>
+        get() = (this as? Ready)?.sessionIds ?: emptySet()
+
+    /** True while the lens cannot know what to show — loading or failed. */
+    val isPending: Boolean
+        get() = this is Loading || this is Failed
+}
 
 /**
  * One rendered list section, in the web's order: sessions pinned everywhere,
@@ -275,6 +306,8 @@ data class SessionListUiState(
     val workingOnly: Boolean = false,
     /** Transient scratchlist lens (sessions that have scratchlist entries). */
     val scratchlistOnly: Boolean = false,
+    /** What the scratchlist read has answered so far (web `isScratchlistStatusLoading` / `error` / ids). */
+    val scratchlistStatus: ScratchlistStatus = ScratchlistStatus.Idle,
     /** Archivable live non-bot session counts per directory group key. */
     val archivableGroupCounts: Map<String, Int> = emptyMap(),
     /**
@@ -304,8 +337,16 @@ data class SessionListUiState(
     val connectionStatus: HomeConnectionStatus? = null,
     /** Search-box scope (web `searchMode`); switching keeps the query text. */
     val searchMode: SessionSearchMode = SessionSearchMode.METADATA,
+    /**
+     * How the metadata search treats a row its words match (web
+     * `searchMatchMode`): keep the matches, or exclude them. The content
+     * scope has no such choice — the web hides its control there.
+     */
+    val searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
     /** Message-content search state (web `contentSearch*` + the response). */
     val contentSearch: ContentSearchState = ContentSearchState.Idle,
+    /** Smooth list indicators (Display settings, web `hapi-smooth-list-indicators`; on by default). */
+    val smoothIndicators: Boolean = true,
 ) {
     val hasMachineFilters: Boolean get() = machineFilters.size >= 2
     val hasActiveFilters: Boolean
@@ -326,6 +367,17 @@ data class SessionListUiState(
      * `hasTextQuery` is likewise false while content search runs.
      */
     val isSearching: Boolean get() = searchQuery.isNotBlank() && searchMode == SessionSearchMode.METADATA
+
+    /** The metadata query is in exclusion mode: the list keeps the rows its words do not name. */
+    val isExcluding: Boolean get() = isSearching && searchMatchMode == SessionSearchMatchMode.EXCLUDE
+
+    /**
+     * The scratchlist lens is on but its read has not settled (loading or
+     * failed): the list draws its line instead of rows, and never the
+     * "no matches" empty state (web `if (isScratchlistStatusLoading ||
+     * scratchlistStatusError) return []`).
+     */
+    val scratchlistPending: Boolean get() = scratchlistOnly && scratchlistStatus.isPending
 
     /**
      * A text query is active in EITHER scope (web `isSearchFiltering`'s
@@ -348,15 +400,17 @@ private data class SelectionSnapshot(
     val unreadOnly: Boolean = false,
     val searchMode: SessionSearchMode = SessionSearchMode.METADATA,
     val contentSearch: ContentSearchState = ContentSearchState.Idle,
+    val searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
 )
 
-/** Search-box inputs that travel together (scope, text, content state). */
+/** Search-box inputs that travel together (scope, match mode, text, content state). */
 private data class SearchSelection(
     val machineFilter: String?,
     val query: String,
     val selectedSessionId: String?,
     val searchMode: SessionSearchMode,
     val contentSearch: ContentSearchState,
+    val searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
 )
 
 /** Store-side inputs to the content-search candidate scope. */
@@ -372,7 +426,7 @@ private data class CandidateLenses(
     val workingOnly: Boolean,
     val activeOnly: Boolean,
     val scratchlistOnly: Boolean,
-    val scratchlistSessionIds: Set<String>,
+    val scratchlist: ScratchlistStatus,
 )
 
 /** One content-search execution's inputs. */
@@ -391,6 +445,8 @@ private data class LensesSnapshot(
     val keepUnreadSessionsVisible: Boolean = true,
     val compactRows: Boolean = false,
     val showPresenceBadge: Boolean = true,
+    /** Smooth list indicators (Display settings); off draws the pulse as a still colour. */
+    val smoothIndicators: Boolean = true,
     val grouped: Boolean = SessionDisplayPrefs.DEFAULT_GROUPED,
     val titleSuggestionAvailable: Boolean = false,
     val sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
@@ -481,6 +537,8 @@ class SessionListViewModel(
     private val compactRowsFlow: Flow<Boolean> = flowOf(false),
     /** Presence badge visibility on session icon. */
     private val showPresenceBadgeFlow: Flow<Boolean> = flowOf(true),
+    /** Smooth list indicators (Display settings, web `hapi-smooth-list-indicators`; on by default). */
+    private val smoothIndicatorsFlow: Flow<Boolean> = flowOf(true),
     /** "Sessions Before Folding" of Display settings (web `sessionPreviewLimit`). */
     private val sessionPreviewLimit: Flow<Int> = flowOf(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT),
     /** "Status: detailed" of Display settings (web `sessionListStatusMode === 'detailed'`). */
@@ -513,7 +571,10 @@ class SessionListViewModel(
     private val unreadOnly = MutableStateFlow(false)
     private val workingOnly = MutableStateFlow(false)
     private val scratchlistOnly = MutableStateFlow(false)
-    private val scratchlistSessionIds = MutableStateFlow<Set<String>>(emptySet())
+    private val scratchlistStatus = MutableStateFlow<ScratchlistStatus>(ScratchlistStatus.Idle)
+
+    /** The lens's in-flight read; a newer one replaces it, switching off cancels it. */
+    private var scratchlistJob: Job? = null
     private val searchQuery = MutableStateFlow("")
     private val selectedSessionId = MutableStateFlow<String?>(null)
     private val showUnreadOnly = MutableStateFlow(false)
@@ -523,6 +584,7 @@ class SessionListViewModel(
     private val keepUnreadSessionsVisible = MutableStateFlow(true)
     private val compactRows = MutableStateFlow(false)
     private val showPresenceBadge = MutableStateFlow(true)
+    private val smoothIndicators = MutableStateFlow(true)
     private val grouped = MutableStateFlow(SessionDisplayPrefs.DEFAULT_GROUPED)
     private val previewLimit = MutableStateFlow(DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT)
     private val detailed = MutableStateFlow(false)
@@ -665,6 +727,15 @@ class SessionListViewModel(
     /** Search-box scope (web `searchMode`); switching keeps the query text. */
     val searchMode: StateFlow<SessionSearchMode> = _searchMode.asStateFlow()
 
+    private val _searchMatchMode = MutableStateFlow(SessionSearchMatchMode.DEFAULT)
+
+    /**
+     * Include/exclude for the metadata search (web `searchMatchMode`); the
+     * scope's own two states are orthogonal, and switching this keeps both
+     * the query text and the scope.
+     */
+    val searchMatchMode: StateFlow<SessionSearchMatchMode> = _searchMatchMode.asStateFlow()
+
     private val contentSearchState = MutableStateFlow<ContentSearchState>(ContentSearchState.Idle)
 
     /** Message-content search state, one shape per query (see [ContentSearchState]). */
@@ -708,8 +779,8 @@ class SessionListViewModel(
             CandidateCorpus(sessions, machine, selected, lastSeen)
         },
         combine(statusFilter, dateRange, unreadOnly) { status, range, unread -> Triple(status, range, unread) },
-        combine(workingOnly, showActiveOnly, scratchlistOnly, scratchlistSessionIds) { working, activeOnly, scratchOnly, scratchIds ->
-            CandidateLenses(working, activeOnly, scratchOnly, scratchIds)
+        combine(workingOnly, showActiveOnly, scratchlistOnly, scratchlistStatus) { working, activeOnly, scratchOnly, scratchStates ->
+            CandidateLenses(working, activeOnly, scratchOnly, scratchStates)
         },
         showActiveSessionsOnly,
         timeZone,
@@ -915,6 +986,7 @@ class SessionListViewModel(
         scope.launch(start = CoroutineStart.UNDISPATCHED) { keepUnreadSessionsVisibleFlow.distinctUntilChanged().collect { keepUnreadSessionsVisible.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { compactRowsFlow.distinctUntilChanged().collect { compactRows.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { showPresenceBadgeFlow.distinctUntilChanged().collect { showPresenceBadge.value = it } }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { smoothIndicatorsFlow.distinctUntilChanged().collect { smoothIndicators.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { sessionPreviewLimit.distinctUntilChanged().collect { previewLimit.value = it } }
         scope.launch(start = CoroutineStart.UNDISPATCHED) { detailedStatus.distinctUntilChanged().collect { detailed.value = it } }
         // Only while a running job is on the list (web `listClockTick`): then a job goes stale — or its heartbeat comes back — between events.
@@ -1010,8 +1082,11 @@ class SessionListViewModel(
         // lenses (group-collapse overrides, app-wide active-only), and the
         // upstream sheet conditions (status, unread-only).
         combine(
-            combine(machineFilter, searchQuery, selectedSessionId, _searchMode, contentSearchState) { filter, query, selected, mode, content ->
-                SearchSelection(filter, query, selected, mode, content)
+            combine(
+                combine(_searchMode, _searchMatchMode) { mode, match -> mode to match },
+                machineFilter, searchQuery, selectedSessionId, contentSearchState,
+            ) { (mode, match), filter, query, selected, content ->
+                SearchSelection(filter, query, selected, mode, content, match)
             },
             combine(
                 combine(collapseOverrides, groupDisplay) { overrides, display -> overrides to display },
@@ -1034,6 +1109,7 @@ class SessionListViewModel(
                 unread,
                 search.searchMode,
                 search.contentSearch,
+                search.searchMatchMode,
             )
         },
         // Chrome quad carries the transient date-range lens alongside the
@@ -1070,12 +1146,14 @@ class SessionListViewModel(
                 compactRows = compact,
                 showPresenceBadge = badge,
             )
+        }.combine(smoothIndicators) { lenses, smooth ->
+            lenses.copy(smoothIndicators = smooth)
         }.combine(
-            combine(workingOnly, scratchlistOnly, scratchlistSessionIds) { working, scratchOnly, scratchIds ->
-                Triple(working, scratchOnly, scratchIds)
+            combine(workingOnly, scratchlistOnly, scratchlistStatus) { working, scratchOnly, scratchStates ->
+                Triple(working, scratchOnly, scratchStates)
             },
-        ) { lenses, (working, scratchOnly, scratchIds) ->
-            lenses to Triple(working, scratchOnly, scratchIds)
+        ) { lenses, (working, scratchOnly, scratchStates) ->
+            lenses to Triple(working, scratchOnly, scratchStates)
         }.combine(clockTick) { pair, _ -> pair },
         // The persisted order and the bots list ride together as the fifth
         // source: the group menu's archive-all counts exclude the home chats
@@ -1085,7 +1163,7 @@ class SessionListViewModel(
         // waiting for a session to move.
         combine(orderStore.order, botListState) { order, bots -> order to bots },
     ) { (sessions, machines, lastSeen), selection, chrome, (lenses, extraFilters), (order, bots) ->
-        val (workingOnlyFlag, scratchOnlyFlag, scratchIds) = extraFilters
+        val (workingOnlyFlag, scratchOnlyFlag, scratchStates) = extraFilters
         val botOwnedIds = liveBotHomeSessionIds(bots)
         val archivableCounts = buildArchivableGroupCounts(sessions, botOwnedIds)
         buildUiState(
@@ -1112,12 +1190,14 @@ class SessionListViewModel(
             unreadOnly = selection.unreadOnly,
             workingOnly = workingOnlyFlag,
             scratchlistOnly = scratchOnlyFlag,
-            scratchlistIds = scratchIds,
+            scratchlistStatus = scratchStates,
             order = order,
             sessionPreviewLimit = lenses.sessionPreviewLimit,
             detailedStatus = lenses.detailedStatus,
             searchMode = selection.searchMode,
+            searchMatchMode = selection.searchMatchMode,
             contentSearch = selection.contentSearch,
+            smoothIndicators = lenses.smoothIndicators,
         ).copy(
             lastRefreshedAt = chrome.lastRefreshedAt,
             connectionStatus = chrome.connectionStatus,
@@ -1192,6 +1272,9 @@ class SessionListViewModel(
         refreshTimeZone()
         onRefreshFeatures?.invoke()
         botStore?.refreshNow()
+        // A pull re-reads the scratchlist lens too (web `triggerRefresh`), so a
+        // failed or stale read is refreshed by the same gesture as the list.
+        if (showIndicator) refreshScratchlistStatus()
         if (refreshJob?.isActive == true) {
             if (showIndicator) isRefreshing.value = true
             return
@@ -1245,6 +1328,14 @@ class SessionListViewModel(
      */
     fun setSearchMode(mode: SessionSearchMode) {
         _searchMode.value = mode
+    }
+
+    /**
+     * Search match mode (web `setSearchMatchMode`): keep the rows the words
+     * name, or every row but them. The query text and the scope stay.
+     */
+    fun setSearchMatchMode(mode: SessionSearchMatchMode) {
+        _searchMatchMode.value = mode
     }
 
     /** Unread-lens toggle; transient — resets with the process like the web's. */
@@ -1387,15 +1478,55 @@ class SessionListViewModel(
         workingOnly.value = enabled
     }
 
-    /** Web "Has scratchlist" lens (transient). */
+    /**
+     * Web "Has scratchlist" lens (transient). Turning it on reads the hub
+     * (`GET /api/sessions/scratchlist-status`); turning it off drops what was
+     * read, so the next switch-on reads again — the lens is never filtered by
+     * a stale answer. A new ViewModel (another hub) starts [ScratchlistStatus.Idle].
+     */
     fun setScratchlistOnly(enabled: Boolean) {
         scratchlistOnly.value = enabled
-        if (enabled && fetchScratchlistSessionIds != null) {
-            scope.launch {
-                runCatching { fetchScratchlistSessionIds.invoke() }
-                    .onSuccess { ids -> scratchlistSessionIds.value = ids.toSet() }
-            }
+        if (!enabled) {
+            scratchlistJob?.cancel()
+            scratchlistJob = null
+            scratchlistStatus.value = ScratchlistStatus.Idle
+            return
         }
+        refreshScratchlistStatus()
+    }
+
+    /**
+     * Web `refetchScratchlistSessionIds` — the lens's row of ids: [Loading]
+     * while the hub is asked, [Ready] with its answer, [Failed] when the ask
+     * fails (transport or decode). Safe to call while a read is in flight: the
+     * newer read replaces the older one.
+     */
+    fun refreshScratchlistStatus() {
+        if (!scratchlistOnly.value) return
+        val fetch = fetchScratchlistSessionIds
+        scratchlistJob?.cancel()
+        if (fetch == null) {
+            // No such read on this hub: the lens has nothing to filter by, and
+            // saying "loading" forever would be a lie — it is simply empty.
+            scratchlistStatus.value = ScratchlistStatus.Ready(emptySet())
+            return
+        }
+        scratchlistStatus.value = ScratchlistStatus.Loading
+        scratchlistJob = scope.launch {
+            val next = try {
+                ScratchlistStatus.Ready(fetch().toSet())
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                ScratchlistStatus.Failed
+            }
+            scratchlistStatus.value = next
+        }
+    }
+
+    /** The failed read's "Retry" (web `sessions.filter.retry`). */
+    fun retryScratchlistStatus() {
+        refreshScratchlistStatus()
     }
 
     /** Persisted sort key (app-wide). */
@@ -1421,6 +1552,9 @@ class SessionListViewModel(
         unreadOnly.value = false
         workingOnly.value = false
         scratchlistOnly.value = false
+        scratchlistJob?.cancel()
+        scratchlistJob = null
+        scratchlistStatus.value = ScratchlistStatus.Idle
     }
 
     /**
@@ -1601,12 +1735,17 @@ class SessionListViewModel(
         } else {
             activeOnlyScoped.filter { (it.metadata?.machineId ?: UNKNOWN_MACHINE_ID) == corpus.machineFilter }
         }
+        // The scratchlist lens narrows the request too, and until its read
+        // settles the scope is empty rather than "everything" — a request must
+        // never carry rows the lens is about to hide.
+        if (lenses.scratchlistOnly && lenses.scratchlist.isPending) return emptyList()
+        val scratchlistIds = lenses.scratchlist.ids
         val visible = machineScoped.filter { summary ->
             summary.id == corpus.selectedSessionId || (
                 statusFilter.includes(summary) &&
                     (!unreadOnly || LastSeenStore.isUnread(summary, corpus.lastSeen)) &&
                     (!lenses.workingOnly || summary.thinking) &&
-                    (!lenses.scratchlistOnly || summary.id in lenses.scratchlistSessionIds)
+                    (!lenses.scratchlistOnly || summary.id in scratchlistIds)
                 )
         }
         return visible.map { it.id }
@@ -1998,12 +2137,14 @@ class SessionListViewModel(
         unreadOnly: Boolean = false,
         workingOnly: Boolean = false,
         scratchlistOnly: Boolean = false,
-        scratchlistIds: Set<String> = emptySet(),
+        scratchlistStatus: ScratchlistStatus = ScratchlistStatus.Idle,
         order: SessionListOrder = SessionListOrder.Base,
         sessionPreviewLimit: Int = DisplaySettings.DEFAULT_SESSION_PREVIEW_LIMIT,
         detailedStatus: Boolean = false,
         searchMode: SessionSearchMode = SessionSearchMode.METADATA,
+        searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
         contentSearch: ContentSearchState = ContentSearchState.Idle,
+        smoothIndicators: Boolean = true,
     ): SessionListUiState {
         val names = machines.mapNotNull { machine ->
             val metadata = machine.metadata ?: return@mapNotNull null
@@ -2031,7 +2172,9 @@ class SessionListViewModel(
                     } ?: shortIds.getValue(id),
                     sessionCount = group.size,
                     unnamed = id !in names,
-                    health = MachineHealthUi.present(machinesById[id]?.health),
+                    health = machinesById[id]?.let { machine ->
+                        MachineHealthUi.present(machine.health, machine.metadata?.platform)
+                    },
                 )
             }
             .sortedWith(compareBy<MachineFilterUi> {
@@ -2097,14 +2240,23 @@ class SessionListViewModel(
             timeScoped.filter { (it.metadata?.machineId ?: UNKNOWN_MACHINE_ID) == activeFilter }
         }
 
-        // Status and unread lenses never hide the open session (web).
-        val visible = machineScoped.filter { summary ->
-            summary.id == selectedSessionId || (
-                statusFilter.includes(summary) &&
-                    (!unreadOnly || LastSeenStore.isUnread(summary, lastSeen)) &&
-                    (!workingOnly || summary.thinking) &&
-                    (!scratchlistOnly || summary.id in scratchlistIds)
-                )
+        // Status and unread lenses never hide the open session (web). The
+        // scratchlist lens is different: until its read settles there are no
+        // ids to test against, so the web answers with no rows at all — the
+        // list says why above the (empty) body instead of claiming a match
+        // set it never looked at.
+        val scratchlistIds = scratchlistStatus.ids
+        val visible = if (scratchlistOnly && scratchlistStatus.isPending) {
+            emptyList()
+        } else {
+            machineScoped.filter { summary ->
+                summary.id == selectedSessionId || (
+                    statusFilter.includes(summary) &&
+                        (!unreadOnly || LastSeenStore.isUnread(summary, lastSeen)) &&
+                        (!workingOnly || summary.thinking) &&
+                        (!scratchlistOnly || summary.id in scratchlistIds)
+                    )
+            }
         }
 
         // Sidebar list body, matching the web list: collapse duplicate
@@ -2131,6 +2283,19 @@ class SessionListViewModel(
         // `listView` comparator there, and its `hasTextQuery` is false).
         val searched = if (contentActive || searchQuery.isBlank()) {
             if (order == SessionListOrder.Base) activeLensed else sortSessionSummaries(activeLensed, order)
+        } else if (searchMatchMode == SessionSearchMatchMode.EXCLUDE) {
+            // Exclusion is a plain negation of the metadata match — the web
+            // builds no relevance index for it, so the rows keep the list's
+            // own order (pins still ahead, as the sort above left them).
+            val labels = filters.associate { it.id to it.label }
+            activeLensed.filter { summary ->
+                SessionListFilters.sessionMatchesSearchMode(
+                    session = summary,
+                    query = searchQuery,
+                    machineLabel = labels[summary.metadata?.machineId ?: UNKNOWN_MACHINE_ID] ?: "",
+                    mode = SessionSearchMatchMode.EXCLUDE,
+                )
+            }
         } else {
             val machineLabels = filters.associate { it.id to it.label }
             val index = SessionListSearch.buildSessionSearchScoreIndex(activeLensed, searchQuery) { machineId ->
@@ -2205,7 +2370,10 @@ class SessionListViewModel(
             activeMachineFilter = activeFilter,
             searchQuery = searchQuery,
             searchMode = searchMode,
+            searchMatchMode = searchMatchMode,
             contentSearch = contentSearch,
+            scratchlistStatus = scratchlistStatus,
+            smoothIndicators = smoothIndicators,
             showUnreadOnly = showUnreadOnly,
             showActiveOnly = showActiveOnly,
             pinInProgress = pinInProgressMode != PinInProgressMode.OFF,

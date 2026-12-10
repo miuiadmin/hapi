@@ -1114,6 +1114,10 @@ class HapiApi internal constructor(
         )
     }
 
+    /** [SessionConfigModesApi.setPiModel]: the session's sheet posts it through the same request. */
+    override suspend fun setPiModel(sessionId: String, provider: String, modelId: String) =
+        setModel(sessionId, provider, modelId)
+
     private suspend fun setModelElement(sessionId: String, model: JsonElement) {
         request<Unit>(
             "POST",
@@ -1163,7 +1167,7 @@ class HapiApi internal constructor(
     }
 
     /** `POST /api/sessions/:id/collaboration-mode` (codex) — `'default' | 'plan'`. */
-    suspend fun setCollaborationMode(sessionId: String, mode: String) {
+    override suspend fun setCollaborationMode(sessionId: String, mode: String) {
         request<Unit>(
             "POST",
             url("api", "sessions", sessionId, "collaboration-mode").build(),
@@ -1172,7 +1176,7 @@ class HapiApi internal constructor(
     }
 
     /** `POST /api/sessions/:id/copilot-agent-mode` (copilot). */
-    suspend fun setCopilotAgentMode(sessionId: String, mode: String) {
+    override suspend fun setCopilotAgentMode(sessionId: String, mode: String) {
         request<Unit>(
             "POST",
             url("api", "sessions", sessionId, "copilot-agent-mode").build(),

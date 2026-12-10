@@ -235,6 +235,49 @@ class SessionConfigSectionsTest {
         )
     }
 
+    // ------------------------------------------------------- pi model rows --
+
+    @Test
+    fun `pi model rows group by provider, marking the provider-qualified row and carrying the provider to post`() {
+        val models = listOf(
+            PiModelSummary(provider = "pi", modelId = "0.5-pro", name = "Pi Pro"),
+            // The same id under another provider: a bare-id match would send the wrong provider.
+            PiModelSummary(provider = "other", modelId = "0.5-pro", name = "Other Pro"),
+            PiModelSummary(provider = "pi", modelId = "0.5-flash"),
+        )
+        val selected = SessionConfigSections.piSelectedModel(models, "0.5-pro", PiSelectedModelRef("other", "0.5-pro"))
+        val rows = SessionConfigSections.piModelOptions(models, selected)!!
+
+        // Each provider once, its own models under it, in the catalog's order;
+        // the provider's name is the heading and its id rides along for the post.
+        assertEquals(listOf("Pi", "Pi", "Other"), rows.map { it.group })
+        assertEquals(listOf("0.5-pro", "0.5-flash", "0.5-pro"), rows.map { it.value })
+        assertEquals(listOf("Pi Pro", "0.5-flash", "Other Pro"), rows.map { it.label })
+        assertEquals(listOf("pi", "pi", "other"), rows.map { it.sourceId })
+        // Exactly the row the ref names is marked — not the same-id row of the other provider.
+        assertEquals(listOf(false, false, true), rows.map { it.isCurrent })
+    }
+
+    @Test
+    fun `pi model rows mark nothing when the catalog does not know the session's model`() {
+        val models = listOf(PiModelSummary(provider = "pi", modelId = "0.5-pro", name = "Pi Pro"))
+        val rows = SessionConfigSections.piModelOptions(models, null)!!
+        assertEquals(listOf(false), rows.map { it.isCurrent })
+        // The sheet then compares the bare id itself (web `model === piModel.modelId`).
+        assertEquals("0.5-pro", rows.single().value)
+    }
+
+    @Test
+    fun `pi model rows hide for an empty or failed catalog, and an unnamed provider reads as Other`() {
+        assertNull(SessionConfigSections.piModelOptions(null, null))
+        assertNull(SessionConfigSections.piModelOptions(emptyList(), null))
+        assertEquals("Other", SessionConfigSections.piProviderLabel(null))
+        assertEquals("Other", SessionConfigSections.piProviderLabel("  "))
+        assertEquals("Other", SessionConfigSections.piProviderLabel("unknown"))
+        // Capitalised first letter only; the rest as the catalog spells it.
+        assertEquals("OpenRouter", SessionConfigSections.piProviderLabel("openRouter"))
+    }
+
     // -------------------------------------------------------- cursor variant --
 
     private fun sessionPicker(

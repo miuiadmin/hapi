@@ -41,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
@@ -79,6 +81,30 @@ fun ShareScreen(
     // there); resolving the model per row keeps the copied file on hand.
     val context = LocalContext.current
     val shareRoot = remember(context) { File(context.applicationContext.noBackupFilesDir, ShareInbox.ROOT_DIR) }
+    // The picker's preview (web `filterSharePickerSessions` over `prepareSidebarSessions`):
+    // an empty box shows the newest `DEFAULT_SESSION_PREVIEW_LIMIT` active
+    // sessions, and the ones past that are found by searching — which is what
+    // the tail under the list says. Stopped sessions stay: restoring one is the
+    // picker's own job here (web leaves them to the search).
+    val pickerRows = remember(list.rows, list.searchQuery) {
+        if (list.searchQuery.isNotBlank()) {
+            list.rows
+        } else {
+            val shownActive = list.rows.asSequence()
+                .filter { it.summary.active }
+                .take(SharePickerSessions.DEFAULT_PREVIEW_LIMIT)
+                .mapTo(HashSet()) { it.id }
+            list.rows.filter { !it.summary.active || it.id in shownActive }
+        }
+    }
+    // Web `countHiddenActiveSharePickerSessions`: the active sessions the
+    // preview holds back, counted none while a search is narrowing the list.
+    val hiddenActiveCount = remember(list.rows, list.searchQuery) {
+        SharePickerSessions.countHiddenActiveSessions(
+            sessions = list.rows.map { it.summary },
+            query = list.searchQuery,
+        )
+    }
     BackHandler(onBack = onCancel)
     DisposableEffect(sessions) {
         sessions.start()
@@ -87,7 +113,9 @@ fun ShareScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(stringResource(R.string.share_title)) },
+                // The page's own title is its heading (web `share/index.tsx`'s `h1`),
+                // so a reader lands on it before the picker below.
+                title = { Text(stringResource(R.string.share_title), modifier = Modifier.semantics { heading() }) },
                 navigationIcon = { IconButton(onClick = onCancel) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.share_cancel))
                 } },
@@ -175,7 +203,7 @@ fun ShareScreen(
                 if (list.isRefreshing && !list.hasLoaded) CircularProgressIndicator(Modifier.padding(16.dp))
                 else if (list.rows.isEmpty()) Text(stringResource(R.string.share_no_sessions), modifier = Modifier.padding(16.dp))
             }
-            items(list.rows, key = { "session:${it.id}" }) { row ->
+            items(pickerRows, key = { "session:${it.id}" }) { row ->
                 ListItem(
                     headlineContent = { Text(row.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Column {
@@ -187,6 +215,21 @@ fun ShareScreen(
                     leadingContent = { AgentFlavorIcon(row.flavor) },
                     modifier = Modifier.clickable(enabled = batch.canImport && !selection.busy) { target.select(row.id) }
                         .testTag("share-session-${row.id}"),
+                )
+            }
+            // Web `share/index.tsx`: under the list, how many active sessions sit
+            // past the picker's preview ("N more active sessions — search to find
+            // them"). Only an empty query has such a tail: a search already shows
+            // every match.
+            if (hiddenActiveCount > 0) item("hidden-active-sessions") {
+                Text(
+                    stringResource(R.string.share_search_for_more, hiddenActiveCount),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .testTag("share-hidden-sessions"),
                 )
             }
         }

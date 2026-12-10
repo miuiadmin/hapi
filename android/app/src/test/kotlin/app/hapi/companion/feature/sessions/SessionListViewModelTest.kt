@@ -259,6 +259,8 @@ private fun summary(
     effort = null,
 )
 
+private const val GIB = 1024.0 * 1024.0 * 1024.0
+
 private fun machine(id: String, host: String, displayName: String? = null, health: MachineHealth? = null): Machine = Machine(
     id = id,
     namespace = "default",
@@ -293,6 +295,8 @@ private fun TestScope.buildViewModel(
     orderStore: SessionListOrderStore = InMemorySessionListOrderStore(),
     showActiveSessionsOnly: Flow<Boolean> = flowOf(false),
     botApi: FakeBotListApi? = null,
+    fetchScratchlistSessionIds: (suspend () -> List<String>)? = null,
+    smoothIndicators: Flow<Boolean> = flowOf(true),
 ): Triple<SessionListViewModel, FakeSessionStore, FakeMachineStore> {
     val viewModel = SessionListViewModel(
         sessionStore = sessions,
@@ -310,6 +314,8 @@ private fun TestScope.buildViewModel(
         orderStore = orderStore,
         showActiveSessionsOnly = showActiveSessionsOnly,
         botStore = botApi?.let { BotStore(it, backgroundScope, coalesceDelayMs = 0L) },
+        fetchScratchlistSessionIds = fetchScratchlistSessionIds,
+        smoothIndicatorsFlow = smoothIndicators,
     )
     return Triple(viewModel, sessions, machines)
 }
@@ -1980,5 +1986,161 @@ class SessionListViewModelTest {
 
         lens.value = false
         viewModel.uiState.first { it.rows.size == 2 }
+    }
+
+    // ---------------------------------------------------------------- P6h --
+
+    @Test
+    fun `machine filters carry the disk load and uptime of the menu detail`() = runTest {
+        val (viewModel, sessions, machines) = buildViewModel()
+        machines.backing.value = listOf(
+            machine(
+                "full", "full", "Fullbox",
+                health = MachineHealth(
+                    collectedAt = 1,
+                    cpuCount = 8,
+                    load1m = 9.0,
+                    cpuPercent = 12.0,
+                    memoryPercent = 40.0,
+                    uptimeSeconds = 6_840.0,
+                    diskTotalBytes = 197.0 * GIB,
+                    diskUsedBytes = 163.0 * GIB,
+                    diskAvailableBytes = 26.0 * GIB,
+                ),
+            ),
+            // A runner from before the disk read: no disk fields at all, and
+            // nothing about the row breaks.
+            machine("old", "old", "Oldbox", health = MachineHealth(collectedAt = 1, cpuPercent = 3.0)),
+        )
+        sessions.set(summary("f1", machineId = "full"), summary("o1", machineId = "old"))
+        val filters = viewModel.uiState.first { it.rows.size == 2 }.machineFilters.associateBy { it.id }
+
+        val full = filters.getValue("full").health!!
+        assertEquals("CPU 12% · Mem 40%", full.label)
+        // 9.0 on 8 cores is over the web's ratio-1 warn line.
+        assertEquals("9.0/8", full.loadDetail)
+        assertEquals(MachineHealthUi.Tone.WARN, full.tone)
+        assertEquals("1h 54m", full.uptimeDetail)
+        assertEquals(87, full.disk!!.percent)
+        assertEquals(MachineHealthUi.Tone.WARN, full.disk!!.tone)
+
+        val old = filters.getValue("old").health!!
+        assertEquals("CPU 3%", old.label)
+        assertNull(old.disk)
+        assertNull(old.loadDetail)
+    }
+
+    @Test
+    fun `exclude mode drops the rows a metadata query names and keeps the rest in list order`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(
+            summary("keep-new", updatedAt = 300, name = "Release train"),
+            summary("drop", updatedAt = 200, name = "Deploy the deploy"),
+            summary("keep-old", updatedAt = 100, name = "Notes"),
+        )
+        viewModel.uiState.first { it.rows.size == 3 }
+
+        // Default mode: the rows the words name, ranked.
+        viewModel.setSearchQuery("deploy")
+        val included = viewModel.uiState.first { it.rows.size == 1 }
+        assertEquals(listOf("drop"), included.rows.map { it.id })
+        assertFalse(included.isExcluding)
+
+        // Exclusion: everything else, in the list's own order — the web builds
+        // no relevance index for it, so nothing is re-ranked.
+        viewModel.setSearchMatchMode(SessionSearchMatchMode.EXCLUDE)
+        val excluded = viewModel.uiState.first { it.rows.size == 2 }
+        assertEquals(listOf("keep-new", "keep-old"), excluded.rows.map { it.id })
+        assertTrue(excluded.isExcluding)
+        assertEquals(SessionSearchMatchMode.EXCLUDE, excluded.searchMatchMode)
+
+        // A blank query excludes nothing, exactly as on web.
+        viewModel.setSearchQuery("")
+        assertEquals(3, viewModel.uiState.first { it.rows.size == 3 }.rows.size)
+
+        // Back to the default mode: the same words search the old way again.
+        viewModel.setSearchQuery("deploy")
+        viewModel.setSearchMatchMode(SessionSearchMatchMode.DEFAULT)
+        assertEquals(listOf("drop"), viewModel.uiState.first { it.rows.size == 1 }.rows.map { it.id })
+    }
+
+    @Test
+    fun `exclude mode keeps pinned rows ahead of ordinary ones`() = runTest {
+        val (viewModel, sessions, _) = buildViewModel()
+        sessions.set(
+            summary("ordinary", updatedAt = 300, name = "Release train"),
+            summary("pinned", updatedAt = 100, name = "Release notes", globalPinned = true),
+            summary("named", updatedAt = 200, name = "Deploy"),
+        )
+        viewModel.setSearchQuery("deploy")
+        viewModel.setSearchMatchMode(SessionSearchMatchMode.EXCLUDE)
+        val excluded = viewModel.uiState.first { it.rows.size == 2 }
+        assertEquals(listOf("pinned", "ordinary"), excluded.rows.map { it.id })
+        // The exclusion never resurrects what the pinned section already holds:
+        // its one row stays the section's, like any other lens leaves it.
+        assertEquals(listOf("pinned"), excluded.sections.first { it.kind == SessionSectionKind.PINNED }.rows.map { it.id })
+    }
+
+    @Test
+    fun `the scratchlist lens reads through loading ready and failed and resets when switched off`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        var failing = false
+        var calls = 0
+        val (viewModel, sessions, _) = buildViewModel(
+            fetchScratchlistSessionIds = {
+                calls += 1
+                gate.await()
+                if (failing) error("hub is down") else listOf("s1")
+            },
+        )
+        sessions.set(summary("s1", updatedAt = 10), summary("s2", updatedAt = 5))
+        viewModel.uiState.first { it.rows.size == 2 }
+        // The lens is off: nothing is read, nothing is said.
+        assertEquals(ScratchlistStatus.Idle, viewModel.uiState.value.scratchlistStatus)
+        assertEquals(0, calls)
+
+        viewModel.setScratchlistOnly(true)
+        runCurrent()
+        val loading = viewModel.uiState.first { it.scratchlistOnly && it.scratchlistStatus == ScratchlistStatus.Loading }
+        assertEquals(ScratchlistStatus.Loading, loading.scratchlistStatus)
+        assertTrue(loading.scratchlistPending)
+        assertTrue(loading.rows.isEmpty(), "no rows while the ids are unknown — the web returns none")
+
+        gate.complete(Unit)
+        val ready = viewModel.uiState.first { it.scratchlistStatus is ScratchlistStatus.Ready }
+        assertEquals(listOf("s1"), ready.rows.map { it.id })
+        assertFalse(ready.scratchlistPending)
+        assertEquals(setOf("s1"), ready.scratchlistStatus.ids)
+
+        // A failed read: still no rows (nothing may claim "no matches"), and the
+        // screen has a retry to offer.
+        failing = true
+        viewModel.retryScratchlistStatus()
+        val failed = viewModel.uiState.first { it.scratchlistStatus == ScratchlistStatus.Failed }
+        assertTrue(failed.scratchlistPending)
+        assertTrue(failed.rows.isEmpty())
+        assertEquals(2, calls)
+
+        // Switching the lens off drops the read, and the list comes back whole.
+        failing = false
+        viewModel.setScratchlistOnly(false)
+        val off = viewModel.uiState.first { !it.scratchlistOnly }
+        assertEquals(ScratchlistStatus.Idle, off.scratchlistStatus)
+        assertEquals(listOf("s1", "s2"), off.rows.map { it.id })
+
+        // Switching it back on reads again rather than trusting the old answer.
+        viewModel.setScratchlistOnly(true)
+        runCurrent()
+        assertEquals(3, calls)
+        assertEquals(ScratchlistStatus.Ready(setOf("s1")), viewModel.uiState.value.scratchlistStatus)
+    }
+
+    @Test
+    fun `the smooth-indicator switch rides the list state`() = runTest {
+        val smooth = MutableStateFlow(true)
+        val (viewModel, _, _) = buildViewModel(smoothIndicators = smooth)
+        assertTrue(viewModel.uiState.first { true }.smoothIndicators)
+        smooth.value = false
+        assertFalse(viewModel.uiState.first { !it.smoothIndicators }.smoothIndicators)
     }
 }

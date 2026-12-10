@@ -195,6 +195,8 @@
     <string name="settings_display_keep_unread_description">展開したプロジェクトではプレビュー件数を超えても未読セッションを表示します。閉じたプロジェクトではすべての行が隠れます。</string>
     <string name="settings_display_compact_rows">コンパクト表示</string>
     <string name="settings_display_compact_rows_description">アイコンを小さくして行間を詰め、プロジェクト行を隠します</string>
+    <string name="settings_display_smooth_indicators">なめらかな一覧アニメーション</string>
+    <string name="settings_display_smooth_indicators_description">アクティビティスピナーと呼吸ドットで、低レートのティッカーのステップ間のフレームを補間します（GPU 合成。オフにすると最も省電力になります）</string>
     <string name="settings_display_show_presence_badge">アバターの状態バッジ</string>
     <string name="settings_display_show_presence_badge_description">アイコン隅にオンライン状態バッジ（作業中/待機/停止）を表示します</string>
     <string name="settings_display_eager_loading">先読み読み込み</string>
@@ -433,6 +435,15 @@
     <string name="settings_models_machine_relay_ok">中継接続中</string>
     <string name="settings_models_machine_relay_down">中継切断</string>
     <string name="settings_models_machine_action_failed">マシンにアクセスできませんでした。</string>
+    <string name="settings_models_flavor_claude">Claude Code</string>
+    <string name="settings_models_flavor_dsh">DSH</string>
+    <string name="settings_models_agent_status_managed">準備完了</string>
+    <string name="settings_models_agent_status_routes">準備完了 · 独自ルート付き</string>
+    <string name="settings_models_agent_status_legacy">独自の設定を維持</string>
+    <string name="settings_models_agent_status_unconfigured">このマシンでは未設定</string>
+    <string name="settings_models_agent_status_unsupported">このマシンでは利用できません</string>
+    <string name="settings_models_agent_status_old_runner">hapi の更新が必要</string>
+    <string name="settings_models_agent_status_not_collected">未読み取り</string>
     <string name="settings_models_collect_all">すべてのマシンを再読み込み</string>
     <string name="settings_models_collecting_all">読み込み中…</string>
     <string name="settings_models_collect_all_failed">マシンの再読み込みに失敗しました</string>
@@ -540,7 +551,17 @@
     <string name="sessions_section_pinned">ピン留め</string>
     <string name="sessions_section_sessions">セッション</string>
     <string name="sessions_filter_all">すべて</string>
+    <string name="sessions_filter_loading_scratchlist">下書きのあるセッションを読み込み中…</string>
+    <string name="sessions_filter_error_scratchlist">下書きのあるセッションを読み込めませんでした。</string>
+    <string name="sessions_filter_retry">再試行</string>
     <string name="sessions_filter_unknown_machine">不明なマシン</string>
+    <string name="sessions_machine_health_load">負荷（1 分） %1$s</string>
+    <string name="sessions_machine_health_disk">ストレージ %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_uptime">稼働 %1$s</string>
+    <string name="sessions_machine_health_status_healthy">良好 — さらにエージェントを実行する余裕があります</string>
+    <string name="sessions_machine_health_status_elevated">高め — 新しいエージェントの動作が遅くなる可能性があります</string>
+    <string name="sessions_machine_health_status_high">高負荷 — ここでこれ以上起動しないでください</string>
+    <string name="sessions_machine_health_status_unknown">メトリクスを取得できません</string>
     <string name="sessions_offline_banner">オフライン — キャッシュされたセッションを表示中</string>
     <string name="sessions_status_connecting">接続中…</string>
     <string name="sessions_status_reconnecting">再接続中…</string>
@@ -783,6 +804,10 @@
     <string name="sessions_search_clear">検索をクリア</string>
     <string name="sessions_search_no_results">「%1$s」に一致するセッションはありません</string>
     <string name="sessions_search_no_results_hint">別の語句をお試しいただくか、検索をクリアしてください。</string>
+    <string name="sessions_search_no_results_exclude">「%1$s」を除外した後に残るセッションはありません</string>
+    <string name="sessions_search_scope_default">デフォルト</string>
+    <string name="sessions_search_scope_exclude">除外</string>
+    <string name="sessions_search_scope_toggle">検索範囲</string>
     <!-- web `sessions.search.scope.*` / `sessions.search.content.*` -->
     <string name="sessions_search_scope_metadata">セッションの詳細</string>
     <string name="sessions_search_scope_content">メッセージ本文</string>

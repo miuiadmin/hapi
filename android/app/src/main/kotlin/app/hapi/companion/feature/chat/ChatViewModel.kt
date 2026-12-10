@@ -16,6 +16,7 @@ import app.hapi.companion.feature.chat.composer.ChatDrafts
 import app.hapi.companion.feature.chat.composer.RecentSkills
 import app.hapi.companion.feature.chat.composer.SkillSuggestions
 import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshot
+import app.hapi.companion.feature.chat.composer.contextUsageDetails
 import app.hapi.companion.feature.chat.composer.AGENT_QUOTA_REFRESH_MS
 import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshots
 import app.hapi.companion.feature.chat.composer.composerQuotaBuckets
@@ -25,7 +26,9 @@ import app.hapi.companion.feature.chat.composer.ComposerEdit
 import app.hapi.companion.feature.chat.composer.ComposerInputValue
 import app.hapi.companion.feature.chat.composer.ComposerSegments
 import app.hapi.companion.feature.chat.composer.ComposerSelection
+import app.hapi.companion.feature.chat.composer.PendingRequestTarget
 import app.hapi.companion.feature.chat.composer.PendingSchedule
+import app.hapi.companion.feature.chat.composer.pendingRequestTargets
 import app.hapi.companion.feature.chat.composer.ScheduleSend
 import app.hapi.companion.feature.chat.composer.SlashCommands
 import app.hapi.companion.feature.chat.composer.appendTranscript
@@ -93,6 +96,8 @@ import app.hapi.data.store.ScratchlistUploadResult
 import app.hapi.data.store.SessionDetailStore
 import app.hapi.data.store.SessionScratchlist
 import app.hapi.protocol.catalog.CatalogOption
+import app.hapi.protocol.catalog.CodexCollaborationMode
+import app.hapi.protocol.catalog.CopilotAgentMode
 import app.hapi.protocol.catalog.Flavors
 import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
@@ -411,6 +416,13 @@ data class ChatHeaderUi(
     val pendingRequestsCount: Int = 0,
     val pendingRequestKinds: List<String> = emptyList(),
     /**
+     * Those requests, one row each, in the transcript's own order (oldest
+     * first, ties by id) — what the line above the composer lists on a tap,
+     * and where a lone one goes straight. Detail-only: the list summary
+     * carries ids and kinds but no arguments to say a row's line with.
+     */
+    val pendingTargets: List<PendingRequestTarget> = emptyList(),
+    /**
      * Of those, the questions the agent asked without waiting for them (web the
      * `AsyncQuestionsPanel`'s list), oldest first — for the fold over the composer.
      * Empty while there are none, and from the detail only: a list summary carries
@@ -567,6 +579,12 @@ data class ChatUiState(
     val messageAggregates: Map<String, AggregatedAssistantMeta> = emptyMap(),
     /** Context-remaining readout for the composer strip; null until usage arrives. */
     val contextUsage: ContextUsageIndicator? = null,
+    /**
+     * The same readout in full — what the cache answered and what is left of
+     * the window — for the figure's tap; null with [contextUsage]. Computed
+     * off the same window, so the two never disagree.
+     */
+    val contextDetails: ContextUsageDetails? = null,
     /** Session facts cited by the shared-turn card header. */
     val shareTurnInfo: ShareTurnSessionInfo? = null,
 )
@@ -801,6 +819,20 @@ data class SessionConfigUi(
      * as it is — and until the hub's catalog answered that flavor's list.
      */
     val showMoreModels: Boolean = false,
+    /**
+     * Raw `session.collaborationMode` (codex): `'default' | 'plan'`. The sheet
+     * shows its two rows only for an active codex session not driven from a
+     * terminal (web `codexCollaborationModeSupported && session.active &&
+     * !controlledByUser` withholds the callback otherwise), `default` when the
+     * record names none.
+     */
+    val collaborationMode: String? = null,
+    /**
+     * Raw `session.copilotAgentMode` (copilot): `'interactive' | 'plan' |
+     * 'autopilot'`, same gating as [collaborationMode] (web
+     * `agentFlavor === 'copilot' && session.active && !controlledByUser`).
+     */
+    val copilotAgentMode: String? = null,
 )
 
 /** One-shot side effects for the screen. */
@@ -7669,6 +7701,57 @@ class ChatViewModel(
     }
 
     /**
+     * Pi's pick, `POST /model {model: {provider, modelId}}` (web
+     * `handleModelChange({provider, modelId})`): the two travel together —
+     * the runner cannot resolve a bare model id, and two providers may offer
+     * the same one. A Copilot-shaped terminal lock does not apply (pi has no
+     * rows then), so the ordinary shared rollback stands: a switch the hub
+     * does not confirm is said as unconfirmed with a way to ask again.
+     */
+    fun setPiModel(provider: String, modelId: String) {
+        runConfigChange(
+            optimistic = { it.copy(model = modelId) },
+            call = { api.setPiModel(sessionId, provider, modelId) },
+        )
+    }
+
+    /**
+     * Web `codexCollaborationModeSupported && session.active && !controlledByUser`:
+     * a codex session that is running and not driven from a local terminal is
+     * the only one the sheet offers its rows to, and the only one that posts.
+     */
+    private fun configModesWritable(flavor: String): Boolean {
+        val detail = currentDetail() ?: return false
+        return currentFlavor() == flavor && detail.active && !terminalControlled(detail)
+    }
+
+    /**
+     * `POST /collaboration-mode` (codex): `default` or `plan`, optimistically
+     * flipped; the shared rollback says an unconfirmed change and offers the
+     * same tap again (web `handleCollaborationModeChange`).
+     */
+    fun setCollaborationMode(mode: CodexCollaborationMode) {
+        if (!configModesWritable("codex")) return
+        runConfigChange(
+            optimistic = { it.copy(collaborationMode = mode.wireId) },
+            call = { api.setCollaborationMode(sessionId, mode.wireId) },
+        )
+    }
+
+    /**
+     * `POST /copilot-agent-mode` (copilot): `interactive`, `plan` or
+     * `autopilot`, same gate and the same shared rollback as
+     * [setCollaborationMode].
+     */
+    fun setCopilotAgentMode(mode: CopilotAgentMode) {
+        if (!configModesWritable("copilot")) return
+        runConfigChange(
+            optimistic = { it.copy(copilotAgentMode = mode.wireId) },
+            call = { api.setCopilotAgentMode(sessionId, mode.wireId) },
+        )
+    }
+
+    /**
      * Effort switch, flavor-routed: claude/grok/copilot/kimi → `POST /effort`;
      * codex/opencode/dsh/hermes → `POST /model-reasoning-effort` (the hub
      * accepts dsh and hermes since the v29.x web rail); agy has no effort
@@ -8389,15 +8472,18 @@ class ChatViewModel(
                 effortOptions = SessionConfigSections.grokReasoningEffortOptions(catalogs.grokEfforts)
             }
             "pi" -> {
-                modelOptions = null
+                // Web `piModelGroups`: the session's own catalog, each provider's
+                // models under its heading — the pick posts the pair, and two
+                // providers may share a modelId. Never the generic synthesized
+                // rows (they would post a bare id the runner cannot resolve), and
+                // nothing at all while the catalog is empty or failed.
                 effort = detail?.effort
                 val piModels = catalogs.piModels
-                effortOptions = SessionConfigSections.piThinkingOptions(
-                    effort,
-                    piModels?.let {
-                        SessionConfigSections.piSelectedModel(it, model, detail?.metadata?.piSelectedModel)
-                    },
-                )
+                val selectedPi = piModels?.let {
+                    SessionConfigSections.piSelectedModel(it, model, detail?.metadata?.piSelectedModel)
+                }
+                modelOptions = SessionConfigSections.piModelOptions(piModels, selectedPi)
+                effortOptions = SessionConfigSections.piThinkingOptions(effort, selectedPi)
             }
             "dsh" -> {
                 // Opaque config-option values; labels come from the catalog's
@@ -8528,6 +8614,8 @@ class ChatViewModel(
             variantOptions = variantOptions,
             modelChangeEnabled = modelChangeEnabled,
             showMoreModels = showMoreModels,
+            collaborationMode = detail?.collaborationMode,
+            copilotAgentMode = detail?.copilotAgentMode,
         )
     }
 
@@ -8973,6 +9061,14 @@ class ChatViewModel(
             sessionModel = inputs.detail?.model,
             flavor = flavor,
         )
+        // The same numbers, in full: the figure's tap says the cache read and
+        // what is left of the window (web `getContextUsageDetails` over the
+        // same `contextWindow ?? getContextBudgetTokens(...)` the label uses).
+        val contextDetails = contextUsageDetails(
+            usage = reduced.latestUsage,
+            sessionModel = inputs.detail?.model,
+            flavor = flavor,
+        )
         return ChatUiState(
             sessionId = sessionId,
             header = buildHeader(inputs),
@@ -9002,6 +9098,7 @@ class ChatViewModel(
             teamRoster = teamRoster,
             conversationOutline = outlineItems,
             contextUsage = contextUsage,
+            contextDetails = contextDetails,
             shareTurnInfo = buildShareTurnInfo(inputs),
             readThroughRevision = window.readThroughRevision,
             renderedReadState = SessionReadState.merge(inputs.detail?.readState, inputs.summary?.readState),
@@ -9194,6 +9291,7 @@ class ChatViewModel(
             pendingRequestsCount = agentState?.requests?.size ?: summary?.pendingRequestsCount ?: 0,
             pendingRequestKinds = agentState?.let(SummaryPatching::computePendingRequestKinds)
                 ?: summary?.pendingRequestKinds ?: emptyList(),
+            pendingTargets = pendingRequestTargets(agentState?.requests),
             asyncQuestions = asyncQuestions(agentState?.requests),
             backgroundTaskCount = detail?.backgroundTaskCount ?: summary?.backgroundTaskCount ?: 0,
             terminalSupported = detail?.metadata?.capabilities?.terminal ?: true,

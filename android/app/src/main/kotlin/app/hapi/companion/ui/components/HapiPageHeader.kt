@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -96,7 +97,9 @@ fun HapiPageHeader(
                 color = tokens.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
+                // The header is the page's title (`routes/settings/layout.tsx`'s
+                // `h1`), so a reader can jump to where the page starts.
+                modifier = Modifier.weight(1f).semantics { heading() },
             )
         }
         HorizontalDivider(thickness = 1.dp, color = tokens.border)

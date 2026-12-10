@@ -325,7 +325,9 @@ class SettingsBackupTest {
             val settings = buildJsonObject {
                 put("hapi-lang", 12) // native reset, not string-coercion
                 put("hapi-machine-labels", "中".repeat(24_000)) // 72 KiB UTF-8
-                put("hapi-smooth-list-indicators", true) // removes the old opaque string value
+                // Native since P6h: the switch owns it, so a bare boolean in the blob is
+                // not a value it reads — the export writes the setting's own "true".
+                put("hapi-smooth-list-indicators", true)
                 put("hapi.composer.richMentions", "0")
                 put("hapi_hub_url", "https://external.test")
                 put("hapi-auth", "fixture-value")
@@ -338,7 +340,9 @@ class SettingsBackupTest {
             }.toString())
             val out = decode(s.gateway().exportJson()).settings
             assertEquals("0", out["hapi.composer.richMentions"])
-            assertTrue(setOf("hapi-lang", "hapi-auth", "hapi_hub_url", "hapi-machine-labels", "hapi-smooth-list-indicators", "hapi-voice-personality").none(out::containsKey))
+            assertTrue(setOf("hapi-lang", "hapi-auth", "hapi_hub_url", "hapi-machine-labels", "hapi-voice-personality").none(out::containsKey))
+            // The smooth-indicator switch is a real setting now: exported from it, default on.
+            assertEquals("true", out["hapi-smooth-list-indicators"])
         }
     }
 

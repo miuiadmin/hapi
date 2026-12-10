@@ -2,6 +2,7 @@ package app.hapi.companion.feature.sessions
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
@@ -17,6 +18,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -232,9 +234,26 @@ internal fun formatEpochDayLocalized(epochDay: Long): String =
     LocalDate.ofEpochDay(epochDay)
         .format(DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(JavaLocale.getDefault()))
 
-/** One machine of the section: its name, then "(n)" in the hint color; the runner's load under it when it reports one. */
+/**
+ * One machine of the section: its name, then "(n)" in the hint color; under
+ * it, in two lines, what the runner reports of itself — the percents with the
+ * 1-minute load average against its cores, then the storage of the home
+ * filesystem (`df` Use%, ≥ 85 warn, ≥ 95 critical), or the uptime when the
+ * runner sent no disk read. The lines take the health's tone color; the
+ * status word the web's tooltip header says is the row's spoken description.
+ */
 @Composable
 private fun MachineRow(label: String, count: Int, health: MachineHealthUi.Presentation?, checked: Boolean, onClick: () -> Unit, tag: String) {
+    val statusWord = health?.let { presentation ->
+        stringResource(
+            when (presentation.status) {
+                MachineHealthUi.Status.HEALTHY -> R.string.sessions_machine_health_status_healthy
+                MachineHealthUi.Status.ELEVATED -> R.string.sessions_machine_health_status_elevated
+                MachineHealthUi.Status.HIGH -> R.string.sessions_machine_health_status_high
+                MachineHealthUi.Status.UNKNOWN -> R.string.sessions_machine_health_status_unknown
+            },
+        )
+    }
     HapiMenuDetailItem(
         label = {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -248,18 +267,51 @@ private fun MachineRow(label: String, count: Int, health: MachineHealthUi.Presen
                 )
             }
         },
-        detail = health?.let { presentation ->
+        detail = health?.takeIf { it.hasDetail }?.let { presentation ->
             {
-                Text(
-                    text = presentation.label,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val toneColor = healthToneColor(presentation.tone)
+                    val style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
+                    // Line 1: the percent metrics, with the load average after them.
+                    val metrics = listOfNotNull(
+                        presentation.label.takeIf { it.isNotEmpty() },
+                        presentation.loadDetail?.let { stringResource(R.string.sessions_machine_health_load, it) },
+                    ).joinToString(" · ")
+                    if (metrics.isNotEmpty()) {
+                        Text(metrics, style = style, color = toneColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    // Line 2: the home filesystem's storage — else the uptime it also reports.
+                    val disk = presentation.disk
+                    if (disk != null) {
+                        Text(
+                            text = stringResource(
+                                R.string.sessions_machine_health_disk,
+                                MachineHealthUi.formatStorageBytes(disk.usedBytes),
+                                MachineHealthUi.formatStorageBytes(disk.totalBytes),
+                                disk.percent,
+                            ),
+                            style = style,
+                            color = healthToneColor(disk.tone),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        presentation.uptimeDetail?.let { uptime ->
+                            Text(
+                                text = stringResource(R.string.sessions_machine_health_uptime, uptime),
+                                style = style,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
         },
         onClick = onClick,
-        modifier = Modifier.testTag(tag),
+        modifier = Modifier
+            .testTag(tag)
+            .then(if (statusWord != null) Modifier.semantics { stateDescription = statusWord } else Modifier),
         checked = checked,
     )
 }

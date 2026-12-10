@@ -139,6 +139,12 @@ data class DisplaySettings(
     val compactRows: Boolean = false,
     /** Presence indicator badge on session icon corner (web default `true`). */
     val showPresenceBadge: Boolean = true,
+    /**
+     * Smooth list indicators (web `hapi-smooth-list-indicators`, default on):
+     * the breathing dots and the spinner keep moving; off holds them at one
+     * still colour, the strictest power saving the web page offers.
+     */
+    val smoothIndicators: Boolean = true,
     /** Prefetch active & top recent sessions in the background for faster opening. */
     val eagerLoading: Boolean = false,
     /** Prefetch all sessions in the list for instant opening everywhere. */
@@ -221,6 +227,7 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
                 keepUnreadSessionsVisible = prefs[KEEP_UNREAD_KEY] ?: true,
                 compactRows = prefs[COMPACT_ROWS_KEY] ?: false,
                 showPresenceBadge = prefs[SHOW_PRESENCE_BADGE_KEY] ?: true,
+                smoothIndicators = prefs[SMOOTH_LIST_INDICATORS_KEY] ?: true,
                 eagerLoading = prefs[EAGER_LOADING_KEY] ?: false,
                 baselineMode = prefs[BASELINE_MODE_KEY] ?: false,
                 sessionListStatusMode = SessionListStatusMode.fromStorageKey(prefs[STATUS_MODE_KEY]),
@@ -249,6 +256,11 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
             prefs[KEEP_UNREAD_KEY] = next.keepUnreadSessionsVisible
             prefs[COMPACT_ROWS_KEY] = next.compactRows
             prefs[SHOW_PRESENCE_BADGE_KEY] = next.showPresenceBadge
+            // Web stores "false" and removes the key for the default (on); the
+            // stored key is written only when it differs, so a fresh install
+            // and a Web export both read as on.
+            if (next.smoothIndicators) prefs.remove(SMOOTH_LIST_INDICATORS_KEY)
+            else prefs[SMOOTH_LIST_INDICATORS_KEY] = false
             prefs[EAGER_LOADING_KEY] = next.eagerLoading
             prefs[BASELINE_MODE_KEY] = next.baselineMode
             prefs[STATUS_MODE_KEY] = next.sessionListStatusMode.storageKey
@@ -282,6 +294,8 @@ class DataStoreDisplayPrefs(private val dataStore: DataStore<Preferences>) : Dis
         val KEEP_UNREAD_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("keep_unread_sessions_visible")
         val COMPACT_ROWS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_compact_rows")
         val SHOW_PRESENCE_BADGE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_show_presence_badge")
+        /** Web `hapi-smooth-list-indicators`: stored only while it is off (the default is on). */
+        val SMOOTH_LIST_INDICATORS_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_smooth_indicators")
         val EAGER_LOADING_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_eager_loading")
         val BASELINE_MODE_KEY: Preferences.Key<Boolean> = booleanPreferencesKey("session_list_baseline_mode")
         val STATUS_MODE_KEY: Preferences.Key<String> = stringPreferencesKey("session_list_status_mode")

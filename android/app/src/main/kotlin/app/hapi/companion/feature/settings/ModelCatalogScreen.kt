@@ -750,6 +750,46 @@ private fun GatewayCardSection(
     }
 }
 
+/**
+ * The web's `modelCatalog.machine.agentStatus.*` ids (`shared/src/modelCatalog.ts`
+ * `ModelCatalogAgentStatusSchema`, plus the two a runner adds for itself), or
+ * null for a status this build has no words for — the caller then shows the
+ * hub's own string rather than inventing a translation.
+ */
+internal fun modelCatalogAgentStatusId(status: String): String? = when (status) {
+    "managed", "routes", "legacy", "unconfigured", "unsupported", "old-runner", "not-collected" -> status
+    else -> null
+}
+
+/**
+ * One agent's line under a machine's name, in the web's shape
+ * (`ModelCatalogMachines.tsx:21–24`): `Claude Code · Ready — note`, where the
+ * flavor name and the status come from this app's four languages and the
+ * note is the hub's own text, untranslated. A status this build does not know
+ * stays as the hub sent it.
+ */
+@Composable
+internal fun agentStatusLine(agent: String, status: String, note: String?): String {
+    val flavor = stringResource(
+        if (agent == "dsh") R.string.settings_models_flavor_dsh else R.string.settings_models_flavor_claude,
+    )
+    val words = modelCatalogAgentStatusId(status)?.let { id ->
+        stringResource(
+            when (id) {
+                "managed" -> R.string.settings_models_agent_status_managed
+                "routes" -> R.string.settings_models_agent_status_routes
+                "legacy" -> R.string.settings_models_agent_status_legacy
+                "unconfigured" -> R.string.settings_models_agent_status_unconfigured
+                "unsupported" -> R.string.settings_models_agent_status_unsupported
+                "old-runner" -> R.string.settings_models_agent_status_old_runner
+                else -> R.string.settings_models_agent_status_not_collected
+            },
+        )
+    } ?: status
+    val trimmedNote = note?.trim()?.takeIf { it.isNotEmpty() }
+    return "$flavor · $words" + (trimmedNote?.let { " — $it" } ?: "")
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MachinesSection(
@@ -795,8 +835,22 @@ private fun MachinesSection(
                             color = if (m.relayConnected && m.gone != true) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
                         )
                     }
-                    Text("Claude: ${m.claude.status}${m.claude.note?.let { " — $it" }.orEmpty()}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
-                    Text("DSH: ${m.dsh.status}${m.dsh.note?.let { " — $it" }.orEmpty()}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                    // Web `agentStatusLine` (`ModelCatalogMachines.tsx:21–24`):
+                    // the flavor's own name, then what the machine does with it
+                    // in our words, then the hub's note verbatim — the note is
+                    // the machine's own sentence and is never translated here.
+                    Text(
+                        text = agentStatusLine("claude", m.claude.status, m.claude.note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.testTag("machine-agent-claude-${m.machineId}"),
+                    )
+                    Text(
+                        text = agentStatusLine("dsh", m.dsh.status, m.dsh.note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.testTag("machine-agent-dsh-${m.machineId}"),
+                    )
                     if (error?.first == m.machineId) {
                         Text(
                             text = error.second.ifEmpty { stringResource(R.string.settings_models_machine_action_failed) },

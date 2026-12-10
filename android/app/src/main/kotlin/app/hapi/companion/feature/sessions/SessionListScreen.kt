@@ -112,6 +112,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
@@ -408,6 +409,25 @@ fun SessionListScreen(
                             }
                         }
                     }
+                    // The scratchlist lens's read, said where the web says it
+                    // (`SessionList.tsx:3826–3841`, between the toolbar and the
+                    // rows): a quiet line while it loads, and the failure with
+                    // its retry. Both only while the lens is on — and while
+                    // neither shows does the lens filter by its ids.
+                    if (state.hasLoaded && state.scratchlistPending) {
+                        when (state.scratchlistStatus) {
+                            ScratchlistStatus.Loading -> ScratchlistNotice(
+                                text = stringResource(R.string.sessions_filter_loading_scratchlist),
+                                tag = "session-scratchlist-loading",
+                            )
+                            ScratchlistStatus.Failed -> ScratchlistNotice(
+                                text = stringResource(R.string.sessions_filter_error_scratchlist),
+                                tag = "session-scratchlist-error",
+                                onRetry = viewModel::retryScratchlistStatus,
+                            )
+                            is ScratchlistStatus.Ready, ScratchlistStatus.Idle -> Unit
+                        }
+                    }
                     if (state.rows.isEmpty()) {
                         Column(modifier = Modifier.fillMaxSize()) {
                             if (showBotsSection) {
@@ -432,7 +452,14 @@ fun SessionListScreen(
                                             )
                                     )
                                 when {
-                                    state.isSearching -> SearchEmptyState(query = state.searchQuery)
+                                    // The lens is still reading (or failed): the line above
+                                    // says so, and "nothing matches" would be a guess about
+                                    // ids it has not read yet (web guards the same way).
+                                    state.scratchlistPending -> Box(Modifier)
+                                    state.isSearching -> SearchEmptyState(
+                                        query = state.searchQuery,
+                                        excluding = state.isExcluding,
+                                    )
                                     contentSearchActive -> if (showContentEmpty) {
                                         ContentSearchEmptyState(contentSearch)
                                     } else {
@@ -464,6 +491,7 @@ fun SessionListScreen(
                             // hasTextQuery part): content mode too, since
                             // `isSearching` is metadata-only now.
                             searching = state.isTextQueryActive,
+                            smoothIndicators = state.smoothIndicators,
                             activeFirst = state.order.activeFirst,
                             showPrChip = state.githubPrAwarenessEnabled,
                             prChipDisplay = state.prChipDisplay,
@@ -1107,6 +1135,12 @@ internal fun SessionRows(
     detailedStatus: Boolean = false,
     /** A search under way: nothing stays folded or collapsed under it (web `isFiltering`). */
     searching: Boolean = false,
+    /**
+     * Smooth list indicators (Display settings, web `hapi-smooth-list-indicators`):
+     * on, the dots breathe and the spinner turns on the ticker; off, they keep
+     * a still colour — the strictest power saving, as the web's setting says.
+     */
+    smoothIndicators: Boolean = true,
     /** "Active first": a stopped session shows when it stopped. */
     activeFirst: Boolean = true,
     /** Hub `githubPrAwareness.enabled` (shows PR chips on rows). */
@@ -1180,6 +1214,7 @@ internal fun SessionRows(
             compactRows = compactRows,
             showPresenceBadge = showPresenceBadge,
         ),
+        LocalSmoothListIndicators provides smoothIndicators,
     ) {
     LazyColumn(
         state = listState,
@@ -1400,6 +1435,13 @@ private data class SessionRowDisplayPrefs(
 private val LocalSessionRowDisplayPrefs = androidx.compose.runtime.compositionLocalOf { SessionRowDisplayPrefs() }
 
 /**
+ * Smooth list indicators (Display settings, web `hapi-smooth-list-indicators`,
+ * on by default): what [breathingAlpha] and the pulse dots read. Default true
+ * keeps every host that does not set it (specimens, previews) as it was.
+ */
+private val LocalSmoothListIndicators = androidx.compose.runtime.compositionLocalOf { true }
+
+/**
  * The header of the pinned and of the in-progress section (web
  * `renderPinnedSection`): a 32px row — 6 above and below a 20px line — of
  * the chevron, the title at 14px medium, and the count in 11px. The
@@ -1502,9 +1544,18 @@ private fun Chevron(collapsed: Boolean) {
  * rows runs no animation at all.
  */
 @Composable
-private fun breathingAlpha(): Float {
-    // P6f: the pulse stops (the dot simply holds its colour) when the device
-    // asks for reduced motion.
+private fun breathingAlpha(): Float = indicatorPulseAlpha(LocalSmoothListIndicators.current)
+
+/**
+ * The pulse's opacity, as the setting asks for it: a breathing loop from 1 to
+ * 0.5 and back while smooth indicators are on, and a still `1f` while they are
+ * off — the dot keeps its colour and stops moving, which is the web's
+ * `writePulse` with its compositor transition gone. Reduced motion (P6f)
+ * freezes the loop at its resting value without being asked to.
+ */
+@Composable
+internal fun indicatorPulseAlpha(smooth: Boolean): Float {
+    if (!smooth) return 1f
     return rememberPulseAlpha(label = "pulse", easing = FastOutSlowInEasing)
 }
 
@@ -2463,9 +2514,13 @@ private fun OfflineNotice(lastRefreshedAt: Long?, onRetry: () -> Unit) {
     }
 }
 
-/** Search active but nothing matched — distinct from the plain empty list. */
+/**
+ * Search active but nothing matched — distinct from the plain empty list. In
+ * exclusion mode the words say what was excluded: "no sessions matching x"
+ * would read as if the rows the query named were still there.
+ */
 @Composable
-private fun SearchEmptyState(query: String) {
+private fun SearchEmptyState(query: String, excluding: Boolean = false) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2475,7 +2530,10 @@ private fun SearchEmptyState(query: String) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
-            text = stringResource(R.string.sessions_search_no_results, query),
+            text = stringResource(
+                if (excluding) R.string.sessions_search_no_results_exclude else R.string.sessions_search_no_results,
+                query,
+            ),
             style = MaterialTheme.typography.titleMedium,
         )
         Spacer(modifier = Modifier.size(8.dp))
@@ -2502,6 +2560,37 @@ internal fun ContentSearchNotice(text: String, tag: String) {
             color = MaterialTheme.hapi.hint,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 32.dp),
         )
+    }
+}
+
+/**
+ * The scratchlist lens's status line (web `SessionList.tsx:3826–3841`): one
+ * quiet centered line while the read runs, and the same line with the retry
+ * the failure offers. Live for assistive technology: the lens changing what
+ * the list holds is worth saying without a tap.
+ */
+@Composable
+internal fun ScratchlistNotice(text: String, tag: String, onRetry: (() -> Unit)? = null) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 32.dp)
+            .testTag(tag)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+            textAlign = TextAlign.Center,
+        )
+        if (onRetry != null) {
+            TextButton(onClick = onRetry, modifier = Modifier.testTag("session-scratchlist-retry")) {
+                Text(stringResource(R.string.sessions_filter_retry), fontWeight = FontWeight.SemiBold)
+            }
+        }
     }
 }
 

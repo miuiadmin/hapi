@@ -155,6 +155,8 @@
     <string name="settings_display_keep_unread_description">В раскрытом проекте непрочитанные сессии видны сверх лимита предпросмотра. Свёрнутый проект скрывает все строки.</string>
     <string name="settings_display_compact_rows">Компактные строки</string>
     <string name="settings_display_compact_rows_description">Меньшие иконки и плотнее строки, без подзаголовка проекта</string>
+    <string name="settings_display_smooth_indicators">Плавная анимация списка</string>
+    <string name="settings_display_smooth_indicators_description">Добавляет промежуточные кадры анимации индикатора активности и пульсирующих точек между редкими обновлениями (композиция на GPU; отключите для максимальной экономии энергии).</string>
     <string name="settings_display_show_presence_badge">Значок статуса на иконке</string>
     <string name="settings_display_show_presence_badge_description">Показывать значок статуса (работает/ожидает/остановлена) в углу иконки</string>
     <string name="settings_display_eager_loading">Упреждающая загрузка</string>
@@ -453,6 +455,15 @@
     <string name="settings_models_machine_relay_ok">Релей активен</string>
     <string name="settings_models_machine_relay_down">Релей отключён</string>
     <string name="settings_models_machine_action_failed">Не удалось связаться с машиной.</string>
+    <string name="settings_models_flavor_claude">Claude Code</string>
+    <string name="settings_models_flavor_dsh">DSH</string>
+    <string name="settings_models_agent_status_managed">Готово</string>
+    <string name="settings_models_agent_status_routes">Готово · со своими маршрутами</string>
+    <string name="settings_models_agent_status_legacy">Свои настройки</string>
+    <string name="settings_models_agent_status_unconfigured">На этой машине не настроено</string>
+    <string name="settings_models_agent_status_unsupported">На этой машине недоступно</string>
+    <string name="settings_models_agent_status_old_runner">нужно обновить hapi</string>
+    <string name="settings_models_agent_status_not_collected">Ещё не прочитано</string>
     <string name="settings_models_collect_all">Перечитать все машины</string>
     <string name="settings_models_collecting_all">Чтение…</string>
     <string name="settings_models_collect_all_failed">Перечитать машины не удалось</string>
@@ -561,7 +572,17 @@
     <string name="sessions_section_pinned">Закреплённые</string>
     <string name="sessions_section_sessions">Сессии</string>
     <string name="sessions_filter_all">Все</string>
+    <string name="sessions_filter_loading_scratchlist">Загрузка сессий с черновиками…</string>
+    <string name="sessions_filter_error_scratchlist">Не удалось загрузить сессии с черновиками.</string>
+    <string name="sessions_filter_retry">Повторить</string>
     <string name="sessions_filter_unknown_machine">Неизвестная машина</string>
+    <string name="sessions_machine_health_load">Нагрузка (1м) %1$s</string>
+    <string name="sessions_machine_health_disk">Диск %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_uptime">работает %1$s</string>
+    <string name="sessions_machine_health_status_healthy">В норме — есть место для новых агентов</string>
+    <string name="sessions_machine_health_status_elevated">Повышенная — новые агенты могут работать медленнее</string>
+    <string name="sessions_machine_health_status_high">Высокая нагрузка — лучше не запускать здесь новые</string>
+    <string name="sessions_machine_health_status_unknown">Метрики недоступны</string>
     <string name="sessions_offline_banner">Офлайн — показаны кешированные сессии</string>
     <string name="sessions_status_connecting">Подключение…</string>
     <string name="sessions_status_reconnecting">Переподключение…</string>
@@ -617,6 +638,10 @@
     <string name="sessions_search_close">Закрыть поиск</string>
     <string name="sessions_search_no_results">Нет сессий, подходящих под запрос «%1$s»</string>
     <string name="sessions_search_no_results_hint">Попробуйте другой запрос или очистите поиск.</string>
+    <string name="sessions_search_no_results_exclude">После исключения «%1$s» сессий не осталось</string>
+    <string name="sessions_search_scope_default">Обычный поиск</string>
+    <string name="sessions_search_scope_exclude">Исключить совпадения</string>
+    <string name="sessions_search_scope_toggle">Область поиска</string>
     <!-- web `sessions.search.scope.*` / `sessions.search.content.*` -->
     <string name="sessions_search_scope_metadata">Сведения о сессии</string>
     <string name="sessions_search_scope_content">Текст сообщений</string>

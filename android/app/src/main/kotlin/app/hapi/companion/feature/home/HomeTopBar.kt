@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -42,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -65,6 +67,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.HomeConnectionStatus
+import app.hapi.companion.feature.sessions.SessionSearchMatchMode
 import app.hapi.companion.feature.sessions.SessionSearchMode
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiMotion
@@ -93,6 +96,14 @@ internal fun HomeTopBar(
     /** Which pool the query searches (web's scope toggle); null-safe default keeps old callers. */
     searchMode: SessionSearchMode = SessionSearchMode.METADATA,
     onSearchModeChange: (SessionSearchMode) -> Unit = {},
+    /**
+     * How the metadata search treats a matching row (web's `searchMatchMode`):
+     * the rows its words name, or every row but them. The leading menu beside
+     * the scope endcap offers the two; it shows only while the metadata scope
+     * is in effect, as on web, and hides when [onSearchMatchModeChange] is null.
+     */
+    searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
+    onSearchMatchModeChange: ((SessionSearchMatchMode) -> Unit)? = null,
     /** Whether the content scope exists here at all (null gateway hides the toggle). */
     contentSearchAvailable: Boolean = false,
     onCloseSearch: () -> Unit,
@@ -164,6 +175,8 @@ internal fun HomeTopBar(
                 onClose = closeSearch,
                 searchMode = searchMode,
                 onSearchModeChange = onSearchModeChange,
+                searchMatchMode = searchMatchMode,
+                onSearchMatchModeChange = onSearchMatchModeChange,
                 contentSearchAvailable = contentSearchAvailable,
             )
         } else {
@@ -389,6 +402,8 @@ private fun HomeSearchField(
     onClose: () -> Unit,
     searchMode: SessionSearchMode = SessionSearchMode.METADATA,
     onSearchModeChange: (SessionSearchMode) -> Unit = {},
+    searchMatchMode: SessionSearchMatchMode = SessionSearchMatchMode.DEFAULT,
+    onSearchMatchModeChange: ((SessionSearchMatchMode) -> Unit)? = null,
     contentSearchAvailable: Boolean = false,
 ) {
     val focusRequester = remember { FocusRequester() }
@@ -434,6 +449,12 @@ private fun HomeSearchField(
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 4.dp, end = 12.dp).size(20.dp),
             )
+        }
+        // The include/exclude choice (web `renderSearchMatchMode`) belongs to
+        // the metadata scope: a content search's rows come from the hub, and
+        // the web hides the control there too.
+        if (onSearchMatchModeChange != null && searchMode == SessionSearchMode.METADATA) {
+            SearchMatchModeButton(searchMatchMode, onSearchMatchModeChange)
         }
         BasicTextField(
             value = field,
@@ -525,6 +546,78 @@ private fun SearchScopeLeadingButton(
             tint = if (contentMode) tokens.link else MaterialTheme.hapi.hint,
             modifier = Modifier.size(20.dp),
         )
+    }
+}
+
+/**
+ * The search's include/exclude choice (web `renderSearchMatchMode`,
+ * `SessionList.tsx`): the word of the mode in effect beside a chevron, in the
+ * hint color — the link color, with a tinted fill, while the query excludes
+ * its matches (the web's pressed-in look) — opening the two choices as a menu.
+ * [SessionSearchMatchMode.EXCLUDE] inverts only the metadata match; the
+ * request and the rows are otherwise the list's own.
+ */
+@Composable
+private fun SearchMatchModeButton(
+    mode: SessionSearchMatchMode,
+    onSelect: (SessionSearchMatchMode) -> Unit,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val tokens = MaterialTheme.hapiTokens
+    val excluding = mode == SessionSearchMatchMode.EXCLUDE
+    val label = stringResource(
+        if (excluding) R.string.sessions_search_scope_exclude else R.string.sessions_search_scope_default,
+    )
+    val hint = stringResource(R.string.sessions_search_scope_toggle)
+    Box {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .then(if (excluding) Modifier.background(tokens.subtleBg) else Modifier)
+                .clickable { open = true }
+                .padding(horizontal = 6.dp)
+                .testTag("home-search-match-mode")
+                .semantics {
+                    contentDescription = "$hint. $label"
+                    selected = excluding
+                },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (excluding) tokens.link else MaterialTheme.hapi.hint,
+                maxLines = 1,
+            )
+            Icon(
+                HapiIcons.ChevronDown,
+                contentDescription = null,
+                tint = if (excluding) tokens.link else MaterialTheme.hapi.hint,
+                modifier = Modifier.size(14.dp).rotate(if (open) 180f else 0f),
+            )
+        }
+        HapiDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            HapiMenuItem(
+                text = { Text(stringResource(R.string.sessions_search_scope_default)) },
+                checked = mode == SessionSearchMatchMode.DEFAULT,
+                onClick = {
+                    open = false
+                    onSelect(SessionSearchMatchMode.DEFAULT)
+                },
+                modifier = Modifier.testTag("home-search-match-default"),
+            )
+            HapiMenuItem(
+                text = { Text(stringResource(R.string.sessions_search_scope_exclude)) },
+                checked = excluding,
+                onClick = {
+                    open = false
+                    onSelect(SessionSearchMatchMode.EXCLUDE)
+                },
+                modifier = Modifier.testTag("home-search-match-exclude"),
+            )
+        }
     }
 }
 

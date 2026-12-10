@@ -6,6 +6,7 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -90,6 +91,29 @@ class DataStoreDisplayPrefsTest {
             assertEquals(expected, prefs.settings.first())
         } finally {
             secondScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun `smooth indicators default on and only their off state is stored`() = runTest {
+        val scope = newScope()
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(scope = scope) { storeFile("smooth") }
+            val prefs = DataStoreDisplayPrefs(dataStore)
+            // Web `isIndicatorSmoothingEnabled`: on unless the key says "false".
+            assertTrue(prefs.settings.first().smoothIndicators)
+            assertNull(dataStore.data.first()[DataStoreDisplayPrefs.SMOOTH_LIST_INDICATORS_KEY])
+
+            prefs.update { it.copy(smoothIndicators = false) }
+            assertFalse(prefs.settings.first().smoothIndicators)
+            assertEquals(false, dataStore.data.first()[DataStoreDisplayPrefs.SMOOTH_LIST_INDICATORS_KEY])
+
+            // Back on writes the default by removing the key, like the web's localStorage.
+            prefs.update { it.copy(smoothIndicators = true) }
+            assertTrue(prefs.settings.first().smoothIndicators)
+            assertNull(dataStore.data.first()[DataStoreDisplayPrefs.SMOOTH_LIST_INDICATORS_KEY])
+        } finally {
+            scope.coroutineContext[Job]?.cancelAndJoin()
         }
     }
 

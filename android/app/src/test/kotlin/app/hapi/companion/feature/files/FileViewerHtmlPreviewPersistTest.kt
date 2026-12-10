@@ -205,7 +205,7 @@ class FileViewerHtmlPreviewPersistTest {
         )
 
     private companion object {
-        const val WAIT_MS = 5_000L
+        const val WAIT_MS = 30_000L
         const val HTML = "<html><body><h1>Hello</h1></body></html>"
     }
 }

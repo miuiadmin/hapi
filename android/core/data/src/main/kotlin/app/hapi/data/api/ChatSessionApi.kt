@@ -126,9 +126,11 @@ interface AttachmentUploadApi {
  * and [AttachmentUploadApi] for the composer attachment flow (B-M3f); the
  * model-error bridge, the running Copilot / Kimi session's catalogs and the
  * agy pick-with-effort ride on it through [ModelErrorApi],
- * [SessionModelCatalogsApi] and [ModelEffortSwitchApi].
+ * [SessionModelCatalogsApi] and [ModelEffortSwitchApi], and the sheet's two
+ * numbered modes plus Pi's provider-qualified pick through
+ * [SessionConfigModesApi].
  */
-interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi, ModelErrorApi, SessionModelCatalogsApi, ModelEffortSwitchApi {
+interface ChatSessionApi : MessagesApi, AttachmentUploadApi, AbortedSendApi, ModelErrorApi, SessionModelCatalogsApi, ModelEffortSwitchApi, SessionConfigModesApi {
     /** The page's own cancel; an implementation that cannot tell it from the user's sends the same request. */
     override suspend fun cancelMessageOfThePage(sessionId: String, messageId: String): CancelMessageResponse =
         cancelMessage(sessionId, messageId)
@@ -422,5 +424,36 @@ interface ModelEffortSwitchApi {
     /** `POST /api/sessions/:id/model` `{model, effort}` — the hub takes `effort` for agy (and claude); [effort] null clears it. */
     suspend fun setModelAndEffort(sessionId: String, model: String?, effort: String?) {
         throw UnsupportedOperationException("setModelAndEffort not wired")
+    }
+}
+
+/**
+ * The running session's two numbered modes (codex collaboration, copilot
+ * agent) and Pi's provider-qualified model pick — the settings sheet's
+ * remaining posts (web `handleCollaborationModeChange`,
+ * `handleCopilotAgentModeChange`, and `handleModelChange({provider, modelId})`).
+ * Kept apart from [ChatSessionApi] so a chat fake carries none of them; a
+ * stand-in that cannot take one says so with [UnsupportedOperationException]
+ * (the [ChatSessionApi.branchConversation] precedent), which the sheet's
+ * caller treats like any failed change.
+ */
+interface SessionConfigModesApi {
+    /**
+     * `POST /api/sessions/:id/model` `{model: {provider, modelId}}` — Pi's
+     * pick. A bare model id cannot be resolved to a provider by the runner,
+     * so the pair always goes together.
+     */
+    suspend fun setPiModel(sessionId: String, provider: String, modelId: String) {
+        throw UnsupportedOperationException("setPiModel not wired")
+    }
+
+    /** `POST /api/sessions/:id/collaboration-mode` (codex) — `'default' | 'plan'`. */
+    suspend fun setCollaborationMode(sessionId: String, mode: String) {
+        throw UnsupportedOperationException("setCollaborationMode not wired")
+    }
+
+    /** `POST /api/sessions/:id/copilot-agent-mode` (copilot) — `'interactive' | 'plan' | 'autopilot'`. */
+    suspend fun setCopilotAgentMode(sessionId: String, mode: String) {
+        throw UnsupportedOperationException("setCopilotAgentMode not wired")
     }
 }

@@ -30,8 +30,9 @@ import app.hapi.protocol.wire.PiSelectedModelRef
  *   '' meaning "Provider default");
  * - hermes: reasoning effort always (the same option with the fuller fixed
  *   none…ultra preset set, 'default' meaning "Provider default");
- * - pi: thinking levels only while the selected model is resolved and
- *   `reasoning != false`;
+ * - pi: model rows from the session's own catalog (one heading per
+ *   provider, which the pick is sent with) plus thinking levels only while
+ *   the selected model is resolved and `reasoning != false`;
  * - cursor: variant rows (exact wire ids) while the current base has >1
  *   variants.
  */
@@ -238,6 +239,48 @@ object SessionConfigSections {
     fun piSelectedModel(models: List<PiModelSummary>, model: String?, ref: PiSelectedModelRef?): PiModelSummary? {
         if (ref != null) return models.firstOrNull { it.provider == ref.provider && it.modelId == ref.modelId }
         return model?.let { selected -> models.firstOrNull { it.modelId == selected } }
+    }
+
+    /**
+     * `formatProviderLabel` (`piModelGroups.ts`): the provider as a heading —
+     * its first letter capitalised and the rest as it is; a row that names no
+     * provider (`''`/`unknown`) sits under "Other".
+     */
+    fun piProviderLabel(provider: String?): String {
+        val raw = provider?.trim().orEmpty()
+        if (raw.isEmpty() || raw == "unknown") return "Other"
+        return raw.replaceFirstChar { it.uppercaseChar() }
+    }
+
+    /**
+     * Pi's rows (`piModelGroups` + `HappyComposer`'s row list): the catalog's
+     * models grouped by provider — each provider's models under its label, in
+     * the catalog's order, the providers in the order they first appear — with
+     * [group] as the heading and the raw provider in [sourceId], since the
+     * pick posts the pair. Hidden (null) while the catalog is empty or failed:
+     * the web never falls back to the generic synthesized list, which would
+     * post a bare id the Pi runner cannot resolve.
+     *
+     * [selected] marks one row — the provider-qualified match. With none (the
+     * catalog does not know the session's model) no row is marked and the
+     * sheet falls back to comparing the bare modelId, as the web does.
+     */
+    fun piModelOptions(models: List<PiModelSummary>?, selected: PiModelSummary?): List<CatalogOption>? {
+        if (models.isNullOrEmpty()) return null
+        val providerOrder = models.map { it.provider.trim() }.distinct()
+        return providerOrder.flatMap { provider ->
+            models.filter { it.provider.trim() == provider }.map { model ->
+                CatalogOption(
+                    value = model.modelId,
+                    label = model.name?.takeIf { it.isNotBlank() } ?: model.modelId,
+                    group = piProviderLabel(provider),
+                    sourceId = provider,
+                    isCurrent = selected != null &&
+                        selected.provider == model.provider &&
+                        selected.modelId == model.modelId,
+                )
+            }
+        }
     }
 
     /**

@@ -86,6 +86,10 @@ fun HomeScreen(
                 // the mode rides in uiState, switching keeps the query text.
                 searchMode = state.searchMode,
                 onSearchModeChange = viewModel::setSearchMode,
+                // Include/exclude for the metadata search (web `searchMatchMode`):
+                // the leading menu beside the scope endcap.
+                searchMatchMode = state.searchMatchMode,
+                onSearchMatchModeChange = viewModel::setSearchMatchMode,
                 contentSearchAvailable = viewModel.contentSearchAvailable,
                 onCloseSearch = {
                     viewModel.setSearchQuery("")

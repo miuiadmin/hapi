@@ -35,6 +35,8 @@ import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.catalog.CatalogOption
+import app.hapi.protocol.catalog.CodexCollaborationMode
+import app.hapi.protocol.catalog.CopilotAgentMode
 import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
@@ -68,6 +70,12 @@ fun SessionConfigSheet(
      * settings on the tap), so the screen closes this sheet first.
      */
     onShowMoreModels: (() -> Unit)? = null,
+    /** Pi's pick (web `handleModelChange({provider, modelId})`): the pair the runner resolves. */
+    onSetPiModel: (provider: String, modelId: String) -> Unit = { _, _ -> },
+    /** Codex collaboration mode (web `onCollaborationModeChange`). */
+    onSetCollaborationMode: (CodexCollaborationMode) -> Unit = {},
+    /** Copilot agent mode (web `onCopilotAgentModeChange`). */
+    onSetCopilotAgentMode: (CopilotAgentMode) -> Unit = {},
 ) {
     // Re-run on flavor change: a reopened session of another flavor must fetch
     // its own catalogs ([ChatViewModel.loadModelOptions] dedupes per flavor).
@@ -83,6 +91,9 @@ fun SessionConfigSheet(
             onSetServiceTier = onSetServiceTier,
             onSwitchToRemote = onSwitchToRemote,
             onShowMoreModels = onShowMoreModels,
+            onSetPiModel = onSetPiModel,
+            onSetCollaborationMode = onSetCollaborationMode,
+            onSetCopilotAgentMode = onSetCopilotAgentMode,
         )
     }
 }
@@ -99,6 +110,12 @@ internal fun SessionConfigSheetContent(
     onSwitchToRemote: (() -> Unit)? = null,
     /** Web `onShowMoreModels`; null ⇒ no "Show more models…" row. */
     onShowMoreModels: (() -> Unit)? = null,
+    /** Pi's pick, the provider and the model together (web `handleModelChange`). */
+    onSetPiModel: (provider: String, modelId: String) -> Unit = { _, _ -> },
+    /** Codex collaboration mode (web `onCollaborationModeChange`). */
+    onSetCollaborationMode: (CodexCollaborationMode) -> Unit = {},
+    /** Copilot agent mode (web `onCopilotAgentModeChange`). */
+    onSetCopilotAgentMode: (CopilotAgentMode) -> Unit = {},
 ) {
     val context = LocalContext.current
     Column(
@@ -228,7 +245,18 @@ internal fun SessionConfigSheetContent(
                     pickEnabled = { option -> option.enabled && config.modelChangeEnabled },
                     // Why a row the machine cannot use is greyed out, in the page's words.
                     disabledReason = { option -> modelUnavailableReason(context, option.unavailableReason) },
-                    onPick = { option -> onSetModel(option.value) },
+                    onPick = { option ->
+                        // Pi's rows carry the provider that sits beside them as their
+                        // heading ([CatalogOption.sourceId]): the pick posts the pair,
+                        // since a bare id cannot be resolved by the runner.
+                        val provider = option.sourceId
+                        val modelId = option.value
+                        if (config.flavor == "pi" && provider != null && modelId != null) {
+                            onSetPiModel(provider, modelId)
+                        } else {
+                            onSetModel(modelId)
+                        }
+                    },
                     gatewayReason = { code -> modelUnavailableReason(context, code) },
                 )
                 // Web: the list's last row, over a hairline, in the link colour —
@@ -294,6 +322,37 @@ internal fun SessionConfigSheetContent(
                 selected = displayedTier == "fast",
                 onClick = { onSetServiceTier("fast") },
             )
+        }
+
+        // Web `showCollaborationSettings` / `showCopilotAgentModeSettings`: the
+        // rows exist for one flavor each, and only while the session is running
+        // and not driven from a local terminal (SessionChat.tsx:3158-3170
+        // withholds the callback otherwise, and a withheld callback hides the
+        // section — a POST would be refused 409).
+        val modesWritable = config.active && !config.controlledByUser
+        if (modesWritable && config.flavor == "codex") {
+            SectionTitle(stringResource(R.string.chat_config_collaboration_mode))
+            val current = CodexCollaborationMode.fromWireId(config.collaborationMode) ?: CodexCollaborationMode.Default
+            CodexCollaborationMode.entries.forEach { mode ->
+                OptionRow(
+                    label = mode.label,
+                    selected = mode == current,
+                    onClick = { onSetCollaborationMode(mode) },
+                    modifier = Modifier.testTag("chat-config-collaboration-${mode.wireId}"),
+                )
+            }
+        }
+        if (modesWritable && config.flavor == "copilot") {
+            SectionTitle(stringResource(R.string.chat_config_copilot_agent_mode))
+            val current = CopilotAgentMode.normalize(config.copilotAgentMode)
+            CopilotAgentMode.entries.forEach { mode ->
+                OptionRow(
+                    label = mode.label,
+                    selected = mode == current,
+                    onClick = { onSetCopilotAgentMode(mode) },
+                    modifier = Modifier.testTag("chat-config-agent-mode-${mode.wireId}"),
+                )
+            }
         }
     }
 }

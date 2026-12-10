@@ -156,6 +156,8 @@
     <string name="settings_display_keep_unread_description">Show unread sessions beyond the preview limit in expanded projects. Closed projects hide every session.</string>
     <string name="settings_display_compact_rows">Compact rows</string>
     <string name="settings_display_compact_rows_description">Smaller icons and tighter row spacing, no project subtitle line</string>
+    <string name="settings_display_smooth_indicators">Smooth list animations</string>
+    <string name="settings_display_smooth_indicators_description">Fill in frames between the low-rate ticker steps for the activity spinner and breathing dots (GPU-composited; off gives the strictest power saving)</string>
     <string name="settings_display_show_presence_badge">Presence badge on avatar</string>
     <string name="settings_display_show_presence_badge_description">Presence badge on the session icon corner (working/waiting/stopped)</string>
     <string name="settings_display_eager_loading">Eager loading</string>
@@ -457,6 +459,15 @@
     <string name="settings_models_machine_relay_ok">Relay up</string>
     <string name="settings_models_machine_relay_down">Relay down</string>
     <string name="settings_models_machine_action_failed">Could not reach the machine.</string>
+    <string name="settings_models_flavor_claude">Claude Code</string>
+    <string name="settings_models_flavor_dsh">DSH</string>
+    <string name="settings_models_agent_status_managed">Ready</string>
+    <string name="settings_models_agent_status_routes">Ready, with its own routes</string>
+    <string name="settings_models_agent_status_legacy">Keeps its own setup</string>
+    <string name="settings_models_agent_status_unconfigured">Not set up on this machine</string>
+    <string name="settings_models_agent_status_unsupported">Not available on this machine</string>
+    <string name="settings_models_agent_status_old_runner">hapi needs an update</string>
+    <string name="settings_models_agent_status_not_collected">Not read yet</string>
     <string name="settings_models_collect_all">Read all machines again</string>
     <string name="settings_models_collecting_all">Reading…</string>
     <string name="settings_models_collect_all_failed">Reading the machines again did not work</string>
@@ -563,7 +574,17 @@
     <string name="sessions_section_pinned">Pinned</string>
     <string name="sessions_section_sessions">Sessions</string>
     <string name="sessions_filter_all">All</string>
+    <string name="sessions_filter_loading_scratchlist">Loading scratchlist sessions…</string>
+    <string name="sessions_filter_error_scratchlist">Unable to load scratchlist sessions.</string>
+    <string name="sessions_filter_retry">Retry</string>
     <string name="sessions_filter_unknown_machine">Unknown machine</string>
+    <string name="sessions_machine_health_load">Load (1m) %1$s</string>
+    <string name="sessions_machine_health_disk">Disk %1$s / %2$s · %3$d%%</string>
+    <string name="sessions_machine_health_uptime">up %1$s</string>
+    <string name="sessions_machine_health_status_healthy">Healthy — room for more agents</string>
+    <string name="sessions_machine_health_status_elevated">Elevated — new agents may run slower</string>
+    <string name="sessions_machine_health_status_high">High pressure — avoid spawning more here</string>
+    <string name="sessions_machine_health_status_unknown">Metrics unavailable</string>
     <string name="sessions_offline_banner">Offline — showing cached sessions</string>
     <string name="sessions_status_connecting">Connecting…</string>
     <string name="sessions_status_reconnecting">Reconnecting…</string>
@@ -619,6 +640,10 @@
     <string name="sessions_search_close">Close search</string>
     <string name="sessions_search_no_results">No sessions matching “%1$s”</string>
     <string name="sessions_search_no_results_hint">Try another term, or clear the search.</string>
+    <string name="sessions_search_no_results_exclude">No sessions left after excluding “%1$s”</string>
+    <string name="sessions_search_scope_default">Default</string>
+    <string name="sessions_search_scope_exclude">Exclude</string>
+    <string name="sessions_search_scope_toggle">Search scope</string>
     <!-- web `sessions.search.scope.*` / `sessions.search.content.*` -->
     <string name="sessions_search_scope_metadata">Session details</string>
     <string name="sessions_search_scope_content">Message text</string>

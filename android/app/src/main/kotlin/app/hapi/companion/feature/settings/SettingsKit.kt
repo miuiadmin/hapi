@@ -93,6 +93,12 @@ internal val LocalWideSettings = staticCompositionLocalOf { false }
  * One settings page: the [SettingsHeader] over the web's content column —
  * 12px in on the left, 10px on the right, 16px above and below, 20px between
  * its blocks (`max-w-[720px] space-y-5 pl-3 pr-[10px] py-4`).
+ *
+ * The page's title is its heading wherever the layout puts it: the header's own
+ * on a phone ([SettingsHeader] → [HapiPageHeader]), this column's first line in
+ * the wide settings hub, which has no per-page header. It is drawn once either
+ * way — dropping the `wide` test on this line would print the title twice under
+ * the header.
  */
 @Composable
 internal fun SettingsPage(
@@ -117,11 +123,27 @@ internal fun SettingsPage(
                 .padding(start = 12.dp, end = 10.dp, top = 16.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
-            if (wide) Text(title, style = MaterialTheme.typography.titleLarge, color = tokens.fg, modifier = Modifier.semantics { heading() })
+            if (wide) SettingsPageTitle(title)
             if (description != null) SettingsDescription(description)
             content()
         }
     }
+}
+
+/**
+ * The wide hub's page title: the web's `text-lg` line, and the page's heading
+ * (`markdown-text.tsx`'s `h1` order — a reader can jump to where the page
+ * starts). The phone layout's title is a heading too, through [HapiPageHeader],
+ * so a page reads the same whichever layout draws it.
+ */
+@Composable
+internal fun SettingsPageTitle(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleLarge,
+        color = MaterialTheme.hapiTokens.fg,
+        modifier = Modifier.semantics { heading() },
+    )
 }
 
 /**

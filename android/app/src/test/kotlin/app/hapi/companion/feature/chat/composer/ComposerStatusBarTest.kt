@@ -7,6 +7,13 @@ import app.hapi.companion.feature.chat.ContextUsageWarning
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModeTone
 import app.hapi.protocol.catalog.PermissionModes
+import app.hapi.protocol.wire.AgentStateRequest
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -158,4 +165,101 @@ class ComposerStatusBarTest {
     }
 
     private fun Color.toArgbInt(): Int = toArgb()
+
+    // ------------------------------------------------------ pending requests --
+
+    private fun request(
+        tool: String,
+        createdAt: Long? = null,
+        arguments: JsonElement = JsonNull,
+    ) = AgentStateRequest(tool = tool, arguments = arguments, createdAt = createdAt)
+
+    @Test fun thePendingRowsComeOldestFirstWithTheIdAsTheTieBreak() {
+        val targets = pendingRequestTargets(
+            mapOf(
+                "b-request" to request("Bash", createdAt = 20),
+                "a-request" to request("Edit", createdAt = 20),
+                "oldest" to request("Write", createdAt = 5),
+                "undated" to request("Read"),
+            ),
+        )
+        assertEquals(listOf("undated", "oldest", "a-request", "b-request"), targets.map { it.id })
+    }
+
+    @Test fun aQuestionRowSaysWhatWasAskedAndHowManyFollowIt() {
+        val questions = buildJsonObject {
+            putJsonArray("questions") {
+                addJsonObject { put("question", "Which branch?") }
+                addJsonObject { put("prompt", "And the tag?") }
+                addJsonObject { put("header", "Notes") }
+            }
+        }
+        val row = pendingRequestTargets(mapOf("q" to request("AskUserQuestion", arguments = questions))).single()
+        assertEquals("input", row.kind)
+        assertEquals("Which branch?", row.detail)
+        // The two questions after the first are counted, and said as "+N more" on the line.
+        assertEquals(2, row.moreCount)
+
+        // A flat `question`, a `prompt` and a bare `header` answer in that order.
+        assertEquals(
+            "Flat?",
+            pendingRequestTargets(mapOf("q" to request("request_user_input", arguments = buildJsonObject { put("question", "Flat?") })))
+                .single().detail,
+        )
+        assertEquals(
+            "Headed",
+            pendingRequestTargets(
+                mapOf(
+                    "q" to request(
+                        "ExitPlanMode",
+                        arguments = buildJsonObject { putJsonArray("questions") { addJsonObject { put("header", "Headed") } } },
+                    ),
+                ),
+            ).single().detail,
+        )
+        // A question with nothing readable in it says its tool rather than a blank line.
+        val blank = pendingRequestTargets(mapOf("q" to request("AskUserQuestion", arguments = buildJsonObject {}))).single()
+        assertEquals("AskUserQuestion", blank.detail)
+        assertEquals(0, blank.moreCount)
+    }
+
+    @Test fun aPermissionRowSaysWhatItWouldActOnThenItsTool() {
+        fun detail(tool: String, arguments: JsonElement) =
+            pendingRequestTargets(mapOf("p" to request(tool, arguments = arguments))).single()
+
+        val command = detail("Bash", buildJsonObject { put("command", "pnpm test") })
+        assertEquals("permission", command.kind)
+        assertEquals("pnpm test", command.detail)
+        assertEquals(0, command.moreCount)
+        // `description` after a blank `command`, then `path`/`file_path`, then the tool's own name.
+        assertEquals(
+            "Run the tests",
+            detail("Bash", buildJsonObject {
+                put("command", "  ")
+                put("description", "Run the tests")
+            }).detail,
+        )
+        assertEquals("/repo/app", detail("Edit", buildJsonObject { put("file_path", "/repo/app") }).detail)
+        assertEquals("Write", detail("Write", buildJsonObject {}).detail)
+        assertEquals("Mystery", detail("Mystery", JsonNull).detail)
+    }
+
+    @Test fun noRequestsMeansNoRows() {
+        assertEquals(emptyList(), pendingRequestTargets(null))
+        assertEquals(emptyList(), pendingRequestTargets(emptyMap()))
+    }
+
+    @Test fun theModeLabelIsTheOneTheWebShowsInBlue() {
+        // Codex says its mode only in plan; copilot says any but interactive.
+        assertEquals("Plan", modeStatusLabel("codex", "plan", null))
+        assertNull(modeStatusLabel("codex", "default", null))
+        assertNull(modeStatusLabel("codex", null, null))
+        assertEquals("Autopilot", modeStatusLabel("copilot", "default", "autopilot"))
+        assertEquals("Plan", modeStatusLabel("copilot", "default", "plan"))
+        assertNull(modeStatusLabel("copilot", "default", "interactive"))
+        assertNull(modeStatusLabel("copilot", "default", null))
+        // Each flavor speaks only for its own field.
+        assertNull(modeStatusLabel("claude", "plan", "autopilot"))
+        assertNull(modeStatusLabel(null, "plan", "autopilot"))
+    }
 }
