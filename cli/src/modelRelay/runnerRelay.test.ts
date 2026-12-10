@@ -1230,6 +1230,43 @@ describe('startRunnerRelay', () => {
         })
 
     describe('open', () => {
+        it('calls an Anthropic-compatible gateway whose address was written `…/v1` at the address without that end — the frame\'s path brings `/v1` itself — with the key the machine holds under either address', async () => {
+            const gw = await startGateway((req, res) => {
+                res.writeHead(200, { 'content-type': 'application/json' })
+                res.end(JSON.stringify({ ok: true, path: req.url }))
+            })
+            // What a tool that configures every protocol alike wrote on the machine: the Anthropic-compatible route at `…/v1`, its key held
+            // under the address its calls are sent to (see `heldKeysOf`).
+            const written = `${gw.baseUrl}/v1`
+            const keys = keyStore([dshKey(gw.baseUrl, 'sk-anthropic-v1')])
+            const { socket } = startRelay(keys)
+            socket.open()
+            const body = JSON.stringify({ model: 'glm-5.4', max_tokens: 8 })
+            const call = (id: number, source: ReturnType<typeof gateway>) => {
+                socket.receiveText(JSON.stringify({ t: 'open', id, session: 'sess-1', tokenHash: 'hash-1', source, method: 'POST', path: '/v1/messages', headers: { 'content-type': 'application/json' }, bodyBytes: new TextEncoder().encode(body).byteLength, authStyle: 'x-api-key' }))
+                socket.receiveBinary(bodyFrame(id, body))
+            }
+            // The gateway as the hub names it in its record, and as the catalog writes the route: the key is found both ways.
+            for (const [index, gatewayBase] of [written, gw.baseUrl].entries()) {
+                const source = gateway(`src_${index === 0 ? 'aaaaaaaa' : 'bbbbbbbb'}`, 'dsh', 'anthropic-messages', gatewayBase)
+                socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [source] }))
+                await waitForAudit('session-admitted')
+                call(index + 1, source)
+                expect(await waitForEndOf(socket, index + 1)).toEqual({ t: 'end', id: index + 1 })
+            }
+            // Asked once for `/v1/messages`: never `/v1/v1/messages`, which such a gateway answers "Invalid URL" to.
+            expect(gw.seen.map((seen) => [seen.url, seen.xApiKey])).toEqual([['/v1/messages', 'sk-anthropic-v1'], ['/v1/messages', 'sk-anthropic-v1']])
+            // A route of another protocol at `…/v1` is called as written.
+            const openaiAtV1 = gateway('src_cccccccc', 'dsh', 'openai-responses', written)
+            keys.state.held = [...keys.state.held, dshKey(written, 'sk-openai-v1', 'openai-responses')]
+            socket.receiveText(JSON.stringify({ t: 'register', session: 'sess-1', tokenHash: 'hash-1', sources: [openaiAtV1] }))
+            await waitForAudit('session-admitted')
+            socket.receiveText(JSON.stringify({ t: 'open', id: 3, session: 'sess-1', tokenHash: 'hash-1', source: openaiAtV1, method: 'POST', path: '/responses', headers: { 'content-type': 'application/json' }, bodyBytes: 2, authStyle: 'bearer' }))
+            socket.receiveBinary(bodyFrame(3, '{}'))
+            expect(await waitForEndOf(socket, 3)).toEqual({ t: 'end', id: 3 })
+            expect(gw.seen[2]).toMatchObject({ url: '/v1/responses', authorization: 'Bearer sk-openai-v1' })
+        })
+
         it('makes the call to the gateway itself with the machine\'s key in the place the caller\'s protocol keeps it, and streams the gateway\'s answer back as head, data, end', async () => {
             const gw = await startGateway((req, res) => {
                 if (req.url?.startsWith('/v1/messages')) {

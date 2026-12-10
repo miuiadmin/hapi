@@ -1,4 +1,4 @@
-import {
+import { dshRouteAddress,
     MODEL_RELAY_CAP_DOWN_ZSTD,
     MODEL_RELAY_CAP_REQ_ZSTD,
     MODEL_RELAY_DATA_IDLE_TIMEOUT_MS,
@@ -510,7 +510,8 @@ export function startRunnerRelay(deps: RunnerRelayDeps): RunnerRelay {
                 ac.abort()
             }, ttfbTimeoutMs)
             ttfbTimer.unref?.()
-            const upstream = await fetchImpl(`${source.gatewayBase}${frame.path}`, {
+            // At the address the protocol asks for: an Anthropic-compatible gateway written `…/v1`, without that end (the frame's path brings `/v1`).
+            const upstream = await fetchImpl(`${source.agent === 'dsh' ? dshRouteAddress(source.gatewayBase, source.protocol) : source.gatewayBase}${frame.path}`, {
                 ...withoutTheRuntimeIdleTimer,
                 method: frame.method,
                 headers: upstreamHeaders,

@@ -474,24 +474,6 @@ describe('the relay: what it knows from the catalog, and the tokens it gives', (
         expect(await statusOf(await call(h, request(token, 'claude', WORK, MESSAGES), 'claude', WORK, MESSAGES))).toBe(200)
     })
 
-    it('tells the holder of a dsh gateway spoken with the Anthropic protocol at an address ending in `/v1` that address without the end — the SDK asks for `/v1/messages` itself; one of another protocol, and Claude Code\'s, as written', async () => {
-        const h = make()
-        const home = h.connect('m-home')
-        const dsBox = h.connect('m-ds')
-        const withEnds = catalog()
-        withEnds.sources[0] = { ...withEnds.sources[0]!, baseUrl: 'https://home.example.com/v1/' }
-        h.relay.setCatalog(withEnds)
-        const token = h.token('s1', 'm-nowhere', [[HOME, 'claude'], [HOME, 'dsh'], [WORK, 'dsh']])
-        const expectedHash = sha(token)
-        expect(said(home)).toEqual([{ t: 'register', session: 's1', tokenHash: expectedHash, sources: [
-            { id: HOME, agent: 'claude', protocol: 'anthropic-messages', gatewayBase: 'https://home.example.com/v1/' },
-            { id: HOME, agent: 'dsh', protocol: 'anthropic-messages', gatewayBase: 'https://home.example.com' },
-        ] }])
-        expect(said(dsBox)).toEqual([{ t: 'register', session: 's1', tokenHash: expectedHash, sources: [
-            { id: WORK, agent: 'dsh', protocol: 'openai-responses', gatewayBase: 'https://work.example.com/api' },
-        ] }])
-    })
-
     it('gives a session one token per set of gateways, and keeps it while it covers them and the session is not idle; a wider set gets a new one and the old ones stay good', async () => {
         const h = make({ tokenIdleMs: 60_000 })
         const home = h.connect('m-home')

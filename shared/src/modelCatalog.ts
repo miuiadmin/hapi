@@ -27,6 +27,21 @@ export const MODEL_SOURCE_ID_PATTERN = /^src_[a-z0-9]{8}$/
 export const MODEL_CATALOG_ID_PATTERN = /^m_[a-z0-9]{8}$/
 /** A route of the dsh `llm-pi-ai` plugin that stands for one catalog source. */
 export const CATALOG_DSH_ROUTE_PATTERN = /^hapi-[a-z0-9]{8}$/
+
+/**
+ * The address a dsh route to a gateway is written with, and the one the
+ * gateway's calls are sent to. The Anthropic SDK asks for `/v1/messages`
+ * itself: an address with that version segment on the end — as a tool that
+ * configures every protocol alike writes an Anthropic-compatible one
+ * (`…/v1`) — would be asked for `/v1/v1/messages`, which such a gateway
+ * answers "Invalid URL" to. It is taken off for that protocol; every other
+ * address is the one written. A gateway's own record is never changed by it
+ * (gateways are told apart by the address as written).
+ */
+export function dshRouteAddress(baseUrl: string, protocol: string | undefined): string {
+    if ((protocol ?? DSH_DEFAULT_PROTOCOL) !== 'anthropic-messages') return baseUrl
+    return baseUrl.replace(/\/v1\/*$/i, '')
+}
 export const CATALOG_DSH_KEY_ENV_PATTERN = /^HAPI_DSH_KEY_[a-z0-9]{8}$/
 
 export type ModelCatalogAgent = 'claude' | 'dsh'

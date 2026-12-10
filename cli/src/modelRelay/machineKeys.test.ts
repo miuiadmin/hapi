@@ -157,6 +157,21 @@ describe('keyFor', () => {
         expect(normalizeGatewayUrl('  not a url///  ')).toBe('not a url')
     })
 
+    it('finds the key of an Anthropic-compatible route written `…/v1` under the address without that end too — the one its calls are sent to — and keeps every other protocol\'s as written', () => {
+        const written = 'https://gw.example.com/v1/'
+        const held = heldKeysOf({ dsh: managedDsh({ routes: [ownRoute({ routeId: 'anthropic-at-v1', api: 'anthropic-messages', baseUrl: written, key: 'a-key' })] }) })
+            .filter((entry) => entry.baseUrl.includes('gw.example.com'))
+        // Held as the machine wrote it.
+        expect(held).toEqual([{ agent: 'dsh', protocol: 'anthropic-messages', baseUrl: 'https://gw.example.com/v1', value: 'a-key' }])
+        expect(keyFor(held, 'dsh', 'anthropic-messages', written)?.value).toBe('a-key')
+        expect(keyFor(held, 'dsh', 'anthropic-messages', 'https://gw.example.com')?.value).toBe('a-key')
+        // A route of another protocol is found by its address as written, and by nothing else.
+        const responses = heldKeysOf({ dsh: managedDsh({ routes: [ownRoute({ routeId: 'responses-at-v1', baseUrl: written, key: 'a-key' })] }) })
+            .filter((entry) => entry.baseUrl.includes('gw.example.com'))
+        expect(responses).toEqual([{ agent: 'dsh', protocol: 'openai-responses', baseUrl: 'https://gw.example.com/v1', value: 'a-key' }])
+        expect(keyFor(responses, 'dsh', 'openai-responses', 'https://gw.example.com')).toBeUndefined()
+    })
+
     it('finds nothing for another protocol, another agent or another gateway', () => {
         // Claude Code's key is not dsh's, even for the same gateway.
         expect(keyFor(held, 'dsh', 'anthropic-messages', 'https://gw-a.example.com')).toBeUndefined()

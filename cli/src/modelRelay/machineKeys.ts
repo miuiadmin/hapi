@@ -1,6 +1,6 @@
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { DSH_DEFAULT_PROTOCOL, DshProtocolSchema, normalizeGatewayUrl, type DshProtocol } from '@hapi/protocol/modelCatalog'
+import { DSH_DEFAULT_PROTOCOL, DshProtocolSchema, dshRouteAddress, normalizeGatewayUrl, type DshProtocol } from '@hapi/protocol/modelCatalog'
 import { readMachineSetup, type CollectModelSetupDeps, type MachineSetup } from '@/agentModelConfig/collect'
 import { envWithoutSecrets, resolveDshHome, resolveDshLaunch } from '@/agentModelConfig/dshConfig'
 import { managedDshOverlayPath } from '@/agentModelConfig/dshEnv'
@@ -62,8 +62,15 @@ export function heldKeysOf(setup: MachineSetup): HeldKey[] {
 
 /** The key this machine holds for a gateway, if it holds one. */
 export function keyFor(held: readonly HeldKey[], agent: HeldAgent, protocol: DshProtocol, baseUrl: string): HeldKey | undefined {
-    const wanted = normalizeGatewayUrl(baseUrl)
-    return held.find((entry) => entry.agent === agent && entry.protocol === protocol && entry.baseUrl === wanted)
+    // An address as written, and — for a dsh route — as its protocol asks for it (see `dshRouteAddress`): the two are one gateway.
+    const addressesOf = (address: string): string[] => {
+        const asWritten = normalizeGatewayUrl(address)
+        if (agent !== 'dsh') return [asWritten]
+        const asAsked = normalizeGatewayUrl(dshRouteAddress(address, protocol))
+        return asAsked === asWritten ? [asWritten] : [asWritten, asAsked]
+    }
+    const wanted = new Set(addressesOf(baseUrl))
+    return held.find((entry) => entry.agent === agent && entry.protocol === protocol && addressesOf(entry.baseUrl).some((address) => wanted.has(address)))
 }
 
 /**
