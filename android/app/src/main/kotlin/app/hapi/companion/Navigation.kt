@@ -2040,7 +2040,21 @@ private class ChatViewModelHolder(
             )
         },
         scope = scope,
+        // Web `registerVoiceHooksStore`: the context the connect payload and the
+        // permission tool read — the session header, the window messages and
+        // the pending requests the chat already holds.
+        contextProvider = { viewModel.voiceContextSnapshot() },
     )
+
+    init {
+        // Web `voiceHooks` from `SessionChat`'s effects: new messages, new
+        // permission requests and the ready edge flow into the live voice
+        // session as the chat's context changes. The controller diffs them and
+        // stays quiet while no voice session is up.
+        scope.launch {
+            viewModel.voiceContext.collect { voiceAssistant.onContextChanged(it) }
+        }
+    }
 
     override fun onCleared() {
         voiceAssistant.stop()

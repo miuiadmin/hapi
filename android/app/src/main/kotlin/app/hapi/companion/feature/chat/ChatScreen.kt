@@ -50,6 +50,8 @@ import app.hapi.data.sse.ConnectionFailure
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -108,8 +110,10 @@ import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
 import app.hapi.companion.feature.chat.trace.SessionOpenTraceDialog
+import app.hapi.companion.feature.chat.voice.AndroidVoiceAudioSystem
 import app.hapi.companion.feature.chat.voice.VoiceAssistantController
 import app.hapi.companion.feature.chat.voice.VoiceAssistantState
+import app.hapi.companion.feature.chat.voice.VoiceAudioRoute
 import app.hapi.companion.feature.chat.voice.VoiceStatusBar
 import app.hapi.companion.feature.settings.ChatShortcutAction
 import app.hapi.companion.feature.settings.ChatShortcuts
@@ -508,6 +512,26 @@ internal fun ChatScreen(
             }
         }
     }
+    // ------------------------------------------------------ voice call audio (P6d) --
+    // The call owns a call-shaped route for exactly as long as the session is live:
+    // MODE_IN_COMMUNICATION + loudspeaker + transient audio focus, put back afterwards.
+    val voiceSessionLive = voiceAssistantState is VoiceAssistantState.Connecting ||
+        voiceAssistantState is VoiceAssistantState.Connected
+    val voiceAudio = rememberVoiceAudioRoute(
+        live = voiceSessionLive && voiceAssistant != null,
+        // A call or another app took audio back: end the session, which closes the mic.
+        onFocusLost = { voiceAssistant?.stop() },
+    )
+    val startVoiceSession: () -> Unit = startVoice@{
+        val va = voiceAssistant ?: return@startVoice
+        // Web `useVoiceCall`: focus and route first, so a call already in progress never
+        // gets our microphone or our model's voice over the top of it.
+        if (!voiceAudio.activate()) {
+            toasts.showNotice(context.getString(R.string.chat_voice_status_failed))
+            return@startVoice
+        }
+        va.toggle(latestSessionTitle, latestSessionSubtitle)
+    }
     val scope = rememberCoroutineScope()
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -516,7 +540,7 @@ internal fun ChatScreen(
         pendingVoiceAction = null
         if (granted) {
             if (action == "assistant") {
-                voiceAssistant?.toggle(latestSessionTitle, latestSessionSubtitle)
+                startVoiceSession()
             } else {
                 dictation?.toggle()
             }
@@ -532,13 +556,23 @@ internal fun ChatScreen(
             PackageManager.PERMISSION_GRANTED
         when {
             voiceAssistantState !is VoiceAssistantState.Idle && voiceAssistantState !is VoiceAssistantState.Error -> va.stop()
-            granted -> va.toggle(latestSessionTitle, latestSessionSubtitle)
+            granted -> startVoiceSession()
             else -> {
                 pendingVoiceAction = "assistant"
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
     }
+    // Leaving the foreground (home, lock screen, another app) ends the call and hands the
+    // microphone back: no foreground service keeps it, and coming back never reopens the
+    // session — the mic is the user's until they ask for it again.
+    VoiceSessionStopOnBackground(
+        enabled = voiceSessionLive,
+        onStop = {
+            voiceAssistant?.stop()
+            voiceAudio.deactivate()
+        },
+    )
     val onDictationToggle: () -> Unit = toggle@{
         if (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null) {
             onToggleVoiceAssistant()
@@ -2297,6 +2331,64 @@ internal val LocalComposerSendError = staticCompositionLocalOf { false }
 
 /** Puts up a toast that says just this, for as long as a toast stays (as the web's toasts that have nothing under their title). */
 internal fun HapiToastHostState.showNotice(title: String) = show(HapiToastWords(title = title))
+
+/**
+ * Remembers the call's audio route for this screen (P6d): created once per
+ * application context, engaged while [live], and put back when the screen goes
+ * away so nothing is left holding `MODE_IN_COMMUNICATION`.
+ *
+ * [onFocusLost] runs on the framework's focus-listener thread — keep it to
+ * ending the session (which stops the controller and, through it, the mic).
+ */
+@Composable
+internal fun rememberVoiceAudioRoute(
+    live: Boolean,
+    onFocusLost: () -> Unit,
+): VoiceAudioRoute {
+    val context = LocalContext.current.applicationContext
+    val latestOnFocusLost by rememberUpdatedState(onFocusLost)
+    val route = remember(context) {
+        VoiceAudioRoute(AndroidVoiceAudioSystem(context)) { latestOnFocusLost() }
+    }
+    LaunchedEffect(route, live) {
+        if (live) route.activate() else route.deactivate()
+    }
+    DisposableEffect(route) {
+        onDispose { route.deactivate() }
+    }
+    return route
+}
+
+/**
+ * Web `voiceCall`'s visibility guard: while [enabled], leaving the foreground
+ * (`ON_STOP` — home, lock screen, another app on top) runs [onStop]. Nothing
+ * reopens on the way back in.
+ */
+@Composable
+internal fun VoiceSessionStopOnBackground(
+    enabled: Boolean,
+    onStop: () -> Unit,
+    lifecycleOwner: LifecycleOwner = LocalLifecycleOwner.current,
+) {
+    val latestOnStop by rememberUpdatedState(onStop)
+    DisposableEffect(lifecycleOwner, enabled) {
+        val observer = voiceSessionStopObserver(enabled) { latestOnStop() }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+}
+
+/**
+ * The observer behind [VoiceSessionStopOnBackground], without composition so the
+ * lifecycle wiring itself is testable: `ON_STOP` with a live session stops it,
+ * every other state change is ignored.
+ */
+internal fun voiceSessionStopObserver(
+    enabled: Boolean,
+    onStop: () -> Unit,
+): LifecycleEventObserver = LifecycleEventObserver { _, event ->
+    if (enabled && event == Lifecycle.Event.ON_STOP) onStop()
+}
 
 /**
  * What a notice of the conversation says in the app's strip of toasts — the

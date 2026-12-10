@@ -149,14 +149,11 @@ class HubGraph(
 
     /**
      * Shared WebSocket client for `/terminal` & agent-terminal Socket.IO
-     * connections: avoids creating (and leaking) a fresh OkHttpClient + thread
-     * pool per terminal or reconnect, and is evicted/shut down with this hub.
+     * connections, the dictation providers and the voice assistant: avoids
+     * creating (and leaking) a fresh OkHttpClient + thread pool per terminal or
+     * reconnect, and is evicted/shut down with this hub.
      */
-    val terminalHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .dns(Ipv4PreferredDns.INSTANCE)
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .pingInterval(0, TimeUnit.MILLISECONDS)
-        .build()
+    val terminalHttpClient: OkHttpClient = buildTerminalHttpClient()
 
     val sseEngine: SseEngine = SseEngine(
         baseUrlProvider = { endpointRouter.currentBaseUrl },
@@ -603,6 +600,23 @@ class HubGraph(
             hubUrl.replace(Regex("[^A-Za-z0-9._-]"), "_")
     }
 }
+
+/**
+ * Keep-alive for the shared WebSocket client (P6d). A cellular NAT mapping is
+ * dropped after ~30–60 s of silence, and a socket the radio has forgotten still
+ * reads as open — the voice call then goes quiet instead of failing, and an
+ * idle terminal never learns it died. SSE is unaffected: it does not use this
+ * client at all ([OkHttpSseTransport] builds its own, with its own 20 s
+ * keep-alive), so the event streams behave exactly as before.
+ */
+internal fun buildTerminalHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    .dns(Ipv4PreferredDns.INSTANCE)
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .pingInterval(HUB_WEBSOCKET_PING_SECONDS, TimeUnit.SECONDS)
+    .build()
+
+/** 15 s: well under a carrier NAT's idle timeout, well over the ping's own round trip. */
+internal const val HUB_WEBSOCKET_PING_SECONDS = 15L
 
 /**
  * Adapts [HubSession.ensureFreshToken] to the engine's [SseTokenProvider].

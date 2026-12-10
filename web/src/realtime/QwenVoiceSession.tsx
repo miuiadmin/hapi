@@ -44,6 +44,8 @@ interface QwenState {
     reconnectAttempt: number
     intentionalClose: boolean
     sessionGeneration: number
+    /** Why the last connection attempt failed — quoted by the give-up error. */
+    lastFailureDetail: string | null
 }
 
 const state: QwenState = {
@@ -61,6 +63,7 @@ const state: QwenState = {
     reconnectAttempt: 0,
     intentionalClose: false,
     sessionGeneration: 0,
+    lastFailureDetail: null,
 }
 
 let eventCounter = 0
@@ -143,6 +146,49 @@ function teardownOnUnmount(onEnd: StatusCallback | null | undefined): void {
 }
 
 const RECONNECT_EXHAUSTED_MESSAGE = 'Qwen realtime connection lost — reconnect attempts exhausted'
+const GO_AWAY_MESSAGE = 'Qwen realtime session is ending (goAway) — reconnecting'
+const MAX_FAILURE_DETAIL_CHARS = 120
+
+/** Keep a server-supplied close reason short enough to read in the error banner. */
+function rememberFailureDetail(detail: string): void {
+    const trimmed = detail.trim()
+    if (!trimmed) return
+    state.lastFailureDetail = trimmed.length > MAX_FAILURE_DETAIL_CHARS
+        ? `${trimmed.slice(0, MAX_FAILURE_DETAIL_CHARS)}…`
+        : trimmed
+}
+
+/** The give-up error: never a silent "disconnected", always the attempt count + cause. */
+function reconnectExhaustedMessage(): string {
+    const detail = state.lastFailureDetail
+    const attempts = `${VOICE_WS_MAX_RECONNECT_ATTEMPTS} attempts`
+    return detail
+        ? `${RECONNECT_EXHAUSTED_MESSAGE} (${attempts}, last: ${detail})`
+        : `${RECONNECT_EXHAUSTED_MESSAGE} (${attempts})`
+}
+
+/**
+ * Server-initiated shutdown notice.
+ *
+ * Gemini Live announces the end of a length-capped session with a top-level
+ * `goAway` frame; DashScope phrases the same thing as a typed `goAway` or
+ * `session.finished` event. Both mean the call is about to drop, so the human
+ * gets the same warning no matter which wire shape arrived.
+ */
+function readGoAwayNotice(data: Record<string, unknown>): { timeLeft?: string } | null {
+    const frame = data.goAway as { timeLeft?: unknown } | boolean | undefined
+    if (frame) {
+        const timeLeft = typeof frame === 'object' && typeof frame.timeLeft === 'string'
+            ? frame.timeLeft
+            : undefined
+        return { timeLeft }
+    }
+    if (data.type === 'goAway' || data.type === 'session.finished') {
+        const raw = data.time_left ?? data.timeLeft ?? data.timeLeftMs
+        return { timeLeft: typeof raw === 'string' ? raw : undefined }
+    }
+    return null
+}
 
 function sendEvent(type: string, payload?: Record<string, unknown>): void {
     if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return
@@ -171,7 +217,16 @@ class QwenVoiceSessionImpl implements VoiceSession {
 
     private updateInstructions(update: string): void {
         if (this.currentInstructions === null) return
-        this.currentInstructions = `${this.currentInstructions}\n\n${update}`
+        const block = `[System Context Update] ${update}`
+        // A reconnect re-delivers the bootstrap + streamed history through this
+        // same path, and the hub also receives the accumulated instructions in
+        // the WS URL, so appending blindly would double the prompt on every
+        // reconnect. Skip the append when the session already carries this
+        // block, but always re-send the full text: the URL copy is truncated to
+        // fit the proxy cap, so the new model session can be missing the tail.
+        if (!this.currentInstructions.includes(block)) {
+            this.currentInstructions = `${this.currentInstructions}\n\n${block}`
+        }
         // Hub filter allows only instruction-only session.update frames.
         sendEvent('session.update', { session: { instructions: this.currentInstructions } })
     }
@@ -188,6 +243,7 @@ class QwenVoiceSessionImpl implements VoiceSession {
         if (state.sessionGeneration !== generation || state.intentionalClose) return
         if (!tokenResp.allowed) {
             const msg = tokenResp.error ?? 'DashScope API key not available'
+            rememberFailureDetail(msg)
             if (!isReconnect) {
                 state.statusCallback?.('error', msg)
                 cleanup()
@@ -204,6 +260,7 @@ class QwenVoiceSessionImpl implements VoiceSession {
                     audio: { sampleRate: 16000, channelCount: 1 }
                 })
             } catch (error) {
+                rememberFailureDetail('microphone unavailable')
                 if (!isReconnect) {
                     state.statusCallback?.('error', 'Microphone permission denied')
                     cleanup()
@@ -237,7 +294,7 @@ class QwenVoiceSessionImpl implements VoiceSession {
                 // must surface as an error, not as a quiet "disconnected".
                 cleanup()
                 resetRealtimeSessionState()
-                state.statusCallback?.('error', RECONNECT_EXHAUSTED_MESSAGE)
+                state.statusCallback?.('error', reconnectExhaustedMessage())
                 return
             }
             state.reconnectAttempt += 1
@@ -258,6 +315,7 @@ class QwenVoiceSessionImpl implements VoiceSession {
         return new Promise<void>((resolve, reject) => {
             let sessionReady = false
             let settled = false
+            let goAwayNotified = false
 
             const finishReject = (error: Error) => {
                 if (settled) return
@@ -269,6 +327,7 @@ class QwenVoiceSessionImpl implements VoiceSession {
             state.handshakeTimer = setTimeout(() => {
                 state.handshakeTimer = null
                 if (sessionReady || state.ws !== ws) return
+                rememberFailureDetail('handshake timed out')
                 const err = new Error('WebSocket handshake timed out')
                 if (state.ws === ws) {
                     state.ws = null
@@ -300,6 +359,22 @@ class QwenVoiceSessionImpl implements VoiceSession {
                 }
 
                 const eventType = data.type as string
+
+                // Server-initiated shutdown notice: the realtime session is
+                // capped in length. Warn the human instead of letting the audio
+                // cut out with no explanation; the close that follows drives the
+                // reconnect. Once per connection — the notice may repeat.
+                const goAway = readGoAwayNotice(data)
+                if (goAway && !goAwayNotified) {
+                    goAwayNotified = true
+                    if (DEBUG) console.log('[Qwen] goAway received, time left:', goAway.timeLeft ?? 'unknown')
+                    state.statusCallback?.(
+                        'error',
+                        goAway.timeLeft
+                            ? `${GO_AWAY_MESSAGE} (time left: ${goAway.timeLeft})`
+                            : GO_AWAY_MESSAGE
+                    )
+                }
 
                 // Session created — hub sends the initial session.update; browser waits for session.updated.
                 if (eventType === 'session.created') {
@@ -333,13 +408,19 @@ class QwenVoiceSessionImpl implements VoiceSession {
                     if (state.ws !== ws || state.sessionGeneration !== generation) return
                     state.statusCallback?.('connected')
 
-                    if (!isReconnect) {
-                        await deliverVoiceSessionContextAfterConnect({
-                            streamContextChunks: config.streamContextChunks,
-                            initialContext: config.initialContext,
-                            sendChunk: (chunk) => this.sendContextualUpdate(chunk)
-                        })
+                    // Replay the session context on every setup. A reconnect opens a
+                    // brand-new model session, so bootstrap + streamed history would
+                    // otherwise be lost (and the prompt the hub receives in the WS URL
+                    // is capped, so its tail can arrive truncated).
+                    await deliverVoiceSessionContextAfterConnect({
+                        streamContextChunks: config.streamContextChunks,
+                        initialContext: config.initialContext,
+                        sendChunk: (chunk) => this.sendContextualUpdate(chunk)
+                    })
 
+                    // Only the opening turn is spoken once; a reconnect must not
+                    // re-greet the human out of nowhere.
+                    if (!isReconnect) {
                         const proactive = isVoiceProactiveSummaryEnabled()
                         if (proactive) {
                             this.sendTextMessage(
@@ -443,6 +524,7 @@ class QwenVoiceSessionImpl implements VoiceSession {
 
             ws.onerror = (event) => {
                 console.error('[Qwen] WebSocket error:', event)
+                rememberFailureDetail('websocket error')
                 if (!sessionReady && state.ws === ws) {
                     sessionReady = true
                     if (!isReconnect) {
@@ -461,6 +543,13 @@ class QwenVoiceSessionImpl implements VoiceSession {
                     state.handshakeTimer = null
                 }
                 if (DEBUG) console.log('[Qwen] WebSocket closed:', event.code, event.reason)
+                // 1000/1005 are the codes a close *we* initiated produces; recording
+                // them would bury the real cause of the attempt that just failed.
+                if (event.reason || (event.code !== 1000 && event.code !== 1005)) {
+                    rememberFailureDetail(
+                        event.reason ? `${event.code}: ${event.reason}` : `close code ${event.code}`
+                    )
+                }
                 if (!sessionReady) {
                     const message = event.reason || 'WebSocket closed before setup completed'
                     if (!isReconnect) {
@@ -493,6 +582,7 @@ class QwenVoiceSessionImpl implements VoiceSession {
         cleanup()
         state.intentionalClose = false
         state.reconnectAttempt = 0
+        state.lastFailureDetail = null
         const generation = state.sessionGeneration
         state.statusCallback?.('connecting')
 

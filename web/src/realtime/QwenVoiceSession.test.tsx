@@ -133,7 +133,10 @@ function lastSocket(): FakeWebSocket {
 async function connectSession(): Promise<{ onStatusChange: ReturnType<typeof vi.fn>; ws: FakeWebSocket }> {
     const onStatusChange = vi.fn()
     view = render(<QwenVoiceSession api={api} onStatusChange={onStatusChange as StatusCallback} />)
-    const startPromise = startRealtimeSession('session-2', { bootstrap: 'BOOTSTRAP CONTEXT' })
+    const startPromise = startRealtimeSession('session-2', {
+        bootstrap: 'BOOTSTRAP CONTEXT',
+        streamChunks: ['OLDER CHUNK']
+    })
     await flushMicrotasks()
 
     const ws = lastSocket()
@@ -142,11 +145,42 @@ async function connectSession(): Promise<{ onStatusChange: ReturnType<typeof vi.
     ws.emit({ type: 'session.created' })
     ws.emit({ type: 'session.updated' })
     await flushMicrotasks()
-    await vi.advanceTimersByTimeAsync(80)
-    await flushMicrotasks()
+    await settleContextDelivery()
     await startPromise
 
     return { onStatusChange, ws }
+}
+
+/** Let the deferred context stream (40ms between chunks) finish. */
+async function settleContextDelivery(): Promise<void> {
+    await vi.advanceTimersByTimeAsync(160)
+    await flushMicrotasks()
+}
+
+/** Reconnect after a server-side drop, returning the fresh socket. */
+async function reconnectOnce(ws: FakeWebSocket, attempt = 1): Promise<FakeWebSocket> {
+    ws.serverClose()
+    await flushMicrotasks()
+    await vi.advanceTimersByTimeAsync(getVoiceReconnectDelayMs(attempt) + 10)
+    await flushMicrotasks()
+
+    const reconnected = lastSocket()
+    expect(reconnected).not.toBe(ws)
+    reconnected.open()
+    await flushMicrotasks()
+    reconnected.emit({ type: 'session.created' })
+    reconnected.emit({ type: 'session.updated' })
+    await flushMicrotasks()
+    await settleContextDelivery()
+    return reconnected
+}
+
+/** The instruction text carried by the most recent session.update frame. */
+function lastInstructions(ws: FakeWebSocket): string {
+    const frames = ws.sent
+        .map((raw) => JSON.parse(raw) as { type?: string; session?: { instructions?: string } })
+        .filter((frame) => frame.type === 'session.update')
+    return frames.at(-1)?.session?.instructions ?? ''
 }
 
 describe('QwenVoiceSession', () => {
@@ -195,6 +229,53 @@ describe('QwenVoiceSession', () => {
         expect(getCurrentRealtimeSessionId()).toBeNull()
     })
 
+    it('re-delivers bootstrap and streamed context after a reconnect without greeting again', async () => {
+        const { onStatusChange, ws } = await connectSession()
+        const firstSent = ws.sent.join('\n')
+        expect(firstSent).toContain('OLDER CHUNK')
+        expect(firstSent).toContain('BOOTSTRAP CONTEXT')
+        expect(firstSent).toContain('Greet the user')
+
+        const reconnected = await reconnectOnce(ws)
+
+        const secondSent = reconnected.sent.join('\n')
+        // The rebuilt model session starts empty, so the context must be replayed…
+        expect(secondSent).toContain('OLDER CHUNK')
+        expect(secondSent).toContain('BOOTSTRAP CONTEXT')
+        // …but the human must not be greeted a second time.
+        expect(secondSent).not.toContain('Greet the user')
+        expect(onStatusChange).toHaveBeenCalledWith('connected')
+    })
+
+    it('replays the context without duplicating the instructions on each reconnect', async () => {
+        const { ws } = await connectSession()
+        expect(lastInstructions(ws).match(/BOOTSTRAP CONTEXT/g)).toHaveLength(1)
+
+        const reconnected = await reconnectOnce(ws)
+        const instructions = lastInstructions(reconnected)
+        expect(instructions).toContain('OLDER CHUNK')
+        // The hub also receives the accumulated instructions in the WS URL, so a
+        // blind append would double the prompt on every reconnect.
+        expect(instructions.match(/BOOTSTRAP CONTEXT/g)).toHaveLength(1)
+        expect(instructions.match(/OLDER CHUNK/g)).toHaveLength(1)
+    })
+
+    it('tells the user when the server announces goAway, once per connection', async () => {
+        const { onStatusChange, ws } = await connectSession()
+
+        ws.emit({ goAway: { timeLeft: '9s' } })
+        await flushMicrotasks()
+        // A repeated notice on the same connection must not nag again.
+        ws.emit({ type: 'goAway', timeLeft: '8s' })
+        await flushMicrotasks()
+
+        const errorCalls = onStatusChange.mock.calls.filter((call) => call[0] === 'error')
+        expect(errorCalls).toHaveLength(1)
+        expect(errorCalls[0][1]).toContain('goAway')
+        expect(errorCalls[0][1]).toContain('9s')
+        expect(isVoiceSessionStarted()).toBe(true)
+    })
+
     it('reports an error instead of a silent disconnect when reconnects are exhausted', async () => {
         const { onStatusChange, ws } = await connectSession()
 
@@ -212,6 +293,12 @@ describe('QwenVoiceSession', () => {
         const statuses = onStatusChange.mock.calls.map((call) => call[0])
         expect(statuses).not.toContain('disconnected')
         expect(onStatusChange).toHaveBeenCalledWith('error', expect.stringContaining('exhausted'))
+        // The give-up is reported once, and it carries the cause so the banner is actionable.
+        const errorCalls = onStatusChange.mock.calls.filter((call) => call[0] === 'error')
+        expect(errorCalls).toHaveLength(1)
+        expect(errorCalls[0][1]).toMatch(/Qwen realtime connection lost/)
+        expect(errorCalls[0][1]).toContain(`${VOICE_WS_MAX_RECONNECT_ATTEMPTS} attempts`)
+        expect(errorCalls[0][1]).toContain('1011: connection lost')
         expect(isVoiceSessionStarted()).toBe(false)
     })
 })

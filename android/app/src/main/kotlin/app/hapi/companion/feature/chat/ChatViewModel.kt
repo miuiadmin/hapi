@@ -124,6 +124,10 @@ import app.hapi.protocol.chat.isAsyncRequestUserInput
 import app.hapi.protocol.chat.normalizeDecryptedMessage
 import app.hapi.protocol.chat.reduceChatBlocks
 import app.hapi.protocol.chat.toTeamRosterModel
+import app.hapi.protocol.voice.VoiceContextFormatters
+import app.hapi.protocol.voice.VoiceContextPermissionRequest
+import app.hapi.protocol.voice.VoiceContextSession
+import app.hapi.protocol.voice.VoiceSessionContext
 import app.hapi.protocol.window.MessageContextLoadResult
 import app.hapi.protocol.window.MessageStatus
 import app.hapi.protocol.window.MessageWindowState
@@ -2168,6 +2172,58 @@ class ChatViewModel(
         .map(::buildUiState)
         .flowOn(pipelineDispatcher)
         .stateIn(scope, SharingStarted.Eagerly, initialState())
+
+    /**
+     * The session context the realtime voice assistant reads — the native half
+     * of the web's `registerVoiceHooksStore` (`getSession` + `getMessages`) with
+     * `voiceHooks`' `agentState.requests` and `thinking` edges folded in:
+     * the raw wire messages of the loaded window, the pending requests, and
+     * the header fields the voice formatters print.
+     *
+     * It only exposes what the chat already holds; what is *new* between two
+     * snapshots is the voice controller's business (`VoiceContextTracker`).
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val voiceContext: Flow<VoiceSessionContext> = windowStore
+        .filterNotNull()
+        .flatMapLatest { store ->
+            combine(store.state, sessionStore.sessionDetail(sessionId)) { window, detail ->
+                voiceSessionContext(window.messages, detail)
+            }
+        }
+
+    /**
+     * The context as it stands now, for a voice session that is connecting (the
+     * connect payload) and for the permission tool's "first pending request".
+     * Cheaper than waiting for [voiceContext] to emit, and never null.
+     */
+    fun voiceContextSnapshot(): VoiceSessionContext =
+        voiceSessionContext(windowStore.value?.state?.value?.messages.orEmpty(), currentDetail())
+
+    /** Web `getAgentLabel` + `formatSessionHeader` inputs, filled from the chat's own state. */
+    private fun voiceSessionContext(messages: List<WindowMessage>, detail: Session?): VoiceSessionContext {
+        val metadata = detail?.metadata
+        val title = metadata?.name?.takeIf { it.isNotEmpty() }
+            ?: metadata?.summary?.text?.takeIf { it.isNotEmpty() }
+        val requests = detail?.agentState?.requests.orEmpty()
+        return VoiceSessionContext(
+            session = VoiceContextSession(
+                id = sessionId,
+                projectPath = metadata?.path,
+                title = title,
+                agentLabel = VoiceContextFormatters.agentLabel(metadata?.flavor),
+            ),
+            messages = messages.map { it.wire },
+            pendingRequests = requests.map { (requestId, request) ->
+                VoiceContextPermissionRequest(
+                    requestId = requestId,
+                    toolName = request.tool.ifBlank { "unknown" },
+                    arguments = request.arguments,
+                )
+            },
+            thinking = detail?.thinking == true,
+        )
+    }
 
     /**
      * Web `scratchlistMode` composer toggle: while on, Send parks the draft

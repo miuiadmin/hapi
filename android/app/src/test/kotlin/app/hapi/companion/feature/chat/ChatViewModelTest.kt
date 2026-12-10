@@ -579,6 +579,37 @@ internal class Harness(
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ChatViewModelTest {
     @Test
+    fun `the voice context snapshot carries the messages, the pending requests and the agent label`() = runTest {
+        val api = FakeMessagesApi()
+        val h = Harness(this, ScriptedTransport(listOf("ok")), api)
+        api.tailResponses += MessagesResponse(
+            listOf(agentMessage("m1", 1, 1_000, "First"), agentMessage("m2", 2, 2_000, "Second")),
+            page("tail", false),
+        )
+        h.sessionStore.detailToLoad = detailSession().copy(
+            metadata = SessionMetadata(path = "/data/github/hapi", host = "box", flavor = "claude"),
+            agentState = AgentState(requests = mapOf("req_bash" to AgentStateRequest(tool = "Bash"))),
+            thinking = true,
+        )
+        h.viewModel.start()
+        h.viewModel.uiState.first { it.blocks.isNotEmpty() }
+        runCurrent()
+
+        val context = h.viewModel.voiceContextSnapshot()
+        // Web `registerVoiceHooksStore` + `getAgentLabel` + the `agentState.requests` the
+        // permission tool resolves its decision against.
+        assertEquals(SESSION_ID, context.session.id)
+        assertEquals("/data/github/hapi", context.session.projectPath)
+        assertEquals("Claude", context.session.agentLabel)
+        assertNull(context.session.title, "no name and no summary: the header prints no title line")
+        assertEquals(listOf("m1", "m2"), context.messages.map { it.id })
+        assertEquals(listOf("req_bash"), context.pendingRequests.map { it.requestId })
+        assertEquals("Bash", context.pendingRequests.single().toolName)
+        assertTrue(context.thinking)
+        h.viewModel.stop()
+    }
+
+    @Test
     fun `inspection cancels hidden history demand and keeps one session subscription`() = runTest {
         val transport = ScriptedTransport(listOf("ok"))
         val gate = CompletableDeferred<Unit>()
