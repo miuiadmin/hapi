@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { useRovingRadioGroup } from '@/hooks/useRovingRadioGroup'
 
 export function SettingsFieldLabel(props: { children: ReactNode; hidden?: boolean; description?: string }) {
     if (props.hidden) return null
@@ -97,18 +98,30 @@ export function SettingsChoiceGroup<T extends string | number>(props: {
                 : props.columns === 3
                     ? 'grid-cols-3'
                     : 'grid-cols-2'
+    // One tab stop for the whole group, arrows to move and select: the radio
+    // pattern, not a row of buttons that all take the tab order (see the hook).
+    const radioGroup = useRovingRadioGroup({
+        values: props.options.map((option) => option.value),
+        value: props.value,
+        onChange: props.onChange,
+    })
     return (
         <div className={`${props.columns === 6 ? 'px-1 sm:px-3' : 'px-3'} py-3`}>
             <SettingsFieldLabel hidden={props.hideLabel} description={props.description}>{props.label}</SettingsFieldLabel>
-            <div role="radiogroup" aria-label={props.label} className={`grid ${columns} ${props.columns === 6 ? 'gap-px sm:gap-1' : 'gap-2'}`}>
+            <div
+                role="radiogroup"
+                aria-label={props.label}
+                onKeyDown={radioGroup.onKeyDown}
+                className={`grid ${columns} ${props.columns === 6 ? 'gap-px sm:gap-1' : 'gap-2'}`}
+            >
                 {props.options.map((option) => {
                     const selected = props.value === option.value
+                    const radio = radioGroup.getItemProps(option.value)
                     return (
                         <button
                             key={String(option.value)}
                             type="button"
-                            role="radio"
-                            aria-checked={selected}
+                            {...radio}
                             onClick={() => props.onChange(option.value)}
                             className={`min-w-0 rounded-lg border ${props.columns === 6 ? 'px-0 text-xs tracking-tight sm:text-sm sm:tracking-normal' : 'px-2 text-sm'} py-2 text-center transition-colors ${selected
                                 ? 'border-[var(--app-link)] bg-[var(--app-subtle-bg)] text-[var(--app-link)]'

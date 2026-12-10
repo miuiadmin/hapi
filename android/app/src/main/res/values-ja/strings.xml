@@ -362,8 +362,6 @@
     <string name="settings_voice_character_hint">空欄でデフォルト表現を使用します。</string>
     <string name="settings_voice_reset">リセット</string>
     <string name="settings_voice_sounds_title">効果音</string>
-    <string name="settings_voice_sounds_chimes">接続とターン通知音</string>
-    <string name="settings_voice_diagnostics">診断ログ</string>
     <string name="settings_models_title">モデルカタログ</string>
     <string name="settings_models_summary">マシン間のゲートウェイ、キー、モデル</string>
     <string name="settings_models_description">すべてのマシンでモデル一覧を共有します。キーは保持するマシンに留まり、他マシンからは hub 経由で呼び出します。</string>
@@ -1891,6 +1889,9 @@
     <string name="terminal_direct_page_shell">シェル</string>
     <string name="terminal_direct_page_symbols">記号</string>
     <string name="terminal_paste">貼り付け</string>
+    <string name="terminal_paste_fallback_title">貼り付け</string>
+    <string name="terminal_paste_fallback_description">クリップボードを読み取れません。下にテキストを貼り付けてください。</string>
+    <string name="terminal_paste_placeholder">端末の入力をここに貼り付け…</string>
     <string name="terminal_to_agent_buffer">エージェントへ</string>
     <string name="terminal_to_agent_selection">選択範囲をエージェントへ</string>
     <string name="agent_terminal_menu">エージェントのターミナル</string>

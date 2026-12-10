@@ -102,6 +102,14 @@ export default {
 
   // Sessions page
   'sessions.new': 'New Session',
+  // The wide layout's right-hand pane and the shell's landmarks
+  'sessions.index.title': 'Sessions',
+  'sessions.index.hint': 'Pick a conversation from the list, or start a new one.',
+  'sessions.index.newSession': 'New session',
+  'sessions.index.browse': 'Browse workspace',
+  'sessions.sidebar.resize': 'Resize the session list',
+  'a11y.nav.sessions': 'Sessions',
+  'a11y.skipToContent': 'Skip to the conversation',
   'sessions.empty.title': 'No sessions yet',
   'sessions.empty.hint': 'Start a coding session in any folder under your workspace, or browse the tree first.',
   'sessions.empty.startSession': 'Start a session',
@@ -1340,6 +1348,8 @@ export default {
   'syncing.message': 'Your data is being synchronized.',
   'reconnecting.message': 'Reconnecting...',
   'session.opening': 'Opening session…',
+  'session.pageAnnounce': '{title} — conversation',
+  'session.files.resize': 'Resize the file panel',
   'session.notFoundReturning': 'Session not found. Returning to sessions…',
   'login.telegram.openAppHint': "Open this page from Telegram using the bot's \"Open App\" button (not \"Open in browser\").",
   'reconnecting.authRefreshFailed': 'Sign-in refresh failed. Chat updates may be delayed; retrying automatically.',

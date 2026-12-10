@@ -5,7 +5,9 @@ import app.hapi.protocol.wire.Session
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,6 +24,12 @@ sealed interface TerminalStatus {
 
 /** `terminal:exit` payload surfaced in the exited banner. */
 data class TerminalExitInfo(val code: Int?, val signal: String?)
+
+/**
+ * Web `EXIT_NAVIGATION_DELAY_MS`: how long the exited marker and banner stay on
+ * screen before the terminal route hands the user back to the chat.
+ */
+internal const val TERMINAL_EXIT_RETURN_DELAY_MS = 700L
 
 /** Session-side gating for the terminal route (web `useSession` + support check). */
 data class TerminalSessionUi(
@@ -42,6 +50,12 @@ data class TerminalUiState(
     val snapshot: TerminalSnapshot,
     /** Persisted font size (sp) from [TerminalFontSizes]. */
     val fontSizeSp: Int,
+    /**
+     * The PTY exited and the web's short look at the marker has passed: the
+     * screen leaves for the chat (web `EXIT_NAVIGATION_DELAY_MS`). Cleared
+     * again by Retry, a reconnect, or a session that went inactive.
+     */
+    val exitReturnDue: Boolean = false,
 )
 
 /** The Web terminal size ladder, in px there and sp here. */
@@ -87,8 +101,10 @@ interface TerminalFontPrefs {
  *   socket client keeps auto-reconnecting underneath (like socket.io-client),
  *   but a fatal auth failure stops after a bounded budget and surfaces the
  *   reason instead of retrying forever.
- * - `terminal:exit` writes the same `[process exited…]` marker into the buffer
- *   but STAYS on the screen (web auto-navigates back after 700 ms).
+ * - `terminal:exit` writes the same `[process exited…]` marker into the buffer,
+ *   shows the exited banner for [EXIT_RETURN_DELAY_MS], then hands the screen
+ *   back to the chat — the web's `EXIT_NAVIGATION_DELAY_MS` timer, kept in the
+ *   view model so a Retry inside that window cancels it.
  */
 class TerminalViewModel(
     val sessionId: String,
@@ -132,6 +148,9 @@ class TerminalViewModel(
 
     /** Set while WE call disconnect(), so the Disconnected event maps to Idle. */
     private var closingByUser = false
+
+    /** Pending web `exitNavTimerRef`: one exit timer per screen. */
+    private var exitReturnJob: Job? = null
 
     private var lastCols: Int? = null
     private var lastRows: Int? = null
@@ -281,6 +300,9 @@ class TerminalViewModel(
                 state.update {
                     it.copy(status = TerminalStatus.Error("Terminal exited."), exitInfo = TerminalExitInfo(event.code, event.signal))
                 }
+                // Web `onExit`: the marker is read for a moment, then the route
+                // goes back to the chat. Retry/reconnect cancel the timer.
+                scheduleExitReturn()
             }
             is TerminalGatewayEvent.TerminalError -> {
                 if (event.terminalId != terminalId) return
@@ -319,6 +341,8 @@ class TerminalViewModel(
     private fun handleRetry() {
         val session = state.value.session
         if (!session.loaded || !session.active || !session.supported || lastCols == null) return
+        // Web clears its exit timer whenever the socket is connecting/connected.
+        cancelExitReturn()
         state.update { it.copy(status = TerminalStatus.Connecting, exitInfo = null) }
         if (gateway.isConnected) {
             // Socket still live (retry after terminal:exit): re-create directly.
@@ -348,6 +372,7 @@ class TerminalViewModel(
 
     private fun beginConnect() {
         connectStarted = true
+        cancelExitReturn()
         state.update { it.copy(status = TerminalStatus.Connecting, exitInfo = null) }
         gateway.connect()
     }
@@ -356,7 +381,24 @@ class TerminalViewModel(
         closingByUser = true
         gateway.disconnect()
         closingByUser = false
+        cancelExitReturn()
         state.update { it.copy(status = TerminalStatus.Idle) }
+    }
+
+    /** Web `exitNavTimerRef.current = setTimeout(goBack, EXIT_NAVIGATION_DELAY_MS)`. */
+    private fun scheduleExitReturn() {
+        exitReturnJob?.cancel()
+        exitReturnJob = scope.launch {
+            delay(TERMINAL_EXIT_RETURN_DELAY_MS)
+            state.update { it.copy(exitReturnDue = true) }
+        }
+    }
+
+    /** Anything that gives the screen a live terminal again clears the pending return. */
+    private fun cancelExitReturn() {
+        exitReturnJob?.cancel()
+        exitReturnJob = null
+        if (state.value.exitReturnDue) state.update { it.copy(exitReturnDue = false) }
     }
 
     private fun publishSnapshot() {

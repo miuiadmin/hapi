@@ -1,4 +1,5 @@
 import { useTranslation } from '@/lib/use-translation'
+import { useRovingRadioGroup } from '@/hooks/useRovingRadioGroup'
 import { CheckIcon, SettingsPageContent, SettingsSection } from '@/components/settings/SettingsPrimitives'
 import { useVoiceSettings } from './useVoiceSettings'
 
@@ -13,11 +14,18 @@ function StopIcon() {
 export default function SettingsVoiceVoicesPage() {
     const { t } = useTranslation()
     const voice = useVoiceSettings()
+    // The list is a radio group: one tab stop and arrow keys, with the voices'
+    // preview buttons staying separate tab stops of their own.
+    const voiceRadioGroup = useRovingRadioGroup<string | null>({
+        values: [null, ...voice.voices.map((option) => option.id)],
+        value: voice.voiceId,
+        onChange: (next) => voice.setVoice(next),
+    })
     return (
         <SettingsPageContent description={t('settings.voice.voices.description')}>
             <SettingsSection>
-                <div role="radiogroup" aria-label={t('settings.voice.voice')} className="divide-y divide-[var(--app-divider)]">
-                    <button type="button" role="radio" aria-checked={voice.voiceId === null} onClick={() => voice.setVoice(null)} className={`flex min-h-12 w-full items-center justify-between px-3 py-3 text-left ${voice.voiceId === null ? 'bg-[var(--app-subtle-bg)] text-[var(--app-link)]' : 'text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)]'}`}>
+                <div role="radiogroup" aria-label={t('settings.voice.voice')} onKeyDown={voiceRadioGroup.onKeyDown} className="divide-y divide-[var(--app-divider)]">
+                    <button type="button" {...voiceRadioGroup.getItemProps(null)} onClick={() => voice.setVoice(null)} className={`flex min-h-12 w-full items-center justify-between px-3 py-3 text-left ${voice.voiceId === null ? 'bg-[var(--app-subtle-bg)] text-[var(--app-link)]' : 'text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)]'}`}>
                         {t('settings.voice.voiceDefault')}
                         {voice.voiceId === null ? <CheckIcon className="h-4 w-4" /> : null}
                     </button>
@@ -27,7 +35,7 @@ export default function SettingsVoiceVoicesPage() {
                         const canPreview = voice.backend === 'elevenlabs' && Boolean(option.previewUrl)
                         return (
                             <div key={option.id} className={`flex min-h-14 items-center ${selected ? 'bg-[var(--app-subtle-bg)]' : ''}`}>
-                                <button type="button" role="radio" aria-checked={selected} onClick={() => voice.setVoice(option.id)} className={`min-w-0 flex-1 px-3 py-2.5 text-left ${selected ? 'text-[var(--app-link)]' : 'text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)]'}`}>
+                                <button type="button" {...voiceRadioGroup.getItemProps(option.id)} onClick={() => voice.setVoice(option.id)} className={`min-w-0 flex-1 px-3 py-2.5 text-left ${selected ? 'text-[var(--app-link)]' : 'text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)]'}`}>
                                     <span className="flex items-center justify-between gap-2">
                                         <span className="min-w-0">
                                             <span className="block truncate font-medium">{option.name}</span>

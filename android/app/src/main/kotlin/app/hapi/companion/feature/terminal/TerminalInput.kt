@@ -9,6 +9,8 @@ package app.hapi.companion.feature.terminal
  *   `web/src/components/QuickKeys/QuickKeys.tsx` (sticky Ctrl/Alt)
  * - [BASIC_COMMANDS], [DIRECT_KEY_PAGES], [COMMAND_MODE_KEYS] — the compact
  *   (touch) input tables from the same terminal route.
+ * - [terminalPastePlan] — the web `handlePasteAction` decision (send, ignore an
+ *   empty clipboard, or ask for a manual paste when the read failed).
  *
  * Pure Kotlin, no Android imports — unit-tested in TerminalInputTest.
  */
@@ -53,6 +55,28 @@ fun applyModifierState(sequence: String, state: ModifierState): String {
 fun shouldResetModifiers(sequence: String, state: ModifierState): Boolean {
     if (sequence.isEmpty()) return false
     return state.ctrl || state.alt
+}
+
+/**
+ * What the Paste control does with one clipboard read (web
+ * `handlePasteAction` in `terminal.tsx`):
+ *
+ * - [Send] — the clipboard text goes to the PTY verbatim;
+ * - [Ignore] — the clipboard is empty, and the web returns without a word;
+ * - [Ask] — reading the clipboard threw (no permission, a dead proxy), so the
+ *   web opens its manual paste dialog instead of failing silently.
+ */
+enum class TerminalPastePlan { SEND, IGNORE, ASK }
+
+/**
+ * The web's three-way paste decision: `navigator.clipboard.readText()` is
+ * awaited inside a `try`; a rejection falls through to the dialog, an empty
+ * string returns early, and only real text is written.
+ */
+fun terminalPastePlan(clipboardText: String?, readFailed: Boolean): TerminalPastePlan = when {
+    readFailed -> TerminalPastePlan.ASK
+    clipboardText.isNullOrEmpty() -> TerminalPastePlan.IGNORE
+    else -> TerminalPastePlan.SEND
 }
 
 /** One quick-input key: raw sequence, sticky modifier toggle, or both. */

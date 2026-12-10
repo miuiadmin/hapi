@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,6 +49,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -113,6 +116,8 @@ fun FileViewerScreen(
     /** False for directory/search/chat file links that did not request a Git diff. */
     showDiff: Boolean = true,
     onOpenFile: (path: String) -> Unit = {},
+    /** Web `sessionStorage` twin: where this file was left scrolled. */
+    scrollMemory: FileViewerScrollMemory = FileViewerScrollMemory.shared,
 ) {
     DisposableEffect(viewModel) {
         viewModel.start()
@@ -124,6 +129,10 @@ fun FileViewerScreen(
     val state = if (showDiff) viewerState else viewerState.copy(mode = ViewerMode.FILE, diff = DiffUiState.Empty)
     val download by viewModel.download.collectAsState()
     val colors = MaterialTheme.hapi
+    // Web `fileScrollKey` (session : path : staged side) — one entry per file.
+    val scrollKey = remember(viewModel.sessionId, state.path, state.staged) {
+        scrollMemory.key(viewModel.sessionId, state.path, state.staged)
+    }
 
     val context = LocalContext.current
     val resolvedImageLoader = imageLoader ?: remember(context) { Coil.imageLoader(context) }
@@ -222,9 +231,14 @@ fun FileViewerScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                FileViewerBody(state, resolvedImageLoader, htmlDocument) { text, bodyModifier ->
-                    FileMarkdownPreview(text, viewModel, onOpenFile, bodyModifier)
-                }
+                FileViewerBody(
+                    state = state,
+                    imageLoader = resolvedImageLoader,
+                    htmlDocument = htmlDocument,
+                    renderMarkdown = { text, bodyModifier -> FileMarkdownPreview(text, viewModel, onOpenFile, bodyModifier) },
+                    scrollKey = scrollKey,
+                    scrollMemory = scrollMemory,
+                )
             }
         }
     }
@@ -263,7 +277,27 @@ internal fun FileViewerBody(
     imageLoader: ImageLoader,
     htmlDocument: FileViewerViewModel.HtmlPreviewUiState = FileViewerViewModel.HtmlPreviewUiState.Inactive,
     renderMarkdown: @Composable (String, Modifier) -> Unit = { text, modifier -> Markdown(text, modifier) },
+    /** Web `fileScrollKey`: null keeps the preview stateless (a fixture body). */
+    scrollKey: String? = null,
+    scrollMemory: FileViewerScrollMemory = FileViewerScrollMemory.shared,
 ) {
+    // One scroll state for the file body, so a remount can find where the reader
+    // stopped (web `restoreFileScroll` + the sessionStorage save on unmount).
+    val listState = rememberLazyListState()
+    val content = state.content
+    val contentReady = content is FileContentUiState.Text || content is FileContentUiState.Image
+    var restoredKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(scrollKey, contentReady) {
+        if (scrollKey == null || !contentReady || restoredKey == scrollKey) return@LaunchedEffect
+        // Restore once per file — a query refresh of the same file must not
+        // drag the reader back (web `restoredScrollKeyRef`).
+        restoredKey = scrollKey
+        scrollMemory.read(scrollKey)?.let { saved -> listState.scrollToItem(saved.index, saved.offset) }
+        // Every later stop is remembered where it happened, so leaving the
+        // screen (or the files panel remounting) finds it.
+        snapshotFlow { FileViewerScrollPosition(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) }
+            .collect { position -> scrollMemory.write(scrollKey, position) }
+    }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         (state.diff as? DiffUiState.Failed)?.let { failure ->
             ExpandableFileError(fileErrorMessage(failure.message, diff = true), diff = true)
@@ -271,7 +305,7 @@ internal fun FileViewerBody(
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when (state.mode) {
                 ViewerMode.DIFF -> DiffContent(state)
-                ViewerMode.FILE -> FileContent(state, imageLoader, htmlDocument, renderMarkdown)
+                ViewerMode.FILE -> FileContent(state, imageLoader, htmlDocument, listState, renderMarkdown)
             }
         }
     }
@@ -400,6 +434,7 @@ private fun FileContent(
     state: FileViewerUiState,
     imageLoader: ImageLoader,
     htmlDocument: FileViewerViewModel.HtmlPreviewUiState,
+    listState: LazyListState,
     renderMarkdown: @Composable (String, Modifier) -> Unit,
 ) {
     when (val content = state.content) {
@@ -407,13 +442,21 @@ private fun FileContent(
         is FileContentUiState.Failed -> ExpandableFileError(fileErrorMessage(content.message, diff = false), diff = false)
         FileContentUiState.Empty -> HintBlock(stringResource(R.string.files_viewer_empty))
         FileContentUiState.Binary -> HintBlock(stringResource(R.string.files_viewer_binary))
-        is FileContentUiState.Image -> LazyColumn(modifier = Modifier.fillMaxSize()) {
+        is FileContentUiState.Image -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
             item(key = "image") {
                 ImageContent(content, state.fileName, imageLoader)
             }
         }
         is FileContentUiState.Text -> key(state.path) {
-            FileTextContent(content, state.fileName, state.markdownPreview, state.htmlPreview, htmlDocument, renderMarkdown)
+            FileTextContent(
+                content,
+                state.fileName,
+                state.markdownPreview,
+                state.htmlPreview,
+                htmlDocument,
+                renderMarkdown,
+                listState = listState,
+            )
         }
     }
 }
@@ -426,6 +469,8 @@ internal fun FileTextContent(
     htmlPreview: Boolean,
     htmlDocument: FileViewerViewModel.HtmlPreviewUiState = FileViewerViewModel.HtmlPreviewUiState.Inactive,
     renderMarkdown: @Composable (String, Modifier) -> Unit = { text, modifier -> Markdown(text, modifier) },
+    /** The viewer's scroll state, so this file keeps its place across remounts. */
+    listState: LazyListState? = null,
 ) {
     val isMarkdownPreview = content.isMarkdown && markdownPreview
     if (content.isHtml && htmlPreview) {
@@ -441,7 +486,9 @@ internal fun FileTextContent(
     // The clipboard takes the decoded file, not the first virtualized chunk.
     val copyable = remember(content.text) { isCopyableFileText(content.text) }
     val chunks = if (isMarkdownPreview) emptyList() else remember(content.text) { splitSourceChunks(content.text) }
+    val fallbackListState = rememberLazyListState()
     LazyColumn(
+        state = listState ?: fallbackListState,
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(bottom = 16.dp),

@@ -10,12 +10,14 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import app.hapi.companion.ui.theme.HapiTheme
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -124,6 +126,30 @@ class TerminalScreenInputTest {
         }
         compose.onNodeWithTag("terminal-quote-confirm").performClick()
         compose.runOnIdle { assertEquals(listOf("### Terminal selection\n\n```text\nmiddle\n```"), quotes) }
+    }
+
+    @Test
+    fun `manual paste dialog sends the typed text verbatim and holds a blank draft`() {
+        // Web `terminal.paste.fallback*`: the clipboard read failed, so the user
+        // supplies the text; blank input cannot be sent.
+        val pasted = mutableListOf<String>()
+        var dismissed = 0
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                TerminalManualPasteDialog(
+                    onDismiss = { dismissed += 1 },
+                    onPaste = { pasted += it },
+                )
+            }
+        }
+        compose.onNodeWithTag("terminal-paste-confirm").assertIsNotEnabled()
+        compose.onNodeWithTag("terminal-paste-input").performTextInput("printf 'hi'")
+        compose.onNodeWithTag("terminal-paste-confirm").assertIsEnabled().performClick()
+        compose.runOnIdle {
+            // No carriage return is added: a paste is input, not a submission.
+            assertEquals(listOf("printf 'hi'"), pasted)
+            assertEquals(0, dismissed)
+        }
     }
 
     private fun line(text: String, wrapped: Boolean = false) =

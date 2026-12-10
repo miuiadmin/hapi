@@ -108,6 +108,35 @@ class TerminalInputTest {
         assertFalse(shouldResetModifiers("", ModifierState(ctrl = true)))
     }
 
+    // ------------------------------------------------------------ paste plan --
+
+    @Test
+    fun clipboardTextGoesStraightToThePty() {
+        assertEquals(TerminalPastePlan.SEND, terminalPastePlan("ls -la", readFailed = false))
+    }
+
+    @Test
+    fun emptyClipboardIsIgnoredWithoutADialog() {
+        // Web `handlePasteAction`: `if (!clipboardText) return` — an empty read
+        // is silence, not the manual paste dialog.
+        assertEquals(TerminalPastePlan.IGNORE, terminalPastePlan("", readFailed = false))
+        assertEquals(TerminalPastePlan.IGNORE, terminalPastePlan(null, readFailed = false))
+    }
+
+    @Test
+    fun failedClipboardReadAsksForManualPaste() {
+        // Web falls through to `setPasteDialogOpen(true)` after a throw.
+        assertEquals(TerminalPastePlan.ASK, terminalPastePlan(null, readFailed = true))
+        // A throw wins even when a platform handed back text with it.
+        assertEquals(TerminalPastePlan.ASK, terminalPastePlan("stale", readFailed = true))
+    }
+
+    @Test
+    fun whitespaceClipboardStillCountsAsText() {
+        // The web only rejects an EMPTY string; a newline is a legitimate paste.
+        assertEquals(TerminalPastePlan.SEND, terminalPastePlan("\n", readFailed = false))
+    }
+
     // ---------------------------------------------------------------- tables --
 
     @Test

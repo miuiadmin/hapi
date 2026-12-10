@@ -6,6 +6,7 @@ import { getToolCardDisplayModeOptions, useToolCardDisplayMode } from '@/hooks/u
 import { useCodexExplorationCollapse } from '@/hooks/useCodexExplorationCollapse'
 import { useReasoningCollapse } from '@/hooks/useReasoningCollapse'
 import { useConciseChatMode } from '@/hooks/useConciseChatMode'
+import { useRovingRadioGroup } from '@/hooks/useRovingRadioGroup'
 import {
     getChatSurfaceColorPickerValue,
     getChatSurfaceColorPresetOptions,
@@ -30,15 +31,28 @@ function ChatSurfaceColorControl(props: {
 }) {
     const { t } = useTranslation()
     const pickerValue = getChatSurfaceColorPickerValue(props.preference)
+    const presets = getChatSurfaceColorPresetOptions()
+    const radioGroup = useRovingRadioGroup<ChatSurfaceColorPreference>({
+        values: presets.map((option) => toPresetChatSurfaceColorPreference(option.value)),
+        value: props.preference,
+        onChange: (next) => props.onPresetChange(
+            next === 'default' ? 'default' : next.slice('preset:'.length) as ChatSurfaceColorPreset
+        ),
+    })
     return (
         <div className="px-3 py-3">
             <SettingsFieldLabel>{props.label}</SettingsFieldLabel>
-            <div role="radiogroup" aria-label={props.label} className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {getChatSurfaceColorPresetOptions().map((option) => {
+            <div
+                role="radiogroup"
+                aria-label={props.label}
+                onKeyDown={radioGroup.onKeyDown}
+                className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+            >
+                {presets.map((option) => {
                     const preference = toPresetChatSurfaceColorPreference(option.value)
                     const selected = props.preference === preference
                     return (
-                        <button key={option.value} type="button" role="radio" aria-checked={selected} onClick={() => props.onPresetChange(option.value)} className={`flex min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2 text-sm ${selected ? 'border-[var(--app-link)] bg-[var(--app-subtle-bg)] text-[var(--app-link)]' : 'border-[var(--app-border)] text-[var(--app-fg)]'}`}>
+                        <button key={option.value} type="button" {...radioGroup.getItemProps(preference)} onClick={() => props.onPresetChange(option.value)} className={`flex min-w-0 items-center gap-2 rounded-lg border px-2.5 py-2 text-sm ${selected ? 'border-[var(--app-link)] bg-[var(--app-subtle-bg)] text-[var(--app-link)]' : 'border-[var(--app-border)] text-[var(--app-fg)]'}`}>
                             <span className="h-3 w-3 shrink-0 rounded-full" style={{ backgroundColor: getChatSurfaceColorPickerValue(preference) }} />
                             <span className="truncate">{t(option.labelKey)}</span>
                         </button>

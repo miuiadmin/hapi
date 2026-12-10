@@ -21,6 +21,25 @@ const SESSION_SIDEBAR_OPTIONS: SidebarResizeOptions = {
     defaultWidth: 420,
 }
 
+/** One arrow-key nudge, in CSS pixels. */
+export const SIDEBAR_RESIZE_KEYBOARD_STEP = 16
+/** Shift + arrow: the coarse nudge, for crossing a wide split in a few presses. */
+export const SIDEBAR_RESIZE_KEYBOARD_LARGE_STEP = 64
+
+/**
+ * The separator half of the handle's public surface: everything the element
+ * needs to be announced and operated as an ARIA window splitter rather than
+ * as a bare 4px div. Spread it on the element that also takes `onPointerDown`.
+ */
+export type SidebarResizeSeparatorProps = {
+    role: 'separator'
+    tabIndex: 0
+    'aria-orientation': 'vertical'
+    'aria-valuenow': number
+    'aria-valuemin': number
+    'aria-valuemax': number
+}
+
 function clamp(value: number, options: SidebarResizeOptions): number {
     return Math.min(options.maxWidth, Math.max(options.minWidth, value))
 }
@@ -59,6 +78,46 @@ export function useSidebarResize(options: SidebarResizeOptions = SESSION_SIDEBAR
         startWidthRef.current = renderedWidth || width
         setIsDragging(true)
     }, [width])
+
+    // Keyboard parity for the drag: the handle is a vertical window splitter,
+    // so Left/Right move it (and Up/Down, the same way, for keyboards whose
+    // arrow block sits under the fingers that way). The panel that grows is the
+    // one the handle is moved away from, exactly as in `onPointerDown` above.
+    const onKeyDown = useCallback((event: React.KeyboardEvent) => {
+        const options = optionsRef.current
+        const step = event.shiftKey ? SIDEBAR_RESIZE_KEYBOARD_LARGE_STEP : SIDEBAR_RESIZE_KEYBOARD_STEP
+        const growth = options.side === 'right' ? -step : step
+        let next: number | null = null
+        switch (event.key) {
+            case 'ArrowLeft':
+            case 'ArrowUp':
+                next = width - growth
+                break
+            case 'ArrowRight':
+            case 'ArrowDown':
+                next = width + growth
+                break
+            case 'Home':
+                next = options.minWidth
+                break
+            case 'End':
+                next = options.maxWidth
+                break
+            default:
+                return
+        }
+        event.preventDefault()
+        setWidth(clamp(next, optionsRef.current))
+    }, [width])
+
+    const separatorProps: SidebarResizeSeparatorProps = {
+        role: 'separator',
+        tabIndex: 0,
+        'aria-orientation': 'vertical',
+        'aria-valuenow': width,
+        'aria-valuemin': options.minWidth,
+        'aria-valuemax': options.maxWidth,
+    }
 
     // Global listeners ensure pointerup is always captured even if cursor leaves the handle
     useEffect(() => {
@@ -111,5 +170,5 @@ export function useSidebarResize(options: SidebarResizeOptions = SESSION_SIDEBAR
         }
     }, [isDragging])
 
-    return { width, isDragging, onPointerDown }
+    return { width, isDragging, onPointerDown, onKeyDown, separatorProps }
 }

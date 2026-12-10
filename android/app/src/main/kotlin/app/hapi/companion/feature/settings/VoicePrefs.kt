@@ -78,8 +78,6 @@ data class VoiceSettings(
     val character: String = "",
     /** Web `prefs.gemini.affective_dialog`: `enableAffectiveDialog` on the Gemini Live setup. */
     val geminiAffectiveDialog: Boolean = true,
-    val soundChimes: Boolean = true,
-    val diagnosticLog: Boolean = false,
 ) {
     fun voiceIdFor(backend: String?): String? = when (backend) {
         "gemini-live" -> geminiVoiceId
@@ -152,9 +150,7 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         dataStore.edit { prefs ->
             val next = transform(read(prefs))
             writeTransferable(prefs, next)
-            prefs[CHIMES_KEY] = next.soundChimes
-            prefs[DIAGNOSTIC_LOG_KEY] = next.diagnosticLog
-            // Device-side like the chimes: the backup carries the web's `gemini.affective_dialog` in its residual.
+            // The web's `gemini.affective_dialog` rides in its residual; this stays device-side.
             prefs[GEMINI_AFFECTIVE_DIALOG_KEY] = next.geminiAffectiveDialog
         }
     }
@@ -174,10 +170,12 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
             character = prefs[CHARACTER_KEY].orEmpty(),
             // The web's default: on unless switched off.
             geminiAffectiveDialog = prefs[GEMINI_AFFECTIVE_DIALOG_KEY] ?: true,
-            soundChimes = prefs[CHIMES_KEY] ?: true,
-            diagnosticLog = prefs[DIAGNOSTIC_LOG_KEY] ?: false,
         )
 
+        /**
+         * Every path that writes these settings — a toggle here, a settings import — also drops
+         * the two keys P6e removed, so a value an earlier build stored never lingers.
+         */
         internal fun writeTransferable(prefs: MutablePreferences, next: VoiceSettings) {
             prefs[MODE_KEY] = next.voiceMode.storageKey
             if (next.backend.isNullOrBlank()) prefs.remove(BACKEND_KEY) else prefs[BACKEND_KEY] = next.backend
@@ -190,6 +188,8 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
             prefs[PRESET_KEY] = next.preset.storageKey
             prefs[IDENTITY_KEY] = next.identity
             prefs[CHARACTER_KEY] = next.character
+            prefs.remove(LEGACY_SOUND_CHIMES_KEY)
+            prefs.remove(LEGACY_DIAGNOSTIC_LOG_KEY)
         }
 
         val MODE_KEY = stringPreferencesKey("voice_input_mode")
@@ -204,7 +204,14 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         val IDENTITY_KEY = stringPreferencesKey("voice_personality_identity")
         val CHARACTER_KEY = stringPreferencesKey("voice_personality_character")
         val GEMINI_AFFECTIVE_DIALOG_KEY = booleanPreferencesKey("voice_gemini_affective_dialog")
-        val CHIMES_KEY = booleanPreferencesKey("voice_sound_chimes")
-        val DIAGNOSTIC_LOG_KEY = booleanPreferencesKey("voice_diagnostic_log")
+
+        /**
+         * P6e: the "Connect & turn chimes" and "Diagnostic transcript log" switches had no
+         * reader anywhere — no chime was played and no transcript was collected — and the web
+         * has no matching setting, so both left [VoiceSettings]. The keys are named only so
+         * [writeTransferable] can purge what earlier builds stored.
+         */
+        val LEGACY_SOUND_CHIMES_KEY = booleanPreferencesKey("voice_sound_chimes")
+        val LEGACY_DIAGNOSTIC_LOG_KEY = booleanPreferencesKey("voice_diagnostic_log")
     }
 }

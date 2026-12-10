@@ -50,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -67,6 +68,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.HapiAlertDialog
+import app.hapi.companion.ui.components.HapiDialogConfirmButton
+import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.theme.ReadingColumn
 
 /** Font ladder mirrored from the web `useTerminalFontSize` (sp instead of px). */
@@ -90,6 +94,11 @@ internal fun TerminalScreen(
     onAppendToComposer: ((String) -> Unit)? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
+    // Web `onExit`: once the view model's 700 ms look at the exited marker has
+    // passed (and nothing revived the terminal meanwhile) the route goes back.
+    LaunchedEffect(state.exitReturnDue) {
+        if (state.exitReturnDue) onBack()
+    }
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -437,13 +446,37 @@ internal fun TerminalInputArea(
     var inputMode by rememberSaveable { mutableStateOf(INPUT_MODE_COMMAND) }
     var directPage by rememberSaveable { mutableStateOf(DIRECT_KEY_PAGE_IDS.first()) }
     var commandDraft by rememberSaveable { mutableStateOf("") }
+    // Web `pasteDialogOpen`: the clipboard could not be read, so the text comes
+    // from the user instead.
+    var manualPasteOpen by rememberSaveable { mutableStateOf(false) }
     // Sticky Ctrl/Alt (screen-local; a disconnect, rotation, or mode switch clears them).
     var ctrlActive by remember(inputEnabled, inputMode) { mutableStateOf(false) }
     var altActive by remember(inputEnabled, inputMode) { mutableStateOf(false) }
 
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+
     fun resetModifiers() {
         ctrlActive = false
         altActive = false
+    }
+
+    /** Web `writePlainInput`: paste raw text and clear the modifiers instead of applying them. */
+    fun pastePlain(text: String) {
+        if (!inputEnabled || text.isEmpty()) return
+        onWrite(text)
+        resetModifiers()
+    }
+
+    /** Web `handlePasteAction`: send what the clipboard holds, ignore an empty one, ask when the read failed. */
+    fun pasteFromClipboard() {
+        if (!inputEnabled) return
+        val read = runCatching { clipboard.getText()?.text }
+        when (terminalPastePlan(read.getOrNull(), read.isFailure)) {
+            TerminalPastePlan.SEND -> pastePlain(read.getOrNull().orEmpty())
+            TerminalPastePlan.IGNORE -> Unit
+            TerminalPastePlan.ASK -> manualPasteOpen = true
+        }
     }
 
     /** Quick-key dispatch: apply sticky modifiers, send, consume them. */
@@ -531,23 +564,11 @@ internal fun TerminalInputArea(
                 onToggleModifier = {},
             )
         } else {
-            @Suppress("DEPRECATION")
-            val clipboard = LocalClipboardManager.current
             val pasteLabel = stringResource(R.string.terminal_paste)
-            val paste = {
-                if (inputEnabled) {
-                    val text = runCatching { clipboard.getText()?.text }.getOrNull()
-                    if (!text.isNullOrEmpty()) {
-                        // Web writePlainInput: paste raw text, clear rather than apply sticky modifiers.
-                        onWrite(text)
-                        resetModifiers()
-                    }
-                }
-            }
             TerminalDirectInput(
                 enabled = inputEnabled,
                 onData = ::dispatch,
-                onPaste = paste,
+                onPaste = ::pasteFromClipboard,
                 modifier = Modifier.fillMaxWidth(),
             )
             SegmentedRow(
@@ -577,7 +598,7 @@ internal fun TerminalInputArea(
                 leading = if (directPage == "control") {
                     {
                         OutlinedButton(
-                            onClick = paste,
+                            onClick = ::pasteFromClipboard,
                             enabled = inputEnabled,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -591,6 +612,59 @@ internal fun TerminalInputArea(
             )
         }
     }
+    if (manualPasteOpen) {
+        TerminalManualPasteDialog(
+            onDismiss = { manualPasteOpen = false },
+            onPaste = { text ->
+                manualPasteOpen = false
+                pastePlain(text)
+            },
+        )
+    }
+}
+
+/**
+ * Web `terminal.paste.fallback*`: the clipboard read failed, so the user supplies
+ * the text. What is typed is sent verbatim — no trailing carriage return, no
+ * sticky modifiers (web `handleManualPasteSubmit` → `writePlainInput`), and a
+ * blank draft cannot be sent.
+ */
+@Composable
+internal fun TerminalManualPasteDialog(onDismiss: () -> Unit, onPaste: (String) -> Unit) {
+    var text by rememberSaveable { mutableStateOf("") }
+    HapiAlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.terminal_paste_fallback_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(R.string.terminal_paste_fallback_description),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    placeholder = { Text(stringResource(R.string.terminal_paste_placeholder)) },
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 96.dp, max = 240.dp)
+                        .testTag("terminal-paste-input"),
+                )
+            }
+        },
+        confirmButton = {
+            HapiDialogConfirmButton(
+                label = stringResource(R.string.terminal_paste),
+                modifier = Modifier.testTag("terminal-paste-confirm"),
+                enabled = text.trim().isNotEmpty(),
+                onClick = { onPaste(text) },
+            )
+        },
+        dismissButton = {
+            HapiDialogDismissButton(label = stringResource(R.string.home_cancel), onClick = onDismiss)
+        },
+    )
 }
 
 @Composable

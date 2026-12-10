@@ -151,4 +151,61 @@ class FileViewerScreenTest {
         compose.onNodeWithTag("file-html-close").performClick()
         compose.onNodeWithTag("file-html-window").assertDoesNotExist()
     }
+
+    @Test
+    fun `a remembered file opens at the line it was left on`() {
+        // Web `preserves the file preview scroll position across route remounts`:
+        // the source is virtualized in 80-line chunks, so chunk 6 is far below
+        // the fold once the saved position is applied.
+        val imageLoader = ImageLoader.Builder(ApplicationProvider.getApplicationContext()).build()
+        val source = (1..800).joinToString("\n") { "line $it" }
+        val memory = FileViewerScrollMemory()
+        val key = memory.key("sess-1", "src/big.kt", staged = false)
+        memory.write(key, FileViewerScrollPosition(index = 6, offset = 0))
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                FileViewerBody(
+                    FileViewerUiState(
+                        path = "src/big.kt",
+                        fileName = "big.kt",
+                        mode = ViewerMode.FILE,
+                        staged = false,
+                        content = FileContentUiState.Text(source, "kt", isMarkdown = false),
+                    ),
+                    imageLoader,
+                    scrollKey = key,
+                    scrollMemory = memory,
+                )
+            }
+        }
+        // The header row lives at the top of the list: off screen, never composed.
+        compose.onNodeWithTag("file-content-header").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(6, memory.read(key)?.index) }
+    }
+
+    @Test
+    fun `a file with nothing remembered starts at the top`() {
+        val imageLoader = ImageLoader.Builder(ApplicationProvider.getApplicationContext()).build()
+        val source = (1..800).joinToString("\n") { "line $it" }
+        val memory = FileViewerScrollMemory()
+        val key = memory.key("sess-1", "src/big.kt", staged = false)
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                FileViewerBody(
+                    FileViewerUiState(
+                        path = "src/big.kt",
+                        fileName = "big.kt",
+                        mode = ViewerMode.FILE,
+                        staged = false,
+                        content = FileContentUiState.Text(source, "kt", isMarkdown = false),
+                    ),
+                    imageLoader,
+                    scrollKey = key,
+                    scrollMemory = memory,
+                )
+            }
+        }
+        compose.onNodeWithTag("file-content-header").assertExists()
+        compose.runOnIdle { assertEquals(0, memory.read(key)?.index) }
+    }
 }

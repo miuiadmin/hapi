@@ -157,7 +157,6 @@ class VoiceSettingsViewModel(
     private val ownerState = MutableStateFlow(isOwner)
     private val backendState = MutableStateFlow<Pair<Boolean, Pair<String?, List<String>>>>(false to (null to emptyList()))
     private val providersState = MutableStateFlow<Pair<Boolean, List<TranscriptionProviderInfo>>>(false to emptyList())
-    private val dynamicVoices = MutableStateFlow<List<VoiceInfo>?>(null)
     private val playingVoiceId = MutableStateFlow<String?>(null)
     private val credentialsRequest = MutableStateFlow(CredentialsRequestState())
 
@@ -165,7 +164,6 @@ class VoiceSettingsViewModel(
     val state: StateFlow<VoiceSettingsUiState> = mutableState.asStateFlow()
 
     private var started = false
-    private var loadedDynamicVoices = false
 
     fun start() {
         if (started) return
@@ -208,12 +206,14 @@ class VoiceSettingsViewModel(
             }.combine(ownerState) { ui, owner ->
                 ui.copy(isOwner = owner)
             }.combine(
-                combine(dynamicVoices, playingVoiceId, credentialsRequest) { dv, playing, request -> Triple(dv, playing, request) },
-            ) { base, (dv, playing, request) ->
+                combine(playingVoiceId, credentialsRequest) { playing, request -> playing to request },
+            ) { base, (playing, request) ->
+                // ElevenLabs ConvAI is not wired natively (no WebRTC dependency), so its voices
+                // screen is a read-only note: the catalog below only labels the stored pick.
                 val voices = when (base.effectiveBackend) {
                     "gemini-live" -> VoiceCatalogs.GEMINI_LIVE_VOICES
                     "qwen-realtime" -> VoiceCatalogs.QWEN_REALTIME_VOICES
-                    else -> dv?.takeIf { it.isNotEmpty() } ?: VoiceCatalogs.ELEVENLABS_FALLBACK_VOICES
+                    else -> VoiceCatalogs.ELEVENLABS_FALLBACK_VOICES
                 }
                 base.copy(
                     voices = voices,
@@ -226,13 +226,7 @@ class VoiceSettingsViewModel(
                     maxDurationError = request.maxDurationError,
                     maxDurationNotice = request.maxDurationNotice,
                 )
-            }.collect { next ->
-                mutableState.value = next
-                if (next.effectiveBackend == "elevenlabs" && !loadedDynamicVoices) {
-                    loadedDynamicVoices = true
-                    loadElevenLabsVoices()
-                }
-            }
+            }.collect { next -> mutableState.value = next }
         }
         refreshBackends()
         refreshProviders()
@@ -279,18 +273,6 @@ class VoiceSettingsViewModel(
         }
     }
 
-    private fun loadElevenLabsVoices() {
-        scope.launch {
-            try {
-                dynamicVoices.value = voiceApi.getVoices().voices
-            } catch (c: CancellationException) {
-                throw c
-            } catch (_: Exception) {
-                dynamicVoices.value = null
-            }
-        }
-    }
-
     fun setVoiceMode(mode: VoiceInputMode) = write { it.copy(voiceMode = mode) }
     fun setBackend(backend: String) = write { it.copy(backend = backend) }
     fun setVoice(voiceId: String?) {
@@ -320,8 +302,6 @@ class VoiceSettingsViewModel(
     fun resetVoicePersonalityLayers() = write { it.copy(identity = "", character = "") }
     fun appendPresetDeliveryToCharacter() = write { it.appendingPresetDelivery() }
     fun setGeminiAffectiveDialog(enabled: Boolean) = write { it.copy(geminiAffectiveDialog = enabled) }
-    fun setSoundChimes(enabled: Boolean) = write { it.copy(soundChimes = enabled) }
-    fun setDiagnosticLog(enabled: Boolean) = write { it.copy(diagnosticLog = enabled) }
 
     fun togglePreviewVoice(voice: VoiceInfo) {
         val player = previewPlayer ?: return

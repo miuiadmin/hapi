@@ -236,7 +236,7 @@ class SettingsBackupTest {
         withStores { s ->
             s.gateway().importJson(encode(fixture()))
             s.theme.setDynamicColor(true)
-            s.voice.update { it.copy(soundChimes = false, diagnosticLog = true) }
+            s.voice.update { it.copy(geminiAffectiveDialog = false) }
             s.groups.setName("https://other.test", "m2::/repo", "Do not touch")
 
             val cleared = s.gateway().importJson("""{"format":"hapi-web-settings","version":1,"settings":{}}""")
@@ -258,13 +258,44 @@ class SettingsBackupTest {
             assertEquals(SessionExportFormat.JSON, s.format.read())
             assertEquals(GroupDisplaySettings(), s.groups.settings(HUB).first())
             assertEquals(mapOf("m2::/repo" to "Do not touch"), s.groups.settings("https://other.test").first().names)
-            assertEquals(VoiceSettings(soundChimes = false, diagnosticLog = true), s.voice.settings.first())
+            assertEquals(VoiceSettings(geminiAffectiveDialog = false), s.voice.settings.first())
             assertEquals(ChatShortcuts.DEFAULT, s.shortcuts.shortcuts.first())
             val out = decode(s.gateway().exportJson()).settings
             assertTrue(WebSettingsKey.entries.filter { it.webOnly }.all { it.storageKey !in out })
             assertNull(out["hapi-voice-personality"])
             assertNull(out["hapi-composer-toolbar-layout"])
             assertEquals("default", out["hapi-user-message-bg"])
+        }
+    }
+
+    @Test
+    fun `the chimes and diagnostic log keys an earlier build stored are dropped, never exported`() = runTest {
+        withStores { s ->
+            // P6e removed both settings (no reader, no web counterpart). A store written by an earlier
+            // build still carries their keys; the next write purges them and the backup never sees them.
+            s.data.edit { prefs ->
+                prefs[DataStoreVoicePrefs.LEGACY_SOUND_CHIMES_KEY] = false
+                prefs[DataStoreVoicePrefs.LEGACY_DIAGNOSTIC_LOG_KEY] = true
+            }
+            assertEquals(
+                setOf("voice_sound_chimes", "voice_diagnostic_log"),
+                s.data.data.first().asMap().keys.map { it.name }.toSet(),
+            )
+
+            s.voice.update { it.copy(preset = VoicePersonalityPreset.WARM) }
+
+            assertTrue(s.data.data.first().asMap().keys.none { it.name in setOf("voice_sound_chimes", "voice_diagnostic_log") })
+
+            // An import writes the same transferable block, so restoring a backup purges them too.
+            s.data.edit { prefs ->
+                prefs[DataStoreVoicePrefs.LEGACY_SOUND_CHIMES_KEY] = false
+                prefs[DataStoreVoicePrefs.LEGACY_DIAGNOSTIC_LOG_KEY] = true
+            }
+            s.gateway().importJson(encode(SettingsBackupFile(settings = mapOf("hapi-voice-mode" to "assistant"))))
+            assertTrue(s.data.data.first().asMap().keys.none { it.name in setOf("voice_sound_chimes", "voice_diagnostic_log") })
+
+            val out = decode(s.gateway().exportJson()).settings
+            assertTrue(out.keys.none { it.contains("chime") || it.contains("diagnostic") }, "backup kept a removed key: $out")
         }
     }
 
@@ -450,7 +481,7 @@ class SettingsBackupTest {
                 val localWrite = async(Dispatchers.IO) {
                     launch.await()
                     s.theme.setDynamicColor(true)
-                    s.voice.update { it.copy(diagnosticLog = true) }
+                    s.voice.update { it.copy(geminiAffectiveDialog = false) }
                     s.groups.setPinned(OTHER_HUB, "m::/repo", true)
                 }
                 launch.complete(Unit)
@@ -461,7 +492,7 @@ class SettingsBackupTest {
             assertEquals(25, counted.edits.get())
             assertEquals(48, counted.reads.get())
             assertTrue(s.theme.settings.first().dynamicColor)
-            assertTrue(s.voice.settings.first().diagnosticLog)
+            assertFalse(s.voice.settings.first().geminiAffectiveDialog)
             assertEquals(setOf("m::/repo"), s.groups.settings(OTHER_HUB).first().pinned)
         }
     }

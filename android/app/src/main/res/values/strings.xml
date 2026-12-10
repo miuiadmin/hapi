@@ -382,8 +382,6 @@
     <string name="settings_voice_character_hint">Leave blank to use the default speaking character.</string>
     <string name="settings_voice_reset">Reset</string>
     <string name="settings_voice_sounds_title">Voice sounds</string>
-    <string name="settings_voice_sounds_chimes">Connect &amp; turn chimes</string>
-    <string name="settings_voice_diagnostics">Diagnostic transcript log</string>
     <string name="settings_models_title">Models</string>
     <string name="settings_models_summary">Gateways, keys, and models across machines</string>
     <string name="settings_models_description">One model list across every machine. Keys stay on the machine that holds them; remote sessions call through the hub.</string>
@@ -1922,6 +1920,9 @@
     <string name="terminal_direct_page_shell">Shell</string>
     <string name="terminal_direct_page_symbols">Symbols</string>
     <string name="terminal_paste">Paste</string>
+    <string name="terminal_paste_fallback_title">Paste input</string>
+    <string name="terminal_paste_fallback_description">Clipboard read is unavailable. Paste your text below.</string>
+    <string name="terminal_paste_placeholder">Paste terminal input here…</string>
     <string name="terminal_to_agent_buffer">To agent</string>
     <string name="terminal_to_agent_selection">Selection to agent</string>
     <string name="agent_terminal_menu">Agent terminal</string>

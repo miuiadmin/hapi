@@ -620,6 +620,15 @@ html:has(.chat-scroll-y) #root {
     background: var(--app-link);
 }
 
+/* The handle is a keyboard-operated splitter too (role="separator"): a 4px
+   strip is not a target the eye finds on its own, so the focus ring has to
+   do the work, and it has to stick out of the strip to be visible at all. */
+.sidebar-resize-handle:focus-visible {
+    background: var(--app-link);
+    outline: 2px solid var(--app-link);
+    outline-offset: 1px;
+}
+
 .sidebar-resize-handle[data-dragging] {
     opacity: 0.6;
 }

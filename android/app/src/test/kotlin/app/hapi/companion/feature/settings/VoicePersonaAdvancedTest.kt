@@ -70,8 +70,6 @@ class VoicePersonaAdvancedTest {
                     onAppendPresetDelivery = { recording.appends++ },
                     onResetPersonalityLayers = { recording.resets++ },
                     onSetGeminiAffectiveDialog = { recording.affective = it },
-                    onSetSoundChimes = {},
-                    onSetDiagnosticLog = {},
                     onBack = {},
                 )
             }
@@ -123,12 +121,12 @@ class VoicePersonaAdvancedTest {
         composeRule.onNodeWithText("Runtime prompt = platform rules + your identity + character (all backends).").assertIsDisplayed()
         composeRule.onNodeWithText("Presets adjust ElevenLabs TTS sliders and optional delivery wording (character layer).").assertIsDisplayed()
 
-        // Sounds for Gemini Live: the affective-dialog switch (third toggle on the page, after chimes and
-        // diagnostics) and its hint; the other backends' notes are not shown.
+        // Sounds for Gemini Live: the affective-dialog switch (the only toggle left since P6e dropped the
+        // chimes and the diagnostic log, which had no reader) and its hint; the other backends' notes are not shown.
         val switches = switches()
-        assertEquals(3, switches.fetchSemanticsNodes().size)
-        switches[2].performScrollTo().assertIsOn()
-        switches[2].performClick()
+        assertEquals(1, switches.fetchSemanticsNodes().size)
+        switches[0].performScrollTo().assertIsOn()
+        switches[0].performClick()
         assertEquals(false, recording.affective)
         composeRule.onNodeWithText("Adapt delivery to your tone (Gemini v1alpha).").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Gemini Live").assertIsDisplayed()
@@ -165,7 +163,7 @@ class VoicePersonaAdvancedTest {
     @Test
     fun `a switch that is off reads off`() {
         setContent(VoiceSettings(geminiAffectiveDialog = false), backend = "gemini-live", recording = Recording())
-        switches()[2].performScrollTo().assertIsOff()
+        switches()[0].performScrollTo().assertIsOff()
     }
 
     @Test
@@ -178,12 +176,14 @@ class VoicePersonaAdvancedTest {
     }
 
     @Test
-    fun `elevenlabs adds nothing to the sounds`() {
-        // ElevenLabs has only TTS sliders on the web; natively the section ends with the two switches.
+    fun `elevenlabs has no sounds section at all`() {
+        // ElevenLabs has only TTS sliders on the web; natively nothing is left once the chimes and the
+        // diagnostic log are gone, so the page shows no empty "Voice sounds" section and no switches.
         setContent(VoiceSettings(), backend = "elevenlabs", recording = Recording())
         composeRule.onNodeWithTag("voice-sounds-select-backend").assertDoesNotExist()
         composeRule.onNodeWithTag("voice-affective-dialog").assertDoesNotExist()
         composeRule.onNodeWithTag("voice-sounds-qwen-hint").assertDoesNotExist()
-        switches().assertCountEquals(2)
+        composeRule.onNodeWithText("Voice sounds").assertDoesNotExist()
+        switches().assertCountEquals(0)
     }
 }

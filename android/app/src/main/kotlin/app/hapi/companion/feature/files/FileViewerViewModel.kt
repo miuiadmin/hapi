@@ -103,7 +103,8 @@ data class ViewerDownloadUiState(
  * expandable reason.
  */
 class FileViewerViewModel(
-    private val sessionId: String,
+    /** The session whose workspace this file belongs to (part of the scroll-memory key). */
+    val sessionId: String,
     private val path: String,
     initialStaged: Boolean?,
     initialMode: ViewerMode?,

@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -167,16 +168,28 @@ class VoiceSettingsTest {
     fun `dictation modes follow provider capabilities and carry the Web hints`() {
         val provider = mutableStateOf("unavailable")
         val mode = mutableStateOf("old-mode")
-        val providers = nativeDictationProviders(listOf(
+        val advertised = listOf(
             TranscriptionProviderInfo("deepgram", "Deepgram", listOf("realtime", "standard")),
             TranscriptionProviderInfo("elevenlabs", "ElevenLabs", listOf("standard", "realtime")),
             TranscriptionProviderInfo("openai", "OpenAI", listOf("standard", "realtime")),
             TranscriptionProviderInfo("browser-local", "Browser on-device", listOf("realtime")),
-        ))
+        )
+        val providers = nativeDictationProviders(advertised)
+        val downgraded = realtimeDowngradedProviders(advertised)
+        // OpenAI advertises realtime but this build has no adapter: only its Standard mode is offered.
+        assertTrue("openai" in downgraded)
+        assertEquals(setOf("openai", "browser-local"), downgraded)
         composeRule.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {
                 SettingsSection(title = null) {
-                    DictationSourceSettings(providers, provider.value, mode.value, { provider.value = it }, { mode.value = it })
+                    DictationSourceSettings(
+                        providers,
+                        provider.value,
+                        mode.value,
+                        { provider.value = it },
+                        { mode.value = it },
+                        realtimeUnavailable = downgraded,
+                    )
                 }
             }
         }
@@ -185,6 +198,8 @@ class VoiceSettingsTest {
         composeRule.onNodeWithText("Realtime").assertIsSelected()
         composeRule.onNodeWithText("Record, then transcribe (default)").assertExists()
         composeRule.onNodeWithText("Show live text while speaking; insert the final result when stopped").assertExists()
+        // A provider this build runs in realtime carries no Standard-only note.
+        composeRule.onNodeWithTag("voice-transcription-standard-fallback").assertDoesNotExist()
         composeRule.onNodeWithText("ElevenLabs").performClick().assertIsSelected()
         composeRule.onNodeWithText("Standard").assertIsSelected()
         composeRule.onNodeWithText("Realtime").performClick().assertIsSelected()
@@ -192,9 +207,78 @@ class VoiceSettingsTest {
         composeRule.onNodeWithText("OpenAI").performClick()
         composeRule.onNodeWithText("Transcription mode").assertDoesNotExist()
         composeRule.onNodeWithText("Realtime").assertDoesNotExist()
+        // P6e: the downgrade is stated — Standard only, no interim text — instead of silently hidden.
+        composeRule.onNodeWithTag("voice-transcription-standard-fallback").assertIsDisplayed()
+        composeRule.onNodeWithText(
+            "Realtime with OpenAI needs a WebRTC client this app does not ship yet, so dictation stays in Standard mode: " +
+                "no interim text while you speak — the transcript lands when you stop.",
+        ).assertIsDisplayed()
         composeRule.runOnIdle { assertEquals("standard", mode.value) }
         composeRule.onNodeWithText("Deepgram").performClick()
         composeRule.onNodeWithText("Standard").assertIsSelected()
         composeRule.onNodeWithText("Realtime").performClick().assertIsSelected()
+        composeRule.onNodeWithTag("voice-transcription-standard-fallback").assertDoesNotExist()
+    }
+
+    @Test
+    fun `the ElevenLabs assistant backend is a read-only note, not a voice list`() {
+        var selected: String? = "unchanged"
+        composeRule.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                SettingsVoiceVoicesContent(
+                    state = VoiceSettingsUiState(
+                        settings = VoiceSettings(voiceMode = VoiceInputMode.ASSISTANT),
+                        backendsLoaded = true,
+                        configuredBackends = listOf("elevenlabs", "gemini-live"),
+                        effectiveBackend = "elevenlabs",
+                    ),
+                    onSelectVoice = { selected = it },
+                    onTogglePreview = {},
+                    onBack = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("voice-elevenlabs-unavailable").assertIsDisplayed()
+        composeRule.onNodeWithText(
+            "ElevenLabs voice conversations need a WebRTC dependency this app does not ship yet, " +
+                "so this build runs Gemini Live or Qwen Realtime — use the web app for ElevenLabs.",
+        ).assertIsDisplayed()
+        // Nothing pretends to be selectable: not even the "Default" row.
+        composeRule.onNodeWithText("Default").assertDoesNotExist()
+        composeRule.onNodeWithText("Sarah").assertDoesNotExist()
+        assertEquals("unchanged", selected)
+    }
+
+    @Test
+    fun `the voice page states the ElevenLabs assistant is unavailable natively`() {
+        composeRule.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                SettingsVoiceContent(
+                    state = VoiceSettingsUiState(
+                        settings = VoiceSettings(voiceMode = VoiceInputMode.ASSISTANT),
+                        isOwner = true,
+                        backendsLoaded = true,
+                        configuredBackends = listOf("elevenlabs", "gemini-live"),
+                        effectiveBackend = "elevenlabs",
+                    ),
+                    onSetVoiceMode = {},
+                    onSetBackend = {},
+                    onSetDictationProvider = {},
+                    onSetTranscriptionMode = {},
+                    onSetLanguage = {},
+                    onSetProactiveOpening = {},
+                    onSetResponseLength = {},
+                    onSaveCredential = { _, _ -> },
+                    onClearCredential = {},
+                    onSaveOpenAiCompatible = { _, _, _ -> },
+                    onSaveMaxDuration = {},
+                    onOpenVoices = {},
+                    onOpenAdvanced = {},
+                    onBack = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("voice-elevenlabs-unavailable").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Voice backend").assertExists()
     }
 }

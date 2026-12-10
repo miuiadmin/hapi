@@ -388,8 +388,6 @@
     <string name="settings_voice_character_hint">留空则使用默认表达风格。</string>
     <string name="settings_voice_reset">重置</string>
     <string name="settings_voice_sounds_title">提示音</string>
-    <string name="settings_voice_sounds_chimes">连接与轮次提示音</string>
-    <string name="settings_voice_diagnostics">诊断日志</string>
     <string name="settings_models_title">模型目录</string>
     <string name="settings_models_summary">跨机器的网关、钥匙与可用模型</string>
     <string name="settings_models_description">所有机器共用一份模型清单。钥匙留在各自机器上，跨机器会话经 hub 远程转发。</string>
@@ -1903,6 +1901,9 @@
     <string name="terminal_direct_page_shell">Shell</string>
     <string name="terminal_direct_page_symbols">符号</string>
     <string name="terminal_paste">粘贴</string>
+    <string name="terminal_paste_fallback_title">粘贴输入</string>
+    <string name="terminal_paste_fallback_description">无法读取剪贴板，请在下方粘贴文本。</string>
+    <string name="terminal_paste_placeholder">在此粘贴终端输入…</string>
     <string name="terminal_to_agent_buffer">发送给 Agent</string>
     <string name="terminal_to_agent_selection">选区发送给 Agent</string>
     <string name="agent_terminal_menu">Agent 终端</string>

@@ -284,7 +284,7 @@ export default function SharePage() {
             <div className="border-b border-[var(--app-border)] bg-[var(--app-bg)] p-3 pt-[calc(0.75rem+var(--route-safe-area-top,env(safe-area-inset-top)))]">
                 <div className="mx-auto w-full max-w-content">
                     <div className="flex items-center justify-between gap-2">
-                        <div className="font-semibold">{t('share.title')}</div>
+                        <h1 className="font-semibold">{t('share.title')}</h1>
                         <button
                             type="button"
                             onClick={handleDiscard}
@@ -299,7 +299,7 @@ export default function SharePage() {
                 </div>
             </div>
 
-            <div className="app-scroll-y flex-1 min-h-0">
+            <main className="app-scroll-y flex-1 min-h-0">
                 <div className="mx-auto w-full max-w-content space-y-4 p-3">
                     <SharePreview payload={payload} />
 
@@ -360,7 +360,7 @@ export default function SharePage() {
                         + {t('share.newSession')}
                     </button>
                 </div>
-            </div>
+            </main>
         </div>
     )
 }

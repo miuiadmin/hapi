@@ -44,6 +44,7 @@ import { useSessionHeaderMetadata } from '@/hooks/useSessionHeaderMetadata'
 import { formatSessionHeaderTimestamp } from '@/lib/sessionHeaderTimestamp'
 import { selectMobileSessionHeaderSecondary } from '@/lib/sessionHeaderMobileMetadata'
 import { useMinuteTick } from '@/hooks/useMinuteTick'
+import { useNarrowViewport } from '@/hooks/useNarrowViewport'
 
 /** Same preference order as session-list chips: display label → host → short id. */
 export function resolveSessionHeaderMachineLabel(
@@ -268,6 +269,26 @@ export function SessionHeader(props: {
         fastMode: headerMetadata.fastMode && showFastBadge,
     })
     const showMobileMetadata = (headerMetadata.agent && agentLabel !== null) || mobileSecondary !== null
+
+    // Narrow layouts show one pane at a time: opening a conversation replaces
+    // the list, so the keyboard focus and the screen reader's place have to
+    // follow the content instead of staying on a row that is no longer there.
+    // Wide layouts keep focus where the user put it (the list rail is still on
+    // screen), so this only runs below the split breakpoint.
+    const isNarrowViewport = useNarrowViewport()
+    const titleHeadingRef = useRef<HTMLHeadingElement | null>(null)
+    const [pageAnnouncement, setPageAnnouncement] = useState('')
+    const announceTitleRef = useRef(title)
+    announceTitleRef.current = title
+    const announceRef = useRef(t)
+    announceRef.current = t
+    useEffect(() => {
+        if (!isNarrowViewport) return
+        const heading = titleHeadingRef.current
+        if (!heading) return
+        heading.focus({ preventScroll: true })
+        setPageAnnouncement(announceRef.current('session.pageAnnounce', { title: announceTitleRef.current }))
+    }, [isNarrowViewport, session.id])
 
     const [menuOpen, setMenuOpen] = useState(false)
     const [menuAnchorPoint, setMenuAnchorPoint] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
@@ -514,11 +535,18 @@ export function SessionHeader(props: {
                         </svg>
                     </button>
 
-                    {/* Session info - two lines: title and path */}
+                    {/* Session info - two lines: title and path. The title is the
+                        page's h1 (the shell's other panes carry their own) and the
+                        focus target of a narrow-screen entry into the conversation. */}
                     <div className="min-w-0 flex-1">
-                        <div className="truncate font-semibold">
+                        <h1
+                            ref={titleHeadingRef}
+                            tabIndex={-1}
+                            data-testid="session-title-heading"
+                            className="truncate font-semibold outline-none"
+                        >
                             {title}
-                        </div>
+                        </h1>
                         {showMobileMetadata ? (
                             <div className="flex min-w-0 flex-nowrap items-center gap-2 overflow-hidden text-xs text-[var(--app-hint)] sm:hidden">
                                 {headerMetadata.agent && agentLabel ? (
@@ -679,6 +707,13 @@ export function SessionHeader(props: {
                         <MoreVerticalIcon />
                     </button>
                 </div>
+            </div>
+
+            {/* Announces the page a narrow-screen entry just landed on; the
+                heading takes focus, this says what it is for screen readers
+                that do not read the focused heading's role aloud. */}
+            <div role="status" aria-live="polite" className="sr-only" data-testid="session-page-announcement">
+                {pageAnnouncement}
             </div>
 
             <SessionActionMenu

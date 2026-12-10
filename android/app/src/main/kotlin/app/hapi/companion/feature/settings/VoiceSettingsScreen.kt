@@ -163,6 +163,8 @@ internal fun SettingsVoiceContent(
     var languagePickerOpen by remember { mutableStateOf(false) }
     val s = state.settings
     val nativeProviders = remember(state.providers) { nativeDictationProviders(state.providers) }
+    // Providers the hub offers in realtime that this build cannot run: their settings say "Standard only".
+    val realtimeDowngraded = remember(state.providers) { realtimeDowngradedProviders(state.providers) }
     val selectedVoiceName = state.voices
         .firstOrNull { it.id == s.voiceIdFor(state.effectiveBackend) }
         ?.name ?: stringResource(R.string.settings_voice_voice_default)
@@ -231,6 +233,18 @@ internal fun SettingsVoiceContent(
                     )
                     SettingsDivider()
                 }
+                // ElevenLabs ConvAI is not wired natively (a WebRTC dependency decision is
+                // outstanding), so picking it as the assistant backend is stated, not implied.
+                if (state.effectiveBackend == "elevenlabs") {
+                    Text(
+                        text = stringResource(R.string.settings_voice_elevenlabs_convai_unavailable),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            .testTag("voice-elevenlabs-unavailable"),
+                    )
+                    SettingsDivider()
+                }
             } else {
                 if (nativeProviders.isNotEmpty()) {
                     DictationSourceSettings(
@@ -239,6 +253,7 @@ internal fun SettingsVoiceContent(
                         storedMode = s.transcriptionMode,
                         onSetProvider = onSetDictationProvider,
                         onSetMode = onSetTranscriptionMode,
+                        realtimeUnavailable = realtimeDowngraded,
                     )
                 } else if (state.providersLoaded) {
                     Text(
@@ -357,7 +372,11 @@ internal fun SettingsVoiceContent(
     }
 }
 
-/** Web `useVoiceInputPreferences`: stored mode, then first advertised mode, then standard. */
+/**
+ * Web `useVoiceInputPreferences`: stored mode, then first advertised mode, then standard.
+ * [realtimeUnavailable] names the providers whose advertised realtime mode this build cannot
+ * run ([realtimeDowngradedProviders]): their page says so instead of silently offering Standard.
+ */
 @Composable
 internal fun DictationSourceSettings(
     providers: List<TranscriptionProviderInfo>,
@@ -365,6 +384,7 @@ internal fun DictationSourceSettings(
     storedMode: String,
     onSetProvider: (String) -> Unit,
     onSetMode: (String) -> Unit,
+    realtimeUnavailable: Set<String> = emptySet(),
 ) {
     val activeProvider = providers.firstOrNull { it.id == storedProvider } ?: providers.firstOrNull() ?: return
     SettingsChoiceGroup(
@@ -401,7 +421,29 @@ internal fun DictationSourceSettings(
         )
         SettingsDivider()
     }
+    // The hub advertises realtime for this provider but no Android adapter exists, so the take is
+    // standard: no interim text while speaking, the transcript lands once the recording stops.
+    if (activeProvider.id in realtimeUnavailable) {
+        Text(
+            text = stringResource(R.string.settings_voice_transcription_standard_fallback, activeProvider.label),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                .testTag("voice-transcription-standard-fallback"),
+        )
+        SettingsDivider()
+    }
 }
+
+/**
+ * The providers whose hub-advertised `realtime` mode [availableDictationProviders] drops because
+ * this build has no adapter for them (OpenAI's Realtime protocol is still a spike): their settings
+ * read Standard only, with a note that says why.
+ */
+internal fun realtimeDowngradedProviders(providers: List<TranscriptionProviderInfo>): Set<String> =
+    providers.filter { provider -> "realtime" in provider.modes && provider.id !in PRODUCTION_REALTIME_PROVIDERS }
+        .map { it.id }
+        .toSet()
 
 internal fun nativeDictationProviders(providers: List<TranscriptionProviderInfo>): List<TranscriptionProviderInfo> =
     availableDictationProviders(providers, PRODUCTION_REALTIME_PROVIDERS)
@@ -742,29 +784,42 @@ internal fun SettingsVoiceVoicesContent(
         description = stringResource(R.string.settings_voice_voices_description),
         modifier = modifier,
     ) {
-        SettingsSection(title = null) {
-            VoiceChoiceRow(
-                name = stringResource(R.string.settings_voice_voice_default),
-                description = null,
-                selected = selectedVoiceId == null,
-                canPreview = false,
-                playing = false,
-                onSelect = { onSelectVoice(null) },
-                onPreview = {},
-            )
-            state.voices.forEach { voice ->
-                SettingsDivider()
-                val canPreview = state.effectiveBackend == "elevenlabs" && voice.previewUrl.isNotBlank()
-                VoiceChoiceRow(
-                    name = voice.name,
-                    description = voice.description,
-                    selected = selectedVoiceId == voice.id,
-                    canPreview = canPreview,
-                    playing = state.playingVoiceId == voice.id,
-                    onSelect = { onSelectVoice(voice.id) },
-                    onPreview = { onTogglePreview(voice) },
-                    modifier = Modifier.testTag("voice-option-${voice.id}"),
+        // ElevenLabs ConvAI cannot run natively (the WebRTC dependency decision is outstanding), so
+        // its catalog is not offered as a choice: the page states the situation instead of pretending.
+        if (state.effectiveBackend == "elevenlabs") {
+            SettingsSection(title = null) {
+                Text(
+                    text = stringResource(R.string.settings_voice_elevenlabs_convai_unavailable),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.hapi.hint,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                        .testTag("voice-elevenlabs-unavailable"),
                 )
+            }
+        } else {
+            SettingsSection(title = null) {
+                VoiceChoiceRow(
+                    name = stringResource(R.string.settings_voice_voice_default),
+                    description = null,
+                    selected = selectedVoiceId == null,
+                    canPreview = false,
+                    playing = false,
+                    onSelect = { onSelectVoice(null) },
+                    onPreview = {},
+                )
+                state.voices.forEach { voice ->
+                    SettingsDivider()
+                    VoiceChoiceRow(
+                        name = voice.name,
+                        description = voice.description,
+                        selected = selectedVoiceId == voice.id,
+                        canPreview = voice.previewUrl.isNotBlank(),
+                        playing = state.playingVoiceId == voice.id,
+                        onSelect = { onSelectVoice(voice.id) },
+                        onPreview = { onTogglePreview(voice) },
+                        modifier = Modifier.testTag("voice-option-${voice.id}"),
+                    )
+                }
             }
         }
     }
@@ -837,8 +892,6 @@ fun SettingsVoiceAdvancedScreen(
         onAppendPresetDelivery = viewModel::appendPresetDeliveryToCharacter,
         onResetPersonalityLayers = viewModel::resetVoicePersonalityLayers,
         onSetGeminiAffectiveDialog = viewModel::setGeminiAffectiveDialog,
-        onSetSoundChimes = viewModel::setSoundChimes,
-        onSetDiagnosticLog = viewModel::setDiagnosticLog,
         onBack = onBack,
     )
 }
@@ -853,6 +906,10 @@ fun SettingsVoiceAdvancedScreen(
  * description, and — once anything differs from the defaults — the composed
  * note and the "customized" badge. The sounds are per backend: the Gemini Live
  * affective-dialog switch, the Qwen note, and the select-a-backend note.
+ *
+ * P6e: the chimes and the diagnostic transcript log are gone — they were
+ * persisted with no reader and no web counterpart, so nothing here pretends
+ * to switch them.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -861,8 +918,6 @@ internal fun SettingsVoiceAdvancedContent(
     onSetPreset: (VoicePersonalityPreset) -> Unit,
     onSetIdentity: (String) -> Unit,
     onSetCharacter: (String) -> Unit,
-    onSetSoundChimes: (Boolean) -> Unit,
-    onSetDiagnosticLog: (Boolean) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     effectiveBackend: String? = null,
@@ -1028,44 +1083,36 @@ internal fun SettingsVoiceAdvancedContent(
             }
         }
 
-        SettingsSection(title = stringResource(R.string.settings_voice_sounds_title)) {
-            SettingsSwitchRow(
-                label = stringResource(R.string.settings_voice_sounds_chimes),
-                checked = settings.soundChimes,
-                onCheckedChange = onSetSoundChimes,
-            )
-            SettingsDivider()
-            SettingsSwitchRow(
-                label = stringResource(R.string.settings_voice_diagnostics),
-                checked = settings.diagnosticLog,
-                onCheckedChange = onSetDiagnosticLog,
-            )
-            // web `VoiceSoundsControls`: what follows depends on the backend; ElevenLabs has only TTS sliders there.
-            when (effectiveBackend) {
-                null -> {
-                    SettingsDivider()
-                    SoundsNote(stringResource(R.string.settings_voice_tuning_select_backend), tag = "voice-sounds-select-backend")
-                }
-                "gemini-live" -> {
-                    SettingsDivider()
-                    Text(
-                        text = stringResource(R.string.settings_voice_tuning_gemini),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.hapi.hint,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+        // web `VoiceSoundsControls`: what the section holds depends on the backend; ElevenLabs has only
+        // TTS sliders there, and natively no sounds at all — so it gets no (empty) section.
+        if (effectiveBackend != "elevenlabs") {
+            SettingsSection(title = stringResource(R.string.settings_voice_sounds_title)) {
+                when (effectiveBackend) {
+                    null -> SoundsNote(
+                        stringResource(R.string.settings_voice_tuning_select_backend),
+                        tag = "voice-sounds-select-backend",
                     )
-                    SettingsSwitchRow(
-                        label = stringResource(R.string.settings_voice_tuning_affective_dialog),
-                        checked = settings.geminiAffectiveDialog,
-                        onCheckedChange = onSetGeminiAffectiveDialog,
-                        modifier = Modifier.testTag("voice-affective-dialog"),
+                    "gemini-live" -> {
+                        Text(
+                            text = stringResource(R.string.settings_voice_tuning_gemini),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.hapi.hint,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        )
+                        SettingsSwitchRow(
+                            label = stringResource(R.string.settings_voice_tuning_affective_dialog),
+                            checked = settings.geminiAffectiveDialog,
+                            onCheckedChange = onSetGeminiAffectiveDialog,
+                            modifier = Modifier.testTag("voice-affective-dialog"),
+                        )
+                        SettingsDivider()
+                        SoundsNote(stringResource(R.string.settings_voice_tuning_affective_dialog_hint))
+                    }
+                    "qwen-realtime" -> SoundsNote(
+                        stringResource(R.string.settings_voice_tuning_qwen_hint),
+                        tag = "voice-sounds-qwen-hint",
                     )
-                    SoundsNote(stringResource(R.string.settings_voice_tuning_affective_dialog_hint))
-                }
-                "qwen-realtime" -> {
-                    SettingsDivider()
-                    SoundsNote(stringResource(R.string.settings_voice_tuning_qwen_hint), tag = "voice-sounds-qwen-hint")
                 }
             }
         }

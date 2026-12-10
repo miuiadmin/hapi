@@ -103,6 +103,38 @@ function lazyRoute(Component: LazyExoticComponent<ComponentType>) {
 }
 
 
+/**
+ * The shell's own landmark ids: the skip link points at the main pane, and the
+ * main pane carries the id so a hash link (or a screen reader's landmark list)
+ * can reach it without walking the session list again.
+ */
+export const SESSION_MAIN_ID = 'session-main'
+
+/**
+ * First tab stop on every page: hidden until focused, then a real button-shaped
+ * link over the content. Keyboard users get past the session list (which can
+ * hold hundreds of rows) in one keystroke, and the pane it lands on is the
+ * focusable `<main>` itself rather than a scroll anchor.
+ */
+function SkipToContentLink(props: { targetId: string; label: string }) {
+    return (
+        <a
+            href={`#${props.targetId}`}
+            data-testid="skip-to-content"
+            className="sr-only focus:not-sr-only focus:absolute focus:left-2 focus:top-2 focus:z-50 focus:rounded-md focus:border focus:border-[var(--app-border)] focus:bg-[var(--app-bg)] focus:px-3 focus:py-2 focus:text-sm focus:text-[var(--app-fg)] focus:shadow"
+            onClick={(event) => {
+                const target = document.getElementById(props.targetId)
+                if (!target) return
+                event.preventDefault()
+                target.focus()
+                target.scrollIntoView?.({ block: 'start' })
+            }}
+        >
+            {props.label}
+        </a>
+    )
+}
+
 function BackIcon(props: { className?: string }) {
     return (
         <svg
@@ -161,7 +193,7 @@ function SettingsIcon(props: { className?: string }) {
     )
 }
 
-function SessionsPage() {
+export function SessionsPage() {
     const { api, baseUrl, titleSuggestionAvailable = false } = useAppContext()
     const navigate = useNavigate()
     const router = useRouter()
@@ -363,10 +395,12 @@ function SessionsPage() {
     return (
         <>
             <div className="flex h-full min-h-0">
-            <div
+            <SkipToContentLink targetId={SESSION_MAIN_ID} label={t('a11y.skipToContent')} />
+            <nav
                 // min-w-0: without it, shrink-0 toolbar icons inflate the flex
                 // item's min-content past --sidebar-w and the shed never sees a
                 // tight budget (#2039 desktop overflow past the split).
+                aria-label={t('a11y.nav.sessions')}
                 className={`${shouldShowSidebar ? (isSessionsIndex ? 'flex' : 'hidden split:flex') : 'hidden'} min-w-0 w-full shrink-0 flex-col bg-[var(--app-bg)]`}
                 style={{ '--sidebar-w': `${sidebar.width}px` } as React.CSSProperties}
             >
@@ -428,17 +462,24 @@ function SessionsPage() {
                         machinesById={machinesById}
                     />
                 </div>
-            </div>
+            </nav>
 
             {shouldShowSidebar ? (
                 <div
                     className="sidebar-resize-handle hidden split:block shrink-0"
                     data-dragging={sidebar.isDragging || undefined}
+                    {...sidebar.separatorProps}
+                    aria-label={t('sessions.sidebar.resize')}
                     onPointerDown={sidebar.onPointerDown}
+                    onKeyDown={sidebar.onKeyDown}
                 />
             ) : null}
 
-            <div className={`${isSessionsIndex ? 'hidden split:flex' : 'flex'} relative min-w-0 flex-1 flex-col bg-[var(--app-bg)]`}>
+            <main
+                id={SESSION_MAIN_ID}
+                tabIndex={-1}
+                className={`${isSessionsIndex ? 'hidden split:flex' : 'flex'} relative min-w-0 flex-1 flex-col bg-[var(--app-bg)] outline-none`}
+            >
                 {isSessionsIndex ? (
                     <div className="absolute right-3 top-[calc(var(--route-safe-area-top,env(safe-area-inset-top))+0.75rem)] z-10 hidden split:block">
                         <NativeAppPromoButton />
@@ -453,15 +494,44 @@ function SessionsPage() {
                 <div className="flex-1 min-h-0">
                     <Outlet />
                 </div>
-            </div>
+            </main>
             </div>
             <NativeAppPromoSheet enabled={isSessionsIndex} />
         </>
     )
 }
 
-function SessionsIndexPage() {
-    return null
+/**
+ * The wide layout's right-hand pane on `/sessions`: the session list is a rail,
+ * so the shell has always painted nothing here. Say what the pane is for and
+ * give the two ways out of it, rather than leaving a blank half-screen.
+ * Narrow viewports never see this (the shell hides the pane below `split`).
+ */
+export function SessionsIndexPage() {
+    const { t } = useTranslation()
+    const navigate = useNavigate()
+    return (
+        <div className="flex h-full min-h-0 flex-col items-center justify-center gap-2 px-6 py-10 text-center">
+            <h1 className="text-lg font-semibold text-[var(--app-fg)]">{t('sessions.index.title')}</h1>
+            <p className="max-w-sm text-sm text-[var(--app-hint)]">{t('sessions.index.hint')}</p>
+            <div className="mt-2 flex items-center gap-2">
+                <button
+                    type="button"
+                    onClick={() => navigate({ to: '/sessions/new', ...PRESERVE_SESSION_SIDEBAR_SCROLL })}
+                    className="rounded-lg bg-[var(--app-button)] px-4 py-1.5 text-sm font-medium text-[var(--app-button-text)] transition-opacity hover:opacity-90"
+                >
+                    {t('sessions.index.newSession')}
+                </button>
+                <button
+                    type="button"
+                    onClick={() => navigate({ to: '/browse' })}
+                    className="rounded-lg border border-[var(--app-border)] px-4 py-1.5 text-sm text-[var(--app-fg)] transition-colors hover:bg-[var(--app-subtle-bg)]"
+                >
+                    {t('sessions.index.browse')}
+                </button>
+            </div>
+        </div>
+    )
 }
 
 function SessionDetailRoute() {
@@ -587,7 +657,10 @@ function SessionDetailRoute() {
                     <div
                         className="sidebar-resize-handle shrink-0"
                         data-dragging={filesPanel.isDragging || undefined}
+                        {...filesPanel.separatorProps}
+                        aria-label={t('session.files.resize')}
                         onPointerDown={filesPanel.onPointerDown}
+                        onKeyDown={filesPanel.onKeyDown}
                     />
                     <SessionFilesPanelProvider value={panelFilesPanelState}>
                         <aside
@@ -668,7 +741,7 @@ function NewSessionPage() {
                         <BackIcon />
                     </button>
                 )}
-                <div className="flex-1 font-semibold">{t('newSession.title')}</div>
+                <h1 className="flex-1 truncate font-semibold">{t('newSession.title')}</h1>
             </div>
 
             <div
@@ -727,7 +800,7 @@ function BrowsePage() {
                         <BackIcon />
                     </button>
                 )}
-                <div className="flex-1 font-semibold">{t('browse.title')}</div>
+                <h1 className="flex-1 truncate font-semibold">{t('browse.title')}</h1>
             </div>
 
             <div className="flex-1 min-h-0">

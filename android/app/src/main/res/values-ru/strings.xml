@@ -382,8 +382,6 @@
     <string name="settings_voice_character_hint">Оставьте пустым для стандартного тона.</string>
     <string name="settings_voice_reset">Сбросить</string>
     <string name="settings_voice_sounds_title">Звуки</string>
-    <string name="settings_voice_sounds_chimes">Звуки подключения и реплик</string>
-    <string name="settings_voice_diagnostics">Журнал диагностики</string>
     <string name="settings_models_title">Каталог моделей</string>
     <string name="settings_models_summary">Шлюзы, ключи и модели на всех машинах</string>
     <string name="settings_models_description">Единый список моделей для всех машин. Ключи остаются на своих машинах, удалённые сессии идут через hub.</string>
@@ -1924,6 +1922,9 @@
     <string name="terminal_direct_page_shell">Оболочка</string>
     <string name="terminal_direct_page_symbols">Символы</string>
     <string name="terminal_paste">Вставить</string>
+    <string name="terminal_paste_fallback_title">Вставка</string>
+    <string name="terminal_paste_fallback_description">Чтение буфера обмена недоступно. Вставьте текст ниже.</string>
+    <string name="terminal_paste_placeholder">Вставьте ввод терминала сюда…</string>
     <string name="terminal_to_agent_buffer">Агенту</string>
     <string name="terminal_to_agent_selection">Выделение агенту</string>
     <string name="agent_terminal_menu">Терминал агента</string>

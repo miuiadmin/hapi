@@ -99,6 +99,14 @@ export default {
 
   // Страница сессий
   'sessions.new': 'Новая сессия',
+  // Правая колонка широкого экрана и ориентиры оболочки
+  'sessions.index.title': 'Сессии',
+  'sessions.index.hint': 'Выберите разговор в списке или начните новый.',
+  'sessions.index.newSession': 'Новая сессия',
+  'sessions.index.browse': 'Просмотр рабочего пространства',
+  'sessions.sidebar.resize': 'Ширина списка сессий',
+  'a11y.nav.sessions': 'Сессии',
+  'a11y.skipToContent': 'Перейти к разговору',
   'sessions.empty.title': 'Сессий пока нет',
   'sessions.empty.hint': 'Запустите сессию в любой папке рабочего пространства или сначала просмотрите дерево.',
   'sessions.empty.startSession': 'Запустить сессию',
@@ -1343,6 +1351,8 @@ export default {
   'syncing.message': 'Ваши данные синхронизируются.',
   'reconnecting.message': 'Переподключение...',
   'session.opening': 'Открываем сессию…',
+  'session.pageAnnounce': '{title} — разговор',
+  'session.files.resize': 'Ширина панели файлов',
   'session.notFoundReturning': 'Сессия не найдена. Возвращаемся к списку сессий…',
   'login.telegram.openAppHint': 'Открывайте эту страницу из Telegram кнопкой «Открыть приложение» бота, а не «Открыть в браузере».',
   'reconnecting.authRefreshFailed': 'Не удалось обновить вход. Обновления чата могут задерживаться; повторяем автоматически.',

@@ -102,6 +102,14 @@ export default {
 
   // セッションページ
   'sessions.new': '新規セッション',
+  // ワイド画面の右ペインとシェルのランドマーク
+  'sessions.index.title': 'セッション',
+  'sessions.index.hint': '左の一覧から会話を選ぶか、新しく始めてください。',
+  'sessions.index.newSession': '新規セッション',
+  'sessions.index.browse': 'ワークスペースを参照',
+  'sessions.sidebar.resize': 'セッション一覧の幅を変更',
+  'a11y.nav.sessions': 'セッション',
+  'a11y.skipToContent': '会話本文へスキップ',
   'sessions.empty.title': 'セッションはまだありません',
   'sessions.empty.hint': 'ワークスペース内の任意のフォルダでコーディングセッションを開始するか、まずツリーを参照してください。',
   'sessions.empty.startSession': 'セッションを開始',
@@ -1245,6 +1253,8 @@ export default {
   'syncing.message': 'データを同期しています。',
   'reconnecting.message': '再接続中...',
   'session.opening': 'セッションを開いています…',
+  'session.pageAnnounce': '{title} — 会話',
+  'session.files.resize': 'ファイルパネルの幅を変更',
   'session.notFoundReturning': 'セッションが見つかりません。セッション一覧に戻ります…',
   'login.telegram.openAppHint': 'このページは Telegram のボットの「アプリで開く」から開いてください（「ブラウザで開く」ではありません）。',
   'reconnecting.authRefreshFailed': 'サインインの更新に失敗しました。チャットの更新が遅れる場合があります。自動で再試行しています。',

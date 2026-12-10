@@ -136,6 +136,61 @@ class TerminalViewModelTest {
     }
 
     @Test
+    fun exitReturnsToTheChatAfterTheWebDelay() = runTest(dispatcher) {
+        val store = FakeSessionStore().apply { setDetail(activeSession()) }
+        val vm = connectedViewModel(store)
+        gateway.listener.onEvent(TerminalGatewayEvent.Exit(vm.terminalId, code = 0, signal = null))
+        // Only the reader runs: the exited banner and the marker are on screen,
+        // the route's return is still pending (web EXIT_NAVIGATION_DELAY_MS).
+        dispatcher.scheduler.runCurrent()
+        assertFalse(vm.uiState.value.exitReturnDue)
+        assertTrue(snapshotText(vm).contains("[process exited with code 0]"))
+
+        // A millisecond short of the web delay the marker is still the screen.
+        dispatcher.scheduler.advanceTimeBy(TERMINAL_EXIT_RETURN_DELAY_MS - 1)
+        dispatcher.scheduler.runCurrent()
+        assertFalse(vm.uiState.value.exitReturnDue)
+
+        dispatcher.scheduler.advanceTimeBy(1)
+        dispatcher.scheduler.runCurrent()
+        assertTrue(vm.uiState.value.exitReturnDue)
+    }
+
+    @Test
+    fun retryInsideTheExitWindowKeepsTheScreen() = runTest(dispatcher) {
+        val store = FakeSessionStore().apply { setDetail(activeSession()) }
+        val vm = connectedViewModel(store)
+        gateway.listener.onEvent(TerminalGatewayEvent.Exit(vm.terminalId, code = 0, signal = null))
+        dispatcher.scheduler.runCurrent()
+
+        vm.retry()
+        dispatcher.scheduler.runCurrent()
+        assertEquals(TerminalStatus.Connecting, vm.uiState.value.status)
+        assertNull(vm.uiState.value.exitInfo)
+
+        // The cancelled timer must not fire after the retry re-created the PTY
+        // (web clears `exitNavTimerRef` when the socket is connecting again).
+        dispatcher.scheduler.advanceTimeBy(TERMINAL_EXIT_RETURN_DELAY_MS + 1)
+        dispatcher.scheduler.runCurrent()
+        assertFalse(vm.uiState.value.exitReturnDue)
+    }
+
+    @Test
+    fun reconnectAfterAnExitClearsAPendingReturn() = runTest(dispatcher) {
+        val store = FakeSessionStore().apply { setDetail(activeSession()) }
+        val vm = connectedViewModel(store)
+        gateway.listener.onEvent(TerminalGatewayEvent.Exit(vm.terminalId, code = 0, signal = null))
+        dispatcher.scheduler.advanceTimeBy(TERMINAL_EXIT_RETURN_DELAY_MS + 1)
+        dispatcher.scheduler.runCurrent()
+        assertTrue(vm.uiState.value.exitReturnDue)
+
+        // A revived session re-arms the terminal and the return is withdrawn.
+        store.setDetail(activeSession(active = false))
+        advance()
+        assertFalse(vm.uiState.value.exitReturnDue)
+    }
+
+    @Test
     fun hubErrorSurfacesMessage() = runTest(dispatcher) {
         val store = FakeSessionStore().apply { setDetail(activeSession()) }
         val vm = connectedViewModel(store)

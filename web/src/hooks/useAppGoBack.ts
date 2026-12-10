@@ -31,10 +31,17 @@ export function useAppGoBack(): () => void {
     const search = useLocation({ select: (location) => location.search })
 
     return useCallback(() => {
+        // Every branch below goes *back*: the destination is the page the
+        // current one was reached from, or its deterministic parent when the
+        // history entry is not the parent (a deep link, a notification). Both
+        // are places the reader has already been, so all of them replace the
+        // current entry — a push here would leave the page just left sitting in
+        // front of them in the history, and Back would walk forward again.
         // Use explicit path navigation for consistent behavior across all environments
         if (pathname === '/sessions/new') {
             navigate({
                 to: '/sessions',
+                replace: true,
                 ...PRESERVE_SESSION_SIDEBAR_SCROLL,
             })
             return
@@ -43,7 +50,7 @@ export function useAppGoBack(): () => void {
         // Settings uses explicit parent routes so mobile drill-down remains predictable.
         const settingsBackTarget = getSettingsBackTarget(pathname)
         if (settingsBackTarget) {
-            navigate({ to: settingsBackTarget })
+            navigate({ to: settingsBackTarget, replace: true })
             return
         }
 
@@ -56,6 +63,7 @@ export function useAppGoBack(): () => void {
             if (origin === 'chat') {
                 navigate({
                     to: pathname.replace(/\/file$/, ''),
+                    replace: true,
                     ...PRESERVE_SESSION_SIDEBAR_SCROLL,
                 })
                 return
@@ -65,6 +73,7 @@ export function useAppGoBack(): () => void {
             navigate({
                 to: filesPath,
                 search: getSessionFilesBackSearch(search),
+                replace: true,
                 ...PRESERVE_SESSION_SIDEBAR_SCROLL,
             })
             return
@@ -75,6 +84,7 @@ export function useAppGoBack(): () => void {
             const parentPath = pathname.replace(/\/[^/]+$/, '') || '/sessions'
             navigate({
                 to: parentPath,
+                replace: true,
                 ...PRESERVE_SESSION_SIDEBAR_SCROLL,
             })
             return

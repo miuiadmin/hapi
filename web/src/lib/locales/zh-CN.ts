@@ -102,6 +102,14 @@ export default {
 
   // Sessions page
   'sessions.new': '新建会话',
+  // 宽屏右栏与会话主框架地标
+  'sessions.index.title': '会话',
+  'sessions.index.hint': '从左侧列表选一个会话，或新建一个。',
+  'sessions.index.newSession': '新建会话',
+  'sessions.index.browse': '浏览 workspace',
+  'sessions.sidebar.resize': '调整会话列表宽度',
+  'a11y.nav.sessions': '会话',
+  'a11y.skipToContent': '跳到会话正文',
   'sessions.empty.title': '还没有会话',
   'sessions.empty.hint': '在 workspace 下任意目录启动一个会话，或先浏览目录树看看。',
   'sessions.empty.startSession': '启动会话',
@@ -1344,6 +1352,8 @@ export default {
   'syncing.message': '正在同步您的数据。',
   'reconnecting.message': '正在重新连接...',
   'session.opening': '正在打开会话…',
+  'session.pageAnnounce': '{title} —— 会话页面',
+  'session.files.resize': '调整文件面板宽度',
   'session.notFoundReturning': '会话不存在，正在返回会话列表…',
   'login.telegram.openAppHint': '请从 Telegram 里用机器人的「打开应用」按钮进入本页（不要用「在浏览器中打开」）。',
   'reconnecting.authRefreshFailed': '登录状态刷新失败，聊天更新可能延迟，正在自动重试。',

@@ -5,8 +5,11 @@ import { SettingsPageContent, SettingsRow, SettingsSection, SettingsSwitch } fro
 import { useAppContext } from '@/lib/app-context'
 import { queryKeys } from '@/lib/query-keys'
 import { useTranslation } from '@/lib/use-translation'
+import { useRovingRadioGroup } from '@/hooks/useRovingRadioGroup'
 
 type UsageRange = '7d' | '30d' | 'all'
+
+const USAGE_RANGES: ReadonlyArray<UsageRange> = ['7d', '30d', 'all']
 
 const AGENT_LABELS: Record<string, string> = {
     codex: 'Codex',
@@ -161,6 +164,13 @@ export default function SettingsUsagePage() {
     const { t } = useTranslation()
     const queryClient = useQueryClient()
     const [range, setRange] = useState<UsageRange>('7d')
+    // One tab stop for the range (see useRovingRadioGroup): the group is a radio
+    // group to the accessibility tree, so it has to behave as one.
+    const rangeRadioGroup = useRovingRadioGroup<UsageRange>({
+        values: USAGE_RANGES,
+        value: range,
+        onChange: setRange,
+    })
     const [timeZone] = useState(() => Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC')
     const [isRefreshingQuotas, setIsRefreshingQuotas] = useState(false)
     const [refreshQuotasError, setRefreshQuotasError] = useState<string | null>(null)
@@ -347,13 +357,17 @@ export default function SettingsUsagePage() {
                 </div>
             </section>
 
-            <div className="inline-flex overflow-hidden rounded-lg border border-[var(--app-border)]" role="radiogroup" aria-label={t('settings.usage.range.label')}>
-                {(['7d', '30d', 'all'] as const).map((option) => (
+            <div
+                className="inline-flex overflow-hidden rounded-lg border border-[var(--app-border)]"
+                role="radiogroup"
+                aria-label={t('settings.usage.range.label')}
+                onKeyDown={rangeRadioGroup.onKeyDown}
+            >
+                {USAGE_RANGES.map((option) => (
                     <button
                         key={option}
                         type="button"
-                        role="radio"
-                        aria-checked={range === option}
+                        {...rangeRadioGroup.getItemProps(option)}
                         onClick={() => setRange(option)}
                         className={`border-r border-[var(--app-border)] px-3 py-2 text-sm font-medium transition-colors last:border-r-0 ${range === option ? 'bg-[var(--app-subtle-bg)] text-[var(--app-link)]' : 'text-[var(--app-fg)] hover:bg-[var(--app-subtle-bg)]'}`}
                     >
