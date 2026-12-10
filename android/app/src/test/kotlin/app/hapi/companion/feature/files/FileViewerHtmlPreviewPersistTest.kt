@@ -25,7 +25,6 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 
@@ -123,53 +122,28 @@ class FileViewerHtmlPreviewPersistTest {
     }
 
     @Test
-    fun `the html chip writes the shared DataStore entry and a later viewer restores it`() {
-        // Real dispatchers here: the DataStore write and its data flow live on
-        // their own threads, so the assertions wait on the state (with a
-        // timeout) instead of assuming a virtual scheduler drains them.
-        runBlocking {
-            val file = File(tmp.root, "html.preferences_pb")
-            val firstScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-            try {
-                val prefs = MarkdownPreviewPrefs(PreferenceDataStoreFactory.create(scope = firstScope) { file })
-                val first = liveViewer("page.html", prefs, firstScope)
-                first.start()
-                withTimeout(WAIT_MS) { first.state.first { it.htmlPreview } }
+    fun `the shared DataStore entry survives a cold start`() = runBlocking {
+        // The chip -> prefs wiring is covered by the RecordingPreviewChoice
+        // above; this is the storage contract itself: one key, shared by both
+        // formats, still there after the DataStore is closed and reopened.
+        val file = File(tmp.root, "html.preferences_pb")
+        val firstScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val prefs = MarkdownPreviewPrefs(PreferenceDataStoreFactory.create(scope = firstScope) { file })
+            prefs.setSource(true)
+            assertTrue(prefs.source.first())
+        } finally {
+            firstScope.coroutineContext[Job]?.cancelAndJoin()
+        }
 
-                first.setHtmlPreview(false)
-                withTimeout(WAIT_MS) { first.state.first { !it.htmlPreview } }
-                // The write lands in the shared entry…
-                assertTrue(withTimeout(WAIT_MS) { prefs.source.first { it } })
-
-                // …so a second viewer of either format restores the same
-                // choice (web's single `markdownMode`).
-                val reopenedInSession = liveViewer("other.html", prefs, firstScope)
-                reopenedInSession.start()
-                withTimeout(WAIT_MS) { reopenedInSession.state.first { !it.htmlPreview } }
-            } finally {
-                firstScope.coroutineContext[Job]?.cancelAndJoin()
-            }
-
-            // Cold start: the DataStore is closed above, so a fresh instance
-            // (and a fresh viewer) over the same file is the "app restarted"
-            // path.
-            val secondScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-            try {
-                val prefs = MarkdownPreviewPrefs(PreferenceDataStoreFactory.create(scope = secondScope) { file })
-                assertTrue(withTimeout(WAIT_MS) { prefs.source.first() })
-
-                val coldStartViewer = liveViewer("page.html", prefs, secondScope)
-                coldStartViewer.start()
-                withTimeout(WAIT_MS) { coldStartViewer.state.first { !it.htmlPreview } }
-
-                // Returning to Preview removes the entry (web "normalize by
-                // absence"), which reopens files on the preview default.
-                coldStartViewer.setHtmlPreview(true)
-                withTimeout(WAIT_MS) { coldStartViewer.state.first { it.htmlPreview } }
-                withTimeout(WAIT_MS) { prefs.source.first { !it } }
-            } finally {
-                secondScope.coroutineContext[Job]?.cancelAndJoin()
-            }
+        val secondScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val prefs = MarkdownPreviewPrefs(PreferenceDataStoreFactory.create(scope = secondScope) { file })
+            assertTrue(prefs.source.first())
+            prefs.setSource(false)
+            assertFalse(prefs.source.first())
+        } finally {
+            secondScope.coroutineContext[Job]?.cancelAndJoin()
         }
     }
 
@@ -190,22 +164,7 @@ class FileViewerHtmlPreviewPersistTest {
     private fun dataStore(scope: CoroutineScope, name: String) =
         PreferenceDataStoreFactory.create(scope = scope) { File(tmp.root, "$name.preferences_pb") }
 
-    /** Real-dispatcher viewer for the DataStore round-trip (no virtual clock). */
-    private fun liveViewer(path: String, choice: FilePreviewChoice, scope: CoroutineScope) =
-        FileViewerViewModel(
-            sessionId = "s1",
-            path = path,
-            initialStaged = null,
-            initialMode = ViewerMode.FILE,
-            focusLine = null,
-            gateway = Gateway(HTML),
-            scope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job])),
-            previewChoice = choice,
-            computeDispatcher = Dispatchers.Default,
-        )
-
     private companion object {
-        const val WAIT_MS = 30_000L
         const val HTML = "<html><body><h1>Hello</h1></body></html>"
     }
 }
