@@ -437,6 +437,8 @@ internal fun page(
     nextBeforeSeq: Long? = null,
     snapshotHeadAt: Long? = null,
     snapshotHeadSeq: Long? = null,
+    nextAfterAt: Long? = null,
+    nextAfterSeq: Long? = null,
 ): MessagesPage = MessagesPage(
     direction = direction,
     limit = 200,
@@ -444,6 +446,8 @@ internal fun page(
     reset = false,
     nextBeforeAt = nextBeforeAt,
     nextBeforeSeq = nextBeforeSeq,
+    nextAfterAt = nextAfterAt,
+    nextAfterSeq = nextAfterSeq,
     snapshotHeadAt = snapshotHeadAt,
     snapshotHeadSeq = snapshotHeadSeq,
     hasMore = hasMore,

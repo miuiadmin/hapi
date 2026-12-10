@@ -59,6 +59,29 @@ sealed interface OlderLoadOutcome {
 }
 
 /**
+ * Outcome of one forward page load — the gap between a context window's own
+ * newest row and the live head (`fetchNewerMessages` in the web). [Loaded]
+ * means there is still history left to walk; [CaughtUp] means this page
+ * reached the head, and the window is a tail window again.
+ */
+sealed interface NewerLoadOutcome {
+    data class Loaded(
+        val historyVersion: Long,
+        val addedRenderableCount: Int,
+    ) : NewerLoadOutcome
+
+    data class CaughtUp(
+        val historyVersion: Long,
+        val addedRenderableCount: Int,
+    ) : NewerLoadOutcome
+
+    /** Shares [OlderLoadOutcome]'s stop vocabulary — one page-load slot serves both directions. */
+    data class Stopped(val reason: OlderLoadOutcome.StopReason) : NewerLoadOutcome
+
+    data class Failed(val error: Throwable) : NewerLoadOutcome
+}
+
+/**
  * Outcome of one bounded context load (`loadMessageContext` in the web,
  * which there collapses everything into `boolean`). The window's rows are
  * only ever replaced on [Loaded]; every other variant leaves them untouched.

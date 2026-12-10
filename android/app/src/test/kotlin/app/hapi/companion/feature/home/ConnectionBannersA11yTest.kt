@@ -106,6 +106,21 @@ class ConnectionBannersA11yTest {
         compose.onNodeWithText(app.getString(R.string.connection_syncing)).assertExists()
     }
 
+    @Test
+    fun `the sign-in refresh strip interrupts and names the status that failed`() {
+        // P6o: the sign-in had to be refreshed and the refresh failed. It is an
+        // error with a reason, so it interrupts (the web gives a banner with a
+        // reason `role="alert"`) and the 401 rides along in parentheses.
+        val failure = ConnectionFailure(DisconnectReason.AuthRefreshFailure, 401)
+        mount { AuthRefreshBanner(GlobalConnectionNotice.AuthRefresh(failure)) }
+
+        compose.onNodeWithTag("auth-refresh-banner")
+            .assert(liveRegion(LiveRegionMode.Assertive))
+            .assertIsDisplayed()
+            .assertTextContains(app.getString(R.string.connection_auth_refresh_failed), substring = true)
+            .assertTextContains("HTTP 401", substring = true)
+    }
+
     // ------------------------------------------------------ the skew banner --
 
     private fun skewedMachine(id: String, installedCliMtimeMs: Long, supervisedRestart: Boolean) = Machine(

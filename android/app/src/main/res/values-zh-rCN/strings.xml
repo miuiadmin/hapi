@@ -1620,6 +1620,8 @@
     <string name="chat_search_matches_more">%1$d+</string>
     <string name="chat_search_matches_labels">%1$s/%2$s</string>
     <string name="chat_history_retry">历史加载失败，点此重试</string>
+    <string name="chat_page_load_older_failed">更早的消息加载失败，点此重试</string>
+    <string name="chat_page_load_newer_failed">更新的消息加载失败，点此重试</string>
     <string name="chat_history_continue">继续加载历史</string>
     <string name="chat_history_load">加载更早的消息</string>
     <string name="chat_history_beginning">已到会话起点</string>
@@ -1891,6 +1893,8 @@
     <string name="connection_reason_transport_error">流连接错误</string>
     <string name="connection_reason_closed">流连接已关闭</string>
     <string name="connection_reason_http_code">HTTP %1$d</string>
+    <string name="connection_reason_auth_refresh">登录刷新失败</string>
+    <string name="connection_auth_refresh_failed">登录状态刷新失败，聊天更新可能延迟，正在自动重试。</string>
     <string name="runner_skew_summary_title">%1$d 个运行器版本过旧</string>
     <string name="runner_skew_summary_body">请在下列每台主机上升级 HAPI CLI 并重启运行器。可最小化或暂隐本横幅以操作下方会话。</string>
     <string name="runner_skew_minimized">%1$d 个过旧运行器：%2$s — 点按展开</string>

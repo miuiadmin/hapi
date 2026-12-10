@@ -1612,6 +1612,8 @@
     <string name="chat_search_matches_more">%1$d+</string>
     <string name="chat_search_matches_labels">%1$s/%2$s</string>
     <string name="chat_history_retry">履歴を読み込めませんでした。タップして再試行してください。</string>
+    <string name="chat_page_load_older_failed">過去のメッセージを読み込めませんでした。タップして再試行してください。</string>
+    <string name="chat_page_load_newer_failed">新しいメッセージを読み込めませんでした。タップして再試行してください。</string>
     <string name="chat_history_continue">履歴の読み込みを続ける</string>
     <string name="chat_history_load">以前のメッセージを読み込む</string>
     <string name="chat_history_beginning">会話の始まり</string>
@@ -1944,6 +1946,8 @@
     <string name="connection_reason_transport_error">ストリームエラー</string>
     <string name="connection_reason_closed">ストリームが閉じられました</string>
     <string name="connection_reason_http_code">HTTP %1$d</string>
+    <string name="connection_reason_auth_refresh">サインインの更新に失敗</string>
+    <string name="connection_auth_refresh_failed">サインインの更新に失敗しました。チャットの更新が遅れる場合があります。自動で再試行しています。</string>
     <string name="runner_skew_summary_title">%1$d 件のランナーが古くなっています</string>
     <string name="runner_skew_summary_body">以下の各ホストで HAPI CLI をアップグレードし、そのランナーを再起動してください。このバナーを最小化またはスヌーズすると、下のセッションを操作できます。</string>
     <string name="runner_skew_minimized">古いランナー %1$d 件: %2$s — タップして展開</string>

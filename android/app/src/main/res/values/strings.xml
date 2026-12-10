@@ -1637,6 +1637,8 @@
     <string name="chat_search_matches_more">%1$d+</string>
     <string name="chat_search_matches_labels">%1$s/%2$s</string>
     <string name="chat_history_retry">Couldn\'t load history. Tap to retry.</string>
+    <string name="chat_page_load_older_failed">Couldn\'t load older messages. Tap to retry.</string>
+    <string name="chat_page_load_newer_failed">Couldn\'t load newer messages. Tap to retry.</string>
     <string name="chat_history_continue">Continue loading history</string>
     <string name="chat_history_load">Load older messages</string>
     <string name="chat_history_beginning">Beginning of conversation</string>
@@ -1910,6 +1912,8 @@
     <string name="connection_reason_transport_error">stream error</string>
     <string name="connection_reason_closed">stream closed</string>
     <string name="connection_reason_http_code">HTTP %1$d</string>
+    <string name="connection_reason_auth_refresh">sign-in refresh failed</string>
+    <string name="connection_auth_refresh_failed">Sign-in refresh failed. Chat updates may be delayed; retrying automatically.</string>
     <string name="runner_skew_summary_title">%1$d runner(s) out of date</string>
     <string name="runner_skew_summary_body">Upgrade the HAPI CLI on each host below, then restart that runner. Minimize or snooze this banner to reach sessions underneath.</string>
     <string name="runner_skew_minimized">%1$d outdated runner(s): %2$s — tap to expand</string>

@@ -345,6 +345,12 @@ class HubGraph(
             globalOutageNotice = sseEngine.connectionOutageNotice(SseSubscriptionKey.Global),
             scope = scope,
             networkRoute = networkRoute,
+            // The auth-refresh strip speaks only while the global stream is up
+            // (web `showAuthRefreshBanner` needs `streamConnected`), and only
+            // about a re-exchange that failed — its own signal, not the pipe's
+            // outage.
+            globalStreamConnected = sseEngine.streamConnected(SseSubscriptionKey.Global),
+            authRefreshNotice = sseEngine.authRefreshOutageNotice(),
         )
 
     /**

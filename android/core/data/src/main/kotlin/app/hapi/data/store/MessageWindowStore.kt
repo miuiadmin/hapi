@@ -11,6 +11,7 @@ import app.hapi.protocol.window.MessageViewMode
 import app.hapi.protocol.window.MessageWindowLogic
 import app.hapi.protocol.window.HISTORY_WINDOW_SIZE
 import app.hapi.protocol.window.MessageWindowState
+import app.hapi.protocol.window.NewerLoadOutcome
 import app.hapi.protocol.window.OlderLoadOutcome
 import app.hapi.protocol.window.INITIAL_PAGE_SIZE
 import app.hapi.protocol.window.OLDER_LOAD_WINDOW_SIZE
@@ -60,6 +61,8 @@ data class MessageWindowUiState(
     val messagesVersion: Long,
     val historyVersion: Long,
     val tailRevision: Long,
+    /** Newer rows exist between the loaded context window and the live head (web `hasMoreNewer`). */
+    val hasMoreNewer: Boolean = false,
 )
 
 /**
@@ -107,6 +110,7 @@ class MessageWindowStore(
                 messagesVersion = current.messagesVersion,
                 historyVersion = current.historyVersion,
                 tailRevision = current.tailRevision,
+                hasMoreNewer = current.hasMoreNewer,
             )
         }
         .distinctUntilChanged()
@@ -122,6 +126,66 @@ class MessageWindowStore(
 
     /** In-flight single-message full fetches (`R3-12`), keyed by messageId to deduplicate concurrent expansions. */
     private val fullMessageInFlight = HashMap<String, Deferred<WindowMessage?>>()
+
+    // ------------------------------------------------------- target lock --
+
+    /**
+     * The window is opened for one historical search target and nothing else
+     * may reclaim it (web `messageWindowTargetLocks`): no activation trim, no
+     * tail sync, no gap-recovery replacement, and no tail retry ladder — a
+     * reconnect refresh landing on top of the targeted context would swap the
+     * rows the reader jumped to for the session's tail.
+     *
+     * Volatile rather than locked: every guard reads it on a hot path (an SSE
+     * frame, a viewport pump) and none of them may suspend just to look.
+     */
+    @Volatile
+    private var targetLocked = false
+
+    /**
+     * The row the lock is held for — the searched message's id as the jump
+     * named it (`null` for a target that only names a pending request). A
+     * release names the row it lets go of, so a superseded jump's exit cannot
+     * unlock the newer one's window.
+     */
+    @Volatile
+    var locatedMessageId: String? = null
+        private set
+
+    /** Web `messageWindowTargetLocks.has`: whether background syncs must leave this window alone. */
+    val isTargetLocked: Boolean get() = targetLocked
+
+    /**
+     * Web `setMessageWindowTargetLock`: mark the session as being opened for a
+     * specific historical search target, and release it once that context has
+     * rendered (or failed, or was left behind).
+     *
+     * A lock stops the queued tail run too: a trailing run requested before
+     * the lock landed would otherwise start the moment the current one
+     * finishes, past every guard. The run already in flight is *not* cut — on
+     * this side of the port the locate path drains it before it asks for the
+     * searched row (see [loadMessageContext]), so cutting it would only make
+     * the reader wait again.
+     *
+     * @param locked true to hold the window, false to let background syncs
+     *   resume. A release naming a row other than [locatedMessageId] is a
+     *   superseded jump's exit and leaves the newer lock in force.
+     */
+    fun setTargetLock(locked: Boolean, locatedMessageId: String? = null) {
+        if (locked) {
+            this.locatedMessageId = locatedMessageId
+            targetLocked = true
+            synchronized(controllerLock) { trailingRequested = false }
+            return
+        }
+        if (locatedMessageId != null && this.locatedMessageId != null &&
+            this.locatedMessageId != locatedMessageId
+        ) {
+            return
+        }
+        targetLocked = false
+        this.locatedMessageId = null
+    }
 
     /** In-memory delta stream accumulators (`R3-08`), keyed by streamId; guarded by [stateMutex]. */
     private val activeStreams = HashMap<String, ActiveDeltaStream>()
@@ -160,6 +224,11 @@ class MessageWindowStore(
      * a sync that STARTED at or after this call.
      */
     suspend fun syncTail(ensureAfterCurrent: Boolean = false, allowingHistoryReset: Boolean = false) {
+        // Web `syncTailMessages`'s first line: a window held for a searched row
+        // is not read into by the tail. An authoritative history reset is the
+        // one word that outranks the pause (the web clears the lock before its
+        // own reset sync, this store takes the verdict as it arrives).
+        if (targetLocked && !allowingHistoryReset) return
         if (allowingHistoryReset) {
             val (epoch, pending) = synchronized(controllerLock) { controllerEpoch to running?.job }
             pending?.join()
@@ -621,6 +690,114 @@ class MessageWindowStore(
 
     suspend fun cancelOlderLoad() {
         update { MessageWindowLogic.cancelOlderLoad(it) }
+    }
+
+    // ---------------------------------------------------- forward paging --
+
+    /**
+     * Load one page of the gap between a context window's newest row and the
+     * live head (web `fetchNewerMessages`). A search jump leaves the window
+     * stranded mid-history: the head is recorded for tail sync, but nothing
+     * fills the rows in between, so scrolling down used to dead-end. This
+     * walks the gap forward a page at a time and says when the window has
+     * caught up with the head — at which point it is a tail window again.
+     *
+     * Shares the older load's generation and `isLoadingMore` reservation (the
+     * web's single `pageLoadRequests` slot), so the two directions can never
+     * run together. An epoch mismatch takes the same authoritative path the
+     * older load uses: the window is marked for a latest replacement, a full
+     * tail sync runs, and the caller sees `stopped/epoch-reset`.
+     *
+     * [resolvePreserveMessageId] is resolved **at apply time**, not at request
+     * time: forward paging trims from the old end, the reader can scroll
+     * during a slow page, and an id captured when the request started would
+     * protect the row they have already left.
+     */
+    suspend fun fetchNewer(resolvePreserveMessageId: (() -> String?)? = null): NewerLoadOutcome {
+        // Reserve atomically, like the older path: concurrent consumers must
+        // not both pass the precheck before either publishes isLoadingMore.
+        val (initial, precheck) = stateMutex.withLock {
+            val initial = _state.value
+            val check = MessageWindowLogic.newerLoadPrecheck(initial)
+            if (check is MessageWindowLogic.NewerPrecheck.Proceed) {
+                _state.value = MessageWindowLogic.beginNewerLoad(initial, initial.olderGeneration + 1)
+            }
+            initial to check
+        }
+        val after = when (precheck) {
+            is MessageWindowLogic.NewerPrecheck.Stop -> return NewerLoadOutcome.Stopped(precheck.reason)
+            is MessageWindowLogic.NewerPrecheck.Proceed -> precheck.after
+        }
+        val generation = initial.olderGeneration + 1
+        return try {
+            val response = api.getMessages(
+                sessionId,
+                MessagesQuery.After(
+                    afterAt = after.at,
+                    afterSeq = after.seq,
+                    untilAt = null,
+                    untilSeq = null,
+                    epoch = checkNotNull(initial.epoch),
+                    limit = PAGE_SIZE,
+                    previewMode = previewMode,
+                ),
+            )
+            currentCoroutineContext().ensureActive()
+            if (_state.value.olderGeneration != generation) {
+                return NewerLoadOutcome.Stopped(OlderLoadOutcome.StopReason.Invalidated)
+            }
+
+            if (initial.epoch != null && response.page.epoch != initial.epoch) {
+                // The history changed under us; the same authoritative refresh
+                // the older path uses also releases the search lock.
+                update { MessageWindowLogic.applyOlderEpochMismatch(it, generation) }
+                syncTail(ensureAfterCurrent = true)
+                return NewerLoadOutcome.Stopped(OlderLoadOutcome.StopReason.EpochReset)
+            }
+
+            var applied = false
+            var added = 0
+            val next = update { previous ->
+                if (previous.olderGeneration != generation) return@update previous
+                val retained = response.windowMessages()
+                    .filter { MessageWindowLogic.shouldRetainWindowMessage(it) }
+                added = MessageWindowLogic.countNewRenderableMessages(previous, retained)
+                applied = true
+                MessageWindowLogic.applyNewerResponse(
+                    previous,
+                    retained,
+                    response.page,
+                    historyVersion = previous.historyVersion + 1,
+                    preserveMessageId = resolvePreserveMessageId?.invoke(),
+                )
+            }
+            persist()
+            when {
+                !applied -> NewerLoadOutcome.Stopped(OlderLoadOutcome.StopReason.Invalidated)
+                next.hasMoreNewer -> NewerLoadOutcome.Loaded(next.historyVersion, added)
+                else -> NewerLoadOutcome.CaughtUp(next.historyVersion, added)
+            }
+        } catch (cancellation: CancellationException) {
+            withContext(NonCancellable) {
+                update {
+                    if (it.olderGeneration == generation) MessageWindowLogic.cancelOlderLoad(it) else it
+                }
+            }
+            throw cancellation
+        } catch (error: Throwable) {
+            if (_state.value.olderGeneration != generation) {
+                return NewerLoadOutcome.Stopped(OlderLoadOutcome.StopReason.Invalidated)
+            }
+            update {
+                MessageWindowLogic.failOlderLoad(
+                    it,
+                    generation,
+                    error.message ?: "Failed to load newer messages",
+                )
+            }
+            persist()
+            NewerLoadOutcome.Failed(error)
+        }
     }
 
     // -------------------------------------------------------- context loads --
@@ -1269,6 +1446,11 @@ class MessageWindowStore(
      * preserve and keep the plain reset choreography.
      */
     suspend fun recoverAfterGapResume() {
+        // Web `recoverWindowAfterGapResume`: a resumed-with-gap pipe must not
+        // reconcile the window a search target holds — the catch-up would
+        // advance its cursor past the searched row and the latest-page upsert
+        // would replace the context the reader jumped to.
+        if (targetLocked) return
         val previous = _state.value
         if (previous.requiresLatestReset || previous.newestPosition == null || previous.epoch == null) {
             return syncTail()
@@ -1357,6 +1539,10 @@ class MessageWindowStore(
      * fresh-latest trailing run from an in-flight sync.
      */
     suspend fun activate() {
+        // Web `activateMessageWindow`: a search-locked window keeps its rows as
+        // the target left them — trimming back to the visible window here would
+        // evict the very rows the jump is about to scroll to.
+        if (targetLocked) return
         var requestedLatest = false
         update { previous ->
             val activation = MessageWindowLogic.activate(previous)
@@ -1374,6 +1560,11 @@ class MessageWindowStore(
 
     /** Web `clearMessageWindow`: forget everything but keep generations poisoned. */
     suspend fun clear() {
+        // Web `clearMessageWindow`: the lock goes with the window it was
+        // holding — `messages-invalidated` is authoritative and the rows it
+        // announces cannot be reclaimed by any search target.
+        targetLocked = false
+        locatedMessageId = null
         val (superseded, inFlightFull) = synchronized(controllerLock) {
             controllerEpoch += 1
             val current = running
@@ -1404,6 +1595,10 @@ class MessageWindowStore(
      */
     suspend fun seedFrom(source: MessageWindowStore) {
         if (source.sessionId == sessionId) return
+        // A seeded window is a fresh open, not the source's jump: the lock the
+        // source held does not travel with its rows.
+        targetLocked = false
+        locatedMessageId = null
         val (superseded, inFlightFull) = synchronized(controllerLock) {
             controllerEpoch += 1
             val current = running

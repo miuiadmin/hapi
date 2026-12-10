@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import app.hapi.companion.feature.home.AuthRefreshBanner
 import app.hapi.companion.feature.home.GlobalConnectionNotice
 import app.hapi.companion.feature.home.OfflineBanner
 import app.hapi.companion.feature.home.ReconnectingBanner
@@ -331,7 +332,6 @@ internal fun ChatScreen(
         else -> null
     }
     val locatingMessage = targetMessageId != null && location !is LocateTarget.Applied
-    val locateFailure = location as? LocateTarget.Failed
     val composerState by viewModel.composer.collectAsState()
     val pendingSchedule by viewModel.pendingSchedule.collectAsState()
     val codexPlanActions by viewModel.codexPlanActions.collectAsState()
@@ -1196,6 +1196,10 @@ internal fun ChatScreen(
                     when (val notice = globalConnectionNotice) {
                         GlobalConnectionNotice.Offline -> OfflineBanner()
                         is GlobalConnectionNotice.Reconnecting -> if (!reconnecting) ReconnectingBanner(notice)
+                        // The sign-in refresh strip speaks for the whole page
+                        // here too, unless the session's own reconnect strip
+                        // already has this drop (one strip per state).
+                        is GlobalConnectionNotice.AuthRefresh -> if (!reconnecting) AuthRefreshBanner(notice)
                         else -> Unit
                     }
                     // Metadata-driven via SSE, visible even while the transcript is
@@ -1322,6 +1326,7 @@ internal fun ChatScreen(
                             foreground = foreground, onTailDisplayed = viewModel::markDisplayed,
                             onRetryHistory = viewModel::loadOlder,
                             onJumpToLatest = viewModel::jumpToLatest,
+                            onLoadNewer = viewModel::loadNewer,
                             listState = transcriptList, readingState = readingState,
                             messageAggregates = state.messageAggregates,
                             onShowMessageInfo = { messageInfoBlock = it },
@@ -1343,15 +1348,20 @@ internal fun ChatScreen(
                         )
                     }
                     val windowWarning = state.warning?.takeUnless { loadFailed || sessionNotFound || it == CONTEXT_TARGET_UNAVAILABLE_WARNING }
+                    val pageLoadError = state.pageLoadError
                     when {
-                        locateFailure != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
-                            DegradedBanner(
-                                R.string.chat_search_locate_failed,
-                                onRetry = { viewModel.retryLocateTarget(locateFailure.version) },
-                            )
-                        }
                         locatingMessage -> Box(Modifier.align(Alignment.TopCenter).padding(top = 8.dp)) {
                             SyncingTailPill(R.string.chat_search_locating, "chat-search-locating")
+                        }
+                        // Web `messages-page-load-failed`: the notice names the page that failed and its Retry
+                        // re-issues that page — backward through the history pump, forward through the forward
+                        // pager, the searched row through the jump's own retry — never the whole tail sync. The
+                        // in-transcript history control keeps its own ask for the backward page.
+                        pageLoadError != null && !loadFailed && !state.isLoadingOlder -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
+                            DegradedBanner(
+                                pageLoadErrorLabelRes(pageLoadError.kind),
+                                onRetry = { viewModel.retryPageLoad(pageLoadError) },
+                            )
                         }
                         windowWarning != null -> Box(Modifier.align(Alignment.TopCenter).padding(8.dp)) {
                             DegradedBanner(localizedWindowWarningRes(windowWarning), viewModel::retry)
@@ -2412,6 +2422,17 @@ internal fun localizedWindowWarningRes(rawWarning: String): Int {
             "socket" in lower -> R.string.chat_warning_network_error
         else -> R.string.chat_warning_sync_failed
     }
+}
+
+/**
+ * Web `pageLoadErrorLabel`: which page the notice over the thread is about —
+ * a backward page, a forward one, or the searched row a jump could not read.
+ */
+@androidx.annotation.StringRes
+private fun pageLoadErrorLabelRes(kind: ChatPageLoadError.Kind): Int = when (kind) {
+    ChatPageLoadError.Kind.OLDER -> R.string.chat_page_load_older_failed
+    ChatPageLoadError.Kind.NEWER -> R.string.chat_page_load_newer_failed
+    ChatPageLoadError.Kind.CONTEXT -> R.string.chat_search_locate_failed
 }
 
 @Composable

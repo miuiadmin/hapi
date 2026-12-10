@@ -141,6 +141,7 @@ import app.hapi.protocol.window.MessageContextLoadResult
 import app.hapi.protocol.window.MessageStatus
 import app.hapi.protocol.window.MessageWindowState
 import app.hapi.protocol.window.MessageViewMode
+import app.hapi.protocol.window.NewerLoadOutcome
 import app.hapi.protocol.window.OlderLoadOutcome
 import app.hapi.protocol.window.WindowMessage
 import app.hapi.protocol.window.buildOptimisticMessage
@@ -276,6 +277,25 @@ import app.hapi.companion.feature.telemetry.SessionVisitTracker
 import app.hapi.protocol.wire.CreateSessionTaskRequest
 import app.hapi.protocol.wire.UpdateSessionTaskRequest
 import app.hapi.companion.feature.chat.tasks.TaskHistorySource
+
+/**
+ * Web `PageLoadError`: why a page of the conversation could not be read, so
+ * the notice over the thread can say which page it was and its Retry can
+ * re-issue exactly that ask instead of the whole tail sync.
+ *
+ * [Kind.NEWER] is carried here for the forward pager (web `fetchNewerMessages`);
+ * the notice and the dispatch exist, the pager registers
+ * [ChatViewModel.newerPageLoader] when it lands.
+ */
+data class ChatPageLoadError(
+    val kind: Kind,
+    /** The row a `context` load was after (web `targetMessageId`). */
+    val targetMessageId: String? = null,
+    /** The locate attempt a `context` failure belongs to ([ChatViewModel.retryLocateTarget]'s guard). */
+    val locateVersion: Int? = null,
+) {
+    enum class Kind { OLDER, NEWER, CONTEXT }
+}
 
 /** No route arguments survive completion, but an applied message keeps its highlight until dismissed. */
 internal sealed interface LocateTarget {
@@ -599,7 +619,15 @@ data class ChatUiState(
     /** Per-request optimistic permission state, keyed by request id. */
     val permissionOverrides: Map<String, PermissionRowOverride>,
     val hasMore: Boolean,
-    val isLoadingOlder: Boolean,
+    /**
+     * Newer history exists between the loaded window and the live head (web
+     * `hasMoreNewer`): a search jump landed mid-history, and the reader can
+     * walk the gap forward a page at a time. The transcript asks for those
+     * pages instead of treating the window's bottom as the conversation's.
+     */
+    val hasMoreNewer: Boolean = false,
+    /** An older page (or a forward page — one slot serves both) is in flight. */
+    val isLoadingOlder: Boolean = false,
     val isSyncingTail: Boolean,
     /** First sync still running and nothing (snapshot included) to show yet. */
     val isInitialLoading: Boolean,
@@ -620,6 +648,13 @@ data class ChatUiState(
     val tailLoadFailed: Boolean = false,
     /** Tail sync warning — the connection/staleness banner. */
     val warning: String?,
+    /**
+     * A history page failed and the reader can re-ask for that page alone
+     * (web `pageLoadError`): `older` is a backward page, `newer` a forward
+     * one, `context` the searched row a jump could not read. Null while no
+     * page load is outstanding.
+     */
+    val pageLoadError: ChatPageLoadError? = null,
     /** Bumps on tail-side content changes. */
     val tailRevision: Long,
     val historyVersion: Long = 0,
@@ -1514,6 +1549,25 @@ class ChatViewModel(
     internal val initialTargetConsumed: StateFlow<Boolean> = mutableInitialTargetConsumed.asStateFlow()
     private var locationVersion = initialLocationVersion ?: 0
     private var locateJob: Job? = null
+    /** Releases the window's target lock if the locate never settles (see [lockWindowForTarget]). */
+    private var locateLockJob: Job? = null
+    /** The locate attempt holding the window's target lock, and the row it was taken for. */
+    private var targetLockVersion: Int? = null
+    private var targetLockMessageId: String? = null
+    /**
+     * The page that failed, for the notice over the thread (web `pageLoadError`).
+     * `context` failures are not written here: they are the locate's own
+     * ([LocateTarget.Failed]) and the projection derives them, so the notice
+     * can never disagree with the jump the reader is looking at.
+     */
+    private val mutablePageLoadError = MutableStateFlow<ChatPageLoadError?>(null)
+    /**
+     * Forward paging (web `fetchNewerMessages`) belongs to the newer-pagination
+     * work: it registers its page runner here, and a `newer` failure's Retry
+     * re-issues that page. Until then no newer page can fail, so nothing
+     * dispatches to it.
+     */
+    internal var newerPageLoader: (() -> Unit)? = null
     private var openingDetailJob: Job? = null
     private var openingTailJob: Job? = null
     @Volatile private var deferredInitialTailSync = false
@@ -1554,6 +1608,8 @@ class ChatViewModel(
 
     init {
         initialTarget?.normalized()?.let { activateInSessionMatches(it) }
+        // The notice's Retry for a forward page re-issues exactly that page.
+        newerPageLoader = { loadNewer() }
         // collectLatest: a replaced or cleared word cancels the request it
         // had in flight; the request identity kept in the model keeps a late
         // answer from landing in a navigation it was not asked for.
@@ -1567,6 +1623,8 @@ class ChatViewModel(
     private var sseJob: Job? = null
     private var initJob: Job? = null
     private var olderJob: Job? = null
+    /** The forward (search-gap) page load; shares the store's page-load slot with [olderJob]. */
+    private var newerJob: Job? = null
     private var jumpJob: Job? = null
     private var coldRetryObserver: Job? = null
     private var coldRetryJob: Job? = null
@@ -1575,6 +1633,16 @@ class ChatViewModel(
     /** The waiting timer of the failed-tail retry; null once its attempt is out (`isSyncingTail` then says so). */
     private var tailRetryJob: Job? = null
     private var tailRetryAttempt: Int = 0
+    /** The REST fallback ticker that stands in for the streams while they are down (see [fallbackPoll]). */
+    private var fallbackPollObserver: Job? = null
+
+    /**
+     * When the fallback last caught the tail up, for its idle floor (web
+     * `lastIdleSyncAtRef`). Starts a gap in the past, so the first idle tick
+     * polls instead of waiting out a gap that was never spent — the web's ref
+     * starts at 0 against an epoch clock and reads the same way.
+     */
+    private var lastFallbackPollAtMs: Long = now() - FALLBACK_IDLE_MIN_GAP_MS
     private val mutableHistoryPaging = MutableStateFlow(ChatHistoryPagingState())
     val historyPaging: StateFlow<ChatHistoryPagingState> = mutableHistoryPaging.asStateFlow()
     private val mutableJumpToken = MutableStateFlow(0L)
@@ -2292,6 +2360,8 @@ class ChatViewModel(
          * `useMachineLabels`), instead of showing its id prefix.
          */
         val machineLabels: Map<String, String> = emptyMap(),
+        /** The page that failed and whose Retry re-issues it (web `pageLoadError`). */
+        val pageLoadError: ChatPageLoadError? = null,
     )
 
     /** What [chatPrefs] holds; the defaults while there is no store. */
@@ -2324,6 +2394,7 @@ class ChatViewModel(
                 chatSettings,
                 locateTarget,
                 machineStore.machineLabels,
+                mutablePageLoadError,
             ) { values: Array<Any?> -> pipelineInputs(values) }
         }
         // The web samples pipeline runs through React batching; here: emit the
@@ -3197,12 +3268,63 @@ class ChatViewModel(
 
     // ---------------------------------------------------------- open target --
 
+    /**
+     * Web `setMessageWindowTargetLock`: while one searched row is being opened
+     * the window belongs to that jump. No activation trim, no tail sync, no
+     * gap-recovery replacement and no tail retry may land on it — any of them
+     * would swap the rows the reader jumped to for the session's tail before
+     * the targeted context has rendered.
+     *
+     * The lock names the row it is held for ([targetLockMessageId]) so a
+     * superseded jump's exit cannot release the newer one's window, and it is
+     * released on every way out of a locate: consumed ([consumeLocateTarget]),
+     * missing, failed, dismissed ([dismissInSessionMatches]), left for the
+     * latest ([jumpToLatest]), the screen going away ([stop]) — and by a
+     * watchdog when a jump never settles ([LOCATE_TARGET_LOCK_TIMEOUT_MS]).
+     */
+    private fun lockWindowForTarget(messageId: String?, version: Int) {
+        val store = windowStore.value ?: return
+        if (targetLockVersion == version) return
+        targetLockVersion = version
+        targetLockMessageId = messageId
+        store.setTargetLock(true, locatedMessageId = messageId)
+        locateLockJob?.cancel()
+        locateLockJob = uiScope.launch {
+            delay(LOCATE_TARGET_LOCK_TIMEOUT_MS)
+            // A jump that never settled must not keep the window for the rest
+            // of the visit; a newer jump's lock is not this watchdog's to drop.
+            if (targetLockVersion != version) return@launch
+            releaseWindowTargetLock(version)
+        }
+    }
+
+    /**
+     * Lets background syncs have the window again. [version] names the jump
+     * whose exit this is: one that no longer holds the lock (a superseded
+     * jump's late callback) leaves the newer one in force.
+     */
+    private fun releaseWindowTargetLock(version: Int? = null) {
+        val held = targetLockVersion ?: return
+        if (version != null && version != held) return
+        val messageId = targetLockMessageId
+        targetLockVersion = null
+        targetLockMessageId = null
+        locateLockJob?.cancel()
+        locateLockJob = null
+        windowStore.value?.setTargetLock(false, locatedMessageId = messageId)
+    }
+
     /** The ledger can also point back into the chat already on screen. */
     @MainThread
     internal fun openLocateTarget(target: ChatOpenTarget) {
         val normalized = target.normalized() ?: return
         locateTarget.value?.let { markInitialTargetConsumed(it.version) }
-        mutableLocateTarget.value = LocateTarget.Pending(normalized, ++locationVersion)
+        val version = ++locationVersion
+        mutableLocateTarget.value = LocateTarget.Pending(normalized, version)
+        // The window belongs to this jump from the moment it is asked for: a
+        // superseded lock is re-taken for the new row (the id guard makes the
+        // older jump's late release a no-op).
+        lockWindowForTarget(normalized.messageId, version)
         activateInSessionMatches(normalized)
         if (started && openingDetailJob != null) windowStore.value?.let(::resolvePendingLocation)
     }
@@ -3272,6 +3394,8 @@ class ChatViewModel(
             mutableLocateTarget.value = null
         }
         locating?.cancel()
+        // The jump is abandoned: nothing is waiting for its window any more.
+        active?.let { releaseWindowTargetLock(it.version) }
         if (hadAnchor) resetReaderToLatestIfNothingRetained(locating)
     }
 
@@ -3415,6 +3539,13 @@ class ChatViewModel(
                 return@launch
             }
 
+            // The row is named and the open's own tail has settled: the window
+            // belongs to this jump from here (web `setMessageWindowTargetLock`),
+            // so nothing reads it into the tail between this point and the
+            // context load. A request-only target locks here too — earlier it
+            // would fight the tail this path deliberately waits for, and the
+            // web does not lock one of those either.
+            lockWindowForTarget(messageId, version)
             val destination = LocateTarget.Destination.Message(messageId, query = pending.target.messageQuery)
             val resolving = LocateTarget.Resolving(version, destination, liveRequestId)
             mutableLocateTarget.value = resolving
@@ -3521,8 +3652,14 @@ class ChatViewModel(
                 mutableLocateTarget.value = null
                 clearInSessionMatches()
             }
+            // Already applied (a second consume of the same jump): the
+            // release below is the idempotent one it would have been.
             else -> Unit
         }
+        // The reader is on the row (or the jump ended): background syncs may
+        // have the window again (web `setMessageWindowTargetLock(…, false)` in
+        // the effect's cleanup).
+        releaseWindowTargetLock(version)
     }
 
     private fun finishMissingLocation(version: Int, messageUnavailable: Boolean) {
@@ -3537,6 +3674,10 @@ class ChatViewModel(
         if (current.version != outcome.version) return
         mutableLocateTarget.value = outcome
         markInitialTargetConsumed(outcome.version)
+        // Missing, unavailable or out of retries: the jump is over, so the
+        // lock goes before the reader is sent back to the tail — a locked
+        // window would refuse that sync.
+        releaseWindowTargetLock(outcome.version)
         if (current.messageAnchorId == null) return
         resetReaderToLatestIfNothingRetained()
     }
@@ -3713,6 +3854,11 @@ class ChatViewModel(
                 combine(store.state, lifecycleForeground) { window, foreground -> window to foreground }
                     .collect { (window, foreground) -> updateTailSyncAutoRetry(store, window, foreground) }
             }
+            // The REST fallback for the tail while no stream of this chat (nor the global one) is up: the
+            // table is the fork's to stop, so it is stopped with the chat and started only once the window
+            // it reads exists.
+            fallbackPollObserver?.cancel()
+            fallbackPollObserver = uiScope.launch { fallbackPoll(store) }
 
             // Subscribe only after the window exists: every routed message
             // event / gap resync then finds a peekable window, and the
@@ -3894,6 +4040,11 @@ class ChatViewModel(
         tailRetryObserver?.cancel()
         tailRetryObserver = null
         clearTailSyncRetry()
+        // The REST fallback ticker goes with the screen it was standing in for.
+        fallbackPollObserver?.cancel()
+        fallbackPollObserver = null
+        // Its idle floor starts over with the next visit, as the open's own catch-up is not a poll.
+        lastFallbackPollAtMs = now() - FALLBACK_IDLE_MIN_GAP_MS
         // The Copilot / Kimi effort polls go with the chat's pipe (web unmounts its queries with the page).
         reasoningOptionsJob?.cancel()
         reasoningOptionsJob = null
@@ -3918,6 +4069,9 @@ class ChatViewModel(
             markInitialTargetConsumed(location.version)
             mutableLocateTarget.value = null
         }
+        // Off the screen: no jump is waiting for this window any more, so the
+        // lock goes with it rather than outliving the visit.
+        releaseWindowTargetLock()
         cursorProbeJob?.cancel()
         cursorProbeJob = null
         // A new open re-probes (web staleTime 5s): never carry a settled
@@ -4093,6 +4247,14 @@ class ChatViewModel(
             clearTailSyncRetry()
             return
         }
+        if (store.isTargetLocked) {
+            // Web `scheduleTailSyncRetry`'s lock guard: a window held for a searched row does not arm its own
+            // retry — the sync the reader is waiting for is the locate's, and a background one would queue
+            // behind it. The count is kept, like the other pauses below.
+            tailRetryJob?.cancel()
+            tailRetryJob = null
+            return
+        }
         if (!foreground || locateTarget.value.messageAnchorId != null || window.isSyncingTail || window.messages.isEmpty()) {
             // A retry is already out, or the reader is elsewhere: the timer stops where it is (the count is
             // kept), and a state that qualifies again arms the same step over.
@@ -4120,12 +4282,165 @@ class ChatViewModel(
         }
     }
 
+    /**
+     * The REST fallback that stands in for the streams while they are down (web `useSessionTailFallback`
+     * `:105-135`): SSE is the conversation's live source, and with no pipe of this chat (nor the global one)
+     * connected the tail is asked for over REST instead.
+     *
+     * Two gates decide whether the table runs at all — the process in the foreground and
+     * [sseStreamsConnected] false — and the [combine] restarts (or ends) this block when either changes, so
+     * a stream that comes back stops it at once. While it runs it ticks on [FALLBACK_POLL_TICK_MS], taking
+     * every beat for a session that is thinking and at most one beat in [FALLBACK_IDLE_MIN_GAP_MS] for one
+     * that is not — an idle `active: true` session is not worth ten seconds.
+     *
+     * Returning to the foreground with the streams still down catches up once, there and then — the web's
+     * `visibilitychange` resync (`:85-103`). That catch-up does not stamp the idle clock: it is a catch-up,
+     * not a poll, exactly as the web's resync leaves `lastIdleSyncAtRef` alone. Opening the chat is not that
+     * edge (the open syncs the tail itself), and neither is a stream dropping — the beat picks those up.
+     *
+     * The table stands down for a sync already out (any tail sync, the open's or a ladder's —
+     * [MessageWindowState.isSyncingTail]) and for a window whose own failure ladders are running
+     * ([MessageWindowState.loadFailed]): one recovery at a time, no two timers asking for the same page.
+     * It stands down while a message is being located, too: that sync is the one that matters and holds its
+     * own anchor (the rule [updateTailSyncAutoRetry] already follows).
+     */
+    private suspend fun fallbackPoll(store: MessageWindowStore) {
+        // Whether the last emission was the foreground: only a return to it is the edge that catches up
+        // (web's `visibilitychange`, `useSessionTailFallback.ts:85-103`). Opening the chat is not one — its
+        // own open already syncs the tail — and neither is a stream dropping.
+        var wasForeground = lifecycleForeground.value
+        combine(lifecycleForeground, sseStreamsConnected) { foreground, connected -> foreground to connected }
+            .collectLatest { (foreground, connected) ->
+                val resumed = foreground && !wasForeground
+                wasForeground = foreground
+                if (!foreground || connected) return@collectLatest
+                if (resumed) pollSyncOnFallback(store, catchUp = true)
+                while (true) {
+                    delay(FALLBACK_POLL_TICK_MS)
+                    pollSyncOnFallback(store, catchUp = false)
+                }
+            }
+    }
+
+    /**
+     * One fallback ask, when it is due: [catchUp] is the entering one (no idle floor, no clock stamp), a
+     * tick is the 10 s beat's (the 30 s floor applies to a session that is not thinking).
+     */
+    private suspend fun pollSyncOnFallback(store: MessageWindowStore, catchUp: Boolean) {
+        if (!started || locateTarget.value.messageAnchorId != null) return
+        val window = store.state.value
+        if (window.isSyncingTail || window.loadFailed) return
+        if (!catchUp) {
+            val at = now()
+            if (!currentSessionState().thinking && at - lastFallbackPollAtMs < FALLBACK_IDLE_MIN_GAP_MS) return
+            lastFallbackPollAtMs = at
+        }
+        withContext(workerContext) { runCatching { store.syncTail(ensureAfterCurrent = true) } }
+    }
+
     /** Explicit retry/continue. Ordinary paging is driven by viewport coverage. */
     @MainThread
     fun loadOlder() {
+        // The notice belongs to the page this ask re-issues (web clears
+        // `pageLoadError` when the load starts).
+        clearPageLoadError(ChatPageLoadError.Kind.OLDER)
         mutableHistoryPaging.value = mutableHistoryPaging.value.resume()
         historyDemand = true
         scheduleHistoryPump()
+    }
+
+    /**
+     * Web `handleRetryPageLoad`: the notice's Retry re-issues the page it is
+     * about — a backward page through the history pump, a forward page through
+     * the pager that owns it, the searched row through the jump's own retry —
+     * instead of starting a whole tail sync.
+     */
+    @MainThread
+    internal fun retryPageLoad(error: ChatPageLoadError) {
+        when (error.kind) {
+            ChatPageLoadError.Kind.OLDER -> loadOlder()
+            ChatPageLoadError.Kind.NEWER -> {
+                val loader = newerPageLoader ?: return
+                clearPageLoadError(ChatPageLoadError.Kind.NEWER)
+                loader()
+            }
+            // The jump's own way back: it re-opens the same target, which
+            // retakes the window lock and runs the context load again.
+            ChatPageLoadError.Kind.CONTEXT -> error.locateVersion?.let(::retryLocateTarget)
+        }
+    }
+
+    /** Notes a failed page so the notice over the thread can offer that page's retry. */
+    internal fun notePageLoadError(error: ChatPageLoadError) {
+        mutablePageLoadError.value = error
+    }
+
+    /** Drops the notice for [kind] — the page landed, or the reader re-asked for it. */
+    private fun clearPageLoadError(kind: ChatPageLoadError.Kind) {
+        if (mutablePageLoadError.value?.kind == kind) mutablePageLoadError.value = null
+    }
+
+    /**
+     * Walk one page of the gap between a search-jump context window and the
+     * live head (web `loadNewer` / `HappyThread`'s `requestForwardPage`). The
+     * transcript asks for it when the reader reaches the bottom of the loaded
+     * window, or when that window renders shorter than the viewport and no
+     * scroll could ever ask — the same two triggers the web has.
+     *
+     * [preserveMessageId] names the row the reader is anchored to (the
+     * transcript's topmost visible row). It is handed to the store as a
+     * resolver and read **at apply time**: a slow page must not trim away the
+     * row the reader has scrolled back to meanwhile.
+     *
+     * A page that reaches the head means the window is a tail window again:
+     * the store says [NewerLoadOutcome.CaughtUp], and the reader follows the
+     * live bottom from there (one jump token, exactly like returning to the
+     * latest messages by hand).
+     */
+    @MainThread
+    fun loadNewer(preserveMessageId: String? = null) {
+        if (!started || !transcriptVisible || mutableJumpingLatest.value) return
+        val store = windowStore.value ?: return
+        val window = store.state.value
+        val location = locateTarget.value
+        // A target still being located owns the viewport: filling the window
+        // under it would move the row it is about to anchor on.
+        if (location.messageAnchorId != null && location !is LocateTarget.Applied) return
+        if (!window.hasMoreNewer || window.isSyncingTail || window.isLoadingMore || newerJob != null) return
+        // The notice belongs to the page this ask re-issues (web clears
+        // `pageLoadError` when the load starts).
+        clearPageLoadError(ChatPageLoadError.Kind.NEWER)
+        // The transcript hands over a block id (`<messageId>:<part>`, or a
+        // `tool-call:`/`user-local:` form); resolve it against the live window
+        // so the anchor is a row the store can actually find.
+        val candidates = buildList {
+            if (preserveMessageId == null) return@buildList
+            add(preserveMessageId)
+            if (':' in preserveMessageId) add(preserveMessageId.substringBeforeLast(':'))
+            if (preserveMessageId.startsWith("tool-call:")) add(preserveMessageId.removePrefix("tool-call:"))
+        }
+        val resolvePreserveId = {
+            val rows = store.state.value.messages
+            candidates.firstOrNull { candidate -> rows.any { it.id == candidate || it.localId == candidate } }
+        }
+        newerJob = uiScope.launch {
+            val outcome = withContext(workerContext) {
+                store.fetchNewer(resolvePreserveMessageId = resolvePreserveId)
+            }
+            newerJob = null
+            when (outcome) {
+                is NewerLoadOutcome.Failed -> notePageLoadError(ChatPageLoadError(ChatPageLoadError.Kind.NEWER))
+                is NewerLoadOutcome.Loaded, is NewerLoadOutcome.CaughtUp -> clearPageLoadError(ChatPageLoadError.Kind.NEWER)
+                is NewerLoadOutcome.Stopped -> Unit
+            }
+            if (outcome is NewerLoadOutcome.CaughtUp && started) {
+                // The window reaches the live head: the reader is at the tail
+                // again, and the list is told to follow it.
+                readerFollowsTail = true
+                historyDemand = false
+                mutableJumpToken.value += 1
+            }
+        }
     }
 
     @MainThread
@@ -4202,6 +4517,14 @@ class ChatViewModel(
             historyGate = null
             mutableHistoryPaging.value = mutableHistoryPaging.value.received(outcome, request.generation)
             acknowledgeHistoryLayout()
+            // Web `pageLoadError` kind `older`: once the paging ladder has spent
+            // its automatic attempts, the failed page keeps a notice whose Retry
+            // re-issues it; a page that lands retires the notice.
+            when {
+                mutableHistoryPaging.value.phase == ChatHistoryPagingState.Phase.Failed ->
+                    notePageLoadError(ChatPageLoadError(ChatPageLoadError.Kind.OLDER))
+                outcome is OlderLoadOutcome.Applied -> clearPageLoadError(ChatPageLoadError.Kind.OLDER)
+            }
             // Tail sync may have completed while olderJob blocked observer
             // pumps. An invalidated page has no layout callback to wake us.
             if (outcome == OlderLoadOutcome.Stopped(OlderLoadOutcome.StopReason.Invalidated) ||
@@ -4228,6 +4551,9 @@ class ChatViewModel(
         historyRetryJob = null
         mutableHistoryPaging.value = mutableHistoryPaging.value.cancel()
         lastHistoryLayout = null
+        // The backward read is over: a failed older page's notice goes with it
+        // (a `context`/`newer` notice is not the paging state's to clear).
+        clearPageLoadError(ChatPageLoadError.Kind.OLDER)
         // A context lookup shares the store's older-load slot but isn't a
         // viewport paging request. Covering the transcript must not cancel it.
         if (!hadOlderLoad) return
@@ -4251,6 +4577,7 @@ class ChatViewModel(
         if (active != null) {
             markInitialTargetConsumed(active.version)
             mutableLocateTarget.value = null
+            releaseWindowTargetLock(active.version)
         }
         locating?.cancel()
         resetReaderToLatest(locating)
@@ -4259,6 +4586,13 @@ class ChatViewModel(
     private fun resetReaderToLatest(waitForLocation: Job? = null) {
         if (!started || mutableJumpingLatest.value) return
         val store = windowStore.value ?: return
+        // Going back to the tail is the other way out of a jump: without the
+        // release the window would keep refusing the sync this is about to ask for.
+        releaseWindowTargetLock()
+        // A forward page walks the gap this jump is about to close; let it go
+        // rather than let it land the gap's rows after the latest page.
+        newerJob?.cancel()
+        newerJob = null
         cancelHistory()
         historyDemand = false
         mutableJumpingLatest.value = true
@@ -9262,6 +9596,7 @@ class ChatViewModel(
             codexExplorationCollapsed = (values[11] as ChatSettings).toolCardsCollapsed,
             locateTarget = values[12] as LocateTarget?,
             machineLabels = values[13] as Map<String, String>,
+            pageLoadError = values[14] as ChatPageLoadError?,
         )
     }
 
@@ -9516,6 +9851,7 @@ class ChatViewModel(
                 .associate { it.id to it.children.size },
             permissionOverrides = inputs.permissionOverrides,
             hasMore = window.hasMore,
+            hasMoreNewer = window.hasMoreNewer,
             isLoadingOlder = window.isLoadingMore,
             isSyncingTail = window.isSyncingTail,
             // A failed load keeps its notice while the next attempt is out:
@@ -9530,6 +9866,10 @@ class ChatViewModel(
             // warning.
             tailLoadFailed = !isEmpty && window.loadFailed,
             warning = window.warning,
+            // Web `pageLoadError` over the thread: the locate's own exhausted
+            // context read is said first — it is the reader's current action —
+            // and a history page's failure behind it.
+            pageLoadError = buildPageLoadError(inputs),
             tailRevision = window.tailRevision,
             historyVersion = window.historyVersion,
             messagesVersion = window.messagesVersion,
@@ -9547,6 +9887,26 @@ class ChatViewModel(
             readThroughRevision = window.readThroughRevision,
             renderedReadState = SessionReadState.merge(inputs.detail?.readState, inputs.summary?.readState),
         )
+    }
+
+    /**
+     * Web `pageLoadError`'s two sources as one notice. A locate that spent its
+     * retry budget is the `context` failure (its Retry is
+     * [retryLocateTarget], the jump's own way back); a backward page that
+     * failed after the paging ladder is the `older` one. A forward page
+     * (`newer`) is registered by the forward pager through
+     * [mutablePageLoadError].
+     */
+    private fun buildPageLoadError(inputs: PipelineInputs): ChatPageLoadError? {
+        val failed = inputs.locateTarget as? LocateTarget.Failed
+        if (failed != null) {
+            return ChatPageLoadError(
+                kind = ChatPageLoadError.Kind.CONTEXT,
+                targetMessageId = failed.target.messageId,
+                locateVersion = failed.version,
+            )
+        }
+        return inputs.pageLoadError
     }
 
     /**
@@ -9856,6 +10216,15 @@ class ChatViewModel(
         /** Three automatic retries after the first context attempt (web HappyThread). */
         val CONTEXT_RETRY_DELAYS_MS = listOf(250L, 500L, 1_000L)
 
+        /**
+         * How long a search target may hold the window before the lock is
+         * dropped on its own (web has no such cap: its lock lives on the
+         * screen's effect). Covers the context load's whole ladder plus a slow
+         * request; a lock that outlives it would only leave the visit's tail
+         * frozen behind a jump that never settled.
+         */
+        const val LOCATE_TARGET_LOCK_TIMEOUT_MS = 20_000L
+
         /** Web `RPC_TARGET_MISSING_ERROR_CODE`: nobody is registered to take the request that way. */
         const val RPC_TARGET_MISSING = "rpc_target_missing"
 
@@ -9906,6 +10275,16 @@ class ChatViewModel(
             16_000L,
             30_000L,
         )
+
+        /**
+         * How often the REST fallback looks for a new tail while the streams are down (web
+         * `SESSION_TAIL_BUSY_TICK_MS`): on this beat, and polled within it only for a session that is
+         * thinking — an idle one waits out [FALLBACK_IDLE_MIN_GAP_MS] (web `SESSION_TAIL_IDLE_MIN_GAP_MS`).
+         */
+        const val FALLBACK_POLL_TICK_MS: Long = 10_000
+
+        /** The shortest gap between two fallback polls for a session that is not thinking (web `SESSION_TAIL_IDLE_MIN_GAP_MS`). */
+        const val FALLBACK_IDLE_MIN_GAP_MS: Long = 30_000
 
         /**
          * A failed tail sync's own backoff (web `TAIL_SYNC_RETRY_BASE_MS` doubling to `TAIL_SYNC_RETRY_MAX_MS`):

@@ -605,6 +605,131 @@ object MessageWindowLogic {
             )
         }
 
+    // ---------------------------------------------------------- newer pages --
+
+    sealed interface NewerPrecheck {
+        data class Proceed(val after: MessagePosition) : NewerPrecheck
+        data class Stop(val reason: OlderLoadOutcome.StopReason) : NewerPrecheck
+    }
+
+    /**
+     * Web `fetchNewerMessages`'s guard ladder. The `after` cursor is
+     * [MessageWindowState.contextNewestPosition] — the context window's own
+     * newest row — never [MessageWindowState.newestPosition], which is the
+     * session head tail sync owns. A window that already reaches the head is
+     * `exhausted`; a forward cursor or epoch that is gone is `unavailable`.
+     * Both directions share one page-load slot, so an older load (or a tail
+     * sync) in flight is `busy`.
+     */
+    fun newerLoadPrecheck(state: MessageWindowState): NewerPrecheck {
+        if (state.isSyncingTail || state.isLoadingMore) {
+            return NewerPrecheck.Stop(OlderLoadOutcome.StopReason.Busy)
+        }
+        if (!state.hasMoreNewer) {
+            return NewerPrecheck.Stop(OlderLoadOutcome.StopReason.Exhausted)
+        }
+        val after = state.contextNewestPosition
+        if (after == null || state.epoch == null) {
+            return NewerPrecheck.Stop(OlderLoadOutcome.StopReason.Unavailable)
+        }
+        return NewerPrecheck.Proceed(after)
+    }
+
+    /** Claim the shared page-load slot for a forward page (web `olderGeneration` bump + `isLoadingMore`). */
+    fun beginNewerLoad(previous: MessageWindowState, generation: Long): MessageWindowState =
+        previous.copy(olderGeneration = generation, isLoadingMore = true, warning = null)
+
+    /**
+     * Apply one page of the gap between a context window and the head (web
+     * `fetchNewerMessages`'s apply updater). The page is merged in and trimmed
+     * from the **old** end — the reader is moving forward, so the appended
+     * rows are the ones that must survive.
+     *
+     * [preserveMessageId] is resolved by the caller at apply time (not request
+     * time) and names the row the reader is anchored to. When that row would
+     * be trimmed away the window is kept longer instead
+     * (`trimLimit = max(HISTORY_WINDOW_SIZE, merged - anchorIndex)`): a slow
+     * page must not yank the row the reader has scrolled back to out from
+     * under them.
+     *
+     * The forward cursor advances from the page's own boundary
+     * (`nextAfter`) rather than from the merged window: an SSE row appended at
+     * the live head would otherwise look like the gap had been walked.
+     * `hasMoreNewer` is the page's own word, and a page that says there is
+     * more is never "caught up".
+     */
+    fun applyNewerResponse(
+        previous: MessageWindowState,
+        retained: List<WindowMessage>,
+        page: MessagesPage,
+        historyVersion: Long,
+        preserveMessageId: String?,
+    ): MessageWindowState {
+        val merged = MessageMerge.mergeMessages(previous.messages, retained)
+        val anchorIndex = if (preserveMessageId == null) {
+            -1
+        } else {
+            merged.indexOfFirst { it.id == preserveMessageId || it.localId == preserveMessageId }
+        }
+        val trimLimit = if (anchorIndex >= 0) maxOf(HISTORY_WINDOW_SIZE, merged.size - anchorIndex) else HISTORY_WINDOW_SIZE
+        val kept = trimPreservingQueued(merged, trimLimit, TrimMode.Append).kept
+        val oldest = derivePosition(kept, PositionEnd.Oldest)
+        val nextAfter = pagePosition(page.nextAfterAt, page.nextAfterSeq)
+        val contextNewest = nextAfter
+            ?: derivePosition(retained, PositionEnd.Newest)
+            ?: previous.contextNewestPosition
+        // The session can grow after the context was loaded, so trust the head
+        // this response reports over the one recorded back then — but keep the
+        // freshest of the two so later comparisons do not regress.
+        val responseHead = pagePosition(page.snapshotHeadAt, page.snapshotHeadSeq)
+        val head = maxPosition(responseHead, previous.newestPosition)
+        val caughtUp = !page.hasMore
+        val next = previous.withMessages(kept).copy(
+            isLoadingMore = false,
+            // Trimming the old end means older paging is live again even if the
+            // context page had already reached the start.
+            hasMore = previous.hasMore || kept.size < merged.size,
+            oldestPosition = oldest ?: previous.oldestPosition,
+            contextNewestPosition = contextNewest ?: previous.contextNewestPosition,
+            newestPosition = head ?: previous.newestPosition,
+            hasMoreNewer = !caughtUp,
+            historyVersion = historyVersion,
+            warning = null,
+        )
+        return if (caughtUp) enterTailAfterCaughtUp(next) else next
+    }
+
+    /**
+     * The forward walk reached the head: the window is a tail window again.
+     * The rows now run all the way to [MessageWindowState.newestPosition], so
+     * the reset the context load demanded is owed by nothing — the next tail
+     * sync may catch the cursor up instead of replacing the window. The
+     * context footprint (`contextNewestPosition`, `hasMoreNewer`) goes with
+     * it, and the rows trim the way tail mode always does.
+     */
+    fun enterTailAfterCaughtUp(previous: MessageWindowState): MessageWindowState {
+        if (previous.viewMode == MessageViewMode.Tail &&
+            !previous.hasMoreNewer &&
+            previous.contextNewestPosition == null &&
+            !previous.requiresLatestReset
+        ) {
+            return previous
+        }
+        val trim = trimPreservingQueued(previous.messages, VISIBLE_WINDOW_SIZE, TrimMode.Append)
+        return previous.withMessages(trim.kept).copy(
+            viewMode = MessageViewMode.Tail,
+            hasMore = previous.hasMore || trim.dropped.isNotEmpty(),
+            oldestPosition = if (trim.dropped.isNotEmpty()) {
+                derivePosition(trim.kept, PositionEnd.Oldest) ?: previous.oldestPosition
+            } else {
+                previous.oldestPosition
+            },
+            contextNewestPosition = null,
+            hasMoreNewer = false,
+            requiresLatestReset = false,
+        )
+    }
+
     // -------------------------------------------------------- context loads --
 
     /**

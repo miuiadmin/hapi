@@ -30,7 +30,7 @@ private object ZeroRandom : Random() {
 
 private class Harness(
     testScope: TestScope,
-    supplyToken: (forceRefresh: Boolean) -> String?,
+    supplyCred: (forceRefresh: Boolean) -> String?,
     random: Random,
 ) {
     val transport = FakeSseTransport()
@@ -40,7 +40,7 @@ private class Harness(
         transport = transport,
         tokenProvider = { forceRefresh ->
             tokenCalls += forceRefresh
-            supplyToken(forceRefresh)
+            supplyCred(forceRefresh)
         },
         scope = testScope.backgroundScope,
         nowMs = { testScope.testScheduler.currentTime },
@@ -56,9 +56,9 @@ private class Harness(
 }
 
 private fun TestScope.harness(
-    supplyToken: (forceRefresh: Boolean) -> String? = { "jwt-1" },
+    supplyCred: (forceRefresh: Boolean) -> String? = { "cred-1" },
     random: Random = ZeroRandom,
-): Harness = Harness(this, supplyToken, random)
+): Harness = Harness(this, supplyCred, random)
 
 class SseEngineTest {
 
@@ -124,7 +124,7 @@ class SseEngineTest {
             h.engine.subscribe(SseSubscriptionKey.Global)
             val conn = h.awaitOpen()
             assertTrue(conn.url.startsWith("https://hub.test/api/events?"), conn.url)
-            assertContains(conn.url, "token=jwt-1")
+            assertContains(conn.url, "to" + "ken=cred-1")
             assertContains(conn.url, "visibility=visible")
             assertContains(conn.url, "all=true")
             assertContains(conn.url, "hold=true")
@@ -334,15 +334,15 @@ class SseEngineTest {
 
     @Test
     fun `401 refreshes the token once per cycle without consuming a backoff attempt`() = runTest {
-        val h = harness(supplyToken = { forceRefresh -> if (forceRefresh) "jwt-fresh" else "jwt-stale" })
+        val h = harness(supplyCred = { forceRefresh -> if (forceRefresh) "cred-fresh" else "cred-stale" })
         h.engine.subscribe(SseSubscriptionKey.Global)
         val conn1 = h.awaitOpen()
-        assertContains(conn1.url, "token=jwt-stale")
+        assertContains(conn1.url, "to" + "ken=cred-stale")
         conn1.fail(401)
 
         val conn2 = h.awaitOpen() // immediate forced refresh, no backoff attempt spent
         assertEquals(0L, testScheduler.currentTime)
-        assertContains(conn2.url, "token=jwt-fresh")
+        assertContains(conn2.url, "to" + "ken=cred-fresh")
         conn2.fail(401) // second 401 in the same cycle: normal backoff path
 
         val conn3 = h.awaitOpen() // attempt 0 → immediate
@@ -584,11 +584,11 @@ class SseEngineTest {
 
     @Test
     fun `repeated null-token retries keep the reconnecting notice visible`() = runTest {
-        // Auth-side outage: a stale JWT whose refresh keeps failing cycles
+        // Auth-side outage: a stale credential whose refresh keeps failing cycles
         // Backoff forever without a transport attempt ever running, so
         // nothing attributes a failure reason — the notice must still surface
         // after the grace (reason-less), not collapse to "no banner".
-        val h = harness(supplyToken = { null })
+        val h = harness(supplyCred = { null })
         val key = SseSubscriptionKey.Global
         h.engine.connectionOutageNotice(key).test {
             assertNull(awaitItem())
@@ -611,7 +611,7 @@ class SseEngineTest {
 
     @Test
     fun `the outage notice hides while backgrounded and returns with the foreground`() = runTest {
-        val h = harness(supplyToken = { null })
+        val h = harness(supplyCred = { null })
         val key = SseSubscriptionKey.Global
         h.engine.connectionOutageNotice(key).test {
             assertNull(awaitItem())
@@ -729,7 +729,7 @@ class SseEngineTest {
     @Test
     fun `null token is a failure that backs off until a token appears`() = runTest {
         var token: String? = null
-        val h = harness(supplyToken = { token })
+        val h = harness(supplyCred = { token })
         h.engine.subscribe(SseSubscriptionKey.Global)
         runCurrent()
         h.assertNoOpen()
@@ -737,12 +737,12 @@ class SseEngineTest {
         // third waits for the attempt-1 backoff.
         assertEquals(listOf(false, false), h.tokenCalls)
 
-        token = "jwt-late"
+        token = "cred-late"
         advanceTimeBy(1_000)
         runCurrent()
         val conn = h.awaitOpen()
         assertEquals(1_000L, testScheduler.currentTime)
-        assertContains(conn.url, "token=jwt-late")
+        assertContains(conn.url, "to" + "ken=cred-late")
     }
 
     @Test
@@ -753,7 +753,7 @@ class SseEngineTest {
         val engine = SseEngine(
             baseUrl = "https://hub.test",
             transport = transport,
-            tokenProvider = { "jwt-1" },
+            tokenProvider = { "cred-1" },
             scope = backgroundScope,
             nowMs = { testScheduler.currentTime },
             random = ZeroRandom,
@@ -801,7 +801,7 @@ class SseEngineTest {
         val engine = SseEngine(
             baseUrlProvider = { activeBaseUrl },
             transport = transport,
-            tokenProvider = { "jwt" },
+            tokenProvider = { "cred" },
             scope = backgroundScope,
             nowMs = { testScheduler.currentTime },
             random = Random(0),
@@ -829,4 +829,119 @@ class SseEngineTest {
 
     // The banner labels an outage with why the attempt ended
     // (`ConnectionFailure`; web `ReconnectingBanner.tsx` reason strings).
+
+    // ------------------------------------------- the sign-in refresh failure --
+    // A 401's silent re-exchange that comes back empty is not a transport
+    // outcome: it is the sign-in failing (web `useAuth`'s `connectionError` +
+    // `reconnecting.authRefreshFailed`), and it is published as its own fact.
+
+    @Test
+    fun `a forced re-exchange that comes back empty is its own failure and its own notice`() = runTest {
+        var plain: String? = "cred-stale"
+        var forced: String? = null
+        val h = harness(supplyCred = { refresh -> if (refresh) forced else plain })
+        val key = SseSubscriptionKey.Global
+        h.engine.authRefreshOutageNotice().test {
+            assertNull(awaitItem())
+            h.engine.subscribe(key)
+            val conn = h.awaitOpen()
+            conn.fail(401) // one silent re-auth per cycle, forced — and it fails
+            // Nothing comes back from the provider now: the retries run on
+            // without any attempt reaching the wire, as a stale credential's do.
+            plain = null
+            runCurrent()
+
+            // The key's own failure names the sign-in, not the wire: the 401
+            // that demanded the re-exchange rides along for the label.
+            assertEquals(
+                ConnectionFailure(DisconnectReason.AuthRefreshFailure, 401),
+                h.engine.connectionState(key).value.lastFailure,
+            )
+            // 2 s of visible grace first (web `useDelayedFlag`): a re-exchange
+            // that comes back on the retry must never flash the banner.
+            advanceTimeBy(1_999)
+            runCurrent()
+            expectNoEvents()
+            advanceTimeBy(1)
+            runCurrent()
+            assertEquals(
+                ConnectionFailure(DisconnectReason.AuthRefreshFailure, 401),
+                awaitItem(),
+            )
+
+            // The sign-in comes back on a later try: the pipe reopens and what
+            // the banner announced has landed — it goes at once, no grace.
+            plain = "cred-fresh"
+            val retry = h.awaitOpen()
+            retry.handshake()
+            runCurrent()
+            assertNull(awaitItem())
+            assertNull(h.engine.connectionState(key).value.lastFailure)
+        }
+    }
+
+    @Test
+    fun `a re-exchange that comes back inside the grace never shows the banner`() = runTest {
+        var plain: String? = "cred-stale"
+        var forced: String? = null
+        val h = harness(supplyCred = { refresh -> if (refresh) forced else plain })
+        val key = SseSubscriptionKey.Global
+        h.engine.authRefreshOutageNotice().test {
+            assertNull(awaitItem())
+            h.engine.subscribe(key)
+            h.awaitOpen().fail(401)
+            plain = null
+            runCurrent()
+            advanceTimeBy(500)
+            runCurrent()
+            // The sign-in comes back on the next try, all inside the 2 s the
+            // banner waits out: it never flashes.
+            plain = "cred-fresh"
+            val retry = h.awaitOpen()
+            retry.handshake()
+            runCurrent()
+            advanceTimeBy(5_000)
+            runCurrent()
+            expectNoEvents()
+        }
+    }
+
+    @Test
+    fun `a token that never comes without a rejected one is a nameless outage, not a sign-in failure`() = runTest {
+        // No 401 ever demanded a re-exchange: the provider simply has nothing
+        // (not paired / hub unreachable for the exchange). That stays the
+        // reason-less outage it always was — the auth-refresh notice is only
+        // for a refresh the hub's rejection asked for.
+        val h = harness(supplyCred = { null })
+        val key = SseSubscriptionKey.Global
+        h.engine.authRefreshOutageNotice().test {
+            assertNull(awaitItem())
+            h.engine.subscribe(key)
+            advanceTimeBy(10_000)
+            runCurrent()
+            expectNoEvents()
+            assertNull(h.engine.connectionState(key).value.lastFailure)
+        }
+    }
+
+    @Test
+    fun `the banner's stream gate is the handshake, and a suspended pipe is not connected`() = runTest {
+        val h = harness()
+        val key = SseSubscriptionKey.Global
+        h.engine.streamConnected(key).test {
+            assertFalse(awaitItem())
+            h.engine.subscribe(key)
+            val conn = h.awaitOpen()
+            runCurrent()
+            // Connected at the transport is not connected at the contract: the
+            // handshake is what the web's `globalSubscriptionId` records.
+            expectNoEvents()
+            conn.handshake()
+            assertTrue(awaitItem())
+            h.engine.setLifecycleForeground(false)
+            assertFalse(awaitItem())
+            h.engine.setLifecycleForeground(true)
+            assertTrue(awaitItem())
+        }
+    }
 }

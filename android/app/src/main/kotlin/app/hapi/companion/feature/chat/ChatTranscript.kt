@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -223,6 +224,13 @@ internal fun ChatTranscript(
     onLayout: (Long, Boolean) -> Unit,
     onRetryHistory: () -> Unit,
     onJumpToLatest: () -> Unit,
+    /**
+     * Ask for one forward page of the gap between a search-jump context
+     * window and the live head (web `onLoadNewer`). [preserveMessageId] is the
+     * topmost visible row — the one the page's old-end trim must not take
+     * away. `null` when nothing has been laid out yet.
+     */
+    onLoadNewer: (preserveMessageId: String?) -> Unit = {},
     foreground: Boolean = true,
     onTailDisplayed: (Long?, SessionReadState?) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
@@ -351,6 +359,28 @@ internal fun ChatTranscript(
     val reportLayout by rememberUpdatedState(onLayout)
     val reportTail by rememberUpdatedState(onTailDisplayed)
     val isForeground by rememberUpdatedState(foreground)
+    val requestNewerPage by rememberUpdatedState(onLoadNewer)
+    // Forward paging: a search jump's window stops short of the read head, so
+    // the list's own bottom is the end of the loaded rows rather than the end
+    // of the conversation. The reader asks for the next page from there (web
+    // `requestForwardPage`), or — when a coalesced window renders shorter than
+    // the viewport — straight away, since no scroll could ever ask. One request
+    // per applied window: `historyVersion` moves as each page lands, and the
+    // stamp is what keeps a layout frame from asking twice for the same one.
+    var forwardRequestedAt by remember(state.sessionId) { mutableLongStateOf(-1L) }
+
+    fun requestForwardPageIfDue() {
+        val window = currentState
+        if (!window.hasMoreNewer || window.isLoadingOlder) return
+        // A target still being located owns the viewport: filling the window
+        // under it would move the row it is about to anchor on.
+        if (currentTargetId != null && targetPending) return
+        if (window.historyVersion == forwardRequestedAt) return
+        forwardRequestedAt = window.historyVersion
+        val index = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index >= 1 }?.index
+        val anchorId = index?.let { row -> currentRows.getOrNull(row - 1)?.block?.stableId }
+        requestNewerPage(anchorId)
+    }
 
     LaunchedEffect(state.sessionId, listState) {
         var lastVersion = -1L
@@ -388,7 +418,10 @@ internal fun ChatTranscript(
                 atBottom = !listState.canScrollForward,
                 scrolling = listState.isScrollInProgress,
                 ownScroll = correctingTail || correctingTarget,
-                following = followsTail && currentTargetId == null,
+                // The loaded window stops short of the head: its bottom is the
+                // end of the rows on hand, not the conversation's, so it never
+                // counts as following the live tail (web `searchTargetHistoryLock`).
+                following = followsTail && currentTargetId == null && !currentState.hasMoreNewer,
                 locating = currentTargetId != null && targetPending && !targetHandled,
                 ids = currentIDs,
                 visibleHeight = info.visibleItemsInfo.sumOf { it.size },
@@ -408,10 +441,10 @@ internal fun ChatTranscript(
                 readerWasScrolling = true
                 followsTail = false
             } else if (!report.scrolling && readerWasScrolling) {
-                followsTail = currentTargetId == null && report.atBottom
+                followsTail = currentTargetId == null && report.atBottom && !currentState.hasMoreNewer
                 readerWasScrolling = false
             }
-            val following = followsTail && currentTargetId == null
+            val following = followsTail && currentTargetId == null && !currentState.hasMoreNewer
             val demand = following to (!report.locating && (report.short || (!following && report.nearTop)))
             if (demand != lastReadingDemand) {
                 lastReadingDemand = demand
@@ -430,6 +463,38 @@ internal fun ChatTranscript(
             }
             previousIDs = report.ids
             previousVisibleHeight = report.visibleHeight
+        }
+    }
+
+    // Forward paging's short-window half (web `HappyThread`'s rAF effect over
+    // `hasMoreNewerMessages` / `historyVersion` / `messagesVersion`): a
+    // coalesced window can render shorter than the viewport, where nothing can
+    // scroll and the reader would be stranded with no way to ask for the next
+    // page. Keyed on the applied window as well as the flag, so a page that
+    // lands is measured before the next ask.
+    LaunchedEffect(
+        state.sessionId,
+        state.hasMoreNewer,
+        state.isLoadingOlder,
+        state.historyVersion,
+        state.messagesVersion,
+    ) {
+        if (!state.hasMoreNewer || state.isLoadingOlder) return@LaunchedEffect
+        withFrameNanos { }
+        if (listState.layoutInfo.visibleItemsInfo.isEmpty() || listState.canScrollForward) return@LaunchedEffect
+        requestForwardPageIfDue()
+    }
+
+    // Forward paging's reader half (web `requestForwardPageRef` from the
+    // scroll handler): the end of the loaded rows came into view. The list's
+    // own bottom is the end of the window, not the conversation's, so this asks
+    // for the next page instead of reporting the live tail — `following` above
+    // stays false while the gap is open.
+    LaunchedEffect(state.sessionId, listState) {
+        snapshotFlow {
+            listState.canScrollForward to listState.layoutInfo.visibleItemsInfo.size
+        }.collect { (canScrollForward, visibleRows) ->
+            if (!canScrollForward && visibleRows > 0) requestForwardPageIfDue()
         }
     }
 

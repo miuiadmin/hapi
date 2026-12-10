@@ -18,8 +18,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -140,6 +143,16 @@ class SseEngine(
     private val subscriptions = mutableMapOf<String, Subscription>()
 
     /**
+     * The engine-wide sign-in-refresh failure (web `useAuth`'s `connectionError`):
+     * the forced re-exchange a 401 recovery demanded came back empty.
+     * [AuthRefreshOutage.sinceMs] is the visible-grace start on this engine's
+     * clock, or null while backgrounded (the grace counts only while visible).
+     */
+    private data class AuthRefreshOutage(val failure: ConnectionFailure, val sinceMs: Long?)
+
+    private val authRefreshOutage = MutableStateFlow<AuthRefreshOutage?>(null)
+
+    /**
      * Resume cursors, keyed by subscription key. Deliberately retained across
      * [unsubscribe]/[subscribe] cycles: a cursor stays valid for its own
      * filter set and turns the next handshake into `resume: ok`.
@@ -180,6 +193,56 @@ class SseEngine(
      */
     fun connectionOutageNotice(key: SseSubscriptionKey): Flow<OutageNotice?> =
         connectionState(key).reconnectOutageNotice(nowMs)
+
+    /**
+     * True while [key]'s pipe has completed its handshake — the Android twin of
+     * the web's `globalSubscriptionId !== null` (`streamConnected`). The
+     * auth-refresh banner is shown only on top of a stream that is still up
+     * (web `App.tsx`: `showAuthRefreshBanner = streamConnected && …`): when the
+     * pipe that would carry the updates is itself down, the reconnecting banner
+     * is the one that speaks.
+     */
+    fun streamConnected(key: SseSubscriptionKey): Flow<Boolean> =
+        connectionState(key)
+            .map { it.phase == ConnectionState.Phase.Connected }
+            .distinctUntilChanged()
+
+    /**
+     * The sign-in-refresh failure as a banner fact (web `connectionError` after
+     * a failed `handleSseClosed`, rendered by `reconnecting.authRefreshFailed`):
+     * a stream's 401 recovery asked for a forced token re-exchange and got
+     * nothing back, so its retries run without any attempt reaching the wire.
+     *
+     * Deliberately engine-wide, not per key: the token is the account's, one
+     * re-exchange failing is the same failure whichever pipe noticed it (web
+     * keeps one `connectionError` for the app), and the banner above the page
+     * speaks for all of them. It is cleared by the recovery it promises — a
+     * token that comes back — which is why it is not simply the per-key outage
+     * ([connectionOutageNotice]).
+     *
+     * [OutageNotice]'s 2 s visible grace applies here too (web
+     * `useDelayedFlag(showAuthRefreshBanner, CONNECTION_STATUS_DELAY_MS)`): a
+     * re-exchange that comes back on the retry never flashes the banner. The
+     * grace is counted only while foregrounded, and starts over on the return —
+     * a failure that happened while hidden does not show the moment the app is
+     * back, exactly like the reconnecting banner's rule.
+     */
+    fun authRefreshOutageNotice(): Flow<ConnectionFailure?> =
+        authRefreshOutage
+            .transformLatest { outage ->
+                val since = outage?.sinceMs
+                if (outage == null || since == null) {
+                    emit(null)
+                } else {
+                    val remaining = since + ReconnectPolicy.RECONNECTING_BANNER_DELAY_MS - nowMs()
+                    if (remaining > 0) {
+                        emit(null)
+                        delay(remaining)
+                    }
+                    emit(outage.failure)
+                }
+            }
+            .distinctUntilChanged()
 
     /** Cancellation joins the previous attempt before opening another socket. */
     fun requestReconnect(key: SseSubscriptionKey) {
@@ -261,6 +324,10 @@ class SseEngine(
             }
         }
         job?.cancel()
+        // The pipe that was waiting for its re-exchange is gone: nothing retries
+        // on its behalf any more, so the banner's promise ("retrying
+        // automatically") goes with it rather than lingering on the page.
+        clearAuthRefreshFailure()
         onUnsubscribed(key)
     }
 
@@ -287,6 +354,16 @@ class SseEngine(
                 publishState(it, it.phase)
                 if (resuming && it.phase == ConnectionState.Phase.Backoff && it.job?.isActive == true) {
                     it.reconnectRevision.value++
+                }
+            }
+            // The auth-refresh grace is a visible-only clock as well: hidden, it
+            // does not count; on the return it starts over, so a re-exchange that
+            // failed while the app was away does not flash the banner on wake.
+            authRefreshOutage.value = authRefreshOutage.value?.let { outage ->
+                when {
+                    !foreground -> outage.copy(sinceMs = null)
+                    resuming && outage.sinceMs == null -> outage.copy(sinceMs = nowMs())
+                    else -> outage
                 }
             }
         }
@@ -323,13 +400,31 @@ class SseEngine(
         var forceTokenRefresh = false
         while (coroutineContext.isActive) {
             publishState(sub, ConnectionState.Phase.Connecting)
-            val token = tokenProvider.freshToken(forceTokenRefresh)
+            val refreshing = forceTokenRefresh
             forceTokenRefresh = false
+            val token = tokenProvider.freshToken(refreshing)
             if (token == null) {
+                if (refreshing) {
+                    // The 401 recovery's forced re-exchange failed: not a
+                    // transport outcome, the sign-in itself. It gets its own
+                    // failure (and its own banner) rather than reading as a
+                    // nameless outage.
+                    val authFailure = ConnectionFailure(
+                        reason = DisconnectReason.AuthRefreshFailure,
+                        httpCode = AUTH_REFRESH_FAILURE_HTTP_CODE,
+                    )
+                    sub.lastFailure = authFailure
+                    noteAuthRefreshFailure(authFailure)
+                }
                 publishState(sub, ConnectionState.Phase.Backoff)
                 attempt = backoffThenAwaitForeground(attempt)
                 continue
             }
+            // A token back from the re-exchange itself is the recovery the banner
+            // announced: the sign-in works again. A plain fetch is not — the
+            // provider may hand back the same rejected cache, and only the
+            // handshake below proves that one good.
+            if (refreshing) clearAuthRefreshFailure()
 
             val outcome = runAttempt(key, sub, token)
             sub.lastFailure = ConnectionFailure(
@@ -388,6 +483,25 @@ class SseEngine(
 
     private suspend fun awaitForeground() {
         combine(foreground, networkRoute) { visible, route -> visible && (route == null || route.networkId != null) }.first { it }
+    }
+
+    /**
+     * Arms the engine-wide auth-refresh outage. A second failure keeps the
+     * first one's grace start: the banner has been counting since the sign-in
+     * first failed, and re-stamping it on every retry would push it out forever.
+     */
+    private fun noteAuthRefreshFailure(failure: ConnectionFailure) = synchronized(lock) {
+        val current = authRefreshOutage.value
+        if (current?.failure == failure && current.sinceMs != null) return@synchronized
+        authRefreshOutage.value = AuthRefreshOutage(
+            failure = failure,
+            sinceMs = if (foreground.value) nowMs() else null,
+        )
+    }
+
+    /** The re-exchange the banner announced has landed: nothing left to say. */
+    private fun clearAuthRefreshFailure() {
+        if (authRefreshOutage.value != null) authRefreshOutage.value = null
     }
 
     private class AttemptState(val attemptBaseUrl: String) {
@@ -543,6 +657,10 @@ class SseEngine(
             }
             state.handshakeReached = true
             state.subscriptionId = data.subscriptionId
+            // A pipe that got through has a token the hub accepts: whatever
+            // re-exchange failed before is over (web clears `connectionError`
+            // when the recovery it promised lands).
+            clearAuthRefreshFailure()
             publishState(sub, ConnectionState.Phase.Connected)
             sub.events.emit(EngineEvent.Handshake(data.subscriptionId, resumeVerdict(data.resume)))
             return
@@ -589,4 +707,13 @@ class SseEngine(
 
     private fun resumeVerdict(resume: String?): EngineEvent.Resume =
         if (resume == "ok") EngineEvent.Resume.Ok else EngineEvent.Resume.Gap
+
+    private companion object {
+        /**
+         * The status whose recovery demanded the forced re-exchange (the one
+         * silent re-auth per cycle), carried on the auth-refresh failure so the
+         * banner can name it the way web names `connectionError.status`.
+         */
+        const val AUTH_REFRESH_FAILURE_HTTP_CODE = 401
+    }
 }

@@ -26,6 +26,16 @@ enum class DisconnectReason {
 
     /** The stream ended without a failure (clean server EOF / socket close). */
     Closed,
+
+    /**
+     * The hub rejected the token (401) and the forced re-exchange that the
+     * recovery demanded came back empty — [SseTokenProvider.freshToken] with
+     * `forceRefresh = true` returned null. No attempt reached the wire, so this
+     * is not a transport outcome: it is the sign-in itself failing, and it is
+     * surfaced on its own (web `useAuth`'s `connectionError` after
+     * `handleSseClosed`, whose banner is `reconnecting.authRefreshFailed`).
+     */
+    AuthRefreshFailure,
 }
 
 /** The failure behind an outage: attributed reason + optional HTTP status. */

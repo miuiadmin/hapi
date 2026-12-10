@@ -37,6 +37,7 @@ fun GlobalConnectionBanner(chrome: ConnectionChrome, modifier: Modifier = Modifi
         GlobalConnectionNotice.Offline -> OfflineBanner(modifier)
         GlobalConnectionNotice.Syncing -> SyncingBanner(modifier)
         is GlobalConnectionNotice.Reconnecting -> ReconnectingBanner(current, modifier)
+        is GlobalConnectionNotice.AuthRefresh -> AuthRefreshBanner(current, modifier)
     }
 }
 
@@ -95,6 +96,49 @@ internal fun ReconnectingBanner(notice: GlobalConnectionNotice.Reconnecting, mod
                 val label = connectionFailureReasonText(failure)
                 Text(
                     text = "($label)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.9f),
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The sign-in-refresh strip (web `reconnecting.authRefreshFailed`, `App.tsx`'s
+ * `auth-refresh` banner): the same amber reconnect look with its own sentence,
+ * for the case where the stream is still up and what failed is the token
+ * re-exchange behind it. It says it retries by itself, because it does — the
+ * engine's loop keeps asking for a token without any tap.
+ */
+@Composable
+internal fun AuthRefreshBanner(notice: GlobalConnectionNotice.AuthRefresh, modifier: Modifier = Modifier) {
+    BannerSurface(
+        color = ConnectionAmber,
+        contentColor = Color.White,
+        // Web gives a banner with a reason `role="alert"`; the 401 that needed
+        // the re-exchange is one.
+        announcement = LiveRegionMode.Assertive,
+        modifier = modifier.testTag("auth-refresh-banner"),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
+            CircularProgressIndicator(
+                color = Color.White,
+                trackColor = Color.Transparent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = stringResource(R.string.connection_auth_refresh_failed),
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+            // Web labels this one with the status alone (`HTTP ${status}`): the
+            // sentence already said what failed.
+            notice.failure.httpCode?.let { code ->
+                Text(
+                    text = "(${stringResource(R.string.connection_reason_http_code, code)})",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White.copy(alpha = 0.9f),
                     modifier = Modifier.padding(start = 6.dp),
@@ -167,6 +211,7 @@ private fun reasonLabel(reason: DisconnectReason): Int =
         DisconnectReason.ConnectTimeout -> R.string.connection_reason_connect_timeout
         DisconnectReason.TransportError -> R.string.connection_reason_transport_error
         DisconnectReason.Closed -> R.string.connection_reason_closed
+        DisconnectReason.AuthRefreshFailure -> R.string.connection_reason_auth_refresh
     }
 
 /** Tailwind amber-500 — same anchor the scratchlist mode chrome uses. */

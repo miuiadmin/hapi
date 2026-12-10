@@ -1638,6 +1638,8 @@
     <string name="chat_search_matches_more">%1$d+</string>
     <string name="chat_search_matches_labels">%1$s/%2$s</string>
     <string name="chat_history_retry">Не удалось загрузить историю. Нажмите, чтобы повторить.</string>
+    <string name="chat_page_load_older_failed">Не удалось загрузить более ранние сообщения. Нажмите, чтобы повторить.</string>
+    <string name="chat_page_load_newer_failed">Не удалось загрузить более новые сообщения. Нажмите, чтобы повторить.</string>
     <string name="chat_history_continue">Продолжить загрузку истории</string>
     <string name="chat_history_load">Загрузить старые сообщения</string>
     <string name="chat_history_beginning">Начало разговора</string>
@@ -1912,6 +1914,8 @@
     <string name="connection_reason_transport_error">ошибка потока</string>
     <string name="connection_reason_closed">поток закрыт</string>
     <string name="connection_reason_http_code">HTTP %1$d</string>
+    <string name="connection_reason_auth_refresh">ошибка обновления входа</string>
+    <string name="connection_auth_refresh_failed">Не удалось обновить вход. Обновления чата могут задерживаться; повторяем автоматически.</string>
     <string name="runner_skew_summary_title">Устаревших раннеров: %1$d</string>
     <string name="runner_skew_summary_body">Обновите HAPI CLI на каждом хосте ниже, затем перезапустите соответствующий раннер. Сверните или отложите этот баннер, чтобы добраться до сессий под ним.</string>
     <string name="runner_skew_minimized">Устаревших раннеров: %1$d (%2$s) — нажмите, чтобы развернуть</string>
