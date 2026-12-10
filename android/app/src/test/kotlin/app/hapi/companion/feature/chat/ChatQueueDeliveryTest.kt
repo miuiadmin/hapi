@@ -95,6 +95,13 @@ class ChatQueueDeliveryTest {
             super.sendMessage(sessionId, message)
         }
 
+        /** Nothing of this fake stays parked past the verdict a test gave (`Harness.close`). */
+        override fun releaseGates() {
+            super.releaseGates()
+            sendGate?.complete(Unit)
+            queuedStateGate?.complete(Unit)
+        }
+
         override suspend fun getFeatures(): FeaturesResponse = featuresAnswer
 
         override suspend fun getPublicHubSettings(): HubSettingsResponse = publicHubSettings
@@ -196,7 +203,7 @@ class ChatQueueDeliveryTest {
         assertFalse(ordinary.indeterminate)
         assertFalse(ordinary.waitingForCompaction)
         assertFalse(ordinary.deliveryPending)
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -227,7 +234,7 @@ class ChatQueueDeliveryTest {
             val row = (listOfNotNull(waiting.inThread?.row) + waiting.inPanel).single()
             assertFalse(row.waitingForCompaction, "the web gates the field on codex + active + steeringActive")
             assertTrue(row.indeterminate, "without the compaction word it is the unknown one")
-            h.viewModel.stop()
+            h.close()
         }
     }
 
@@ -247,7 +254,7 @@ class ChatQueueDeliveryTest {
         val row = checkNotNull(h.viewModel.waiting.first { it.inThread != null }.inThread).row
         assertTrue(row.indeterminate)
         assertFalse(row.deliveryPending, "deliveryActive is the word that makes a dispatch pending")
-        h.viewModel.stop()
+        h.close()
     }
 
     // ------------------------------------------------------- the task source --
@@ -289,7 +296,7 @@ class ChatQueueDeliveryTest {
         assertTrue(api.steerCalls.isEmpty(), "a task's row is never steered")
         assertTrue(api.deliverNowCalls.isEmpty(), "a task's row is never sent by hand")
         assertTrue(api.cancelCalls.isEmpty(), "a task's row is not edited into the composer")
-        h.viewModel.stop()
+        h.close()
     }
 
     // ------------------------------------------------------ the steer receipt --
@@ -318,7 +325,7 @@ class ChatQueueDeliveryTest {
         assertEquals(MessageStatus.Sent, row.status)
         assertEquals(listOf("srv-1"), api.steerCalls)
         assertEquals(listOf(listOf("l-1")), api.queuedStateAsks, "the receipt is followed by one single-row read-back")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -346,7 +353,7 @@ class ChatQueueDeliveryTest {
             .first { s -> s.messages.any { it.localId == "l-1" && it.status == MessageStatus.Indeterminate } }
             .messages.single { it.localId == "l-1" }
         assertEquals(true, row.wire.deliveryPending, "still dispatching: the row waits for confirmation, not a retry")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -398,7 +405,7 @@ class ChatQueueDeliveryTest {
         assertEquals(listOf(listOf("l-1")), api.queuedStateAsks, "the read-back asked for this one row")
         val row = h.window().state.value.messages.singleOrNull { it.localId == "l-1" }
         check(row)
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -419,7 +426,7 @@ class ChatQueueDeliveryTest {
         val row = h.window().state.value.messages.single { it.localId == "l-1" }
         assertEquals(MessageStatus.Indeterminate, row.status)
         assertEquals(true, row.wire.deliveryPending, "the hold stands until SSE or the reconnect settles the row")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -453,7 +460,7 @@ class ChatQueueDeliveryTest {
         val row = window.state.value.messages.single { it.localId == "l-1" }
         assertEquals(700L, row.invokedAtOrNull, "the newer SSE word is the truth, not the stale read-back")
         assertEquals(MessageStatus.Sent, row.status)
-        h.viewModel.stop()
+        h.close()
     }
 
     // -------------------------------------------------------- the send timing --
@@ -500,7 +507,7 @@ class ChatQueueDeliveryTest {
             .first { s -> s.messages.any { it.localId == "local-1" && it.status != MessageStatus.Sending } }
             .messages.single { it.localId == "local-1" }
         assertEquals(MessageStatus.Sent, row.status, "busy at the answer alone proves nothing - the web's own note")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -523,7 +530,7 @@ class ChatQueueDeliveryTest {
             .first { s -> s.messages.any { it.localId == "local-1" && it.status != MessageStatus.Sending } }
             .messages.single { it.localId == "local-1" }
         assertEquals(MessageStatus.Queued, row.status, "it waits for the turn that was already running")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -559,7 +566,7 @@ class ChatQueueDeliveryTest {
             .messages
         assertEquals(MessageStatus.Sent, rows.single { it.localId == "local-1" }.status, "the first left while idle: sent")
         assertEquals(MessageStatus.Queued, rows.single { it.localId == "local-2" }.status, "the second left behind a running turn: queued")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -591,7 +598,7 @@ class ChatQueueDeliveryTest {
             .first { s -> s.messages.any { it.localId == "local-1" && it.status != MessageStatus.Sending } }
             .messages.single { it.localId == "local-1" }
         assertEquals(MessageStatus.Sent, row.status, "busy again is not never-idle: the epoch decides")
-        h.viewModel.stop()
+        h.close()
     }
 
     // --------------------------------------------------------- the EN badge --
@@ -609,7 +616,7 @@ class ChatQueueDeliveryTest {
         assertTrue(explicit.visible)
         assertTrue(explicit.enabled)
         assertFalse(explicit.fromDefault, "an explicit per-session choice wins")
-        h.viewModel.stop()
+        h.close()
 
         // A hub with a provider, a session without a choice: the hub default.
         api.featuresAnswer = FeaturesResponse(inputTranslation = InputTranslationFeature(available = true))
@@ -622,7 +629,7 @@ class ChatQueueDeliveryTest {
         assertTrue(fromDefault.visible)
         assertTrue(fromDefault.enabled)
         assertTrue(fromDefault.fromDefault, "the hub's default, not a per-session choice")
-        h2.viewModel.stop()
+        h2.close()
     }
 
     // ------------------------------------------------- the tool-card setting --
@@ -665,7 +672,7 @@ class ChatQueueDeliveryTest {
         val blocks = h.viewModel.uiState
             .first { it.blocks.count { b -> b is app.hapi.protocol.chat.ToolCallBlock || b is app.hapi.protocol.chat.ToolGroupBlock } > 0 }
             .blocks
-        h.viewModel.stop()
+        h.close()
         return blocks
     }
 

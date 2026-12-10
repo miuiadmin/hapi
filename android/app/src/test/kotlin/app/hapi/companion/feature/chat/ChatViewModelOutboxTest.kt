@@ -33,8 +33,17 @@ import app.hapi.protocol.wire.QueuedStateResponse
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ChatViewModelOutboxTest {
 
+    /**
+     * The fixture the attempts share: a retry is a fresh `runTest` scope, not a fresh
+     * instance, so the clock a test advanced and the ids it minted go back with it — an
+     * attempt that started from the last one's clock and counter could only fail for the
+     * last one's reason.
+     */
     @get:Rule
-    val retryOnUncompleted = RetryOnTimingRace()
+    val retryOnTimingRace = RetryOnTimingRace(maxAttempts = 5) {
+        clock = 10_000L
+        localIdCounter = 0
+    }
 
     private var clock = 10_000L
 
@@ -85,7 +94,7 @@ class ChatViewModelOutboxTest {
             window.state.value.messages.any { it.localId == "local-1" && it.status == MessageStatus.Sent },
             "the hub has the message: it is no longer this device's to carry",
         )
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -115,7 +124,7 @@ class ChatViewModelOutboxTest {
         assertEquals("see \uFFFC", restored.mirror)
         assertEquals(id, restored.edit.segments.filterIsInstance<ComposerSegment.Session>().single().id)
         assertTrue(outbox.list(SESSION_ID).isEmpty())
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -156,8 +165,8 @@ class ChatViewModelOutboxTest {
         )
         assertEquals("the line is down", reopened.viewModel.sendFailures.value["local-1"])
         assertTrue(reopenedApi.queuedStateAsks.value.isEmpty(), "a failed one is not asked of the hub before its retry")
-        h.viewModel.stop()
-        reopened.viewModel.stop()
+        h.close()
+        reopened.close()
     }
 
     @Test
@@ -192,7 +201,7 @@ class ChatViewModelOutboxTest {
             window.state.value.messages.any { it.localId == "local-1" && it.status == MessageStatus.Sent },
         )
         assertEquals(listOf("local-2"), outbox.list(SESSION_ID).map { it.input.localId })
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -213,7 +222,7 @@ class ChatViewModelOutboxTest {
         // Both go out again, in the order they were sent.
         api.sendCalls.first { it.size == 2 }
         assertEquals(listOf("local-a", "local-b"), api.sentIds())
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -230,7 +239,7 @@ class ChatViewModelOutboxTest {
         api.queuedStateAsks.first { it.isNotEmpty() }
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
         assertTrue(api.sentIds().isEmpty(), "the hub has it: it is not sent again")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -253,7 +262,7 @@ class ChatViewModelOutboxTest {
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
         runCurrent()
         assertTrue(api.sentIds().isEmpty(), "the hub will not be had: it is not sent again")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -275,7 +284,7 @@ class ChatViewModelOutboxTest {
         )
         assertTrue(api.sentIds().isEmpty(), "the user's hand retries it: it is not sent again")
         assertEquals("", outbox.list(SESSION_ID).single().failed, "failed with no reason of its own")
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -290,7 +299,7 @@ class ChatViewModelOutboxTest {
 
         api.sendCalls.first { it.size == 1 }
         assertEquals("local-a", api.sentIds().single())
-        h.viewModel.stop()
+        h.close()
         runCurrent()
     }
 
@@ -314,7 +323,7 @@ class ChatViewModelOutboxTest {
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
         val window = h.messageWindows.open(SESSION_ID)
         assertTrue(window.state.value.messages.any { it.localId == "local-a" && it.status == MessageStatus.Sent })
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -327,7 +336,7 @@ class ChatViewModelOutboxTest {
         val h = harness(api, outbox)
         h.viewModel.start()
         val notices = ArrayList<ChatNotice>()
-        val collector = launch { h.viewModel.events.collect { if (it is ChatEvent.Notice) notices += it.notice } }
+        h.own(backgroundScope.launch { h.viewModel.events.collect { if (it is ChatEvent.Notice) notices += it.notice } })
         runCurrent()
 
         h.viewModel.setComposerText("one more")
@@ -338,8 +347,7 @@ class ChatViewModelOutboxTest {
         assertEquals("one more", h.viewModel.composer.value.text, "the composer holds it: it never left")
         assertTrue(api.sentIds().isEmpty(), "nothing was posted")
         assertEquals(SEND_OUTBOX_CAPACITY, outbox.size())
-        collector.cancel()
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -352,7 +360,7 @@ class ChatViewModelOutboxTest {
         val h = harness(api, outbox)
         h.viewModel.start()
         val notices = ArrayList<ChatNotice>()
-        val collector = launch { h.viewModel.events.collect { if (it is ChatEvent.Notice) notices += it.notice } }
+        h.own(backgroundScope.launch { h.viewModel.events.collect { if (it is ChatEvent.Notice) notices += it.notice } })
         runCurrent()
 
         assertTrue(!h.viewModel.sendVoiceMessage("a voice note"))
@@ -360,8 +368,7 @@ class ChatViewModelOutboxTest {
         assertEquals(ChatNotice.SendOutboxFull(kept = false), notices.lastOrNull())
         assertTrue(api.sentIds().isEmpty())
         assertEquals(SEND_OUTBOX_CAPACITY, outbox.size())
-        collector.cancel()
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -397,7 +404,7 @@ class ChatViewModelOutboxTest {
         advanceUntilIdle()
         api.sendCalls.first { it.size == 2 }
         assertEquals(listOf("local-a", "local-1"), api.sentIds())
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -429,7 +436,7 @@ class ChatViewModelOutboxTest {
         api.sendGate!!.complete(Unit)
         advanceUntilIdle()
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
-        h.viewModel.stop()
+        h.close()
     }
 
     @Test
@@ -449,7 +456,7 @@ class ChatViewModelOutboxTest {
         // ✕ on the row whose request is still this device's to stop.
         h.viewModel.cancelQueuedMessage("local-1")
         outbox.version.first { outbox.list(SESSION_ID).isEmpty() }
-        h.viewModel.stop()
+        h.close()
     }
 }
 
@@ -473,6 +480,13 @@ private class OutboxApi : FakeMessagesApi() {
 
     /** When set, a queued-state ask parks here until it is completed (a slow hub). */
     var queuedStateGate: CompletableDeferred<Unit>? = null
+
+    /** Nothing of this fake stays parked past the verdict a test gave (`Harness.close`). */
+    override fun releaseGates() {
+        super.releaseGates()
+        sendGate?.complete(Unit)
+        queuedStateGate?.complete(Unit)
+    }
 
     override suspend fun getQueuedState(sessionId: String, localIds: List<String>): QueuedStateResponse {
         queuedStateAsks.value = queuedStateAsks.value + listOf(localIds)

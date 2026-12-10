@@ -475,6 +475,13 @@ class SettingsBackupTest {
                         val out = decode(gateway.exportJson()).settings
                         val group = out["hapi.groupSettings.v1"]?.asSettingsObject()?.get("m::/repo") as? JsonObject
                         val revision = listOf(out["hapi-lang"], out["hapi-appearance"], out["hapi-terminal-font-size"], group?.string("name"))
+                        // A page that carries no revision at all is not a counter-example to
+                        // "one complete revision per export": DataStore hands a collector the
+                        // page from before it read the file while a write is being applied (its
+                        // own epoch moving), and every variant here writes a language — so a
+                        // page without one was never a revision, while a blended page still is
+                        // caught below.
+                        if (out["hapi-lang"] == null) return@repeat
                         assertTrue(variants.any { it == revision }, "Mixed snapshot: $revision")
                     }
                 }

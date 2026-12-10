@@ -105,6 +105,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.CompletableDeferred
@@ -276,6 +277,16 @@ internal open class FakeMessagesApi : ChatSessionApi {
     var tailFailure = false
     var tailGate: CompletableDeferred<Unit>? = null
     var beforeGate: CompletableDeferred<Unit>? = null
+
+    /**
+     * Un-parks everything this fake is holding (see `Harness.close`): a request or an ask a
+     * test gated and did not let go of is finished, not left waiting past its verdict. The
+     * fakes that gate a surface of their own override this and call it too.
+     */
+    open fun releaseGates() {
+        tailGate?.complete(Unit)
+        beforeGate?.complete(Unit)
+    }
 
     override suspend fun getMessages(sessionId: String, query: MessagesQuery): MessagesResponse {
         queries.value = queries.value + query
@@ -513,12 +524,24 @@ private class GatedTransport : SseTransport {
 }
 
 internal class Harness(
-    testScope: TestScope,
+    private val testScope: TestScope,
     transport: SseTransport,
     val api: FakeMessagesApi = FakeMessagesApi(),
     val scope: CoroutineScope = testScope.backgroundScope,
     uiDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     pipelineDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
+    /**
+     * The chat posts its requests here (production: `Dispatchers.IO`, so a request out
+     * outlives the screen that made it). On the test scheduler the POST is a step of the
+     * same timeline as everything else the test awaits: a scripted answer lands before any
+     * of the send path's own timers — the 10 s send watchdog, the ordering grace — can run
+     * ahead of it and cancel the request the test is characterizing. On a real dispatcher
+     * the scheduler runs those timers while a POST is merely on its way on another thread,
+     * and a loaded CI runner loses that race: the row is failed by the watchdog, the state
+     * the test waits for never comes, and `runTest` ends in
+     * `UncompletedCoroutinesError` ("the test body did not run to completion") a minute later.
+     */
+    wireDispatcher: CoroutineDispatcher = StandardTestDispatcher(testScope.testScheduler),
     headerMetadata: Flow<SessionHeaderMetadata> = flowOf(SessionHeaderMetadata()),
     chatPrefs: ChatPrefs? = null,
     agentQuotas: (suspend (machineId: String) -> MachineAgentQuotasResponse)? = null,
@@ -554,6 +577,7 @@ internal class Harness(
         syncTargets = StoreSyncTargets(sessionStore, FakeMachineStore(), scope, messageWindows),
         scope = scope,
         pipelineDispatcher = pipelineDispatcher,
+        wireDispatcher = wireDispatcher,
         uiDispatcher = uiDispatcher,
         headerMetadata = headerMetadata,
         lifecycleForeground = lifecycleForeground,
@@ -571,6 +595,41 @@ internal class Harness(
         val store = checkNotNull(botStore)
         store.refresh()
         return assertIs<BotListState.Loaded>(store.bots.value).bots
+    }
+
+    /** Collectors and probes a test started on this harness, ended with it (see [own]). */
+    private val owned = ArrayList<Job>()
+
+    /** Brings a job this test started under [close]'s care, and hands it back. */
+    fun <T : Job> own(job: T): T {
+        owned += job
+        return job
+    }
+
+    /**
+     * Ends the chat and settles everything it left running, so that no coroutine of this
+     * test is still on the test scheduler (or parked on a scripted gate) when the scope is
+     * torn down:
+     *
+     *  - the gates a fake answers through are released: a request or an ask still held is
+     *    finished rather than left waiting for a test that has already given its verdict —
+     *    a POST is posted through a `SupervisorJob` of the chat's own, which `runTest`
+     *    cancels nothing of, so one left parked outlives the test;
+     *  - [viewModel.stop] runs (the screen goes, and says so);
+     *  - the scheduler is drained: what `stop` scheduled — the hand-offs, the exit flush,
+     *    the wire's last turns — runs now, while the test's fakes are still here to answer;
+     *  - the collectors this harness was given are cancelled, and nothing of them is left
+     *    to the next test.
+     *
+     * A test that ends with [close] passes or fails on its own choreography, not on what
+     * the teardown happened to interleave.
+     */
+    fun close() {
+        api.releaseGates()
+        viewModel.stop()
+        testScope.advanceUntilIdle()
+        owned.forEach { it.cancel() }
+        testScope.advanceUntilIdle()
     }
 }
 

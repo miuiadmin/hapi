@@ -408,6 +408,10 @@ private class DraftsHarness(
         draftSnapshots = snapshots,
         pipelineDispatcher = pipelineDispatcher,
         uiDispatcher = StandardTestDispatcher(testScope.testScheduler),
+        // The chat's POSTs stay on the test scheduler with everything else (see `Harness`):
+        // a real thread under a loaded runner would let the send watchdog cancel a request
+        // the test is still characterizing.
+        wireDispatcher = StandardTestDispatcher(testScope.testScheduler),
         draftSaveDebounceMs = 10,
         now = { 1_000L },
         localIdGenerator = { "local-${++localIdCounter}" },
