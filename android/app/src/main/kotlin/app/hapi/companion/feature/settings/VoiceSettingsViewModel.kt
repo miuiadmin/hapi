@@ -12,11 +12,14 @@ import app.hapi.protocol.wire.VoiceCatalogs
 import app.hapi.protocol.wire.VoiceInfo
 import app.hapi.protocol.wire.transcriptionCredentialsUpdate
 import app.hapi.protocol.wire.providerCredential
+import app.hapi.protocol.voice.ELEVENLABS_WEBRTC_CONTEXT_MAX_BYTES
+import app.hapi.protocol.voice.ELEVENLABS_WEBRTC_MAX_MESSAGE_BYTES
 import app.hapi.protocol.voice.ELEVENLABS_WEBRTC_PROMPT_MAX_BYTES
 import app.hapi.protocol.voice.VOICE_CHARACTER_MAX_LENGTH
 import app.hapi.protocol.voice.VOICE_IDENTITY_MAX_LENGTH
 import app.hapi.protocol.voice.VOICE_SYSTEM_PROMPT_MAX_LENGTH
 import app.hapi.protocol.voice.VoiceBackendKind
+import app.hapi.protocol.voice.getVoicePlatformFixturesPreview
 import app.hapi.protocol.voice.resolveComposedVoiceSystemPrompt
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -135,7 +138,64 @@ data class VoicePromptDiagnostics(
     val composedBytes: Int = 0,
     /** Web `settings.voice.wireBudget.promptTruncated`. */
     val truncated: Boolean = false,
+    /** Web `settings.voice.contextNotice`: the last voice session's sentence; null shows no row. */
+    val contextNotice: String? = null,
+    /** Web `getVoicePlatformFixturesPreview`, narrowed to the sections the effective backend gets. */
+    val fixturesPreview: String = voiceFixturesPreview(null),
 )
+
+/**
+ * The backends this app can actually carry a voice session on: the two the
+ * controller opens a socket for (`VoiceAssistantController.resolvePlan`). The
+ * hub offers ElevenLabs too, but ConvAI is WebRTC and is not wired natively —
+ * picking it fails with `ELEVENLABS_UNSUPPORTED` — so its fixtures stay out of
+ * the preview, as the web's backend-only lines only show for a backend in play.
+ */
+val ANDROID_VOICE_CHANNELS: Set<String> = setOf("gemini-live", "qwen-realtime")
+
+/**
+ * One part of the shipped fixtures that only one backend is handed. The shared
+ * document (`VOICE_PLATFORM_FIXTURES`) is every backend's; these say what each
+ * transport adds on top of it, and are shown only for the backend in play.
+ */
+private class VoiceFixtureSection(val backend: String, val heading: String, val body: String)
+
+private val voiceFixtureSections: List<VoiceFixtureSection> = listOf(
+    VoiceFixtureSection(
+        backend = "elevenlabs",
+        heading = "ElevenLabs ConvAI (WebRTC)",
+        body = "The composed prompt rides the WebRTC setup: $ELEVENLABS_WEBRTC_PROMPT_MAX_BYTES B for the agent's " +
+            "prompt, $ELEVENLABS_WEBRTC_MAX_MESSAGE_BYTES B per message, $ELEVENLABS_WEBRTC_CONTEXT_MAX_BYTES B for " +
+            "the session context delivered on connect.",
+    ),
+    VoiceFixtureSection(
+        backend = "gemini-live",
+        heading = "Gemini Live",
+        body = "The composed prompt rides the connect URL's ?systemPrompt= and the hub applies it in the setup; " +
+            "the affective-dialog switch is the setup's enableAffectiveDialog.",
+    ),
+    VoiceFixtureSection(
+        backend = "qwen-realtime",
+        heading = "Qwen Realtime",
+        body = "The composed prompt is the session.update instructions; a context update re-sends them with the " +
+            "new context appended, so the instructions never lose their layers.",
+    ),
+)
+
+/**
+ * The read-only fixtures the Advanced page shows (web `getVoicePlatformFixturesPreview`
+ * in the card's `<pre>`), narrowed to the effective backend: the shared platform
+ * document, plus the section that backend adds — and only where the app has a
+ * channel for it, so ElevenLabs' section never appears here.
+ */
+fun voiceFixturesPreview(backend: String?): String {
+    val parts = mutableListOf(getVoicePlatformFixturesPreview())
+    val channel = backend?.takeIf { it in ANDROID_VOICE_CHANNELS }
+    voiceFixtureSections.filter { it.backend == channel }.forEach { section ->
+        parts += "# ${section.heading}\n\n${section.body}"
+    }
+    return parts.joinToString("\n\n")
+}
 
 /**
  * The diagnostics of [settings] on [backend] with [language]: the same
@@ -156,6 +216,8 @@ fun voicePromptDiagnostics(
         wireBudgetBytes = if (kind == VoiceBackendKind.ELEVENLABS) ELEVENLABS_WEBRTC_PROMPT_MAX_BYTES else null,
         composedBytes = composed.wireBytes,
         truncated = composed.truncated,
+        contextNotice = settings.contextNotice,
+        fixturesPreview = voiceFixturesPreview(backend),
     )
 }
 

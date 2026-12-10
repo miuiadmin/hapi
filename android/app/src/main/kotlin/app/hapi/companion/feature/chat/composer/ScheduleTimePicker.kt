@@ -103,6 +103,12 @@ private val PickerBlue = Color(0xFF3B82F6)
  * - The web's `min`/`max` input attributes are browser affordances; the real
  *   gate is [ScheduleSend.validateSpecificDatetime], as on the web.
  * - The header's History (the runs of the session's tasks) is `TaskHistoryView`.
+ * - 同构 (in-flight lock): the web's `creating` counter — a create that is out
+ *   disables the form's button, the mode switch and History (`474`, `496`).
+ *   The forms here report it up through their `onCreating`, the panel holds it,
+ *   and each form also refuses a second submit of its own: a tap that lands
+ *   before the disabled button recomposes still asks the hub exactly once. A
+ *   refusal from the hub clears the lock and leaves what was typed where it was.
  */
 @Composable
 internal fun ScheduleTimePicker(
@@ -125,6 +131,9 @@ internal fun ScheduleTimePicker(
     var dateText by rememberSaveable { mutableStateOf("") }
     var timeText by rememberSaveable { mutableStateOf("") }
     var specificError by remember { mutableStateOf<ScheduleSend.SpecificError?>(null) }
+    // Web `ScheduleTimePicker.tsx`'s `creating`: a create is out, so the panel's own ways out
+    // (the mode switch, History) are locked until the hub answers, as they are on the web.
+    var creating by remember { mutableStateOf(false) }
     // Without the task routes there is nothing to switch to.
     val mode = if (tasks == null) ScheduleMode.Send else picked
     val title = stringResource(
@@ -154,15 +163,16 @@ internal fun ScheduleTimePicker(
             Text(title, style = taskLineStyle.copy(fontWeight = FontWeight.SemiBold), color = tokens.hint, modifier = Modifier.weight(1f))
             // The header's History (web `ScheduleTaskHistoryToggle`): where the hub has the route, until it says it has not.
             tasks?.history?.let { history ->
-                TaskTextButton(stringResource(R.string.tasks_history), Color.Transparent, tokens.hint, onClick = { historyOpen = !historyOpen }, tag = "schedule-history")
+                TaskTextButton(stringResource(R.string.tasks_history), Color.Transparent, tokens.hint, enabled = !creating, onClick = { historyOpen = !historyOpen }, tag = "schedule-history")
             }
         }
         if (tasks != null && !historyOpen) {
             // Mode switch: scheduled send, or a task the hub keeps running.
             Row(Modifier.padding(start = 12.dp, end = 12.dp).padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TaskSegment(stringResource(R.string.tasks_mode_send), mode == ScheduleMode.Send, { picked = ScheduleMode.Send }, Modifier.weight(1f), tag = "schedule-mode-send")
-                TaskSegment(stringResource(R.string.tasks_mode_repeat), mode == ScheduleMode.Repeat, { picked = ScheduleMode.Repeat }, Modifier.weight(1f), tag = "schedule-mode-repeat")
-                TaskSegment(stringResource(R.string.tasks_mode_queue), mode == ScheduleMode.Queue, { picked = ScheduleMode.Queue }, Modifier.weight(1f), tag = "schedule-mode-queue")
+                // Web: `disabled={creating > 0}` on each mode pill — the form underneath keeps its request.
+                TaskSegment(stringResource(R.string.tasks_mode_send), mode == ScheduleMode.Send, { picked = ScheduleMode.Send }, Modifier.weight(1f), enabled = !creating, tag = "schedule-mode-send")
+                TaskSegment(stringResource(R.string.tasks_mode_repeat), mode == ScheduleMode.Repeat, { picked = ScheduleMode.Repeat }, Modifier.weight(1f), enabled = !creating, tag = "schedule-mode-repeat")
+                TaskSegment(stringResource(R.string.tasks_mode_queue), mode == ScheduleMode.Queue, { picked = ScheduleMode.Queue }, Modifier.weight(1f), enabled = !creating, tag = "schedule-mode-queue")
             }
         }
         // The runs in place of the forms while History is open, fetched while shown, and shown alone (web `ScheduleTaskHistoryView`).
@@ -227,6 +237,7 @@ internal fun ScheduleTimePicker(
                     permissionMode = tasks?.permissionMode?.invoke(),
                     modeLabel = tasks?.modeLabel?.invoke(),
                     now = now,
+                    onCreating = { creating = it },
                 )
             }
             ScheduleMode.Queue -> Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
@@ -239,6 +250,7 @@ internal fun ScheduleTimePicker(
                     permissionMode = tasks?.permissionMode?.invoke(),
                     modeLabel = tasks?.modeLabel?.invoke(),
                     now = now,
+                    onCreating = { creating = it },
                 )
             }
         }

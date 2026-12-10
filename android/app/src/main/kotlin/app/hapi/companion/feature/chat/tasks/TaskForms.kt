@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.R
+import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.data.api.ApiError
 import app.hapi.protocol.wire.CreateSessionTaskRequest
@@ -125,6 +126,10 @@ private fun AfterPromptField() = Spacer(Modifier.height(6.dp))
  * times, and the button that makes the task. A mistake is shown inline, under
  * the fields, in the web's sentence; a create that the hub refuses is said the
  * web's way too. While the request is out the form waits.
+ *
+ * [onCreating] is the panel's `creating` counter (web `ScheduleTimePicker.tsx`
+ * `setCreating`): true when a create is out, false once the hub answered — the
+ * panel locks its mode switch and History while one is.
  */
 @Composable
 internal fun RepeatTaskForm(
@@ -138,6 +143,7 @@ internal fun RepeatTaskForm(
     permissionMode: String?,
     modeLabel: String?,
     now: () -> Long = System::currentTimeMillis,
+    onCreating: (Boolean) -> Unit = {},
 ) {
     var busy by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<TaskFailure?>(null) }
@@ -146,12 +152,17 @@ internal fun RepeatTaskForm(
         onDraftChange(next)
     }
     fun submit() {
+        // A second tap in the same frame lands before the disabled button recomposes:
+        // the request in flight is the lock, so the hub is asked once (web: `creating`).
+        if (busy) return
         when (val built = buildRepeatRequest(draft, composerDraft, now())) {
             is TaskBuild.Refused -> failure = TaskFailure.Draft(built.error)
             is TaskBuild.Ok -> {
                 busy = true
+                onCreating(true)
                 make.make(built.value.request, if (built.value.fromComposer) composerDraft else null) { error ->
                     busy = false
+                    onCreating(false)
                     if (error == null) onCreated(built.value.fromComposer) else failure = TaskFailure.Request(error)
                 }
             }
@@ -173,6 +184,7 @@ internal fun RepeatTaskForm(
         TaskRunLimitField(draft.stopAfterRuns, { update(draft.copy(stopAfterRuns = it)) }, enabled = !busy, tag = "repeat-task-runs")
         TaskPermissionHint(permissionMode, modeLabel)
         TaskFormError(taskFailureText(failure, R.string.tasks_create_failed))
+        if (busy) TaskCreatingLine("repeat-task-creating")
         TaskPrimaryButton(stringResource(R.string.tasks_create_repeat), ::submit, Modifier.fillMaxWidth(), enabled = !busy, tag = "repeat-task-create")
     }
 }
@@ -189,6 +201,8 @@ internal fun QueueTaskForm(
     permissionMode: String?,
     modeLabel: String?,
     now: () -> Long = System::currentTimeMillis,
+    /** The panel's `creating` counter, as on [RepeatTaskForm]. */
+    onCreating: (Boolean) -> Unit = {},
 ) {
     var busy by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<TaskFailure?>(null) }
@@ -197,12 +211,16 @@ internal fun QueueTaskForm(
         onDraftChange(next)
     }
     fun submit() {
+        // One request per create: a tap that lands before the button recomposes is dropped.
+        if (busy) return
         when (val built = buildQueueRequest(draft, composerDraft, now())) {
             is TaskBuild.Refused -> failure = TaskFailure.Draft(built.error)
             is TaskBuild.Ok -> {
                 busy = true
+                onCreating(true)
                 make.make(built.value.request, if (built.value.fromComposer) composerDraft else null) { error ->
                     busy = false
+                    onCreating(false)
                     if (error == null) onCreated(built.value.fromComposer) else failure = TaskFailure.Request(error)
                 }
             }
@@ -221,8 +239,24 @@ internal fun QueueTaskForm(
         TaskHint(stringResource(R.string.tasks_hint_wake))
         TaskPermissionHint(permissionMode, modeLabel)
         TaskFormError(taskFailureText(failure, R.string.tasks_create_failed))
+        if (busy) TaskCreatingLine("queue-task-creating")
         TaskPrimaryButton(stringResource(R.string.tasks_create_queue), ::submit, Modifier.fillMaxWidth(), enabled = !busy, tag = "queue-task-start")
     }
+}
+
+/**
+ * What the form says while its create is out (web: the button is `disabled`;
+ * here the wait is also said in words, under the fields): the panel's lock
+ * plus a line that the hub has not answered yet.
+ */
+@Composable
+private fun TaskCreatingLine(tag: String) {
+    Text(
+        text = stringResource(R.string.tasks_creating),
+        style = taskLineStyle,
+        color = MaterialTheme.hapiTokens.hint,
+        modifier = Modifier.testTag(tag),
+    )
 }
 
 /**

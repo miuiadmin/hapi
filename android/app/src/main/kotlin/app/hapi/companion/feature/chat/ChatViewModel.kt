@@ -146,6 +146,7 @@ import app.hapi.protocol.wire.AgentState
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.BOUNDARY_MOVED_CODE
 import app.hapi.protocol.wire.BotSummary
+import app.hapi.protocol.wire.ConversationBranchMetadata
 import app.hapi.protocol.wire.FeaturesResponse
 import app.hapi.protocol.wire.HubSettings
 import app.hapi.protocol.wire.ForceStopRequest
@@ -464,6 +465,13 @@ data class ChatHeaderUi(
     val canArchive: Boolean = false,
     /** Only branch sessions render a `branch-` user row as imported reference. */
     val hasConversationBranch: Boolean = false,
+    /**
+     * `metadata.conversationBranch` of this session — where the portable
+     * branch that created it came from, for the banner above the thread (web
+     * `SessionChat.tsx`'s `conversationBranch` link). Null for an ordinary
+     * session, and for one whose metadata has not loaded yet.
+     */
+    val branchSource: ConversationBranchMetadata? = null,
 )
 
 /** Server-backed actions and their optimistic state, independent of transcript sampling. */
@@ -9397,6 +9405,7 @@ class ChatViewModel(
             agentPty = detail?.metadata?.startingMode == "pty",
             translateInput = effectiveTranslateInput(detail?.metadata?.translateInput, inputs.translateInputByDefault),
             hasConversationBranch = detail?.metadata?.conversationBranch != null,
+            branchSource = detail?.metadata?.conversationBranch,
             externalRefs = detail?.metadata?.externalRefs ?: summary?.metadata?.externalRefs ?: emptyList(),
             canSyncCodex = !(detail?.active ?: summary?.active ?: false) &&
                 !detail?.metadata?.codexSessionId.isNullOrBlank(),

@@ -7,6 +7,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.hapi.companion.feature.chat.composer.DictationPrefs
 import app.hapi.companion.feature.settings.InMemoryVoicePrefs
+import app.hapi.companion.feature.settings.VoicePrefs
 import app.hapi.companion.feature.settings.VoicePersonalityPreset
 import app.hapi.companion.feature.settings.VoiceSettings
 import app.hapi.companion.ui.theme.HapiTheme
@@ -36,6 +37,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -478,6 +480,45 @@ class VoiceAssistantControllerTest {
     }
 
     @Test
+    fun `the prepared context's notice is kept for the settings card and cleared when there is none`(): Unit =
+        runTest(UnconfinedTestDispatcher()) {
+            val prefs = InMemoryVoicePrefs(VoiceSettings(geminiVoiceId = "Aoede"))
+            // Five messages: the last two ride in the bootstrap, three are streamed after connect.
+            val five = sessionContext(messages = (1..5).map { seq ->
+                wireMessage(seq.toLong(), if (seq % 2 == 0) "agent" else "user", "message $seq")
+            })
+            val first = geminiController(RecordingVoiceSocketFactory(), contextProvider = { five }, prefs = prefs)
+            assertEquals(null, prefs.settings.first().contextNotice, "nothing prepared yet")
+            // Stored when the context is prepared — before the transport's handshake, as the web does.
+            first.start("Fix tests", null)
+            val notice = prefs.settings.first().contextNotice
+            assertTrue(notice != null && notice.startsWith("Streaming 1 context update(s) after connect (3 older messages)."), "notice was: $notice")
+            first.stop()
+
+            // A long message overflows the bootstrap's 4 000-byte context budget: the notice says so too.
+            val long = sessionContext(
+                messages = listOf(
+                    wireMessage(1, "user", "x".repeat(6_000)),
+                    wireMessage(2, "agent", "ok"),
+                ),
+            )
+            val second = geminiController(RecordingVoiceSocketFactory(), contextProvider = { long }, prefs = prefs)
+            second.start("Fix tests", null)
+            assertTrue(
+                prefs.settings.first().contextNotice.orEmpty().contains("Some session context was shortened to fit voice wire limits."),
+                "notice was: ${prefs.settings.first().contextNotice}",
+            )
+            second.stop()
+
+            // A session whose history rode in whole has nothing to say: the key is cleared, as the web removes it.
+            val quiet = geminiController(RecordingVoiceSocketFactory(), contextProvider = { sessionContext() }, prefs = prefs)
+            quiet.start("Fix tests", null)
+            assertEquals(null, prefs.settings.first().contextNotice)
+            quiet.stop()
+            Unit
+        }
+
+    @Test
     fun `a thinking session sends no ready line`(): Unit = runTest(UnconfinedTestDispatcher()) {
         val sockets = RecordingVoiceSocketFactory()
         val controller = geminiController(sockets, contextProvider = { sessionContext(thinking = true) })
@@ -892,9 +933,10 @@ class VoiceAssistantControllerTest {
         capture: FakeVaCapture = FakeVaCapture(),
         contextProvider: () -> VoiceSessionContext?,
         onResolvePermission: suspend (String, Boolean) -> Unit = { _, _ -> },
+        prefs: VoicePrefs = InMemoryVoicePrefs(VoiceSettings(geminiVoiceId = "Aoede")),
     ): VoiceAssistantController = VoiceAssistantController(
         voiceApi = FakeVaVoiceApi(),
-        voicePrefs = InMemoryVoicePrefs(VoiceSettings(geminiVoiceId = "Aoede")),
+        voicePrefs = prefs,
         dictationPrefs = FakeVaDictationPrefs(),
         baseUrlProvider = { "https://hub.example.test" },
         credentialProvider = { "credential-123" },

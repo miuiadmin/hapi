@@ -98,6 +98,7 @@ import app.hapi.protocol.chat.userTextTranslationState
 import app.hapi.protocol.wire.isSessionTaskMessageLocalId
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import java.util.Locale
 
 /** Web `text-[10px] leading-none`: the lines under a prompt's text. */
 private val Caption = TextStyle(fontSize = 10.sp, lineHeight = 10.sp)
@@ -638,8 +639,22 @@ private fun AttachmentPreviewThumbnail(attachment: ChatAttachment, messageId: St
     }
 }
 
+/**
+ * Human-readable attachment size (web `MessageAttachments.tsx` `formatFileSize`):
+ * whole bytes under 1 KiB, one decimal of KiB/MiB above. Null when the size is
+ * not a usable number — the chip is then the filename alone, as the web's row
+ * drops the line it cannot say.
+ */
+internal fun formatAttachmentSize(bytes: Double?): String? {
+    if (bytes == null || !bytes.isFinite() || bytes < 0) return null
+    if (bytes < 1024) return "${bytes.toLong()} B"
+    if (bytes < 1024 * 1024) return String.format(Locale.US, "%.1f KB", bytes / 1024)
+    return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+}
+
 @Composable
 private fun AttachmentChip(attachment: ChatAttachment) {
+    val size = remember(attachment.size) { formatAttachmentSize(attachment.size) }
     Surface(
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
         shape = RoundedCornerShape(8.dp),
@@ -655,12 +670,25 @@ private fun AttachmentChip(attachment: ChatAttachment) {
                 modifier = Modifier.size(14.dp),
             )
             Spacer(modifier = Modifier.width(4.dp))
-            Text(
-                text = attachment.filename,
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            // web `FileAttachment`: the filename over its size, in the hint color.
+            Column {
+                Text(
+                    text = attachment.filename,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (size != null) {
+                    Text(
+                        text = size,
+                        style = HapiTypography.caption,
+                        color = MaterialTheme.hapi.hint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("chat-attachment-size"),
+                    )
+                }
+            }
         }
     }
 }

@@ -78,6 +78,14 @@ data class VoiceSettings(
     val character: String = "",
     /** Web `prefs.gemini.affective_dialog`: `enableAffectiveDialog` on the Gemini Live setup. */
     val geminiAffectiveDialog: Boolean = true,
+    /**
+     * Web `VOICE_CONTEXT_NOTICE_STORAGE_KEY` (`voiceContextStream.ts`): what the
+     * last prepared voice session said of its context — the history streamed
+     * after connect, or shortened to fit the backend's wire. Device-side, so
+     * [DataStoreVoicePrefs.writeTransferable] never moves it; the Advanced
+     * page's card shows it, and a session with nothing to say clears it.
+     */
+    val contextNotice: String? = null,
 ) {
     fun voiceIdFor(backend: String?): String? = when (backend) {
         "gemini-live" -> geminiVoiceId
@@ -129,6 +137,13 @@ fun VoiceSettings.appendingPresetDelivery(): VoiceSettings {
 interface VoicePrefs {
     val settings: Flow<VoiceSettings>
     suspend fun update(transform: (VoiceSettings) -> VoiceSettings)
+
+    /**
+     * Web `storeVoiceContextNotice` (`voiceContextStream.ts`): the last voice
+     * session's context sentence, in its own key — a settings write neither
+     * carries nor clears it. Blank removes the key, as the web's does.
+     */
+    suspend fun setContextNotice(notice: String?)
 }
 
 class InMemoryVoicePrefs(initial: VoiceSettings = VoiceSettings()) : VoicePrefs {
@@ -136,6 +151,11 @@ class InMemoryVoicePrefs(initial: VoiceSettings = VoiceSettings()) : VoicePrefs 
     override val settings: StateFlow<VoiceSettings> = state.asStateFlow()
     override suspend fun update(transform: (VoiceSettings) -> VoiceSettings) {
         state.update(transform)
+    }
+
+    override suspend fun setContextNotice(notice: String?) {
+        val kept = notice?.trim()?.takeIf { it.isNotEmpty() }
+        state.update { it.copy(contextNotice = kept) }
     }
 }
 
@@ -155,6 +175,13 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         }
     }
 
+    override suspend fun setContextNotice(notice: String?) {
+        val kept = notice?.trim()?.takeIf { it.isNotEmpty() }
+        dataStore.edit { prefs ->
+            if (kept == null) prefs.remove(CONTEXT_NOTICE_KEY) else prefs[CONTEXT_NOTICE_KEY] = kept
+        }
+    }
+
     companion object {
         internal fun read(prefs: Preferences): VoiceSettings = VoiceSettings(
             voiceMode = VoiceInputMode.fromStorageKey(prefs[MODE_KEY]),
@@ -170,6 +197,7 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
             character = prefs[CHARACTER_KEY].orEmpty(),
             // The web's default: on unless switched off.
             geminiAffectiveDialog = prefs[GEMINI_AFFECTIVE_DIALOG_KEY] ?: true,
+            contextNotice = prefs[CONTEXT_NOTICE_KEY]?.takeIf { it.isNotBlank() },
         )
 
         /**
@@ -204,6 +232,13 @@ class DataStoreVoicePrefs(private val dataStore: DataStore<Preferences>) : Voice
         val IDENTITY_KEY = stringPreferencesKey("voice_personality_identity")
         val CHARACTER_KEY = stringPreferencesKey("voice_personality_character")
         val GEMINI_AFFECTIVE_DIALOG_KEY = booleanPreferencesKey("voice_gemini_affective_dialog")
+
+        /**
+         * Web `VOICE_CONTEXT_NOTICE_STORAGE_KEY`, the localStorage key it replaces. Its
+         * own key on purpose: [writeTransferable] never names it, so a settings write
+         * (or a backup import through [update]) leaves the last session's notice alone.
+         */
+        val CONTEXT_NOTICE_KEY = stringPreferencesKey("voice_context_notice")
 
         /**
          * P6e: the "Connect & turn chimes" and "Diagnostic transcript log" switches had no

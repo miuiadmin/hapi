@@ -90,6 +90,14 @@ sealed class AgentEvent {
         /** `"codex"` when synthesized from a native turn-duration record. */
         val provider: String? get() = asString(raw["provider"])
         val turnId: String? get() = asString(raw["turnId"])
+
+        /**
+         * The generation phase's window and output tokens, when the record
+         * carries the pair — what a footer reads `tok/s` from (web
+         * `reducerTimeline.ts` keeps them off a summary without it).
+         */
+        val generationMs: Double? get() = asNumber(raw["generationMs"])
+        val generationOutputTokens: Double? get() = asNumber(raw["generationOutputTokens"])
     }
 
     class TurnSummary(override val raw: JsonObject) : AgentEvent() {

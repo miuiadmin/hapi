@@ -611,6 +611,12 @@ fun reduceTimeline(
             if (eventType == "turn-duration") {
                 val raw = msg.event.raw
                 if (asString(raw["provider"]) == "codex") {
+                    // The generation pair rides conditionally (web
+                    // `reducerTimeline.ts`): a native record without it must
+                    // not invent a rate, and one with it keeps `tok/s`.
+                    val generationMs = asNumber(raw["generationMs"])
+                    val generationOutputTokens = asNumber(raw["generationOutputTokens"])
+                    val carriesGeneration = generationMs != null && generationOutputTokens != null
                     attachCodexRoundSummaryToLatestGroup(
                         blocks,
                         RoundSummary(
@@ -619,6 +625,8 @@ fun reduceTimeline(
                             modelUsage = linkedMapOf(),
                             numTurns = 1.0,
                             durationMs = asNumber(raw["durationMs"]),
+                            generationMs = generationMs.takeIf { carriesGeneration },
+                            generationOutputTokens = generationOutputTokens.takeIf { carriesGeneration },
                         )
                     )
                     continue

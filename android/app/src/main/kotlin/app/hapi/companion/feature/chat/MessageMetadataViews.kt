@@ -25,6 +25,7 @@ import app.hapi.companion.ui.components.FullTextCopyIcon
 import app.hapi.companion.ui.components.rememberFullTextCopy
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.protocol.chat.MessageMetadataLabels
 import app.hapi.protocol.chat.VisibleChatBlock
 import java.text.SimpleDateFormat
 import java.time.Instant
@@ -192,6 +193,33 @@ internal fun rememberMessageTimestamp(epochMs: Long): String {
         SimpleDateFormat(pattern, locale).format(Date(epochMs))
     }
 }
+
+/**
+ * The details popup's sentences from the app's resource tables — the four
+ * languages of the P6j chat strings. Web `MessageMetadata.tsx` writes these
+ * labels in English; the app says them in the reader's language.
+ */
+@Composable
+internal fun rememberMessageMetadataLabels(): MessageMetadataLabels = MessageMetadataLabels(
+    duration = stringResource(R.string.chat_metadata_duration),
+    model = stringResource(R.string.chat_metadata_model),
+    models = stringResource(R.string.chat_metadata_models),
+    modelTierSuffix = stringResource(R.string.chat_metadata_model_tier_suffix),
+    tier = stringResource(R.string.chat_metadata_tier),
+    messageTokens = stringResource(R.string.chat_metadata_message_tokens),
+    turn = stringResource(R.string.chat_metadata_turn),
+    turns = stringResource(R.string.chat_metadata_turns),
+    roundTokens = stringResource(R.string.chat_metadata_round_tokens),
+    cachedInput = stringResource(R.string.chat_metadata_cached_input),
+    cost = stringResource(R.string.chat_metadata_cost),
+    round = stringResource(R.string.chat_metadata_round),
+    tokensPerSecond = stringResource(R.string.chat_metadata_tokens_per_second),
+    agyTokens = stringResource(R.string.chat_metadata_agy_tokens),
+    agyTokensBreakdown = stringResource(R.string.chat_metadata_agy_tokens_breakdown),
+    agyInput = stringResource(R.string.chat_metadata_agy_input),
+    agyOutput = stringResource(R.string.chat_metadata_agy_output),
+    agyThinking = stringResource(R.string.chat_metadata_agy_thinking),
+)
 
 /**
  * Message details popup: one pre-formatted metadata line per row.

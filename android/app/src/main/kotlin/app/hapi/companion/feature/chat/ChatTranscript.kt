@@ -264,8 +264,11 @@ internal fun ChatTranscript(
     val heights = remember(state.sessionId) { mutableMapOf<String, Int>() }
     // The history row's own height, as last laid out (the 1px anchor while it draws nothing).
     var historyHeight by remember(state.sessionId) { mutableIntStateOf(0) }
-    val responseFooters = remember(state.blocks, messageAggregates) {
-        buildResponseFooters(state.blocks, messageAggregates)
+    // Web `showSessionSummaryInChat` (the Display setting): copy keeps the
+    // agent's summary trailer only while the chat shows that summary.
+    val showSessionSummaryInChat = LocalChatInteractions.current?.showSessionSummaryInChat == true
+    val responseFooters = remember(state.blocks, messageAggregates, showSessionSummaryInChat) {
+        buildResponseFooters(state.blocks, messageAggregates, showSessionSummaryInChat)
     }
     // Where the web's messages start and end among the rows (see [messageLayout]).
     val messages = remember(rows) { messageLayout(rows.map { it.block }) }

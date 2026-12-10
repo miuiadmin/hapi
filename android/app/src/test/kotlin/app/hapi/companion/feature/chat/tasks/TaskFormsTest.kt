@@ -69,10 +69,20 @@ class TaskFormsTest {
         val consumed = mutableListOf<String?>()
         val saved = mutableListOf<Pair<String, String>>()
         var answer: Throwable? = null
+        /** When set the hub's answer is withheld: [pending] holds the form's callback, as a request in flight. */
+        var hold = false
+        var pending: ((Throwable?) -> Unit)? = null
         val maker = TaskMaker { request, text, onDone ->
             made += request
             consumed += text
-            onDone(answer)
+            if (hold) pending = onDone else onDone(answer)
+        }
+
+        /** Answers the request the form is waiting on. */
+        fun complete(error: Throwable? = null) {
+            val done = checkNotNull(pending) { "no request in flight" }
+            pending = null
+            done(error)
         }
         val saver = TaskSaver { taskId, request, onDone ->
             saved += taskId to request.toJson().toString()
@@ -201,6 +211,70 @@ class TaskFormsTest {
         compose.onNodeWithText(said(R.string.tasks_too_many_active, 20)).assertIsDisplayed()
         compose.onNodeWithTag("repeat-task-create").assertIsEnabled()
         assertEquals(1, chat.made.size)
+    }
+
+    @Test
+    fun `a create in flight locks the panel and two taps ask the hub once`() {
+        val chat = Chat().apply { hold = true }
+        mountPicker(Stage(panel(chat = chat)))
+        toRepeat()
+        compose.onNodeWithTag("repeat-task-message").performTextReplacement("check the dependencies")
+
+        // The clock stands still: the second tap lands before the disabled button recomposes —
+        // the form's own guard is what keeps it to one request (web `creating`).
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithTag("repeat-task-create").performClick()
+        compose.onNodeWithTag("repeat-task-create").performClick()
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+
+        assertEquals(1, chat.made.size, "two taps, one request")
+        // While the request is out the button waits and the form says what it is doing.
+        compose.onNodeWithTag("repeat-task-create").assertIsNotEnabled()
+        compose.onNodeWithText(said(R.string.tasks_creating)).assertIsDisplayed()
+        // The panel's own ways out are locked too (web `disabled={creating > 0}` at 474 and 496).
+        compose.onNodeWithTag("schedule-mode-send").assertIsNotEnabled()
+        compose.onNodeWithTag("schedule-mode-repeat").assertIsNotEnabled()
+        compose.onNodeWithTag("schedule-mode-queue").assertIsNotEnabled()
+
+        // The hub answers: the lock clears and the form is the person's again.
+        chat.complete(null)
+        compose.waitForIdle()
+        assertEquals(1, chat.made.size)
+    }
+
+    @Test
+    fun `a refused create gives the button back and keeps what was typed`() {
+        val chat = Chat().apply { hold = true }
+        mountPicker(Stage(panel(chat = chat)))
+        toRepeat()
+        compose.onNodeWithTag("repeat-task-message").performTextReplacement("look at the logs")
+        compose.onNodeWithTag("repeat-task-create").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("repeat-task-create").assertIsNotEnabled()
+        compose.onAllNodesWithTag("repeat-task-creating").assertCountEquals(1)
+
+        chat.complete(ApiError(status = 500, body = "hub fell over"))
+        compose.waitForIdle()
+
+        // The failure is said the web's way, the button is clickable again, the message is still typed
+        // and the mode switch is unlocked: a second attempt sends the same message once.
+        compose.onNodeWithText(said(R.string.tasks_create_failed)).assertIsDisplayed()
+        compose.onNodeWithTag("repeat-task-create").assertIsEnabled()
+        compose.onAllNodesWithTag("repeat-task-creating").assertCountEquals(0)
+        compose.onNodeWithTag("schedule-mode-send").assertIsEnabled()
+        compose.onNodeWithTag("repeat-task-message")
+            .assert(
+                androidx.compose.ui.test.SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.EditableText,
+                    androidx.compose.ui.text.AnnotatedString("look at the logs"),
+                ),
+            )
+
+        compose.onNodeWithTag("repeat-task-create").performClick()
+        compose.waitForIdle()
+        assertEquals(2, chat.made.size, "the retry is a request of its own")
+        assertEquals("look at the logs", chat.made.last().text)
     }
 
     @Test

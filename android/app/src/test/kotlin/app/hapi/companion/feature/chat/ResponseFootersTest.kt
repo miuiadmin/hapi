@@ -87,4 +87,38 @@ class ResponseFootersTest {
         assertEquals(MessageTimestampSkeleton.MONTH_DAY, messageTimestampSkeleton(at("2026-11-12T23:59:00"), now, zone))
         assertEquals(MessageTimestampSkeleton.FULL, messageTimestampSkeleton(at("2025-12-31T23:59:00"), now, zone))
     }
+
+    // ------------------------------------------------------- session summary --
+
+    private val withSummary =
+        "Implemented the fix.\n\nAGENT_NOTIFY_SUMMARY {\"status\":\"done\",\"summary\":\"All checks passed\"}"
+
+    @Test fun `copy strips the summary trailer while the chat hides it`() {
+        // The default setting: the chat does not show the summary, so the copy
+        // does not carry it either (web `stripNotifySummary: !showSummary`).
+        assertEquals("Implemented the fix.", footers(text("a1", withSummary)).getValue("a1").copyText)
+        assertEquals(
+            "Implemented the fix.",
+            buildResponseFooters(listOf(text("a1", withSummary)), emptyMap(), showSessionSummaryInChat = false)
+                .getValue("a1").copyText,
+        )
+    }
+
+    @Test fun `copy keeps the reply verbatim while the chat shows the summary`() {
+        assertEquals(
+            withSummary,
+            buildResponseFooters(listOf(text("a1", withSummary)), emptyMap(), showSessionSummaryInChat = true)
+                .getValue("a1").copyText,
+        )
+    }
+
+    @Test fun `a summary-only reply copies nothing while it is stripped`() {
+        val summaryOnly = "AGENT_NOTIFY_SUMMARY {\"status\":\"done\",\"summary\":\"All checks passed\"}"
+        assertNull(buildResponseFooters(listOf(text("a1", summaryOnly)), emptyMap()).getValue("a1").copyText)
+        assertEquals(
+            summaryOnly,
+            buildResponseFooters(listOf(text("a1", summaryOnly)), emptyMap(), showSessionSummaryInChat = true)
+                .getValue("a1").copyText,
+        )
+    }
 }

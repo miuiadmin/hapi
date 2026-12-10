@@ -237,6 +237,7 @@ class VoiceAssistantController(
         this.sessionTitle = sessionTitle
         this.sessionSummary = sessionSummary
         latestContext = contextProvider()
+        recordContextNotice(latestContext)
         contextTracker.reset()
         qwenCurrentInstructions = null
         scope.launch {
@@ -558,6 +559,28 @@ class VoiceAssistantController(
         // Backpressure, as the web's `shouldDropUplinkAudioFrame`: a socket that will
         // not take the frame loses it — there is no queue to grow.
         sendFrame(payload.toString())
+    }
+
+    /**
+     * Web `storeVoiceContextNotice` (`web/src/lib/voice-context.tsx`, which
+     * stores `prepareVoiceSession().notice` before the transport starts): what
+     * the prepared context had to say — the history streamed after connect, or
+     * shortened to fit the backend's wire limit — kept in one [VoicePrefs] key
+     * so the Advanced page's card can report the last session. A session whose
+     * history rode in whole has nothing to say: the key is cleared, as the web
+     * removes it for an empty notice.
+     *
+     * The sentence is the plan's own (`VoiceContextFormatters.sessionPlan`), the
+     * same one [deliverConnectContext] hands the transport, so the card cannot
+     * claim something the wire did not do.
+     */
+    private fun recordContextNotice(context: VoiceSessionContext?) {
+        if (context == null) return
+        val notice = VoiceContextFormatters
+            .sessionPlan(context.session, context.messages, context.session.agentLabel)
+            .notice
+            ?.takeIf { it.isNotBlank() }
+        scope.launch { voicePrefs.setContextNotice(notice) }
     }
 
     private fun deliverConnectContext(gen: Int, backend: String) {

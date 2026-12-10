@@ -34,17 +34,28 @@ internal data class ResponseFooter(
     val timestamp: Long,
 )
 
-/** Footers keyed by the stable id of each run's last block. */
+/**
+ * Footers keyed by the stable id of each run's last block.
+ *
+ * @param showSessionSummaryInChat the Display setting (web
+ *   `showSessionSummaryInChat`): while it is off — the default — copy strips
+ *   the agent's `AGENT_NOTIFY_SUMMARY` trailer, since the chat does not show
+ *   that summary either; switched on, the copy is the reply exactly as it was
+ *   written (web `getAssistantCopyText`'s `stripNotifySummary:
+ *   !showSessionSummaryInChat`).
+ */
 internal fun buildResponseFooters(
     blocks: List<VisibleChatBlock>,
     aggregates: Map<String, AggregatedAssistantMeta>,
+    showSessionSummaryInChat: Boolean = false,
 ): Map<String, ResponseFooter> {
     val footers = HashMap<String, ResponseFooter>()
     var run = ArrayList<VisibleChatBlock>()
+    val stripNotifySummary = !showSessionSummaryInChat
 
     fun flush() {
         val last = run.lastOrNull() ?: return
-        val text = run.mapNotNull(::copyablePart).joinToString("\n\n").ifEmpty { null }
+        val text = run.mapNotNull { copyablePart(it, stripNotifySummary) }.joinToString("\n\n").ifEmpty { null }
         val details = run.firstOrNull { hasDetails(it, aggregates) }
         footers[last.stableId] = ResponseFooter(
             copyText = text,
@@ -61,8 +72,10 @@ internal fun buildResponseFooters(
     return footers
 }
 
-private fun copyablePart(block: VisibleChatBlock): String? = when (block) {
-    is AgentTextBlock -> app.hapi.protocol.chat.NotifySummaryParser.stripNotifySummaryFooter(block.text)
+private fun copyablePart(block: VisibleChatBlock, stripNotifySummary: Boolean): String? = when (block) {
+    is AgentTextBlock ->
+        if (stripNotifySummary) app.hapi.protocol.chat.NotifySummaryParser.stripNotifySummaryFooter(block.text)
+        else block.text
     is CliOutputBlock -> block.text
     is CodexReviewBlock -> formatCodexReviewText(block.review)
     else -> null

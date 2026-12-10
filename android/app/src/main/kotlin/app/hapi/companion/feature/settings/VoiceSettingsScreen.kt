@@ -2,9 +2,13 @@ package app.hapi.companion.feature.settings
 
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -34,6 +38,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -1172,6 +1177,69 @@ internal fun SettingsVoiceAdvancedContent(
                 ),
                 modifier = Modifier.testTag("voice-diagnostics-trimming"),
             )
+            // Web `VoiceDiagnosticsControls`'s `contextNotice` line: what the last voice session
+            // said of its context (history streamed after connect, or shortened to the wire).
+            // A session with nothing to report leaves no row at all, as the web renders none.
+            diagnostics.contextNotice?.let { notice ->
+                SettingsDivider()
+                SettingsRow(
+                    label = stringResource(R.string.settings_voice_context_notice),
+                    value = notice,
+                    modifier = Modifier.testTag("voice-diagnostics-context-notice"),
+                )
+            }
+            SettingsDivider()
+            // Web `settings.voice.fixtures.title` block: the shipped rules, read-only, folded away
+            // until asked for, and only the sections this backend is handed.
+            VoiceFixturesBlock(preview = diagnostics.fixturesPreview)
+        }
+    }
+}
+
+/**
+ * The web's fixtures block (`VoiceAdvancedControls.tsx`): a fold row with the
+ * title and a chevron that turns, and — once open — the web's hint over the
+ * document in a scrollable monospace panel. Nothing here writes: the fixtures
+ * ship with the app and change only when it is upgraded.
+ */
+@Composable
+private fun VoiceFixturesBlock(preview: String) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val tokens = MaterialTheme.hapiTokens
+    PersonaSectionHeader(
+        title = stringResource(R.string.settings_voice_fixtures_title),
+        expanded = open,
+        onToggle = { open = !open },
+        tag = "voice-fixtures-header",
+    )
+    if (open) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.settings_voice_fixtures_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.hint,
+            )
+            // The web's `<pre>`: `max-h-48 overflow-auto`, a hairline, the page's colour,
+            // 10px monospace, its wrapping kept.
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 240.dp)
+                    .verticalScroll(rememberScrollState())
+                    .border(1.dp, tokens.border, RoundedCornerShape(8.dp))
+                    .background(tokens.bg)
+                    .padding(8.dp)
+                    .testTag("voice-fixtures-body"),
+            ) {
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = tokens.hint,
+                )
+            }
         }
     }
 }

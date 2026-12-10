@@ -1242,6 +1242,12 @@ internal fun ChatScreen(
                         }
                     }
                 }
+                // Web `SessionChat.tsx`'s branch banner: a session created by a
+                // portable branch says where it came from, above the thread, and
+                // links back to the source session.
+                state.header.branchSource?.let { source ->
+                    BranchSourceBanner(source = source, onOpenSource = { onOpenSession(it, null) })
+                }
                 Box(modifier = Modifier.weight(1f)) {
                     when {
                         // Web's `sessionNotFound` look: the one sentence, a spinner
@@ -1536,9 +1542,12 @@ internal fun ChatScreen(
         )
     }
     messageInfoBlock?.let { infoBlock ->
-        val labels = remember(infoBlock, state.messageAggregates) {
+        // The popup says its labels in the reader's language (web writes them
+        // in English; the app localizes them in four).
+        val metadataLabels = rememberMessageMetadataLabels()
+        val labels = remember(infoBlock, state.messageAggregates, metadataLabels) {
             messageMetadataForBlock(infoBlock, state.messageAggregates)
-                ?.let(::buildMessageMetadataLabels)
+                ?.let { buildMessageMetadataLabels(it, metadataLabels) }
                 .orEmpty()
         }
         if (labels.isNotEmpty()) {
