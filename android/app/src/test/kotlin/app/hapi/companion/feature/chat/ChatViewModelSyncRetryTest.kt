@@ -176,7 +176,23 @@ class ChatViewModelSyncRetryTest {
         // Wait for the reset to be *applied* rather than for one more scheduler round: `runCurrent()` returns
         // when the queue is drained, not when the store has finished the work the queue started, and on a loaded
         // runner the two are not the same instant (2026-12-12, twice red in CI, green in isolation).
-        store.state.first { it.requiresLatestReset }
+        //
+        // Bounded on purpose. A bare `first { }` on a state that never arrives does not fail here — it leaves a
+        // collector suspended, and `runTest` reports the whole case as `UncompletedCoroutinesError` from
+        // `TestBuilders.kt`, which says nothing about what the store was doing (third CI red, 2026-12-12). Pumping
+        // the scheduler a bounded number of rounds instead means a miss fails with the state that was actually
+        // there.
+        var rounds = 0
+        while (!store.state.value.requiresLatestReset && rounds < 100) {
+            runCurrent()
+            if (!store.state.value.requiresLatestReset) advanceTimeBy(50L)
+            rounds += 1
+        }
+        assertTrue(
+            store.state.value.requiresLatestReset,
+            "the reset is applied before the window is measured (state: ${store.state.value}, " +
+                "asks: ${api.queries.value})",
+        )
         // A fallback poll already on its way before the reset may land after it; measure from the reset.
         val before = tailAsks(api)
         assertTrue(
