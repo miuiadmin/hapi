@@ -1006,21 +1006,15 @@ internal fun ChatScreen(
                         true
                     }
                     ChatShortcutAction.EFFORT -> {
-                        val levels = listOf("low", "medium", "high", "max")
-                        val idx = levels.indexOf(configState.effort)
-                        viewModel.setEffort(levels[(idx + 1) % levels.size])
+                        applyEffortShortcut(configState, SessionConfigSections.EffortStep.CYCLE, viewModel::setEffort)
                         true
                     }
                     ChatShortcutAction.EFFORT_DECREASE -> {
-                        val levels = listOf("low", "medium", "high", "max")
-                        val idx = levels.indexOf(configState.effort).let { if (it <= 0) 0 else it - 1 }
-                        viewModel.setEffort(levels[idx])
+                        applyEffortShortcut(configState, SessionConfigSections.EffortStep.DECREASE, viewModel::setEffort)
                         true
                     }
                     ChatShortcutAction.EFFORT_INCREASE -> {
-                        val levels = listOf("low", "medium", "high", "max")
-                        val idx = levels.indexOf(configState.effort).let { if (it < 0) 0 else (it + 1).coerceAtMost(levels.lastIndex) }
-                        viewModel.setEffort(levels[idx])
+                        applyEffortShortcut(configState, SessionConfigSections.EffortStep.INCREASE, viewModel::setEffort)
                         true
                     }
                     ChatShortcutAction.DICTATION -> {
@@ -3256,4 +3250,28 @@ internal fun effortToolbarLabel(config: SessionConfigUi): String? {
     val options = config.effortOptions ?: return null
     val current = if (config.flavor == "claude") ModelCatalog.normalizeClaudeEffort(config.effort) else config.effort
     return options.firstOrNull { it.value == current }?.label
+}
+
+/**
+ * P6x D — one effort shortcut press, on the flavor's own ladder.
+ *
+ * The keys used to walk a hardcoded `low/medium/high/max`, which is no
+ * flavor's set: codex's top level is `xhigh` (it has no `max`), dsh's is
+ * `max` and it has no `medium`, hermes has eight (`none`…`ultra`), and claude
+ * starts at `Auto`. The press now moves through the rows the session sheet
+ * itself draws — [SessionConfigSections.effortShortcutNext], which is built
+ * from the same preset functions the sheet's section is — so a shortcut can
+ * only ever land on a level the agent really has.
+ *
+ * A session whose rows are not ready yet (a catalog-fed flavor still loading)
+ * moves nothing at all: the press is still consumed, and no invented level is
+ * posted in the meantime.
+ */
+internal fun applyEffortShortcut(
+    config: SessionConfigUi,
+    step: SessionConfigSections.EffortStep,
+    setEffort: (String?) -> Unit,
+) {
+    val next = SessionConfigSections.effortShortcutNext(config, step) ?: return
+    setEffort(next.value)
 }

@@ -378,6 +378,65 @@ object MessageWindowLogic {
         )
     }
 
+    // --------------------------------------------------------- invalidations --
+
+    /**
+     * Web `markMessageWindowForLatestReset`: the window is no longer the
+     * session's history, and the next tail sync must replace it with an
+     * authoritative latest page. The rows kept here are what the reader still
+     * knows to be true — the whole window for a fork/import/clear word, the
+     * prefix before a rewind's boundary for a cut — so the transcript is never
+     * blanked while the replacement is in flight.
+     *
+     * Both cursors and the epoch go: nothing retained may be used to *continue*
+     * reading (an After catch-up from a cursor in front of a cut would re-add
+     * the rows the cut removed). [MessageWindowState.hasMore] stays as it was,
+     * like the web's — the replacement page decides it again.
+     */
+    fun beginLatestReset(previous: MessageWindowState, messages: List<WindowMessage>): MessageWindowState =
+        previous.withMessages(messages).copy(
+            epoch = null,
+            contextNewestPosition = null,
+            hasMoreNewer = false,
+            oldestPosition = null,
+            newestPosition = null,
+            requiresLatestReset = true,
+            preferLatestOnActivation = false,
+            pendingGapRecovery = false,
+            isSyncingTail = true,
+            isLoadingMore = false,
+            warning = null,
+            loadFailed = false,
+            syncGeneration = previous.syncGeneration + 1,
+            olderGeneration = previous.olderGeneration + 1,
+        )
+
+    /**
+     * Web `rewindMessageWindow`'s local effect: the boundary row and everything
+     * after it are gone (the hub removed them; the reader asked for the cut),
+     * so only the prefix before [boundaryIndex] is left to show, and it is
+     * marked for the authoritative latest replacement.
+     *
+     * The prefix keeps its position in the transcript — the view mode, the
+     * history anchor and the row instances are untouched — so a reader who was
+     * inside the kept rows stays where they were while the hub's snapshot
+     * arrives. [boundaryIndex] is the index of the first removed row; a
+     * boundary that is not in the window is the caller's to handle (it clears).
+     */
+    fun applyRewind(previous: MessageWindowState, boundaryIndex: Int): MessageWindowState {
+        if (boundaryIndex <= 0) {
+            // Nothing before the boundary: an empty reset, not a kept prefix.
+            return beginLatestReset(previous, emptyList())
+        }
+        val keep = boundaryIndex.coerceAtMost(previous.messages.size)
+        if (keep == previous.messages.size) {
+            // The boundary is not in this window — the caller is expected to
+            // have checked; keeping every row would claim a cut that never landed.
+            return previous
+        }
+        return beginLatestReset(previous, previous.messages.subList(0, keep).toList())
+    }
+
     // ------------------------------------------------------------ tail sync --
 
     /**

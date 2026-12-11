@@ -273,17 +273,54 @@ fun CodeBlock(
                         .wrapContentHeight(align = Alignment.Top, unbounded = true),
                 ) {
                 if (codeWrap.wrap) {
-                    // Web pre-wrap + break-word: soft wraps at container width.
-                    Text(
-                        text = highlightedCode(renderedCode, language, textColor),
-                        style = bodyStyle,
-                        softWrap = true,
-                        color = textColor,
-                        // web: `pl-4 pr-8 pt-3 pb-3` (Markdown: `pr-4`).
+                    // Web pre-wrap + break-word: soft wraps at container width,
+                    // and the gutter stays. One Row per source line, so the
+                    // number sits beside that line's first visual row and the
+                    // numbers below keep their places when a long line takes
+                    // two or three rows (a two-column layout would not: the
+                    // code column grows, the gutter's line does not).
+                    val highlighted = highlightedCode(renderedCode, language, textColor)
+                    val wrapped = remember(renderedCode, startLine) { wrappedCodeLines(renderedCode, startLine) }
+                    val gutterMin = gutterWidth(bodyStyle, maxOf(digits(startLine + renderedLines - 1), 3))
+                    Column(
                         modifier = Modifier
                             .heightIn(min = oneLine)
-                            .padding(start = 16.dp, end = codeEndPadding, top = 12.dp, bottom = 12.dp),
-                    )
+                            // web: `pl-4 pr-8 pt-3 pb-3` (Markdown: `pr-4`) — the
+                            // gutter carries the left padding, the code the right.
+                            .padding(top = 12.dp, bottom = 12.dp),
+                    ) {
+                        for (line in wrapped) {
+                            Row(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = line.number.toString(),
+                                    style = bodyStyle,
+                                    color = tokens.hint.copy(alpha = 0.70f),
+                                    textAlign = TextAlign.End,
+                                    softWrap = false,
+                                    maxLines = 1,
+                                    modifier = Modifier
+                                        .testTag("code-gutter")
+                                        .widthIn(min = gutterMin)
+                                        .background(colors.codeHeaderBackground)
+                                        .padding(start = 8.dp, end = 12.dp),
+                                )
+                                Text(
+                                    // The block's one highlighted string, cut to
+                                    // this line: spans that reach across the
+                                    // newline are clipped by the slice, so the
+                                    // colour of every line is the colour the
+                                    // whole block gives it.
+                                    text = highlighted.subSequence(line.start, line.end),
+                                    style = bodyStyle,
+                                    softWrap = true,
+                                    color = textColor,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(start = 16.dp, end = codeEndPadding),
+                                )
+                            }
+                        }
+                    }
                 } else {
                     Box(
                         modifier = Modifier
@@ -410,10 +447,39 @@ private fun highlightedCode(code: String, language: String?, textColor: Color): 
     return highlighted
 }
 
-/** The lines [code] lays out as: newlines plus one, an empty text being one line of nothing. */
+/** Counts the lines [code] lays out as: newlines plus one, an empty text being one line of nothing. */
 private fun countLines(code: String): Int {
     var lines = 1
     for (ch in code) if (ch == '\n') lines += 1
+    return lines
+}
+
+/**
+ * One source line of a wrapped block: the number its gutter cell shows and the
+ * half-open `[start, end)` character range it takes from the block's own text.
+ *
+ * The characters are a slice of the block's single highlighted string
+ * (`AnnotatedString.subSequence`), not a re-highlighted line — a multi-line
+ * comment, string or block only keeps its colour if it is coloured as the
+ * whole block, then cut.
+ */
+internal data class WrappedCodeLine(val number: Int, val start: Int, val end: Int)
+
+/**
+ * Splits [code] at its newlines for the wrap branch, numbering from
+ * [startLine]. A block's trailing newline already ended its last line
+ * (`CodeBlock`'s `stripTrailingNewline`), so nothing here makes an extra one.
+ */
+internal fun wrappedCodeLines(code: String, startLine: Int): List<WrappedCodeLine> {
+    val lines = ArrayList<WrappedCodeLine>(countLines(code))
+    var start = 0
+    var number = startLine
+    for (index in code.indices) {
+        if (code[index] != '\n') continue
+        lines += WrappedCodeLine(number++, start, index)
+        start = index + 1
+    }
+    lines += WrappedCodeLine(number, start, code.length)
     return lines
 }
 

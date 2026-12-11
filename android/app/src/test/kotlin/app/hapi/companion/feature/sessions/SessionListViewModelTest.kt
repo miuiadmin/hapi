@@ -2678,4 +2678,174 @@ class SessionListViewModelTest {
         runCurrent()
         assertEquals(afterGrace, sessions.refreshes(), "a screen that is gone has nobody to answer")
     }
+
+    // ------------------- P6x: the section folds are saved per account --
+
+    private fun pinnedSection(state: app.hapi.companion.feature.sessions.SessionListUiState): SessionSectionUi? =
+        state.sections.firstOrNull { it.kind == SessionSectionKind.PINNED }
+
+    private fun inProgressSection(state: SessionListUiState): SessionSectionUi? =
+        state.sections.firstOrNull { it.kind == SessionSectionKind.IN_PROGRESS }
+
+    @Test
+    fun `a section fold is restored from the account's store and written back on a tap`() = runTest {
+        val prefs = InMemorySessionGroupCollapsePrefs()
+        prefs.setSectionCollapsed("hub-test", SessionSectionFold.PINNED, true)
+        val sessions = FakeSessionStore().apply {
+            set(summary("pinned", updatedAt = 900, globalPinned = true, path = "/repo/app"))
+        }
+        val (viewModel) = buildViewModel(
+            sessions,
+            groupCollapsePrefs = prefs,
+            orderStore = InMemorySessionListOrderStore(),
+        )
+        // The stored fold comes back as the section's own state — no
+        // rememberSaveable, nothing the composition has to remember.
+        val restored = viewModel.uiState.first { pinnedSection(it) != null && pinnedSection(it)!!.collapsed }
+        assertEquals(1, pinnedSection(restored)!!.rows.size)
+
+        viewModel.setSectionCollapsed(SessionSectionKind.PINNED, false)
+        val opened = viewModel.uiState.first { pinnedSection(it)?.collapsed == false }
+        assertEquals(1, pinnedSection(opened)!!.rows.size, "the rows are never dropped by a fold")
+        runCurrent()
+        assertEquals(mapOf("pinned" to false), prefs.sections("hub-test").first())
+
+        viewModel.setSectionCollapsed(SessionSectionKind.PINNED, true)
+        viewModel.uiState.first { pinnedSection(it)?.collapsed == true }
+        runCurrent()
+        assertEquals(mapOf("pinned" to true), prefs.sections("hub-test").first())
+    }
+
+    @Test
+    fun `the two sections keep their own folds`() = runTest {
+        val prefs = InMemorySessionGroupCollapsePrefs()
+        val sessions = FakeSessionStore().apply {
+            set(
+                summary("pinned", updatedAt = 900, globalPinned = true, path = "/repo/app"),
+                summary("working", updatedAt = 800, active = true, thinking = true, path = "/repo/lib"),
+            )
+        }
+        val (viewModel) = buildViewModel(sessions, groupCollapsePrefs = prefs)
+        viewModel.setPinInProgress(true)
+        viewModel.uiState.first { inProgressSection(it) != null && pinnedSection(it) != null }
+
+        viewModel.setSectionCollapsed(SessionSectionKind.IN_PROGRESS, true)
+        val folded = viewModel.uiState.first { inProgressSection(it)?.collapsed == true }
+        // The pinned section is a different key: folding one never folds the other.
+        assertFalse(pinnedSection(folded)?.collapsed == true)
+        runCurrent()
+        assertEquals(mapOf("in-progress" to true), prefs.sections("hub-test").first())
+    }
+
+    @Test
+    fun `any filter forces both sections open and records no tap`() = runTest {
+        val prefs = InMemorySessionGroupCollapsePrefs()
+        prefs.setSectionCollapsed("hub-test", SessionSectionFold.PINNED, true)
+        prefs.setSectionCollapsed("hub-test", SessionSectionFold.IN_PROGRESS, true)
+        val sessions = FakeSessionStore().apply {
+            set(
+                summary("pinned", updatedAt = 900, globalPinned = true, name = "deploy fix", path = "/repo/app"),
+                summary("working", updatedAt = 800, active = true, thinking = true, path = "/repo/lib"),
+            )
+        }
+        val (viewModel) = buildViewModel(sessions, groupCollapsePrefs = prefs)
+        viewModel.setPinInProgress(true)
+        val folded = viewModel.uiState.first { inProgressSection(it) != null && pinnedSection(it) != null }
+        assertTrue(pinnedSection(folded)!!.collapsed, "a stored fold is what the unfiltered list shows")
+        assertTrue(inProgressSection(folded)!!.collapsed)
+
+        // A query in either scope is the web's `isFiltering`: nothing folds.
+        viewModel.setSearchQuery("deploy")
+        val searching = viewModel.uiState.first { it.isFiltering }
+        assertFalse(pinnedSection(searching)?.collapsed == true)
+        assertFalse(inProgressSection(searching)?.collapsed == true)
+
+        // A tap under the filter is the filter's, not the operator's: it holds
+        // nothing down and, above all, writes nothing.
+        viewModel.setSectionCollapsed(SessionSectionKind.PINNED, true)
+        val stillOpen = viewModel.uiState.first { it.isFiltering }
+        assertFalse(pinnedSection(stillOpen)?.collapsed == true)
+        runCurrent()
+        assertEquals(
+            mapOf("pinned" to true, "in-progress" to true),
+            prefs.sections("hub-test").first(),
+            "a click while filtering is not an opinion",
+        )
+
+        // Turning the filter off brings the remembered folds back.
+        viewModel.setSearchQuery("")
+        val cleared = viewModel.uiState.first { !it.isFiltering }
+        assertTrue(pinnedSection(cleared)!!.collapsed)
+        assertTrue(inProgressSection(cleared)!!.collapsed)
+    }
+
+    @Test
+    fun `every filter is isFiltering, not just the search box`() = runTest {
+        val sessions = FakeSessionStore().apply {
+            set(summary("a", updatedAt = 900, active = true, path = "/repo/quiet"))
+        }
+        val (viewModel) = buildViewModel(sessions)
+        viewModel.uiState.first { it.rows.size == 1 }
+        assertFalse(viewModel.uiState.value.isFiltering)
+
+        val lenses: List<Pair<String, suspend () -> Unit>> = listOf(
+            "working" to { viewModel.setWorkingOnly(true) },
+            "scratchlist" to { viewModel.setScratchlistOnly(true) },
+            "active" to { viewModel.setActiveOnly(true) },
+            "unread" to { viewModel.setUnreadOnly(true) },
+            "status" to { viewModel.setStatusFilter(SessionListStatus.Archived) },
+            "range" to { viewModel.setDateRange(0L, 10L) },
+        )
+        for ((name, lens) in lenses) {
+            lens()
+            assertTrue(viewModel.uiState.first { it.isFiltering }.isFiltering, "$name is a filter")
+            viewModel.resetView()
+            assertFalse(viewModel.uiState.first { !it.isFiltering }.isFiltering, "$name resets")
+        }
+    }
+
+    // --------------- P6x: opening a session unfolds the group it lives in --
+
+    @Test
+    fun `opening a session unfolds its group in memory without touching the store`() = runTest {
+        val prefs = InMemorySessionGroupCollapsePrefs()
+        val key = "__unknown__::/repo/app"
+        prefs.setOverride("hub-test", key, true)
+        val sessions = FakeSessionStore().apply {
+            set(summary("s1", updatedAt = 900, active = true, path = "/repo/app"))
+        }
+        val (viewModel) = buildViewModel(sessions, groupCollapsePrefs = prefs)
+        val folded = viewModel.uiState.first { s -> s.sections.firstOrNull { it.key == key }?.collapsed == true }
+        assertTrue(folded.sections.first { it.key == key }.collapsed)
+
+        // A notification, a deep link, the search results — the list only sees
+        // the selection land, and the row must be in sight.
+        viewModel.onSessionOpened("s1")
+        val opened = viewModel.uiState.first { s -> s.sections.firstOrNull { it.key == key }?.collapsed == false }
+        assertFalse(opened.sections.first { it.key == key }.collapsed)
+        runCurrent()
+        // The operator's own fold is untouched: the auto-expand is not theirs.
+        assertEquals(mapOf(key to true), prefs.overrides("hub-test").first())
+    }
+
+    @Test
+    fun `a row that re-groups without navigation keeps the fold`() = runTest {
+        val prefs = InMemorySessionGroupCollapsePrefs()
+        val openedKey = "__unknown__::/repo/app"
+        val movedKey = "__unknown__::/repo/other"
+        prefs.setOverride("hub-test", movedKey, true)
+        val sessions = FakeSessionStore().apply {
+            set(summary("s1", updatedAt = 900, active = true, path = "/repo/app"))
+        }
+        val (viewModel) = buildViewModel(sessions, groupCollapsePrefs = prefs)
+        viewModel.onSessionOpened("s1")
+        viewModel.uiState.first { s -> s.sections.firstOrNull { it.key == openedKey }?.collapsed == false }
+
+        // The same session reappears under another directory (its worktree
+        // moved, a resume handed back a new path). The selection did not
+        // change, so this is not navigation and the fold stands.
+        sessions.set(summary("s1", updatedAt = 901, active = true, path = "/repo/other"))
+        val moved = viewModel.uiState.first { s -> s.sections.any { it.key == movedKey } && s.selectedSessionId == "s1" }
+        assertTrue(moved.sections.first { it.key == movedKey }.collapsed, "the saved fold outlives the move")
+    }
 }

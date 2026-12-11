@@ -3,6 +3,7 @@ package app.hapi.companion.feature.chat
 import app.hapi.companion.feature.newsession.CursorModels
 import app.hapi.companion.feature.newsession.FlavorModelOptions
 import app.hapi.protocol.catalog.CatalogOption
+import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.wire.CodexModelSummary
 import app.hapi.protocol.wire.GrokReasoningEffortOption
 import app.hapi.protocol.wire.OpencodeReasoningEffortOption
@@ -122,6 +123,79 @@ object SessionConfigSections {
         val trimmed = effort?.trim()?.lowercase()
         if (trimmed.isNullOrEmpty() || trimmed == "default") return null
         return trimmed
+    }
+
+    /** Which way a keyboard shortcut moves the reasoning effort (web's `cycle` / `increase` / `decrease`). */
+    enum class EffortStep { CYCLE, DECREASE, INCREASE }
+
+    /**
+     * `getNextEffortOption` (`HappyComposer.tsx`) — the level one effort
+     * shortcut lands on, out of the ladder it is handed.
+     *
+     * Cycling walks the rows as they are drawn (`Default` included, when the
+     * list has one); increasing and decreasing walk only the concrete levels,
+     * so the shortcut can never land on "no choice". An effort the ladder does
+     * not name counts as "before the first row": cycling goes to the first,
+     * decreasing to the lowest, increasing to the highest — the explicit limit
+     * in the requested direction, which is what the web does for a provider
+     * that does not report its default level.
+     *
+     * @return the row to apply, or null when the ladder is too short to move in
+     *   (one level, or none) — the caller then sends nothing.
+     */
+    fun nextEffortOption(
+        options: List<CatalogOption>,
+        current: String?,
+        step: EffortStep,
+        includeDefaultRow: Boolean,
+    ): CatalogOption? {
+        // Codex cycles concrete levels only (web filters its list before asking);
+        // for every other flavor "Default" is a real stop on the way round.
+        val levels = if (step == EffortStep.CYCLE && includeDefaultRow) options else options.filter { it.value != null }
+        if (levels.size < 2) return null
+        val currentIndex = levels.indexOfFirst { it.value == current }
+        if (step == EffortStep.CYCLE) return levels[(currentIndex + 1) % levels.size]
+        if (currentIndex < 0) return if (step == EffortStep.DECREASE) levels.first() else levels.last()
+        val next = if (step == EffortStep.DECREASE) currentIndex - 1 else currentIndex + 1
+        return levels.getOrNull(next) ?: levels[currentIndex]
+    }
+
+    /**
+     * The level an effort shortcut applies to this session — the sheer reason
+     * the shortcut exists (P6x D).
+     *
+     * The ladder is **the session sheet's own rows** (`effortOptions`), which
+     * the flavors above build from their real preset sets: codex's
+     * low, medium, high, xhigh (or the active model's advertised list), dsh's
+     * off/low/high/max with **no medium**, hermes's eight. That is why the
+     * shortcut can no longer walk a hardcoded four-level list: `max` is not a
+     * codex level, `medium` is not a dsh one, and every flavor that builds its
+     * rows from a catalog (opencode, grok, pi, cursor, copilot, kimi) has no
+     * ladder at all until that catalog answers.
+     *
+     * A session whose rows are not ready therefore moves nothing: an invented
+     * four-level list would post a level the agent does not have.
+     *
+     * @return the value to send (`null` = the Default row, which clears the
+     *   override), or null when this press changes nothing.
+     */
+    fun effortShortcutNext(config: SessionConfigUi, step: EffortStep): CatalogOption? {
+        val options = config.effortOptions ?: return null
+        // Claude stores the raw effort (`HIGH` may be in there); its rows are the
+        // normalized levels, so compare in the rows' spelling.
+        val current = if (config.flavor == "claude") {
+            ModelCatalog.normalizeClaudeEffort(config.effort)
+        } else {
+            config.effort
+        }
+        val next = nextEffortOption(
+            options = options,
+            current = current,
+            step = step,
+            includeDefaultRow = config.flavor != "codex",
+        ) ?: return null
+        // Web: `if (next.value !== current) apply(next.value)`.
+        return next.takeIf { it.value != current }
     }
 
     private fun effortLabel(effort: String): String =

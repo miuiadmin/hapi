@@ -258,7 +258,13 @@ data class SessionSectionUi(
     val displayName: String? = null,
     /** The group key (`machineId::directory`); drives toggling, and the action-only header's copy path / new session. */
     val key: String? = null,
-    /** [SessionSectionKind.DIRECTORY] collapse state (web `isGroupCollapsed`; an action-only header never folds). */
+    /**
+     * The section's fold as the header renders it: [SessionSectionKind.DIRECTORY]
+     * through web `isGroupCollapsed` (an action-only header never folds), the
+     * [SessionSectionKind.PINNED] / [SessionSectionKind.IN_PROGRESS] sections
+     * through their own saved fold. Always false while a filter is on — a
+     * filtered list shows what it filtered for.
+     */
     val collapsed: Boolean = false,
     /** [SessionSectionKind.IN_PROGRESS]: its buckets — jobs, working, pending — each only when it has rows. */
     val buckets: List<SessionBucketUi> = emptyList(),
@@ -368,6 +374,13 @@ data class SessionListUiState(
     val contentSearch: ContentSearchState = ContentSearchState.Idle,
     /** Smooth list indicators (Display settings, web `hapi-smooth-list-indicators`; on by default). */
     val smoothIndicators: Boolean = true,
+    /**
+     * The web's `isFiltering` over the whole page (see [SessionListViewModel.isFiltering]):
+     * a lens or a query is on, so nothing folds — every section and group is
+     * forced open, and a tap on a header is that lens's fold, not the
+     * operator's opinion about the saved one.
+     */
+    val isFiltering: Boolean = false,
 ) {
     val hasMachineFilters: Boolean get() = machineFilters.size >= 2
     /** The "All" chip's count: every session the machine choices were derived from. */
@@ -433,6 +446,8 @@ private data class SelectionSnapshot(
      * the lens goes off, so the saved folds come back.
      */
     val filterOverrides: Map<String, Boolean> = emptyMap(),
+    /** The saved section folds (pinned / in-progress), absent = open. */
+    val sectionFolds: Map<SessionSectionFold, Boolean> = emptyMap(),
 )
 
 /** The display-side inputs beside the selection (folds, group settings, lenses). */
@@ -441,6 +456,8 @@ private data class DisplaySnapshot(
     val groupDisplay: GroupDisplaySettings,
     val activeSessionsOnly: Boolean,
     val filterOverrides: Map<String, Boolean>,
+    /** The saved pinned / in-progress folds, absent = open. */
+    val sectionFolds: Map<SessionSectionFold, Boolean> = emptyMap(),
 )
 
 /** The sheet's own conditions: the two lenses that filter rows after the list is built. */
@@ -668,6 +685,31 @@ class SessionListViewModel(
      * the saved folds are what the list shows again.
      */
     private val filterCollapseOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+
+    /**
+     * The saved folds of the two sections above the directory groups (web
+     * `hapi.closed-sections.v1:<scope>`), hub-scoped through
+     * [SessionGroupCollapsePrefs.sections]. Absent = open, which is where a
+     * fresh account begins; a fold is only ever written by a tap made with no
+     * filter on ([setSectionCollapsed]).
+     */
+    private val sectionFolds = MutableStateFlow<Map<SessionSectionFold, Boolean>>(emptyMap())
+
+    /**
+     * Web `autoExpandedSelectedSessionKeyRef`: the `sessionId::groupKey` pair
+     * this page already unfolded for. Without it every live refresh of the
+     * list (a tool call from the running session, say) would re-open a path
+     * the operator had just folded.
+     */
+    private var autoExpandedSelectionKey: String? = null
+
+    /**
+     * Web `previousSelection`: the selection the last auto-expand pass saw. A
+     * row that MOVED between groups without the selection changing (a pin
+     * landing, a job expiring, work moving buckets) is not navigation, so the
+     * fold the operator made stands.
+     */
+    private var previousSelection: String? = null
     private val groupDisplay = MutableStateFlow(GroupDisplaySettings())
     private val isRefreshing = MutableStateFlow(false)
     private val isOffline = MutableStateFlow(false)
@@ -1157,6 +1199,18 @@ class SessionListViewModel(
         groupCollapsePrefs?.let { prefs ->
             scope.launch { prefs.overrides(hubKey).collect { collapseOverrides.value = it } }
         }
+        // The two section folds ride the same store and the same account
+        // scope; a stored `false` is a real choice (unfolded), so only the
+        // folds that are actually collapsed are kept.
+        groupCollapsePrefs?.let { prefs ->
+            scope.launch {
+                prefs.sections(hubKey).collect { stored ->
+                    sectionFolds.value = SessionSectionFold.entries
+                        .filter { stored[it.storedKey] == true }
+                        .associateWith { true }
+                }
+            }
+        }
         // The group's pin and renamed name (web `groupSettings`): local
         // writes echo through the store with the same value.
         groupDisplayPrefs?.let { prefs ->
@@ -1242,8 +1296,14 @@ class SessionListViewModel(
                 SearchSelection(filter, query, selected, mode, content, match)
             },
             combine(
-                combine(collapseOverrides, groupDisplay, filterCollapseOverrides) { overrides, display, filter ->
-                    DisplaySnapshot(overrides, display, activeSessionsOnly = false, filterOverrides = filter)
+                combine(collapseOverrides, groupDisplay, filterCollapseOverrides, sectionFolds) { overrides, display, filter, folds ->
+                    DisplaySnapshot(
+                        overrides,
+                        display,
+                        activeSessionsOnly = false,
+                        filterOverrides = filter,
+                        sectionFolds = folds,
+                    )
                 },
                 showActiveSessionsOnly,
             ) { display, displayActiveOnly ->
@@ -1266,6 +1326,7 @@ class SessionListViewModel(
                 search.contentSearch,
                 search.searchMatchMode,
                 display.filterOverrides,
+                display.sectionFolds,
             )
         },
         // Chrome quad carries the transient date-range lens alongside the
@@ -1358,6 +1419,7 @@ class SessionListViewModel(
             smoothIndicators = lenses.smoothIndicators,
             filterOverrides = selection.filterOverrides,
             reopeningIds = sheet.reopeningIds,
+            sectionFolds = selection.sectionFolds,
         ).copy(
             lastRefreshedAt = chrome.lastRefreshedAt,
             connectionStatus = chrome.connectionStatus,
@@ -1383,6 +1445,18 @@ class SessionListViewModel(
             isOffline = false,
         ),
     )
+
+    // Web's auto-expand effect: opening a session — from a notification, a
+    // deep link, the search results, any other screen — unfolds the directory
+    // group it lives in, so the row is visible when the list is looked at
+    // again. Read off the built state rather than a dedicated input, because
+    // the group a session belongs to is a grouping decision `buildUiState` has
+    // already made (machine label, pin sort, floats).
+    init {
+        scope.launch {
+            uiState.collect { state -> autoExpandSelectedGroup(state) }
+        }
+    }
 
     /**
      * Screen entry. The global SSE pipe already runs at `HubGraph` scope;
@@ -1637,6 +1711,90 @@ class SessionListViewModel(
         collapseOverrides.value = collapseOverrides.value + (key to next)
         val prefs = groupCollapsePrefs ?: return
         scope.launch { runCatching { prefs.setOverride(hubKey, key, next) } }
+    }
+
+    /**
+     * Web's auto-expand effect ([SessionListViewModel] note on
+     * [autoExpandedSelectionKey]): the group holding the session the operator
+     * just opened is unfolded so its row is in sight.
+     *
+     * Only a selected-session/group pair this page has not already handled is
+     * considered — a live refresh of a running session would otherwise keep
+     * re-opening a path the operator folded. And a move that is not navigation
+     * (the selection did not change, the row merely re-grouped) leaves an
+     * explicit fold alone. Unfolding is in memory only: it is the list's own
+     * doing, not the operator's, so it never reaches the store (web
+     * `setOverrides`).
+     */
+    private fun autoExpandSelectedGroup(state: SessionListUiState) {
+        val selected = state.selectedSessionId
+        if (selected == null) {
+            autoExpandedSelectionKey = null
+            previousSelection = null
+            return
+        }
+        val group = state.sections.firstOrNull { section ->
+            section.kind == SessionSectionKind.DIRECTORY && section.rows.any { it.id == selected }
+        }
+        if (group == null) {
+            // The row floats in the pinned or in-progress bucket — it is in no
+            // group to unfold — or it is not in this list at all (filtered
+            // away, filtered out by a machine pick). Picking a row in a
+            // floating bucket is still real navigation, so a later move of
+            // that row must not count as one.
+            if (state.rows.any { it.id == selected }) previousSelection = selected
+            if (!state.isFiltering) autoExpandedSelectionKey = null
+            return
+        }
+        val groupKey = group.key.orEmpty()
+        val key = "$selected::$groupKey"
+        if (autoExpandedSelectionKey == key) return
+        autoExpandedSelectionKey = key
+
+        val movedWithoutNavigation = previousSelection == selected
+        previousSelection = selected
+        // A fold the operator made (or one made under a lens) is not undone by
+        // the row merely moving under it.
+        if (movedWithoutNavigation && collapseOverrideFor(groupKey) == true) return
+        expandGroup(groupKey)
+    }
+
+    /** The fold in force for [groupKey]: the lens's temporary one, else the saved one. */
+    private fun collapseOverrideFor(groupKey: String): Boolean? =
+        filterCollapseOverrides.value[groupKey] ?: collapseOverrides.value[groupKey]
+
+    /**
+     * Unfold [groupKey] in memory (web
+     * `expandSelectedSessionCollapseOverrides`): an already-unfolded group is
+     * left exactly as it is — including its saved fold, which is what comes
+     * back when the list is rebuilt from the store.
+     */
+    private fun expandGroup(groupKey: String) {
+        if (collapseOverrideFor(groupKey) == false) return
+        if (isFilterForcingGroupsOpen(statusFilter.value, unreadOnly.value)) {
+            filterCollapseOverrides.value = filterCollapseOverrides.value + (groupKey to false)
+            return
+        }
+        collapseOverrides.value = collapseOverrides.value + (groupKey to false)
+    }
+
+    /**
+     * A pinned / in-progress header tap: flip that section's saved fold. The
+     * web keeps these two in `hapi.closed-sections.v1:<scope>` beside the
+     * directory folds, and so does this — hub-scoped, so two accounts on one
+     * phone keep their own.
+     *
+     * While any filter is on the list is forced open ([SessionListUiState.isFiltering]):
+     * the header renders open under it, so a tap there is not an opinion about
+     * the saved fold and records nothing — turning the filter off brings the
+     * fold back exactly as the operator last left it.
+     */
+    fun setSectionCollapsed(kind: SessionSectionKind, collapsed: Boolean) {
+        val fold = SessionSectionFold.of(kind) ?: return
+        if (uiState.value.isFiltering) return
+        sectionFolds.value = sectionFolds.value + (fold to collapsed)
+        val prefs = groupCollapsePrefs ?: return
+        scope.launch { runCatching { prefs.setSectionCollapsed(hubKey, fold, collapsed) } }
     }
 
     /**
@@ -2460,7 +2618,20 @@ class SessionListViewModel(
         smoothIndicators: Boolean = true,
         filterOverrides: Map<String, Boolean> = emptyMap(),
         reopeningIds: Set<String> = emptySet(),
+        sectionFolds: Map<SessionSectionFold, Boolean> = emptyMap(),
     ): SessionListUiState {
+        // The web's `isFiltering`, over the whole page: with any lens or query
+        // on, nothing folds — sections and groups are forced open, and a tap
+        // on a header belongs to the lens, never to the saved fold.
+        val filtering = isFiltering(
+            status = statusFilter,
+            unreadOnly = unreadOnly,
+            searchQuery = searchQuery,
+            dateRange = dateRange,
+            scratchlistOnly = scratchlistOnly,
+            showActiveOnly = showActiveOnly,
+            workingOnly = workingOnly,
+        )
         // Live names win over the cache (web `useMachineLabels`), so a rename
         // lands the moment the refreshed row does; the cache is what a machine
         // that is gone keeps, and what stops the label from falling back to an
@@ -2712,6 +2883,8 @@ class SessionListViewModel(
                 filterActive = isFilterForcingGroupsOpen(statusFilter, unreadOnly),
                 filterOverrides = filterOverrides,
                 openingSessionIds = reopeningIds,
+                sectionFolds = sectionFolds,
+                filtering = filtering,
                 nowMs = nowMs,
             ),
             groupPinnedKeys = groupDisplay.pinned,
@@ -2729,6 +2902,7 @@ class SessionListViewModel(
             pinInProgress = pinInProgressMode != PinInProgressMode.OFF,
             pinInProgressMode = pinInProgressMode,
             grouped = grouped,
+            isFiltering = filtering,
             unreadCount = SessionBadgeCounter.count(sessions, lastSeen),
             titleSuggestionAvailable = titleSuggestionAvailable,
             isRefreshing = isRefreshing,
@@ -2772,6 +2946,10 @@ class SessionListViewModel(
         filterActive: Boolean = false,
         filterOverrides: Map<String, Boolean> = emptyMap(),
         openingSessionIds: Set<String> = emptySet(),
+        /** The saved pinned / in-progress folds, absent = open. */
+        sectionFolds: Map<SessionSectionFold, Boolean> = emptyMap(),
+        /** Any lens or query is on: every section is forced open (web `isFiltering`). */
+        filtering: Boolean = false,
         nowMs: () -> Long,
     ): List<SessionSectionUi> {
         if (grouped) {
@@ -2788,6 +2966,8 @@ class SessionListViewModel(
                 filterActive = filterActive,
                 filterOverrides = filterOverrides,
                 openingSessionIds = openingSessionIds,
+                sectionFolds = sectionFolds,
+                filtering = filtering,
                 nowMs = nowMs,
             )
         }
@@ -2795,9 +2975,17 @@ class SessionListViewModel(
         val floatedRows = floatedRowsFor(buckets, pinInProgressMode)
         val body = rows.drop(buckets.pinned.size)
         return buildList {
-            if (buckets.pinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, buckets.pinned))
+            if (buckets.pinned.isNotEmpty()) {
+                add(
+                    SessionSectionUi(
+                        kind = SessionSectionKind.PINNED,
+                        rows = buckets.pinned,
+                        collapsed = sectionCollapsed(SessionSectionFold.PINNED, sectionFolds, filtering),
+                    ),
+                )
+            }
             if (pinInProgressMode != PinInProgressMode.OFF) {
-                inProgressSection(buckets, pinInProgressMode)?.let { add(it) }
+                inProgressSection(buckets, pinInProgressMode, sectionFolds, filtering)?.let { add(it) }
                 val unpinnedRest = body - floatedRows.toSet()
                 if (unpinnedRest.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.RECENT, unpinnedRest))
             } else if (body.isNotEmpty()) {
@@ -2814,7 +3002,12 @@ class SessionListViewModel(
     }
 
     /** The In-progress section over [buckets] according to [mode] — null when nothing floats. */
-    private fun inProgressSection(buckets: SessionBucketsUi, mode: PinInProgressMode): SessionSectionUi? {
+    private fun inProgressSection(
+        buckets: SessionBucketsUi,
+        mode: PinInProgressMode,
+        sectionFolds: Map<SessionSectionFold, Boolean> = emptyMap(),
+        filtering: Boolean = false,
+    ): SessionSectionUi? {
         val parts = when (mode) {
             PinInProgressMode.OFF -> emptyList()
             PinInProgressMode.JOBS -> listOf(SessionBucketUi(RunningBucket.JOBS, buckets.jobs))
@@ -2829,6 +3022,7 @@ class SessionListViewModel(
             kind = SessionSectionKind.IN_PROGRESS,
             rows = parts.flatMap { it.rows },
             buckets = parts,
+            collapsed = sectionCollapsed(SessionSectionFold.IN_PROGRESS, sectionFolds, filtering),
         )
     }
 
@@ -2851,6 +3045,8 @@ class SessionListViewModel(
         filterActive: Boolean,
         filterOverrides: Map<String, Boolean>,
         openingSessionIds: Set<String>,
+        sectionFolds: Map<SessionSectionFold, Boolean>,
+        filtering: Boolean,
         nowMs: () -> Long,
     ): List<SessionSectionUi> {
         val globalPinned = rows.filter { it.summary.globalPinned == true }
@@ -2908,8 +3104,16 @@ class SessionListViewModel(
         }
 
         return buildList {
-            if (globalPinned.isNotEmpty()) add(SessionSectionUi(SessionSectionKind.PINNED, globalPinned))
-            buckets?.let { inProgressSection(it, pinInProgressMode)?.let { add(it) } }
+            if (globalPinned.isNotEmpty()) {
+                add(
+                    SessionSectionUi(
+                        kind = SessionSectionKind.PINNED,
+                        rows = globalPinned,
+                        collapsed = sectionCollapsed(SessionSectionFold.PINNED, sectionFolds, filtering),
+                    ),
+                )
+            }
+            buckets?.let { inProgressSection(it, pinInProgressMode, sectionFolds, filtering)?.let { add(it) } }
             ordered.forEach { group ->
                 add(
                     SessionSectionUi(
@@ -2996,6 +3200,47 @@ class SessionListViewModel(
     }
 
     companion object {
+        /**
+         * The web's `isFiltering`, over every condition this page has: a text
+         * query in either scope, a date range, or one of the four row lenses —
+         * plus the unread-only lens and the Archived status, which the web
+         * spells as `listView.unreadOnly` and `isGroupCollapsed`'s archived
+         * term. When it is on, nothing folds: sections and groups are forced
+         * open, and a header tap belongs to the filter rather than to the
+         * saved fold.
+         *
+         * The machine pick is deliberately not one of them: choosing a machine
+         * is how the list is scoped, not a lens over the rows (the web does
+         * not count it either), so the saved folds still answer under it.
+         */
+        fun isFiltering(
+            status: SessionListStatus,
+            unreadOnly: Boolean,
+            searchQuery: String,
+            dateRange: SessionDateRange?,
+            scratchlistOnly: Boolean,
+            showActiveOnly: Boolean,
+            workingOnly: Boolean,
+        ): Boolean =
+            searchQuery.isNotBlank() ||
+                dateRange != null ||
+                scratchlistOnly ||
+                showActiveOnly ||
+                workingOnly ||
+                unreadOnly ||
+                status == SessionListStatus.Archived
+
+        /**
+         * A pinned / in-progress section's fold: forced open under any filter
+         * ([filtering]), otherwise the saved fold — absent = open, which is
+         * where a fresh account begins.
+         */
+        fun sectionCollapsed(
+            fold: SessionSectionFold,
+            folds: Map<SessionSectionFold, Boolean>,
+            filtering: Boolean = false,
+        ): Boolean = !filtering && folds[fold] == true
+
         /**
          * A lens that would hide what it was turned on for if the groups kept
          * their default fold (web `isGroupCollapsed`'s archived/unread terms):

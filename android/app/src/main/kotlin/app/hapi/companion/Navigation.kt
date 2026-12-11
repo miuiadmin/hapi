@@ -116,10 +116,9 @@ import app.hapi.companion.feature.files.ViewerMode
 import app.hapi.companion.feature.home.HomeScreen
 import app.hapi.companion.feature.home.WideFilesPanelPreview
 import app.hapi.companion.feature.home.WideFilesPanelPreviewSaver
-import app.hapi.companion.feature.home.WidePanelBack
+import app.hapi.companion.feature.home.WidePanelBackHandler
 import app.hapi.companion.feature.home.canBrowseDirectories
 import app.hapi.companion.feature.home.wideChatFileOpen
-import app.hapi.companion.feature.home.widePanelBackFrom
 import app.hapi.companion.feature.directorybrowser.DirectoryBrowserPage
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryBrowserController
 import app.hapi.companion.feature.directorybrowser.RemoteDirectoryPath
@@ -1419,22 +1418,38 @@ fun HapiNavigation() {
                 key = "scratchlist:${hubGraph.hubUrl}:$sessionId",
                 factory = viewModelFactory { ScratchlistViewModelHolder(hubGraph, sessionId, appContext) },
             )
+            // P6x C: the hub handed this conversation to a newer id while the
+            // workbench is open — a resume, a reopen, a merge. This route leaves
+            // for it (web `SessionDetailRoute`'s replace) through the one gate
+            // the chat, the files browser, the viewer and the terminal report
+            // to: it dedupes the second report of the same transition, and it
+            // carries the wide workspace's third column across with the move.
+            val scratchFollow by holder.viewModel.followTarget.collectAsState()
+            LaunchedEffect(scratchFollow) {
+                scratchFollow?.let { followSupersededSession(hubGraph, sessionId, it) }
+            }
             // "Send to composer" reuses the chat ViewModel of the entry below
             // this route (same holder key + the chat entry as owner), so the
             // inserted text lands in the live composer state, not a stale
             // draft. Guarded: without a chat below, the affordance hides.
-            val chatEntry = remember(entry, sessionId, hubGraph.hubUrl) {
+            //
+            // The conversation a note is sent into is the one this page is on —
+            // or, while a hand-over is being applied, the one it is moving to:
+            // the tap must land in the new session's composer, never in the one
+            // the hub has just retired.
+            val chatSessionId = scratchFollow ?: sessionId
+            val chatEntry = remember(entry, chatSessionId, hubGraph.hubUrl) {
                 runCatching { navController.getBackStackEntry(Routes.CHAT) }.getOrNull()
-                    ?.takeIf { it.arguments?.getString("sessionId") == sessionId && it.isChatFromHub(hubGraph.hubUrl) }
+                    ?.takeIf { it.arguments?.getString("sessionId") == chatSessionId && it.isChatFromHub(hubGraph.hubUrl) }
             }
             val chatHolder = chatEntry?.let { owner ->
                 viewModel<ChatViewModelHolder>(
                     viewModelStoreOwner = owner,
-                    key = "chat:${hubGraph.hubUrl}:$sessionId",
+                    key = "chat:${hubGraph.hubUrl}:$chatSessionId",
                     factory = viewModelFactory {
                         val target = owner.chatOpenTarget()
                         ChatViewModelHolder(
-                            hubGraph, graph.voicePrefs, graph.dictationPrefs, sessionId, appContext,
+                            hubGraph, graph.voicePrefs, graph.dictationPrefs, chatSessionId, appContext,
                             initialTarget = target,
                             targetState = target?.let { owner.savedStateHandle },
                         )
@@ -1704,19 +1719,26 @@ fun HapiNavigation() {
         // it (web `SessionDetailRoute` renders `files` ⇄ `file` in one
         // `<aside>`). Only leaving the session closes it.
         val panelPreview = widePreview?.takeIf { it.sessionId == panelSessionId }
-        BackHandler(enabled = panelPreview != null) {
-            // A file picked in the column's browser backs out to that browser;
-            // one the chat cited backs out to the chat and closes the column
-            // (`widePanelBackFrom`).
-            when (widePanelBackFrom(widePanelFromChat)) {
-                WidePanelBack.BROWSER -> widePreview = null
-                WidePanelBack.CLOSE_PANEL -> {
-                    widePreview = null
-                    wideFilesSessionId = null
-                    widePanelFromChat = false
-                }
-            }
-        }
+        // P6x: the column's claim on back starts when the column does — its
+        // browser counts, not only a file open inside it. Before, a press with
+        // nothing open in the column fell through to the host, which popped the
+        // conversation the column hangs off. `widePanelBackFrom` still decides
+        // where a file goes (to its browser, or out for a cited one); the two
+        // outcomes never both run.
+        WidePanelBackHandler(
+            panelSessionId = panelSessionId,
+            preview = panelPreview,
+            fromChatReference = widePanelFromChat,
+            // A file picked in the column's browser backs out to that browser.
+            onBackFromFile = { widePreview = null },
+            // The column itself goes — the file the chat cited, or the browser
+            // with nothing open in it; the conversation under it stays put.
+            onClosePanel = {
+                widePreview = null
+                wideFilesSessionId = null
+                widePanelFromChat = false
+            },
+        )
         app.hapi.companion.feature.home.WideWorkspaceScaffold(
             screenWidthDp = screenWidthDp,
             widths = paneWidths,
@@ -2753,6 +2775,10 @@ private class ScratchlistViewModelHolder(
         store = hubGraph.scratchlistStore,
         scope = scope,
         importer = ContentResolverAttachmentImporter(appContext),
+        // The session's row carries `metadata.supersededBySessionId`: the page
+        // moves with the conversation when the hub hands it to a newer id
+        // (P6x C; same source as the files browser, the viewer and the terminal).
+        sessions = hubGraph.sessionStore.sessions,
     )
 
     override fun onCleared() {

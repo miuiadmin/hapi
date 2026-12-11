@@ -36,12 +36,17 @@ internal class CodeColors(val dark: Boolean, val text: Int) {
  * C-like languages and a handful of small scanners of its own — shell (the
  * command on a line, its built-ins, arguments, heredocs), JSON, and, since
  * P6w, the config and markup families the library has no grammar for: YAML,
- * SQL, HTML, CSS, TOML, INI, unified diffs, Dockerfile and Makefile. The
- * library leaves the operators and the names of functions and classes in the
- * text's own colour; both are coloured here as the web colours them.
+ * SQL, HTML, CSS, TOML, INI, unified diffs, Dockerfile and Makefile. Since P6x
+ * five more: PowerShell, XML (the markup scanner, which is the same shape),
+ * Markdown, SCSS (the CSS scanner with its variables and interpolation) and
+ * GraphQL — the names a fence most often carries and that used to read as one
+ * grey mass, aliases included (`ps1`, `md`, `gql` resolved to something with no
+ * scanner behind it). The library leaves the operators and the names of
+ * functions and classes in the text's own colour; both are coloured here as the
+ * web colours them.
  *
- * Those nine are **limited rules, not grammars**: a key or a property or a tag
- * name, a quoted string, a number or a literal, a comment, and the keywords
+ * Those fourteen are **limited rules, not grammars**: a key or a property or a
+ * tag name, a quoted string, a number or a literal, a comment, and the keywords
  * each one actually uses. Token-for-token equality with shiki is not the goal
  * and is not claimed — the goal is that a config file, a query, a diff or an
  * HTML snippet stops reading as one grey mass, which is what told a reader
@@ -50,6 +55,12 @@ internal class CodeColors(val dark: Boolean, val text: Int) {
  * Still plain here and coloured there: types the C-like languages write in
  * lower case, object properties, template strings and generics' angle
  * brackets. Highlighting is cosmetic: nothing in here may throw at the caller.
+ *
+ * None of the scanners added in P6x compiles a regular expression: Android's
+ * engine is ICU's, whose syntax is not the JVM's the unit tests run on (a bare
+ * `}` in a `${…}` pattern took the app down for eighteen releases, 2026-12-03).
+ * A scanner that only walks characters cannot carry that class of bug to a
+ * device the gates never see.
  */
 internal object CodeHighlighter {
     /** The web's `langAlias`, plus the ones the app had before. */
@@ -129,11 +140,13 @@ internal object CodeHighlighter {
     }
 
     /**
-     * The languages with a scanner of their own here (P6w): the ones the
-     * `highlights` library has no grammar for and the app colours anyway.
+     * The languages with a scanner of their own here: the ones the
+     * `highlights` library has no grammar for and the app colours anyway —
+     * the nine of P6w and the five of P6x.
      */
     private val SCANNED_LANGUAGES = setOf(
         "yaml", "sql", "html", "css", "toml", "ini", "diff", "docker", "make",
+        "powershell", "xml", "markdown", "scss", "graphql",
     )
 
     /**
@@ -162,10 +175,18 @@ internal object CodeHighlighter {
                 "ini" -> Config.highlight(code, colors, Config.Kind.INI)
                 "sql" -> Sql.highlight(code, colors)
                 "html" -> Markup.highlight(code, colors)
+                // XML is the markup scanner's own shape (shiki's xml grammar is
+                // html's with stricter names): tags, attributes, quoted values,
+                // the declaration, CDATA read as a tag it does not know.
+                "xml" -> Markup.highlight(code, colors)
                 "css" -> Css.highlight(code, colors)
+                "scss" -> Css.highlight(code, colors, scss = true)
                 "diff" -> Diff.highlight(code, colors)
                 "docker" -> Dockerfile.highlight(code, colors)
                 "make" -> Makefile.highlight(code, colors)
+                "powershell" -> PowerShell.highlight(code, colors)
+                "markdown" -> Markdown.highlight(code, colors)
+                "graphql" -> Graphql.highlight(code, colors)
                 else -> cLike(code, name!!, colors)
             }
         } catch (_: Throwable) {
@@ -498,6 +519,17 @@ internal object CodeHighlighter {
     private fun stopOfLine(code: String, from: Int): Int =
         code.indexOf('\n', from).let { if (it < 0) code.length else it }
 
+    /**
+     * Whether a `//` at [from] opens a line comment rather than sitting inside
+     * a value (`url(http://…)`): it has to start the line, or follow the
+     * punctuation that ends a declaration.
+     */
+    private fun startsLineComment(code: String, from: Int): Boolean {
+        var index = from - 1
+        while (index >= 0 && (code[index] == ' ' || code[index] == '\t')) index--
+        return index < 0 || code[index] == '\n' || code[index] in "{};"
+    }
+
     /** Where the text of a line begins, past its indentation. */
     private fun skipBlanks(code: String, from: Int, to: Int): Int {
         var index = from
@@ -823,13 +855,28 @@ internal object CodeHighlighter {
         }
     }
 
-    /** CSS: comments, selectors, at-rules, property names, colours and lengths, `!important`. */
+    /**
+     * CSS: comments, selectors, at-rules, property names, colours and lengths, `!important`.
+     *
+     * SCSS is the same shape with four more rules (P6x) — `$variable`, the
+     * `#{…}` interpolation, `&` for the parent selector and `//` line comments
+     * — plus the preprocessor's own at-rules (`@mixin`, `@include`, `@if`…),
+     * which are keywords there and nothing at all in plain CSS. Nothing else
+     * differs, so it is one scanner with a flag rather than two that could
+     * drift apart.
+     */
     private object Css {
         private val AT_RULES = setOf(
             "media", "import", "supports", "layer", "font-face", "keyframes", "charset", "namespace", "page",
         )
 
-        fun highlight(code: String, c: CodeColors): List<ColorHighlight> {
+        /** SCSS's preprocessor directives: keywords only in the scss dialect. */
+        private val SCSS_AT_RULES = setOf(
+            "mixin", "include", "extend", "function", "return", "if", "else", "each", "for", "while", "use",
+            "forward", "at-root", "debug", "warn", "error", "content", "apply",
+        )
+
+        fun highlight(code: String, c: CodeColors, scss: Boolean = false): List<ColorHighlight> {
             val out = mutableListOf<ColorHighlight>()
             fun add(rgb: Int, start: Int, end: Int) {
                 if (rgb != 0 && end > start) out += ColorHighlight(PhraseLocation(start, end), rgb)
@@ -846,6 +893,21 @@ internal object CodeHighlighter {
                         add(c.comment, index, stop)
                         index = stop
                     }
+                    // `//` is a line comment in SCSS — but `url(http://…)` is not one: it only
+                    // counts at the head of a line or right after the punctuation that closes a
+                    // declaration.
+                    scss && code.startsWith("//", index) && startsLineComment(code, index) -> {
+                        val stop = stopOfLine(code, index)
+                        add(c.comment, index, stop)
+                        index = stop
+                    }
+                    // `#{…}`: an interpolation, a name the dialect substitutes into the rule.
+                    scss && code.startsWith("#{", index) -> {
+                        val close = code.indexOf('}', index + 2)
+                        val stop = if (close < 0) stopOfLine(code, index) else close + 1
+                        add(c.entity, index, stop)
+                        index = stop
+                    }
                     ch == '{' -> {
                         inBlock = true
                         index++
@@ -854,10 +916,26 @@ internal object CodeHighlighter {
                         inBlock = false
                         index++
                     }
+                    // `$gutter`, `$theme-colors`: a variable, drawn as a constant.
+                    scss && ch == '$' -> {
+                        val stop = nameEnd(code, index + 1, code.length)
+                        if (stop > index + 1) {
+                            add(c.constant, index, stop)
+                            index = stop
+                        } else {
+                            index++
+                        }
+                    }
+                    // `&:hover`: the parent selector, which reads as a keyword here.
+                    scss && ch == '&' -> {
+                        add(c.keyword, index, index + 1)
+                        index++
+                    }
                     ch == '@' -> {
                         val stop = nameEnd(code, index + 1, code.length)
                         val word = code.substring(index + 1, stop).lowercase()
-                        add(if (word in AT_RULES) c.keyword else c.entity, index, stop)
+                        val known = word in AT_RULES || (scss && word in SCSS_AT_RULES)
+                        add(if (known) c.keyword else c.entity, index, stop)
                         index = if (stop > index + 1) stop else index + 1
                     }
                     ch == '"' || ch == '\'' -> {
@@ -1075,6 +1153,414 @@ internal object CodeHighlighter {
                 lineStart = lineStop + 1
             }
             return out
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // P6x E: the five languages a fence names most often and the app had no
+    // scanner for — the alias table already resolved `ps1`, `md` and `gql`
+    // onto names nothing coloured, so those blocks read as one grey mass even
+    // though the reader had said what they were.
+    //
+    // Same contract as the block above: limited rules, a line at a time, no
+    // grammar claimed, and — deliberately — no regular expression anywhere
+    // (Android's engine is ICU's and rejects patterns the JVM accepts; see the
+    // object's note). Every entry point is total.
+    // ---------------------------------------------------------------------
+
+    /**
+     * PowerShell: the command a statement starts with, its parameters
+     * (`-Recurse`, and the operator words that spell comparison with a dash),
+     * `$variables`, quoted strings, numbers and literals, `#` and `<# … #>`
+     * comments.
+     *
+     * A cmdlet is `Verb-Noun` in one word, so the word run keeps a hyphen that
+     * is followed by a letter — that is what tells `Get-ChildItem` from
+     * `Get-Item -Path`.
+     */
+    private object PowerShell {
+        private val KEYWORDS = setOf(
+            "begin", "break", "catch", "class", "continue", "data", "do", "dynamicparam", "else", "elseif",
+            "end", "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "hidden", "if",
+            "in", "param", "process", "return", "static", "switch", "throw", "trap", "try", "until", "using",
+            "var", "while", "workflow",
+        )
+
+        /** The words PowerShell spells with a leading dash: operators, not arguments. */
+        private val OPERATOR_WORDS = setOf(
+            "and", "or", "not", "xor", "band", "bor", "bxor", "bnot", "shl", "shr", "eq", "ne", "gt", "ge",
+            "lt", "le", "ceq", "cne", "like", "notlike", "match", "notmatch", "contains", "notcontains", "in",
+            "notin", "replace", "split", "join", "is", "isnot", "as", "f",
+        )
+
+        private val LITERALS = setOf("true", "false", "null")
+
+        /** The end of a word: name characters, and a hyphen that is followed by one (`Get-ChildItem`). */
+        private fun wordEnd(code: String, from: Int, to: Int): Int {
+            var index = from
+            while (index < to) {
+                val ch = code[index]
+                when {
+                    ch.isLetterOrDigit() || ch == '_' -> index++
+                    ch == '-' && code.getOrNull(index + 1)?.isLetterOrDigit() == true -> index++
+                    else -> return index
+                }
+            }
+            return index
+        }
+
+        fun highlight(code: String, c: CodeColors): List<ColorHighlight> {
+            val out = mutableListOf<ColorHighlight>()
+            fun add(rgb: Int, start: Int, end: Int) {
+                if (rgb != 0 && end > start) out += ColorHighlight(PhraseLocation(start, end), rgb)
+            }
+            var index = 0
+            // Statements delimit the command: the first word after one is the cmdlet.
+            var command = true
+            while (index < code.length) {
+                val ch = code[index]
+                when {
+                    code.startsWith("<#", index) -> {
+                        val close = code.indexOf("#>", index + 2)
+                        val stop = if (close < 0) code.length else close + 2
+                        add(c.comment, index, stop)
+                        index = stop
+                    }
+                    ch == '#' -> {
+                        val stop = stopOfLine(code, index)
+                        add(c.comment, index, stop)
+                        index = stop
+                    }
+                    ch == '\n' -> {
+                        index++
+                        command = true
+                    }
+                    ch.isWhitespace() -> index++
+                    // `|`, `;` and the redirects end a statement; the next word starts a command.
+                    ch == '|' || ch == ';' || ch == '&' -> {
+                        add(c.keyword, index, index + 1)
+                        index++
+                        command = true
+                    }
+                    ch == '>' || ch == '<' -> {
+                        var stop = index
+                        while (stop < code.length && code[stop] in "<>") stop++
+                        add(c.keyword, index, stop)
+                        index = stop
+                        command = false
+                    }
+                    ch == '"' || ch == '\'' -> {
+                        // A quote closes on its own line; one that does not is prose.
+                        val stop = stopOfLine(code, index)
+                        val close = closeOfQuote(code, index, stop, ch)
+                        val end = if (close < 0) index + 1 else close
+                        add(c.string, index, end)
+                        index = end
+                    }
+                    // `$env:PATH`, `${name}`, `$1`, `$_`, `$?`: a variable, drawn as a constant.
+                    ch == '$' -> {
+                        val next = code.getOrNull(index + 1)
+                        when {
+                            next == '{' -> {
+                                val close = code.indexOf('}', index + 2)
+                                val stop = if (close < 0) index + 2 else close + 1
+                                add(c.constant, index, stop)
+                                index = stop
+                            }
+                            next != null && (next.isLetterOrDigit() || next in "_?:@") -> {
+                                var stop = index + 1
+                                while (stop < code.length && (code[stop].isLetterOrDigit() || code[stop] in "_:@")) stop++
+                                add(c.constant, index, stop)
+                                index = stop
+                            }
+                            else -> index++
+                        }
+                        command = false
+                    }
+                    ch.isDigit() -> {
+                        var stop = index
+                        while (stop < code.length && (code[stop].isDigit() || code[stop] == '.')) stop++
+                        add(c.constant, index, stop)
+                        index = stop
+                        command = false
+                    }
+                    // `-Path`, `-eq`, `--%`: an argument name unless it is an operator.
+                    ch == '-' && (code.getOrNull(index + 1)?.isLetter() == true) -> {
+                        val stop = wordEnd(code, index + 1, code.length)
+                        val word = code.substring(index + 1, stop).lowercase()
+                        add(if (word in OPERATOR_WORDS) c.keyword else c.constant, index, stop)
+                        index = if (stop > index + 1) stop else index + 1
+                        command = false
+                    }
+                    // `[string]`, `[int]`, `[System.IO.Path]`: a type, drawn as a constant.
+                    ch == '[' -> {
+                        val close = code.indexOf(']', index)
+                        val stop = if (close < 0 || close > stopOfLine(code, index)) index + 1 else close + 1
+                        if (stop > index + 1) add(c.constant, index, stop)
+                        index = stop
+                        command = false
+                    }
+                    ch.isLetter() || ch == '_' -> {
+                        val stop = wordEnd(code, index, code.length)
+                        val word = code.substring(index, stop)
+                        when {
+                            word.lowercase() in KEYWORDS -> add(c.keyword, index, stop)
+                            word.lowercase() in LITERALS -> add(c.constant, index, stop)
+                            // A cmdlet or a function call at the head of a statement.
+                            command -> add(c.entity, index, stop)
+                            // `Write-Host` after a pipe or an argument is still a command name.
+                            word.contains('-') && word[0].isUpperCase() -> add(c.entity, index, stop)
+                        }
+                        index = stop
+                        command = false
+                    }
+                    else -> index++
+                }
+            }
+            return out
+        }
+    }
+
+    /**
+     * Markdown: the blocks a reader scans for — headings, quotes, list markers,
+     * rules, fenced blocks, and inline code, bold and links.
+     *
+     * A fence's body is not markdown: everything between ``` and ``` is left
+     * exactly as it is (the web highlights it as the fence's own language, which
+     * a nested scanner here would have to guess at), and only the fence marks
+     * themselves are drawn.
+     */
+    private object Markdown {
+        fun highlight(code: String, c: CodeColors): List<CodeHighlight> {
+            val out = mutableListOf<CodeHighlight>()
+            fun add(rgb: Int, start: Int, end: Int) {
+                if (rgb != 0 && end > start) out += ColorHighlight(PhraseLocation(start, end), rgb)
+            }
+            var fence: String? = null
+            var lineStart = 0
+            while (lineStart <= code.length) {
+                val lineStop = stopOfLine(code, lineStart)
+                val cursor = skipBlanks(code, lineStart, lineStop)
+                // A fence: ``` or ~~~ opens, and the same marks close. Inside one,
+                // nothing else on the line is markdown.
+                val marks = fenceOf(code, cursor, lineStop)
+                when {
+                    marks != null && fence == null -> {
+                        add(c.comment, cursor, lineStop)
+                        fence = marks
+                    }
+                    marks != null && marks == fence -> {
+                        add(c.comment, cursor, lineStop)
+                        fence = null
+                    }
+                    fence != null -> Unit
+                    else -> inline(code, lineStart, lineStop, c, out)
+                }
+                lineStart = lineStop + 1
+            }
+            return out
+        }
+
+        /** The fence marks that start at [from] (` ``` `, `~~~`), or null when there are none. */
+        private fun fenceOf(code: String, from: Int, to: Int): String? {
+            val ch = code.getOrNull(from) ?: return null
+            if (ch != '`' && ch != '~') return null
+            var stop = from
+            while (stop < to && code[stop] == ch) stop++
+            return if (stop - from >= 3) code.substring(from, stop) else null
+        }
+
+        /** One line of markdown: its block marker, then its inline spans. */
+        private fun inline(
+            code: String,
+            lineStart: Int,
+            lineStop: Int,
+            c: CodeColors,
+            out: MutableList<CodeHighlight>,
+        ) {
+            fun add(rgb: Int, start: Int, end: Int) {
+                if (rgb != 0 && end > start) out += ColorHighlight(PhraseLocation(start, end), rgb)
+            }
+            var index = skipBlanks(code, lineStart, lineStop)
+            // A heading: `#` … `######` and the space after it.
+            if (code.getOrNull(index) == '#') {
+                var stop = index
+                while (stop < lineStop && code[stop] == '#') stop++
+                if (stop - index <= 6 && (stop == lineStop || code[stop] == ' ')) {
+                    add(c.keyword, index, stop)
+                    index = stop
+                }
+            }
+            // A quote, or a list marker (`- `, `* `, `+ `, `1. `).
+            val marker = code.getOrNull(index)
+            if (marker == '>') {
+                add(c.keyword, index, index + 1)
+                index++
+            } else if (marker != null && marker in "-*+" && code.getOrNull(index + 1) == ' ') {
+                add(c.keyword, index, index + 1)
+                index++
+            } else if (marker != null && marker.isDigit()) {
+                var stop = index
+                while (stop < lineStop && code[stop].isDigit()) stop++
+                if (code.getOrNull(stop) == '.' || code.getOrNull(stop) == ')') {
+                    add(c.constant, index, stop + 1)
+                    index = stop + 1
+                }
+            }
+            // A rule: three of `-`, `*` or `_` and nothing else on the line.
+            val rule = code.substring(skipBlanks(code, index, lineStop), lineStop).trimEnd()
+            if (rule.length >= 3 && rule.all { it == rule[0] } && rule[0] in "-*_") {
+                add(c.comment, skipBlanks(code, index, lineStop), lineStop)
+                return
+            }
+            while (index < lineStop) {
+                val ch = code[index]
+                when {
+                    ch == '\\' -> index += 2
+                    // `` `code` `` and `` ``a`b`` ``: the backtick run delimits.
+                    ch == '`' -> {
+                        var marks = index
+                        while (marks < lineStop && code[marks] == '`') marks++
+                        val delimiter = code.substring(index, marks)
+                        val close = code.indexOf(delimiter, marks)
+                        val stop = if (close < 0 || close >= lineStop) marks else close + delimiter.length
+                        add(c.string, index, stop)
+                        index = stop
+                    }
+                    // `**bold**` / `__bold__`: the one emphasis the theme draws as a weight.
+                    (code.startsWith("**", index) || code.startsWith("__", index)) -> {
+                        val delimiter = code.substring(index, index + 2)
+                        val close = code.indexOf(delimiter, index + 2)
+                        if (close < 0 || close >= lineStop) {
+                            index += 2
+                        } else {
+                            val stop = close + 2
+                            out += BoldHighlight(PhraseLocation(index, stop))
+                            index = stop
+                        }
+                    }
+                    // `[label](target)` — the label reads as an entity, the target as a string.
+                    ch == '[' -> {
+                        val close = code.indexOf(']', index + 1)
+                        if (close in index until lineStop && code.getOrNull(close + 1) == '(') {
+                            val paren = code.indexOf(')', close + 2)
+                            val stop = if (paren < 0 || paren >= lineStop) close + 2 else paren + 1
+                            add(c.entity, index, close + 1)
+                            add(c.string, close + 1, stop)
+                            index = stop
+                        } else {
+                            index++
+                        }
+                    }
+                    // `<https://…>`: an autolink.
+                    ch == '<' -> {
+                        val close = code.indexOf('>', index + 1)
+                        val stop = if (close < 0 || close >= lineStop) index + 1 else close + 1
+                        if (stop > index + 1 && code.substring(index, stop).contains("://")) {
+                            add(c.string, index, stop)
+                        }
+                        index = stop
+                    }
+                    else -> index++
+                }
+            }
+        }
+    }
+
+    /**
+     * GraphQL: `#` comments, quoted and block-quoted strings, `$variables`,
+     * numbers and literals, the schema and operation words, a field called with
+     * arguments, and the type a name declares (`name: Type`).
+     */
+    private object Graphql {
+        private val KEYWORDS = setOf(
+            "query", "mutation", "subscription", "fragment", "on", "type", "input", "enum", "interface",
+            "union", "schema", "extend", "directive", "scalar", "implements", "repeatable",
+        )
+
+        private val LITERALS = setOf("true", "false", "null")
+
+        fun highlight(code: String, c: CodeColors): List<ColorHighlight> {
+            val out = mutableListOf<ColorHighlight>()
+            fun add(rgb: Int, start: Int, end: Int) {
+                if (rgb != 0 && end > start) out += ColorHighlight(PhraseLocation(start, end), rgb)
+            }
+            var index = 0
+            while (index < code.length) {
+                val ch = code[index]
+                when {
+                    ch == '#' -> {
+                        val stop = stopOfLine(code, index)
+                        add(c.comment, index, stop)
+                        index = stop
+                    }
+                    // `"""block"""` first: a plain quote rule would stop at its first mark.
+                    code.startsWith("\"\"\"", index) -> {
+                        val close = code.indexOf("\"\"\"", index + 3)
+                        val stop = if (close < 0) code.length else close + 3
+                        add(c.string, index, stop)
+                        index = stop
+                    }
+                    ch == '"' -> {
+                        val close = closeOfQuote(code, index, code.length, '"')
+                        val stop = if (close < 0) index + 1 else close
+                        add(c.string, index, stop)
+                        index = stop
+                    }
+                    // `$id`, `$first`: a variable, drawn as a constant.
+                    ch == '$' -> {
+                        val stop = nameEnd(code, index + 1, code.length)
+                        if (stop > index + 1) {
+                            add(c.constant, index, stop)
+                            index = stop
+                        } else {
+                            index++
+                        }
+                    }
+                    ch.isDigit() || (ch == '-' && code.getOrNull(index + 1)?.isDigit() == true) -> {
+                        var stop = index + 1
+                        while (stop < code.length && (code[stop].isDigit() || code[stop] == '.' ||
+                                code[stop] == 'e' || code[stop] == 'E' || code[stop] == '+' || code[stop] == '-')
+                        ) {
+                            stop++
+                        }
+                        add(c.constant, index, stop)
+                        index = stop
+                    }
+                    ch.isLetter() || ch == '_' -> {
+                        val stop = nameEnd(code, index, code.length)
+                        val word = code.substring(index, stop)
+                        val after = skipBlanks(code, stop, code.length)
+                        when {
+                            word in KEYWORDS -> add(c.keyword, index, stop)
+                            word in LITERALS -> add(c.constant, index, stop)
+                            // A field selected with arguments, or a type declared after `:`.
+                            code.getOrNull(after) == '(' -> add(c.entity, index, stop)
+                            word[0].isUpperCase() && followsColonOrOn(code, index) -> add(c.entity, index, stop)
+                        }
+                        index = if (stop > index) stop else index + 1
+                    }
+                    else -> index++
+                }
+            }
+            return out
+        }
+
+        /** Whether the word at [start] names a type: it follows a `:` or the `on` of a fragment. */
+        private fun followsColonOrOn(code: String, start: Int): Boolean {
+            var index = start - 1
+            while (index >= 0 && code[index].isWhitespace()) index--
+            if (index < 0) return false
+            if (code[index] == ':') return true
+            val before = wordEndingAt(code, index + 1)
+            return before == "on"
+        }
+
+        /** The word that ends just before [from] (exclusive), or "". */
+        private fun wordEndingAt(code: String, from: Int): String {
+            var index = from
+            while (index > 0 && (code[index - 1].isLetterOrDigit() || code[index - 1] == '_')) index--
+            return code.substring(index, from)
         }
     }
 }

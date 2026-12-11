@@ -61,4 +61,34 @@ class CodeHighlighterDeviceTest {
         val code = "echo \"\${HOME}/project\" \"\$HOME\" \"\$1\" \"\$?\" \"\${x}\""
         assertTrue(CodeHighlighter.highlight(code, "bash", colors).any { it is ColorHighlight })
     }
+
+    /**
+     * P6x: the five families added after P6w, each on its own shape (a shell
+     * sample would colour nothing in a Markdown or an XML fence). Same question
+     * as above — Android's engine is ICU's, so a scanner that runs here is one
+     * that runs on the phone.
+     */
+    @Test
+    fun theFiveFamiliesP6xAddedColourSomethingOnThisDevice() {
+        val colors = CodeColors(dark = false, text = 0xFF000000.toInt())
+        val samples = linkedMapOf(
+            "powershell" to
+                "Get-ChildItem -Path \$HOME | Where-Object { \$_.Length -gt 0 } # a note\n<# a block note #>",
+            "ps1" to "\$files = Get-ChildItem -Path . -Recurse\nif (\$files) { Write-Host \"found\" }",
+            "xml" to "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!-- a note -->\n<session id=\"abc\">x</session>",
+            "markdown" to "# A heading\n\n- an item **bold** `code` [a link](https://example.com)\n\n" +
+                "```kotlin\nval x = 1\n```",
+            "md" to "> quoted\n\n1. numbered\n\n---\n",
+            "scss" to "\$gutter: 16px;\n@mixin card(\$pad) { padding: \$pad; }\n.row { &:hover { color: #fff; }\n" +
+                "  width: calc(#{\$gutter} * 2px);\n  // a note\n}",
+            "graphql" to "# a note\nquery Feed(\$first: Int) { posts(first: \$first) { id } }\ntype Post { id: ID! }",
+            "gql" to "fragment Post on Post { id }\nmutation { id }",
+        )
+        val plain = ArrayList<String>()
+        for ((language, code) in samples) {
+            assertTrue("the highlighter is meant to know $language", CodeHighlighter.knows(language))
+            if (CodeHighlighter.highlight(code, language, colors).isEmpty()) plain += language
+        }
+        assertTrue("coloured nothing on this device (a pattern Android's engine does not take?): $plain", plain.isEmpty())
+    }
 }

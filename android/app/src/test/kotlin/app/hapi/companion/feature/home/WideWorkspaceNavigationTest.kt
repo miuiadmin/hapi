@@ -11,7 +11,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.activity.ComponentActivity
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -47,7 +48,7 @@ import org.robolectric.annotation.GraphicsMode
 class WideWorkspaceNavigationTest {
 
     @get:Rule
-    val compose = createComposeRule()
+    val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
     fun `hub pages keep the session sidebar from 840dp and the rest do not`() {
@@ -193,6 +194,174 @@ class WideWorkspaceNavigationTest {
         compose.onNodeWithTag(SIDEBAR).assertIsDisplayed()
         compose.onNodeWithTag("routed-pane").assertIsDisplayed()
         compose.onNodeWithText("src/Main.kt").assertIsDisplayed()
+    }
+
+    // ---------------------------------------------------- the column's back --
+    //
+    // P6x A: the third column claims the system back press for as long as it is
+    // up — its browser counts, not only a file open in it. Before, a press with
+    // the browser showing nothing to close fell through to the host, which
+    // popped the conversation the column hangs off: the reader lost the session
+    // to close a panel. These press the real dispatcher against the same
+    // arrangement `Navigation.kt` composes (handler outside the host).
+
+    @Test
+    fun `the back press of the browser column closes the column and keeps the conversation`() {
+        val harness = PanelBackHarness()
+        compose.setContent { harness.Content() }
+        compose.onNodeWithTag("chat-pane").assertIsDisplayed()
+        compose.onNodeWithTag(WIDE_FILES_PANEL_TAG).assertIsDisplayed()
+
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        compose.waitForIdle()
+
+        assertEquals(listOf("panel"), harness.closes)
+        compose.onNodeWithTag(WIDE_FILES_PANEL_TAG).assertDoesNotExist()
+        compose.onNodeWithTag("chat-pane").assertIsDisplayed()
+        assertEquals(null, harness.panelSessionId.value, "the column is what closed, not the session")
+    }
+
+    @Test
+    fun `a browsed file backs out to its browser and a cited one closes the column`() {
+        val harness = PanelBackHarness()
+        compose.setContent { harness.Content() }
+        // Picked in the column's browser: back returns to that browser.
+        compose.runOnIdle {
+            harness.preview.value = WideFilesPanelPreview("session-1", "src/Main.kt", null)
+            harness.fromChatReference.value = false
+        }
+        compose.waitForIdle()
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        compose.waitForIdle()
+        assertEquals(listOf("file"), harness.closes)
+        assertEquals(null, harness.preview.value)
+        assertEquals("session-1", harness.panelSessionId.value, "the column stays for the browser behind it")
+
+        // Cited by the chat: there is no browser step behind it, so back leaves
+        // the column altogether.
+        compose.runOnIdle {
+            harness.preview.value = WideFilesPanelPreview("session-1", "src/Main.kt", null)
+            harness.fromChatReference.value = true
+        }
+        compose.waitForIdle()
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        compose.waitForIdle()
+        assertEquals(listOf("file", "panel"), harness.closes)
+        assertEquals(null, harness.panelSessionId.value)
+        compose.onNodeWithTag(WIDE_FILES_PANEL_TAG).assertDoesNotExist()
+        // One press, one answer: neither branch ran twice.
+        assertEquals(2, harness.closes.size)
+    }
+
+    @Test
+    fun `without a column the press is the pages own`() {
+        val harness = PanelBackHarness(panelSessionId = null)
+        compose.setContent { harness.Content() }
+        compose.onNodeWithTag("chat-pane").assertIsDisplayed()
+        compose.onNodeWithTag(WIDE_FILES_PANEL_TAG).assertDoesNotExist()
+
+        compose.activity.onBackPressedDispatcher.onBackPressed()
+        compose.waitForIdle()
+
+        assertTrue(harness.closes.isEmpty(), "a page with no column must not answer the column's back press")
+    }
+
+    @Test
+    fun `the rule names one outcome per press`() {
+        // No column: the press belongs to the page under it.
+        assertEquals(null, widePanelBackAction(panelSessionId = null, hasPreview = false, fromChatReference = false))
+        assertEquals(null, widePanelBackAction(panelSessionId = null, hasPreview = true, fromChatReference = true))
+        // The browser with nothing open in it closes the column.
+        assertEquals(
+            WidePanelBack.CLOSE_PANEL,
+            widePanelBackAction(panelSessionId = "session-1", hasPreview = false, fromChatReference = false),
+        )
+        // With a file, the older rule decides which step is behind it.
+        assertEquals(
+            WidePanelBack.BROWSER,
+            widePanelBackAction(panelSessionId = "session-1", hasPreview = true, fromChatReference = false),
+        )
+        assertEquals(
+            WidePanelBack.CLOSE_PANEL,
+            widePanelBackAction(panelSessionId = "session-1", hasPreview = true, fromChatReference = true),
+        )
+    }
+
+    @Test
+    fun `the navigation hands the column to the back handler rather than to the host`() {
+        val nav = repoRoot()
+            .resolve("android/app/src/main/kotlin/app/hapi/companion/Navigation.kt")
+            .readText()
+        assertTrue(
+            nav.contains("WidePanelBackHandler(") && nav.contains("panelSessionId = panelSessionId,"),
+            "the wide workspace must hand its column to `WidePanelBackHandler`",
+        )
+        // The old rule — a handler enabled only while a file was open inside the
+        // column — left the browser's press to the host.
+        assertFalse(
+            nav.contains("BackHandler(enabled = panelPreview != null)"),
+            "the column's press must not be limited to an open file",
+        )
+    }
+
+    /**
+     * The production arrangement of the column's back press (`Navigation.kt`):
+     * the handler outside the host, the host in the layout, the column's state
+     * where the reader's taps would put it.
+     */
+    private class PanelBackHarness(panelSessionId: String? = "session-1") {
+        val panelSessionId = mutableStateOf(panelSessionId)
+        val preview = mutableStateOf<WideFilesPanelPreview?>(null)
+        val fromChatReference = mutableStateOf(false)
+        val closes = mutableListOf<String>()
+
+        @Composable
+        fun Content() {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                val nav = rememberNavController()
+                val host = remember { slot(nav) }
+                WidePanelBackHandler(
+                    panelSessionId = panelSessionId.value,
+                    preview = preview.value,
+                    fromChatReference = fromChatReference.value,
+                    onBackFromFile = {
+                        preview.value = null
+                        closes += "file"
+                    },
+                    onClosePanel = {
+                        preview.value = null
+                        panelSessionId.value = null
+                        fromChatReference.value = false
+                        closes += "panel"
+                    },
+                )
+                if (panelSessionId.value != null) {
+                    WideWorkspaceScaffold(
+                        screenWidthDp = 1200,
+                        sidebar = { Box(Modifier.fillMaxSize().testTag(SIDEBAR)) },
+                        panel = {
+                            WideFilesPanelBody(
+                                preview = preview.value,
+                                browser = { Box(Modifier.fillMaxSize()) },
+                                viewer = { file -> Box(Modifier.fillMaxSize()) { Text(file.path) } },
+                            )
+                        },
+                        content = host,
+                    )
+                } else {
+                    host(Modifier.fillMaxSize())
+                }
+            }
+        }
+
+        private fun slot(nav: NavHostController): @Composable (Modifier) -> Unit =
+            movableContentOf<Modifier> { modifier ->
+                NavHost(navController = nav, startDestination = Routes.CHAT, modifier = modifier) {
+                    composable(Routes.CHAT) {
+                        Box(Modifier.fillMaxSize().testTag("chat-pane")) { Text("chat") }
+                    }
+                }
+            }
     }
 
     @Test

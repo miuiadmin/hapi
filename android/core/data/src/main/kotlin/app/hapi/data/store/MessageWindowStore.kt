@@ -190,6 +190,17 @@ class MessageWindowStore(
     /** In-memory delta stream accumulators (`R3-08`), keyed by streamId; guarded by [stateMutex]. */
     private val activeStreams = HashMap<String, ActiveDeltaStream>()
 
+    /**
+     * Rewind boundaries this window has already sliced (web
+     * `appliedRewindLocalIds`), guarded by [stateMutex]. The same cut arrives
+     * at least twice — the frame is replayed on reconnect, and the client's
+     * own forced resync after the rewind POST races it — and only the first
+     * copy may remove rows: a second slice would cut again from a prefix that
+     * no longer holds the boundary. Entries live with the window (web keys them
+     * per session and drops them only when the window is evicted).
+     */
+    private val appliedRewindBoundaries = HashSet<String>()
+
     private data class ActiveDeltaStream(
         val streamId: String,
         val kind: String,
@@ -921,8 +932,10 @@ class MessageWindowStore(
     /**
      * Route one message-stream SSE event into this window (the
      * `SyncTargets.onMessageEvent` hook). `messages-invalidated` clears the
-     * window and starts a fresh tail sync; `scheduled-matured` re-syncs so
-     * the released row (and its consumption) lands even if the
+     * window and starts a fresh tail sync — except a rewind, which names the
+     * boundary it cut from and therefore keeps the prefix in front of it
+     * (web `rewindMessageWindow`); `scheduled-matured` re-syncs so the
+     * released row (and its consumption) lands even if the
      * `message-received` frame was missed.
      */
     suspend fun onMessageEvent(event: SyncEvent) {
@@ -936,7 +949,12 @@ class MessageWindowStore(
             is SyncEvent.StreamBaseline -> handleStreamBaseline(event)
             is SyncEvent.StreamEnd -> handleStreamEnd(event)
             is SyncEvent.MessagesInvalidated -> {
-                clear()
+                val boundary = event.truncateFromLocalId
+                if (event.isRewind && boundary != null) {
+                    rewindTo(boundary)
+                } else {
+                    clear()
+                }
                 scope.launch { syncTail() }
             }
             is SyncEvent.ScheduledMatured -> scope.launch { syncTail(ensureAfterCurrent = true) }
@@ -1565,18 +1583,7 @@ class MessageWindowStore(
         // announces cannot be reclaimed by any search target.
         targetLocked = false
         locatedMessageId = null
-        val (superseded, inFlightFull) = synchronized(controllerLock) {
-            controllerEpoch += 1
-            val current = running
-            running = null
-            trailingRequested = false
-            coldOpenPendingReconcile = false
-            val fullJobs = fullMessageInFlight.values.toList()
-            fullMessageInFlight.clear()
-            current to fullJobs
-        }
-        superseded?.job?.cancel()
-        inFlightFull.forEach { it.cancel() }
+        cutInFlightWork()
         snapshots?.delete(sessionId)
         update { previous ->
             activeStreams.clear()
@@ -1585,6 +1592,57 @@ class MessageWindowStore(
                 olderGeneration = previous.olderGeneration + 1,
             )
         }
+    }
+
+    /**
+     * Apply the known local effect of a successful rewind before the hub's
+     * snapshot arrives (web `rewindMessageWindow`): the boundary row and every
+     * later row are gone, the rows before it stay, and the window demands an
+     * authoritative latest page instead of a cursor catch-up.
+     *
+     * The boundary is the event's `truncateFromLocalId` — the local id of the
+     * first removed row, which only the rows this client sent carry. When the
+     * boundary is not in the loaded window (it scrolled out of the retained
+     * range, or the window is a context jump elsewhere in the history) the
+     * whole window is cleared instead: keeping rows would show history the cut
+     * removed until the snapshot lands.
+     *
+     * A cut is applied once per boundary ([appliedRewindBoundaries]): a
+     * reconnect replays frames, and the forced resync after the rewind POST
+     * races the frame, so the same verdict arrives more than once and only the
+     * first copy may slice. The kept prefix is written to disk before this
+     * returns, so a process death between the cut and its tail sync cannot
+     * resurrect the removed rows (the snapshot's nulled cursors and epoch make
+     * [MessageWindowLogic.hydrate] demand a latest page).
+     *
+     * @return true when this call applied the cut (or its clear fallback),
+     *   false when the same boundary had already been applied.
+     */
+    suspend fun rewindTo(boundaryLocalId: String): Boolean {
+        val boundary = boundaryLocalId.takeIf { it.isNotEmpty() } ?: return false
+        val fresh = stateMutex.withLock { appliedRewindBoundaries.add(boundary) }
+        if (!fresh) return false
+        // Authoritative: the search lock the window was holding goes with the
+        // history the cut removed, and no in-flight read may commit over it.
+        targetLocked = false
+        locatedMessageId = null
+        cutInFlightWork()
+        var missed = false
+        update { previous ->
+            val boundaryIndex = previous.messages.indexOfFirst { it.localId == boundary }
+            if (boundaryIndex < 0) {
+                missed = true
+                previous
+            } else {
+                MessageWindowLogic.applyRewind(previous, boundaryIndex)
+            }
+        }
+        if (missed) {
+            clear()
+            return true
+        }
+        persist()
+        return true
     }
 
     /**
@@ -1599,18 +1657,7 @@ class MessageWindowStore(
         // source held does not travel with its rows.
         targetLocked = false
         locatedMessageId = null
-        val (superseded, inFlightFull) = synchronized(controllerLock) {
-            controllerEpoch += 1
-            val current = running
-            running = null
-            trailingRequested = false
-            coldOpenPendingReconcile = false
-            val fullJobs = fullMessageInFlight.values.toList()
-            fullMessageInFlight.clear()
-            current to fullJobs
-        }
-        superseded?.job?.cancel()
-        inFlightFull.forEach { it.cancel() }
+        cutInFlightWork()
         val sourceState = source.state.value
         update { target ->
             activeStreams.clear()
@@ -1631,6 +1678,28 @@ class MessageWindowStore(
     }
 
     // -------------------------------------------------------------- internals --
+
+    /**
+     * Cut every in-flight read and stop the trailing-run chain: the caller is
+     * about to replace the window (clear, seed, rewind), and a run that
+     * finishes afterwards must not chain another one, nor may its response
+     * land on the new state (the caller's generation bump is the other half of
+     * that guard). Web `cutSpentRequests` + `tailSyncControllers.delete`.
+     */
+    private fun cutInFlightWork() {
+        val (superseded, inFlightFull) = synchronized(controllerLock) {
+            controllerEpoch += 1
+            val current = running
+            running = null
+            trailingRequested = false
+            coldOpenPendingReconcile = false
+            val fullJobs = fullMessageInFlight.values.toList()
+            fullMessageInFlight.clear()
+            current to fullJobs
+        }
+        superseded?.job?.cancel()
+        inFlightFull.forEach { it.cancel() }
+    }
 
     private suspend fun update(transform: (MessageWindowState) -> MessageWindowState): MessageWindowState =
         stateMutex.withLock {

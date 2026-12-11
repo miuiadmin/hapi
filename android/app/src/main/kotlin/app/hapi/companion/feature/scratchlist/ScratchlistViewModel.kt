@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.scratchlist
 
 import android.net.Uri
+import app.hapi.companion.feature.files.SessionFollow
 import app.hapi.data.store.ScratchlistAttachmentDeleteResult
 import app.hapi.data.store.ScratchlistCreateResult
 import app.hapi.data.store.ScratchlistMoveDirection
@@ -10,7 +11,9 @@ import app.hapi.protocol.wire.ScratchlistAttachment
 import app.hapi.protocol.wire.ScratchlistAttachmentLimits
 import app.hapi.protocol.wire.ScratchlistEntry
 import app.hapi.protocol.wire.ScratchlistErrorCodes
+import app.hapi.protocol.wire.SessionSummary
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -18,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -112,12 +116,21 @@ fun interface ScratchlistAttachmentImporter {
  * then a best-effort attachment delete to free session bytes). On a **new**
  * entry uploads accumulate locally and travel with the create; dismissing the
  * draft best-effort deletes the now-orphaned uploads.
+ *
+ * P6x C: the workbench hangs off one session, so it moves with the conversation
+ * when the hub hands it to a newer id (`metadata.supersededBySessionId`: a
+ * resume, a reopen, a merge) — the files browser's, the file viewer's and the
+ * terminal's rule ([SessionFollow]), read from the same session list. The page
+ * reports one move; the route replacement is the navigation layer's, which also
+ * dedupes it against the chat's own report of the same transition.
  */
 class ScratchlistViewModel(
     val sessionId: String,
     private val store: SessionScratchlist,
     private val scope: CoroutineScope,
     private val importer: ScratchlistAttachmentImporter? = null,
+    /** Session summaries, read for one thing: `metadata.supersededBySessionId`. */
+    private val sessions: Flow<List<SessionSummary>> = emptyFlow(),
 ) {
     val uiState: StateFlow<ScratchlistUiState> = store.state(sessionId)
         .map { st ->
@@ -181,11 +194,36 @@ class ScratchlistViewModel(
 
     private var opened = false
 
+    private val followState = MutableStateFlow<String?>(null)
+
+    /**
+     * The newer session this page moves to when the hub hands the conversation
+     * over after the page opened ([SessionFollow]), or null. The navigation
+     * layer replaces the route with it — and, when the third column of the wide
+     * workspace was showing this session's files, carries the column across to
+     * the same new id through its one hand-over gate; a view model navigates
+     * nothing.
+     */
+    val followTarget: StateFlow<String?> = followState.asStateFlow()
+
+    private val sessionFollow = SessionFollow(sessionId)
+
     /** Idempotent; call from the screen's composition, paired with [stop]. */
     fun start() {
         if (opened) return
         opened = true
         store.open(sessionId)
+        // Only a supersession that arrives *while the page is open* moves it: a
+        // session that was already superseded when the reader opened the page was
+        // opened by name, on purpose. A row the list has not answered for yet is
+        // no observation at all, so a page opened before its own row arrived does
+        // not mistake "not in the list" for "not superseded".
+        scope.launch {
+            sessions.collect { summaries ->
+                val summary = summaries.firstOrNull { it.id == sessionId } ?: return@collect
+                sessionFollow.observe(summary.metadata?.supersededBySessionId)?.let { followState.value = it }
+            }
+        }
     }
 
     fun stop() {

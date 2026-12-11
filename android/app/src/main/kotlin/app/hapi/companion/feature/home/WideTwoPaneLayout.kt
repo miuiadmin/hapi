@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -281,6 +282,57 @@ enum class WidePanelBack {
  */
 fun widePanelBackFrom(fromChatReference: Boolean): WidePanelBack =
     if (fromChatReference) WidePanelBack.CLOSE_PANEL else WidePanelBack.BROWSER
+
+/**
+ * What one back press does while the wide third column is up — null when there
+ * is no column, which is the press the page under it owns.
+ *
+ * The column is up from the moment its browser draws, not only once a file is
+ * open in it (P6x): a press with nothing open in the column used to reach the
+ * host, which popped the conversation the column hangs off — the reader lost
+ * the session to close a panel. A press with a file open keeps the older rule
+ * ([widePanelBackFrom]): back to the browser a browsed file came from, or out
+ * of the column for the file the chat cited. One press, one answer — the
+ * browser and the file can never both consume it.
+ */
+fun widePanelBackAction(
+    panelSessionId: String?,
+    hasPreview: Boolean,
+    fromChatReference: Boolean,
+): WidePanelBack? = when {
+    panelSessionId == null -> null
+    hasPreview -> widePanelBackFrom(fromChatReference)
+    // The browser itself: nothing behind it in this column, so the press
+    // closes the column and leaves the conversation where it is.
+    else -> WidePanelBack.CLOSE_PANEL
+}
+
+/**
+ * The third column's claim on the system back press (P6x), as one composable so
+ * the rule above, the enabling condition and the two outcomes are decided in
+ * one place: the handler is live exactly while the column is, and each press
+ * does exactly one thing.
+ */
+@Composable
+fun WidePanelBackHandler(
+    panelSessionId: String?,
+    preview: WideFilesPanelPreview?,
+    fromChatReference: Boolean,
+    onBackFromFile: () -> Unit,
+    onClosePanel: () -> Unit,
+) {
+    val action = widePanelBackAction(panelSessionId, preview != null, fromChatReference)
+    BackHandler(enabled = action != null) {
+        // Re-read rather than trusting the composition's copy: a press that
+        // arrives between a file opening and the recomposition still lands in
+        // the state the screen is in.
+        when (widePanelBackAction(panelSessionId, preview != null, fromChatReference)) {
+            WidePanelBack.BROWSER -> onBackFromFile()
+            WidePanelBack.CLOSE_PANEL -> onClosePanel()
+            null -> Unit
+        }
+    }
+}
 
 /** A chat citation opening into the wide third column instead of a full-pane route. */
 data class WideChatFileOpen(val sessionId: String, val preview: WideFilesPanelPreview)

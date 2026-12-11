@@ -573,11 +573,15 @@ fun SessionListScreen(
                             previewLimit = state.sessionPreviewLimit,
                             selectedSessionId = state.selectedSessionId,
                             detailedStatus = state.detailedStatus,
-                            // A text query in either scope unfolds what folds
-                            // and hides stop times (web `isFiltering`'s
-                            // hasTextQuery part): content mode too, since
-                            // `isSearching` is metadata-only now.
-                            searching = state.isTextQueryActive,
+                            // Anything filtering — a text query in either
+                            // scope, a date range, or a lens — unfolds what
+                            // folds (web `isFiltering`, as the state computed
+                            // it): content mode too, since `isSearching` is
+                            // metadata-only now.
+                            searching = state.isFiltering,
+                            // Only a query trades the touched-time for the
+                            // stopped-time (web `showStoppedTime`).
+                            textQueryActive = state.isTextQueryActive,
                             smoothIndicators = state.smoothIndicators,
                             activeFirst = state.order.activeFirst,
                             showPrChip = state.githubPrAwarenessEnabled,
@@ -628,6 +632,7 @@ fun SessionListScreen(
                             onQuickUnpin = { target -> viewModel.setPinMode(target.id, PinMode.None) },
                             archivingSessionIds = archivingSessions,
                             onToggleGroup = viewModel::toggleDirectoryGroup,
+                            onToggleSection = viewModel::setSectionCollapsed,
                             onGroupLongPress = { key, title, directory, at ->
                                 groupMenuAt = at.takeIf { it != Offset.Unspecified }
                                 groupMenu = GroupMenuTarget(key = key, title = title, directory = directory)
@@ -1495,6 +1500,12 @@ internal fun SessionRows(
     /** A group header long-pressed: its key, the name it shows, the directory it stands for, and where. */
     onGroupLongPress: (key: String, title: String, directory: String, at: Offset) -> Unit = { _, _, _, _ -> },
     /**
+     * A pinned / in-progress header tapped: fold that section. The fold lives
+     * in the list's state (it is stored per account), so the screen only says
+     * which section and where it wants to go.
+     */
+    onToggleSection: (SessionSectionKind, Boolean) -> Unit = { _, _ -> },
+    /**
      * A row's trailing quick archive (web `handleQuickArchive`, the hover
      * button at the row's end): null hides it. The list decides what it means —
      * a conversation a bot lives in still goes through its confirmation.
@@ -1514,8 +1525,15 @@ internal fun SessionRows(
     selectedSessionId: String? = null,
     /** "Status: detailed": marks without the "pending" word, plus the schedule and task marks. */
     detailedStatus: Boolean = false,
-    /** A search under way: nothing stays folded or collapsed under it (web `isFiltering`). */
+    /** Anything filtering — a query, a date range, a lens: nothing stays folded under it (web `isFiltering`). */
     searching: Boolean = false,
+    /**
+     * A text query is under way (web `hasTextQuery`): the rows say when a
+     * quiet session stopped instead of when it was last touched. Narrower
+     * than [searching] — a lens hides stop times over the rows it kept, but
+     * does not make the list a search.
+     */
+    textQueryActive: Boolean = false,
     /**
      * Smooth list indicators (Display settings, web `hapi-smooth-list-indicators`):
      * on, the dots breathe and the spinner turns on the ticker; off, they keep
@@ -1545,9 +1563,14 @@ internal fun SessionRows(
 ) {
     val tick = if (nowMs == null) rememberMinuteNow(clockNow) else null
     val now = nowMs ?: tick?.value ?: 0L
-    val showStoppedTime = activeFirst && !searching
-    var pinnedCollapsed by rememberSaveable { mutableStateOf(false) }
-    var inProgressCollapsed by rememberSaveable { mutableStateOf(false) }
+    val showStoppedTime = activeFirst && !textQueryActive
+    // The two section folds come with the sections themselves
+    // ([SessionSectionUi.collapsed]): they are saved per account, so the list
+    // state — not this composition — owns them, and a process death no longer
+    // reopens what the operator folded. A filter forces them open, which the
+    // state has already applied.
+    val pinnedCollapsed = sections.firstOrNull { it.kind == SessionSectionKind.PINNED }?.collapsed == true
+    val inProgressCollapsed = sections.firstOrNull { it.kind == SessionSectionKind.IN_PROGRESS }?.collapsed == true
     var unfolded by rememberSaveable(stateSaver = UnfoldedSaver) { mutableStateOf<Map<String, Int>>(emptyMap()) }
 
     // The list holds its place while the hub moves rows around it (web
@@ -1625,7 +1648,7 @@ internal fun SessionRows(
                             collapsed = pinnedCollapsed,
                             forcedOpen = searching,
                             pinned = true,
-                            onToggle = { pinnedCollapsed = !pinnedCollapsed },
+                            onToggle = { onToggleSection(SessionSectionKind.PINNED, !pinnedCollapsed) },
                         )
                     }
                     // `ml-3 pl-1 py-1 gap-0.5`: the rows 2px apart, 4px above
@@ -1672,7 +1695,7 @@ internal fun SessionRows(
                             collapsed = inProgressCollapsed,
                             forcedOpen = searching,
                             pulsingDot = true,
-                            onToggle = { inProgressCollapsed = !inProgressCollapsed },
+                            onToggle = { onToggleSection(SessionSectionKind.IN_PROGRESS, !inProgressCollapsed) },
                         )
                     }
                     if (!inProgressCollapsed || searching) {

@@ -75,12 +75,40 @@ sealed interface SyncEvent {
         val itemId: String? = null,
     ) : SyncEvent
 
-    /** History changed structurally (rewind/fork/import/clear): drop the window, tail-sync. */
+    /**
+     * History changed structurally (rewind/fork/import/clear): drop the
+     * window, tail-sync.
+     *
+     * A rewind names the boundary it cut from — `reason: 'rewind'` plus the
+     * local id of the first row it removed ([truncateFromLocalId]). Everything
+     * before that row is still the history the reader has, so the window keeps
+     * that prefix and only demands an authoritative latest page underneath it
+     * (web `rewindMessageWindow`). Every other invalidation — no reason, or one
+     * this client does not know — keeps no rows: it says only that the window
+     * is no longer the session.
+     */
     @Serializable
     data class MessagesInvalidated(
         override val namespace: String? = null,
         val sessionId: String,
-    ) : SyncEvent
+        /** `'rewind'` for a history cut; null for fork/import/clear (and for hubs that predate the field). */
+        val reason: String? = null,
+        /** Rewind only: the local id of the first removed row — the cut's client boundary. */
+        val truncateFromLocalId: String? = null,
+    ) : SyncEvent {
+        /**
+         * The frame is a rewind this client can slice: the hub named both the
+         * reason and the boundary. A rewind naming no boundary is dropped by
+         * [SyncEvents.parse] (the schema demands one), so a decoded event that
+         * is not a rewind is an ordinary invalidation.
+         */
+        val isRewind: Boolean get() = reason == REASON_REWIND && truncateFromLocalId != null
+
+        companion object {
+            /** The one reason `shared/src/schemas.ts` accepts (`z.literal('rewind')`). */
+            const val REASON_REWIND: String = "rewind"
+        }
+    }
 
     @Serializable
     data class ScheduledMatured(
@@ -307,7 +335,7 @@ object SyncEvents {
             else -> return SyncEvent.Unknown(type = type, raw = obj)
         }
         return try {
-            val decoded = HapiJson.decodeFromJsonElement(strategy, obj)
+            val decoded = normalize(HapiJson.decodeFromJsonElement(strategy, obj))
             if (!isValidStreamEvent(decoded)) {
                 SyncEvent.Unknown(type = type, raw = obj)
             } else {
@@ -316,6 +344,24 @@ object SyncEvents {
         } catch (_: Exception) {
             SyncEvent.Unknown(type = type, raw = obj)
         }
+    }
+
+    /**
+     * Field-level repairs applied before [isValidStreamEvent]: a rewind whose
+     * boundary id is empty (`truncateFromLocalId: ''`) is not a cut this
+     * client can slice — the schema demands `min(1)`, so the boundary half of
+     * the frame is dropped and the invalidation itself is kept. Dropping the
+     * whole frame, as web `safeParse` would, would leave rows the hub already
+     * removed on screen.
+     */
+    private fun normalize(event: SyncEvent): SyncEvent = when (event) {
+        is SyncEvent.MessagesInvalidated ->
+            if (event.truncateFromLocalId.isNullOrEmpty()) {
+                event.copy(truncateFromLocalId = null)
+            } else {
+                event
+            }
+        else -> event
     }
 
     private fun isValidStreamEvent(event: SyncEvent): Boolean = when (event) {
