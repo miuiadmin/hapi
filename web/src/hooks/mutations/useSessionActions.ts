@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from 'react'
 import { MutationObserver, useMutation, useMutationState, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { isPermissionModeAllowedForFlavor } from '@hapi/protocol'
-import { ApiError, type ApiClient } from '@/api/client'
+import type { ApiClient } from '@/api/client'
 import type { CodexCollaborationMode, CopilotAgentMode, PermissionMode, SessionResponse, SessionsResponse } from '@/types/api'
 import type { ReopenSessionResponse } from '@hapi/protocol/apiTypes'
 import { queryKeys } from '@/lib/query-keys'
@@ -86,46 +86,6 @@ export function runTrackedSessionResume<T>(queryClient: QueryClient, sessionId: 
     return observer.mutate().finally(() => observer.reset())
 }
 
-export type DeleteSessionOptions = {
-    /**
-     * Clear every `running` attached job before deleting. The hub refuses the
-     * delete with 409 while a running job outlives the session, so the caller
-     * only sets this once its copy has told the operator about the job.
-     */
-    clearAttachedJobs?: boolean
-}
-
-/**
- * `deleteSession` is also wired straight through as a dialog's `onConfirm`,
- * which may hand it a React event or some other object. Only a plain object
- * carrying a boolean `clearAttachedJobs` counts as options; everything else
- * means "just delete".
- */
-export function parseDeleteSessionOptions(input: unknown): DeleteSessionOptions {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) return {}
-    const { clearAttachedJobs } = input as { clearAttachedJobs?: unknown }
-    return typeof clearAttachedJobs === 'boolean' ? { clearAttachedJobs } : {}
-}
-
-/**
- * List the session's attached jobs and delete the `running` ones (tiann/hapi
- * #1404). Terminal jobs are left alone — the hub only blocks on running ones.
- * A job that vanished between list and delete (404) already reached the goal
- * state; any other failure aborts before the session delete is attempted.
- */
-export async function clearRunningAttachedJobs(api: ApiClient, sessionId: string): Promise<void> {
-    const { jobs } = await api.listSessionJobs(sessionId)
-    for (const job of jobs) {
-        if (job.status !== 'running') continue
-        try {
-            await api.deleteSessionJob(sessionId, job.key)
-        } catch (error) {
-            if (error instanceof ApiError && error.status === 404) continue
-            throw error
-        }
-    }
-}
-
 export function useSessionActions(
     api: ApiClient | null,
     sessionId: string | null,
@@ -151,7 +111,7 @@ export function useSessionActions(
     suggestSessionTitle: () => Promise<string>
     updateSessionSummary: (text: string, titleLocked?: boolean) => Promise<void>
     setPinMode: (mode: 'none' | 'project' | 'global') => Promise<void>
-    deleteSession: (options?: DeleteSessionOptions) => Promise<void>
+    deleteSession: () => Promise<void>
     isPending: boolean
 } {
     const queryClient = useQueryClient()
@@ -485,13 +445,34 @@ export function useSessionActions(
         onSuccess: () => void invalidateSession(),
     })
 
-    const deleteMutation = useMutation<void, Error, DeleteSessionOptions>({
-        mutationFn: async (options) => {
+    /**
+     * Deleting a session asks the hub one question and does one thing — and nothing else
+     * (2026-12-11 audit, A).
+     *
+     * It used to sweep first: list the session's attached jobs, then `DELETE` every `running`
+     * one (tiann/hapi #1404) so the session delete would not be refused. That sweep is
+     * `DELETE /sessions/:id/jobs/:key`, which has no liveness guard — it removes a meter
+     * whether its process is alive or not — so a *live* background job was erased by the
+     * client, silently, and its supervisor went on PATCHing a session that no longer accepted
+     * anything — a hole that got easier to fall into once the session delete stopped refusing
+     * zombie rows (v29.248). There is nothing left for the client to clear: the hub already asks by the
+     * live criterion (heartbeat inside `ATTACHED_JOB_STALE_MS`), so a zombie row is not in the
+     * way and a live one is the hub's 409 to give — never the client's process to end behind
+     * the operator's back.
+     *
+     * Clearing a *stale* record survives, but only where an operator asked for it and named the
+     * exact row: `DeleteSessionDialog`'s `canClearStale` path calls
+     * `POST /sessions/:id/jobs/:key/clear-stale`, which re-checks liveness and the row
+     * generation on the hub before it removes anything.
+     *
+     * `deleteSession` is also wired straight through as a dialog's `onConfirm`, which may hand
+     * it a React event or some other object; no argument means anything, so "just delete" is
+     * the only thing it can do.
+     */
+    const deleteMutation = useMutation<void, Error, void>({
+        mutationFn: async () => {
             if (!api || !sessionId) {
                 throw new Error('Session unavailable')
-            }
-            if (options.clearAttachedJobs) {
-                await clearRunningAttachedJobs(api, sessionId)
             }
             await api.deleteSession(sessionId)
         },
@@ -502,9 +483,9 @@ export function useSessionActions(
             await queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
         },
         onError: (error) => {
-            // The hub still saw a running attached job, so the summary this
-            // delete was confirmed against did not show it. Refresh the list
-            // so the dialog copy names the job before the operator retries.
+            // The hub still saw a live attached job, so the summary this delete was
+            // confirmed against did not show it. Refresh the list so the dialog copy
+            // names the job before the operator retries.
             if (isAttachedJobDeleteConflict(error)) {
                 void queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
             }
@@ -531,7 +512,7 @@ export function useSessionActions(
         suggestSessionTitle: titleSuggestionMutation.mutateAsync,
         updateSessionSummary: (text: string, titleLocked?: boolean) => summaryMutation.mutateAsync({ text, titleLocked }),
         setPinMode: pinMutation.mutateAsync,
-        deleteSession: (options?: DeleteSessionOptions) => deleteMutation.mutateAsync(parseDeleteSessionOptions(options)),
+        deleteSession: () => deleteMutation.mutateAsync(),
         isPending: abortMutation.isPending
             || archiveMutation.isPending
             || reopenMutation.isPending

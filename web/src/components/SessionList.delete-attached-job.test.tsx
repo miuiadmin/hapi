@@ -14,8 +14,18 @@ afterEach(() => { cleanup(); localStorage.clear() })
 const SESSION_ID = 'session-1'
 const SESSION_NAME = 'Job session'
 
+/**
+ * A meter whose supervisor is still reporting: heartbeat inside `ATTACHED_JOB_STALE_MS`.
+ * The copy (and the hub) only treat *this* as a job that will keep the session from being
+ * deleted; a `running` row with an old heartbeat is a zombie the delete cascades over.
+ */
 function runningJob(key: string): AttachedJob {
-    return { key, label: `Job ${key}`, status: 'running', heartbeatAt: 1, startedAt: 1, updatedAt: 1 }
+    return { key, label: `Job ${key}`, status: 'running', heartbeatAt: Date.now(), startedAt: Date.now() - 60_000, updatedAt: 1 }
+}
+
+/** The same row after its supervisor stopped reporting (2026-12-11 audit, A: it blocks nothing). */
+function zombieJob(key: string): AttachedJob {
+    return { ...runningJob(key), heartbeatAt: Date.now() - 16 * 60 * 1000 }
 }
 
 function makeSession(overrides: Partial<SessionSummary> & { id: string }): SessionSummary {
@@ -61,7 +71,11 @@ function openDeleteDialog() {
 const plainDescription = en['dialog.delete.description'].replace('{name}', SESSION_NAME)
 
 describe('SessionList row delete with a running attached job', () => {
-    it('names the running job in the copy, then clears it before deleting the session', async () => {
+    it('names the live job in the copy, then deletes the session without touching the job', async () => {
+        // 2026-12-11 audit (A): the delete used to clear the meter first, through an endpoint with no
+        // liveness guard — so a live background job lost its meter and its supervisor went on PATCHing a
+        // session that no longer existed. The hub asks about the live job itself (409 + `canClearStale`),
+        // so the row's copy warns and the delete asks once.
         const state = setup([makeSession({ id: SESSION_ID, attachedJob: runningJob('import'), attachedJobUpdatedAt: 1 })],
             { jobs: [runningJob('import')] })
         const dialog = openDeleteDialog()
@@ -73,10 +87,25 @@ describe('SessionList row delete with a running attached job', () => {
 
         await waitFor(() => expect(state.deleteSession).toHaveBeenCalledOnce())
         expect(state.deleteSession).toHaveBeenCalledWith(SESSION_ID)
-        expect(state.listSessionJobs).toHaveBeenCalledWith(SESSION_ID)
-        expect(state.deleteSessionJob.mock.calls).toEqual([[SESSION_ID, 'import']])
-        expect(state.calls).toEqual(['list', 'clear:import', 'delete'])
+        expect(state.listSessionJobs).not.toHaveBeenCalled()
+        expect(state.deleteSessionJob).not.toHaveBeenCalled()
+        expect(state.calls).toEqual(['delete'])
         await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    })
+
+    it('keeps the plain copy when the row\'s job stopped reporting', async () => {
+        // A zombie row no longer makes the hub refuse the delete (v29.248), so the copy must not promise a
+        // refusal that will not come — and nothing is cleared on the way in either.
+        const state = setup([makeSession({ id: SESSION_ID, attachedJob: zombieJob('import'), attachedJobUpdatedAt: 1 })])
+        const dialog = openDeleteDialog()
+
+        expect(within(dialog).getByText(plainDescription)).toBeInTheDocument()
+        expect(within(dialog).queryByText(en['dialog.delete.attachedJob']!)).not.toBeInTheDocument()
+
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(state.deleteSession).toHaveBeenCalledOnce())
+        expect(state.calls).toEqual(['delete'])
     })
 
     it('keeps the plain copy and a plain delete when no job is running', async () => {
@@ -161,6 +190,7 @@ describe('SessionList row delete with a running attached job', () => {
         await waitFor(() => expect(within(dialog).getByText(/long-running job/)).toBeInTheDocument())
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
         await waitFor(() => expect(deleteSession).toHaveBeenCalledOnce())
-        expect(deleteSessionJob).toHaveBeenCalledWith(SESSION_ID, 'export')
+        expect(listSessionJobs).not.toHaveBeenCalled()
+        expect(deleteSessionJob).not.toHaveBeenCalled()
     })
 })

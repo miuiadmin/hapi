@@ -271,6 +271,12 @@ export class ModelCatalogService {
      * exists to notice. Two heartbeats apart the ordering does not matter; the same instant is what did.
      */
     private readonly following = new Map<string, Promise<void>>()
+    /**
+     * A fingerprint that arrived while it could not be compared — the machine had no record yet, or a read of it was
+     * under way. Kept, not dropped: the next fingerprint to arrive may be the change itself, and stamping it as the
+     * standing one is exactly how a change gets lost (the read that follows says "nothing to compare with").
+     */
+    private readonly deferredFingerprint = new Map<string, string>()
     private readonly now: () => number
 
     constructor(deps: ModelCatalogServiceDeps) {
@@ -605,7 +611,13 @@ export class ModelCatalogService {
     /** The work of one follow-up, run in the machine's own queue (see `following`). */
     private async followSetupChangeNow(machineId: string, fingerprint: string): Promise<void> {
         const record = (await this.load())?.machines[machineId]
-        if (!record || record.readWith !== MODEL_CATALOG_READ_VERSION || record.setupFingerprint === fingerprint) return
+        // Nothing to compare with *yet*: the machine has no record (its first read is still under way) or that read is
+        // in flight. Held instead of dropped — see `deferredFingerprint`, and `resumeFingerprint` calls this again.
+        if (!record || record.readWith !== MODEL_CATALOG_READ_VERSION || this.inFlight.has(`collect:${machineId}`)) {
+            this.deferredFingerprint.set(machineId, fingerprint)
+            return
+        }
+        if (record.setupFingerprint === fingerprint) return
         if (record.setupFingerprint === undefined) {
             // Nothing to compare with (the read came before the first heartbeat that carried one): this is taken as the standing.
             await this.stampFingerprint(machineId, fingerprint)
@@ -624,6 +636,14 @@ export class ModelCatalogService {
         this.recollectFailures.set(machineId, { fingerprint, count: failures?.fingerprint === fingerprint ? failures.count + 1 : 1 })
         const read = await this.collectMachine(machineId)
         if (read && (await this.load())?.machines[machineId]?.setupFingerprint === fingerprint) this.recollectFailures.delete(machineId)
+    }
+
+    /** A read of this machine just finished: compare the fingerprint that arrived during it, if any. */
+    private resumeFingerprint(machineId: string): void {
+        const fingerprint = this.deferredFingerprint.get(machineId)
+        if (fingerprint === undefined) return
+        this.deferredFingerprint.delete(machineId)
+        void this.followSetupChange(machineId, fingerprint)
     }
 
     private async stampFingerprint(machineId: string, fingerprint: string): Promise<void> {
@@ -718,6 +738,8 @@ export class ModelCatalogService {
         } finally {
             // The reading is over; the probing below can take a while, and a change that comes meanwhile is not to wait for it.
             this.inFlight.delete(key)
+            // ...and a fingerprint that arrived while the read was under way is compared now, against what it wrote.
+            this.resumeFingerprint(machineId)
         }
         // Switched back on by this read: the other machines that are up are read again too, so the list is whole at once.
         if (switchedOn) {

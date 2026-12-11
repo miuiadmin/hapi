@@ -127,9 +127,10 @@ export class SessionJobsStore {
     delete(
         sessionId: string,
         jobKey: string,
-        expectedRunId?: string
+        expectedRunId?: string,
+        options?: import('./sessionJobs').DeleteSessionJobOptions
     ): import('./sessionJobs').DeleteSessionJobResult {
-        return deleteSessionJob(this.db, sessionId, jobKey, expectedRunId)
+        return deleteSessionJob(this.db, sessionId, jobKey, expectedRunId, options)
     }
 
     transfer(fromSessionId: string, toSessionId: string): TransferSessionJobsResult {

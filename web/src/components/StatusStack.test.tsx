@@ -88,6 +88,8 @@ const EXPECTED_KIND_ORDER = [
     'voice-error',
     'runner-skew',
     'pwa-update',
+    // 2026-12-11 audit (B): the toasts, the column's last block instead of a `fixed` layer over it.
+    'toast',
 ]
 
 /** The `data-testid` each source renders. */
@@ -154,6 +156,31 @@ describe('StatusStack', () => {
 
         expect(stackChildren().map((child) => child.dataset.testid))
             .toEqual(EXPECTED_TESTIDS.filter((testId) => testId !== 'syncing-banner'))
+    })
+
+    it('puts the toasts below every banner and above the page', () => {
+        // The toasts were the last `fixed top-[calc(env(safe-area-inset-top)+1rem)] z-50` layer in the app: it
+        // covered the first line of this column, and no offset of a positioned layer can reserve the space it
+        // covers (2026-12-11 audit, B). Here they are a block of the column like the rest, and last in it: a
+        // notice that takes itself down must not move the strips the reader is on.
+        render(
+            <I18nProvider>
+                <StatusStack slots={{ ...allSlots(), toast: <div data-testid="toast-block">toast</div> }}>
+                    <div data-testid="page">page</div>
+                </StatusStack>
+            </I18nProvider>,
+        )
+
+        expect(stackChildren().map((child) => child.dataset.testid)).toEqual([
+            'reconnecting-banner',
+            'offline-banner',
+            'voice-error-banner',
+            'runner-version-skew-banner',
+            'pwa-update-banner',
+            'toast-block',
+        ])
+        // Still a block of the column, never a layer over it.
+        expect(screen.getByTestId('toast-block').closest('[data-testid="status-stack"]')).not.toBeNull()
     })
 
     it('drops the slots that are switched off, leaving no block behind', () => {

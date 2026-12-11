@@ -566,16 +566,48 @@ export function listPendingTerminalWakes(db: Database): StoredSessionJob[] {
 }
 
 export type DeleteSessionJobResult =
-    | { outcome: 'deleted' }
+    | { outcome: 'deleted'; job: StoredSessionJob }
+    /** Still reporting: kept, unless the caller explicitly confirmed it. */
+    | { outcome: 'live'; job: StoredSessionJob }
     | { outcome: 'not-found' }
     | { outcome: 'run-mismatch' }
+
+export type DeleteSessionJobOptions = {
+    /**
+     * Remove a row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS`.
+     *
+     * Only a caller that named the exact record may set this (the `DELETE` route
+     * takes it from `?confirm=live`), because a live meter is the record of work
+     * in progress: its supervisor cannot tell that its row is gone — it keeps
+     * PATCHing a 404 until it dies — so an unconditional delete loses the only
+     * trace of the work as well as the work's meter
+     * (2026-12-11 audit, I-A).
+     */
+    allowLive?: boolean
+    /** The clock the liveness question is asked against (tests pass it). */
+    now?: number
+}
+
+/**
+ * A `running` row whose supervisor is still reporting.
+ *
+ * The same predicate the list, the plan and `sessions.deleteSession` read
+ * (`isAttachedJobStale`): one answer to "is this meter alive", asked the same way
+ * everywhere — a row whose heartbeat stopped is a zombie whose supervisor will
+ * never write the terminal status that would let the row go, and it is not work.
+ */
+function isLiveJob(job: StoredSessionJob, now: number): boolean {
+    return job.status === 'running' && !isAttachedJobStale({ heartbeatAt: job.heartbeatAt }, now)
+}
 
 export function deleteSessionJob(
     db: Database,
     sessionId: string,
     jobKey: string,
-    expectedRunId?: string
+    expectedRunId?: string,
+    options: DeleteSessionJobOptions = {}
 ): DeleteSessionJobResult {
+    const now = options.now ?? Date.now()
     const existing = getSessionJob(db, sessionId, jobKey)
     if (!existing) return { outcome: 'not-found' }
     if (
@@ -584,24 +616,47 @@ export function deleteSessionJob(
     ) {
         return { outcome: 'run-mismatch' }
     }
+    if (isLiveJob(existing, now) && options.allowLive !== true) {
+        return { outcome: 'live', job: existing }
+    }
 
+    // The read above is not the guard: a supervisor heartbeats every few minutes
+    // and `DELETE` does not stop it. The statement asks the same question again,
+    // so a row that reported between the read and the write is kept — the CAS on
+    // `run_id` alone would remove the meter of a run that had just come alive.
     const result = db.prepare(
         `DELETE FROM session_jobs
          WHERE session_id = ? AND job_key = ?
-           AND (? IS NULL OR run_id = ?)`
+           AND (? IS NULL OR run_id = ?)
+           AND (? = 1 OR status <> 'running' OR heartbeat_at < ?)`
     ).run(
         sessionId,
         jobKey,
         expectedRunId ?? null,
-        expectedRunId ?? null
+        expectedRunId ?? null,
+        options.allowLive === true ? 1 : 0,
+        now - ATTACHED_JOB_STALE_MS
     )
 
     if (result.changes === 0) {
         const still = getSessionJob(db, sessionId, jobKey)
+        // Gone: another writer got there first, or it never was ours.
         if (!still) return { outcome: 'not-found' }
-        return { outcome: 'run-mismatch' }
+        if (
+            expectedRunId !== undefined
+            && still.runId !== expectedRunId
+        ) {
+            return { outcome: 'run-mismatch' }
+        }
+        // Still ours and not removed: it reported while this call was deciding,
+        // and the caller is looking at a record that no longer matches. (Any
+        // other way of landing here needs a row re-created between the two
+        // statements with the same generation, which no path in the hub does.)
+        return isLiveJob(still, now)
+            ? { outcome: 'live', job: still }
+            : { outcome: 'not-found' }
     }
-    return { outcome: 'deleted' }
+    return { outcome: 'deleted', job: existing }
 }
 
 export type SessionJobKeyRedirect = {

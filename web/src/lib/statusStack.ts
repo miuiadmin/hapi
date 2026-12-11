@@ -19,8 +19,11 @@
  *                     and the offline one are mutually exclusive, see `OfflineBanner`).
  * 4. `voice-error`  — one feature failed; short-lived, and it is information, not a call to act.
  * 5. `runner-skew`  — a machine needs a restart: an action card, but about one machine, not the whole app.
- * 6. `pwa-update`   — the whole shell is stale and the reader has to reload. Last, because it is the tallest card and
- *                     the least urgent of the six; the reader decides when.
+ * 6. `pwa-update`   — the whole shell is stale and the reader has to reload. Second to last, because it is the tallest
+ *                     card and the least urgent of the banners; the reader decides when.
+ * 7. `toast`        — a notice about something that just happened, which takes itself down. Below everything else, at
+ *                     the edge of the page: the blocks above it are the ones staying up, and a block that comes and
+ *                     goes must not move them (2026-12-11 audit, B — it used to be `fixed` and covered this column).
  *
  * One slot per source, by construction: the map is keyed by slot, so two cards of the same source cannot both be in the
  * column at once (the settings page used to be able to mount its own copy of the update card beside the global one).
@@ -34,6 +37,7 @@ export type StatusSlotKind =
     | 'voice-error'
     | 'runner-skew'
     | 'pwa-update'
+    | 'toast'
 
 /** Top to bottom. The stack renders in this order whatever order the slots were handed over in. */
 export const STATUS_STACK_ORDER: readonly StatusSlotKind[] = [
@@ -42,7 +46,8 @@ export const STATUS_STACK_ORDER: readonly StatusSlotKind[] = [
     'offline',
     'voice-error',
     'runner-skew',
-    'pwa-update'
+    'pwa-update',
+    'toast'
 ]
 
 export type StatusStackSlots = Partial<Record<StatusSlotKind, ReactNode>>

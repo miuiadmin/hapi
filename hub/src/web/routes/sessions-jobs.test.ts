@@ -1,7 +1,10 @@
-import { describe, expect, it } from 'bun:test'
+import { afterEach, describe, expect, it, spyOn } from 'bun:test'
 import { Hono } from 'hono'
-import type { AttachedJob, AttachedJobPatch, AttachedJobUpsert } from '@hapi/protocol'
-import type { Session, SyncEngine } from '../../sync/syncEngine'
+import { ATTACHED_JOB_STALE_MS, type AttachedJob, type AttachedJobPatch, type AttachedJobUpsert } from '@hapi/protocol'
+import { Store } from '../../store'
+import { RpcRegistry } from '../../socket/rpcRegistry'
+import type { SessionCache } from '../../sync/sessionCache'
+import { SyncEngine, type Session } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { createSessionsRoutes } from './sessions'
 
@@ -121,7 +124,9 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
                     return { outcome: 'run-mismatch' as const }
                 }
                 jobs.delete(key)
-                return { outcome: 'deleted' as const }
+                // The engine hands the route the row it removed: the audit line names
+                // what it was (`state=live|stale`), not just that something went.
+                return { outcome: 'deleted' as const, job: existing }
             }
         } as unknown as SyncEngine
 
@@ -459,5 +464,185 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
             expect(body.job).toEqual(lateJob)
             expect(body.canClearStale).toBe(false)
         })
+    })
+})
+
+/**
+ * Before v29.248 the client's `clearRunningAttachedJobs` deleted every `running`
+ * meter unconditionally, and the route let it: the session `DELETE` used to
+ * refuse zombie rows, so the meters the flow met were the ones it could not get
+ * past anyway. Now the session delete goes over a zombie, so the client walks to
+ * this route holding meters that are genuinely alive — and this route has to
+ * answer for the record of work in progress it would otherwise erase
+ * (2026-12-11 audit, I-A).
+ *
+ * These run against the real engine and the real store: the question under test
+ * is which rows the hub actually removes, and a stub would only restate the
+ * route's own opinion.
+ */
+describe('DELETE /sessions/:id/jobs/:key and the meters it must not erase', () => {
+    const SESSION_ID = '33333333-3333-4333-8333-333333333333'
+    const USER_ID = 42
+
+    let open: Array<{ engine: SyncEngine; store: Store }> = []
+
+    afterEach(() => {
+        for (const { engine, store } of open) {
+            engine.stop()
+            store.close()
+        }
+        open = []
+    })
+
+    function setup(): { store: Store; app: Hono<WebAppEnv>; audit: string[]; restore: () => void } {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        const cache = (engine as unknown as { sessionCache: SessionCache }).sessionCache
+        cache.getOrCreateSession(
+            'watch', { path: '/music', host: 'local', flavor: 'codex' }, null, 'default', undefined, undefined, undefined, SESSION_ID
+        )
+        open.push({ engine, store })
+
+        const app = new Hono<WebAppEnv>()
+        app.use('*', async (c, next) => {
+            c.set('userId', USER_ID)
+            c.set('namespace', 'default')
+            await next()
+        })
+        app.route('/api', createSessionsRoutes(() => engine))
+
+        const audit: string[] = []
+        const info = spyOn(console, 'info').mockImplementation((line: unknown) => { audit.push(String(line)) })
+        return { store, app, audit, restore: () => info.mockRestore() }
+    }
+
+    function put(app: Hono<WebAppEnv>, key: string, body: object) {
+        return app.request(`http://localhost/api/sessions/${SESSION_ID}/jobs/${key}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        })
+    }
+
+    function remove(app: Hono<WebAppEnv>, key: string, query = '') {
+        return app.request(`http://localhost/api/sessions/${SESSION_ID}/jobs/${key}${query}`, { method: 'DELETE' })
+    }
+
+    it('keeps a meter that is still reporting, and answers with the body the dialogs already read', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            expect((await put(app, 'beets', { label: 'beets import', remaining: 12, runId: 'run-a' })).status).toBe(200)
+            // Reporting right now, so the row the guard sees is alive by the predicate.
+            expect(store.sessionJobs.getPrimaryLiveRunning(SESSION_ID)?.key).toBe('beets')
+
+            const res = await remove(app, 'beets')
+
+            expect(res.status).toBe(409)
+            const body = await res.json() as {
+                code: string
+                error: string
+                job: AttachedJob
+                canClearStale: boolean
+            }
+            // The same code and job the session-level 409 carries: `DeleteSessionDialog`
+            // and the Android dialog parse this shape, and `canClearStale: false` is the
+            // truth — the row is alive, so there is no zombie record to offer to clear.
+            expect(body.code).toBe('attached_job_running')
+            expect(body.canClearStale).toBe(false)
+            expect(body.job.key).toBe('beets')
+            expect(body.job.runId).toBe('run-a')
+            // `isAttachedJobDeleteConflict` reads the message, not the code.
+            expect(body.error).toMatch(/attached job/i)
+
+            // The work and its record both survive.
+            expect(store.sessionJobs.get(SESSION_ID, 'beets')).not.toBeNull()
+            expect(store.sessionJobs.getPrimaryLiveRunning(SESSION_ID)).not.toBeNull()
+
+            // Who was told: one line, naming the actor, the row, and that it was alive.
+            const refused = audit.filter((line) => line.startsWith('[session-job-audit] refused-live'))
+            expect(refused).toHaveLength(1)
+            expect(refused[0]).toContain(`user=${USER_ID}`)
+            expect(refused[0]).toContain('ns=default')
+            expect(refused[0]).toContain(`session=${SESSION_ID}`)
+            expect(refused[0]).toContain('job=beets')
+            expect(refused[0]).toContain('run=run-a')
+            expect(refused[0]).toContain('state=live')
+            expect(refused[0]).toMatch(/heartbeat=\d+(ms|s|min|h)-ago/)
+        } finally {
+            restore()
+        }
+    })
+
+    it('removes that live meter when the caller names what it is erasing', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            expect((await put(app, 'exports', { label: 'nightly export', runId: 'run-b' })).status).toBe(200)
+
+            const res = await remove(app, 'exports', '?confirm=live')
+
+            expect(res.status).toBe(200)
+            expect(await res.json()).toEqual({ ok: true })
+            expect(store.sessionJobs.get(SESSION_ID, 'exports')).toBeNull()
+
+            const deleted = audit.filter((line) => line.startsWith('[session-job-audit] deleted'))
+            expect(deleted).toHaveLength(1)
+            expect(deleted[0]).toContain('job=exports')
+            expect(deleted[0]).toContain('state=live')
+            expect(deleted[0]).toContain('confirmed=confirm=live')
+        } finally {
+            restore()
+        }
+    })
+
+    it('removes a zombie meter without a confirmation, and says it was stale', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            // Written when its supervisor was still reporting, and never again: the
+            // shape the whole audit is about (a container restarted, a machine slept).
+            store.sessionJobs.upsert(
+                SESSION_ID,
+                'r11s',
+                { label: 'R11s VM', status: 'running', runId: 'run-zombie' },
+                Date.now() - ATTACHED_JOB_STALE_MS - 60_000
+            )
+
+            const res = await remove(app, 'r11s')
+
+            expect(res.status).toBe(200)
+            expect(store.sessionJobs.get(SESSION_ID, 'r11s')).toBeNull()
+
+            const deleted = audit.filter((line) => line.startsWith('[session-job-audit] deleted'))
+            expect(deleted).toHaveLength(1)
+            expect(deleted[0]).toContain('job=r11s')
+            expect(deleted[0]).toContain('status=running')
+            expect(deleted[0]).toContain('state=stale')
+            // It named nothing, and the line says so rather than inventing a confirmation.
+            expect(deleted[0]).not.toContain('confirmed=')
+        } finally {
+            restore()
+        }
+    })
+
+    it('keeps the answers it gave before: 404 for a key that is gone, 409 for a generation that moved', async () => {
+        const { app, audit, restore } = setup()
+        try {
+            expect((await put(app, 'beets', { label: 'beets import', runId: 'run-a' })).status).toBe(200)
+
+            const gone = await remove(app, 'missing')
+            expect(gone.status).toBe(404)
+            expect(await gone.json()).toEqual({ error: 'Job not found' })
+
+            const moved = await remove(app, 'beets', '?expectedRunId=run-old')
+            expect(moved.status).toBe(409)
+            expect(await moved.json()).toEqual({
+                error: 'Job run mismatch: expectedRunId does not match the current run (key was reused).'
+            })
+
+            // Neither attempt removed anything, so neither is a receipt — a client
+            // looping on them must not be able to grow the log.
+            expect(audit.filter((line) => line.startsWith('[session-job-audit]'))).toEqual([])
+        } finally {
+            restore()
+        }
     })
 })

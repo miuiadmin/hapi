@@ -872,11 +872,12 @@ function AppInner() {
                         'voice-error': <VoiceErrorBanner />,
                         'runner-skew': <RunnerVersionSkewBanner />,
                         'pwa-update': <PwaUpdateBanner />,
+                        // 2026-12-11 audit (B): the last block of the column, not a `fixed` layer over it.
+                        toast: <ToastContainer />,
                     }}
                 >
                     <Outlet />
                 </StatusStack>
-                <ToastContainer />
                 <SessionActionErrorDialog />
                 <InstallPrompt />
                 {/* Settles cancelled sends of every session, also of a chat the user has left. */}

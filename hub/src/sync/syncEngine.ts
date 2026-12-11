@@ -23,7 +23,7 @@ import type { SessionStopPreparationLease } from '@hapi/protocol/rpcMethods'
 import type { ListLocalSessionsRpcResponse, LocalSessionFlavor } from '@hapi/protocol/localTranscript'
 import type { CopilotReasoningEffortResponse, ImplementCodexPlanResult, KimiReasoningEffortResponse } from '@hapi/protocol/apiTypes'
 import type { AgentFlavor, BackgroundTask, CodexCollaborationMode, CopilotAgentMode, DecryptedMessage, ExternalRef, PermissionMode, Session, SyncEvent } from '@hapi/protocol/types'
-import type { StreamBaselineEvent } from '@hapi/protocol'
+import type { AttachedJob, StreamBaselineEvent } from '@hapi/protocol'
 import {
     getLiveReasoningStreamId,
     getReasoningStreamId,
@@ -3914,15 +3914,22 @@ export class SyncEngine {
     deleteSessionJob(
         sessionId: string,
         jobKey: string,
-        expectedRunId?: string
+        expectedRunId?: string,
+        options?: { allowLive?: boolean }
     ):
-        | { outcome: 'deleted' }
+        | { outcome: 'deleted'; job: AttachedJob }
+        /** A live meter: kept. Only `allowLive` — an explicit confirmation — removes one. */
+        | { outcome: 'live'; job: AttachedJob }
         | { outcome: 'not-found' }
         | { outcome: 'run-mismatch' } {
-        const result = this.store.sessionJobs.delete(sessionId, jobKey, expectedRunId)
+        const result = this.store.sessionJobs.delete(sessionId, jobKey, expectedRunId, options)
         if (result.outcome === 'deleted') {
             const primary = this.store.sessionJobs.getPrimaryRunning(sessionId)
             this.sessionCache.emitAttachedJobChanged(sessionId, primary)
+            return { outcome: 'deleted', job: toAttachedJob(result.job) }
+        }
+        if (result.outcome === 'live') {
+            return { outcome: 'live', job: toAttachedJob(result.job) }
         }
         return result
     }

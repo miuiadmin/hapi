@@ -22,8 +22,17 @@ function session(): Session {
         modelReasoningEffort: null, effort: null, serviceTier: null }
 }
 
+/**
+ * A meter that is still reporting (heartbeat inside `ATTACHED_JOB_STALE_MS`): the only kind the copy
+ * names and the only kind the hub refuses the delete for. A `running` row with an old heartbeat is a
+ * zombie the delete cascades over (2026-12-11 audit, A).
+ */
 function runningJob(key = 'import'): AttachedJob {
-    return { key, label: 'Import progress', status: 'running', heartbeatAt: 1, startedAt: 1, updatedAt: 1 }
+    return { key, label: 'Import progress', status: 'running', heartbeatAt: Date.now(), startedAt: Date.now() - 60_000, updatedAt: 1 }
+}
+
+function zombieJob(key = 'import'): AttachedJob {
+    return { ...runningJob(key), heartbeatAt: Date.now() - 16 * 60 * 1000 }
 }
 
 /** The list row the sidebar keeps in the sessions cache. */
@@ -91,7 +100,9 @@ function openDeleteDialog() {
 }
 
 describe('SessionHeader delete with a running attached job', () => {
-    it('names the running job in the copy, then clears it before deleting', async () => {
+    it('names the live job in the copy, then deletes without touching the job', async () => {
+        // 2026-12-11 audit (A): clearing the meter first went through an endpoint with no liveness guard,
+        // so a live background job's meter was erased by the client. The hub asks about the live job itself.
         const job = runningJob()
         const state = setup({ attachedJob: job })
         const dialog = openDeleteDialog()
@@ -103,9 +114,23 @@ describe('SessionHeader delete with a running attached job', () => {
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
 
         await waitFor(() => expect(state.onSessionDeleted).toHaveBeenCalledOnce())
-        expect(state.calls).toEqual(['list', 'clear:import', 'delete'])
-        expect(state.listSessionJobs).toHaveBeenCalledWith(SESSION_ID)
+        expect(state.calls).toEqual(['delete'])
+        expect(state.listSessionJobs).not.toHaveBeenCalled()
+        expect(state.deleteSessionJob).not.toHaveBeenCalled()
         await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    })
+
+    it('keeps the plain copy when the row\'s job stopped reporting', async () => {
+        const state = setup({ attachedJob: zombieJob() })
+        const dialog = openDeleteDialog()
+
+        expect(within(dialog).getByText(en['dialog.delete.description']!.replace('{name}', SESSION_NAME))).toBeInTheDocument()
+        expect(within(dialog).queryByText(en['dialog.delete.attachedJob']!)).not.toBeInTheDocument()
+
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+
+        await waitFor(() => expect(state.onSessionDeleted).toHaveBeenCalledOnce())
+        expect(state.calls).toEqual(['delete'])
     })
 
     it('keeps the plain copy and a plain delete when no job is running', async () => {
@@ -139,7 +164,8 @@ describe('SessionHeader delete with a running attached job', () => {
         await waitFor(() => expect(within(dialog).getByText(/long-running job/)).toBeInTheDocument())
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
         await waitFor(() => expect(state.onSessionDeleted).toHaveBeenCalledOnce())
-        expect(state.calls).toEqual(['list', 'clear:export', 'delete'])
+        expect(state.calls).toEqual(['delete'])
+        expect(state.deleteSessionJob).not.toHaveBeenCalled()
     })
 
     it('shows the readable conflict copy instead of the raw 409 when the list did not show the job', async () => {

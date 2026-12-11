@@ -36,6 +36,8 @@ import { FloatingStatusPill } from '@/components/FloatingStatusPill'
 import { useFue } from '@/lib/use-fue'
 import { FueCallout, FueDot } from '@/components/Fue'
 import { safeCopyToClipboard } from '@/lib/clipboard'
+import { useHubClock } from '@/lib/app-context'
+import { isAttachedJobStale } from '@/lib/attachedJob'
 
 function PinnedSectionIcon(props: { className?: string }) {
     return (
@@ -2004,18 +2006,22 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     const { t } = useTranslation()
     // The dialog stays with the row the user asked about even when that row moves or leaves the list; what it
     // says about the row is read from the list as it is now, so a job that lands while the dialog is open is
-    // still named and still cleared.
+    // still named.
     const session = sessions.find((candidate) => candidate.id === target.id) ?? target
     const { deleteSession, isPending } = useSessionActions(api, session.id)
     // A bot lives in its home chat: deleting that conversation archives the bot too, and the confirmation names it.
     const botHomeChat = useBotHomeChatGuard(api, session.id)
-    // tiann/hapi#1404: a running attached job outlives the session and makes the hub refuse the
-    // delete (409). The row's summary carries it, so the confirm copy can name it and the delete
-    // can clear it first — the same sentence and the same rule as the conversation header's copy.
-    const runningAttachedJob = session.attachedJob?.status === 'running'
+    // tiann/hapi#1404, then 2026-12-11 audit (A): the sentence is only true of a *live* meter. Since v29.248 the
+    // session delete asks by the same criterion (a heartbeat inside `ATTACHED_JOB_STALE_MS`), so a `running` row
+    // whose supervisor is gone no longer blocks anything — the hub cascades it, and naming it here would warn
+    // about a refusal that will not come. Nothing is cleared first either way: `DELETE /sessions/:id/jobs/:key`
+    // has no liveness guard, so a sweep before the delete would end a live job's meter behind the operator.
+    const hubClock = useHubClock()
+    const attachedJob = session.attachedJob?.status === 'running' ? session.attachedJob : null
+    const liveAttachedJob = attachedJob !== null && !isAttachedJobStale(attachedJob, hubClock?.now() ?? Date.now())
     const handleDelete = async () => {
         try {
-            await deleteSession({ clearAttachedJobs: runningAttachedJob })
+            await deleteSession()
         } catch (error) {
             throw new Error(formatDeleteSessionError(error, t))
         }
@@ -2024,7 +2030,7 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     return (
         <Suspense fallback={null}>
             <DeleteSessionDialog isOpen api={api} sessionId={session.id} onClose={onClose}
-                description={`${t('dialog.delete.description', { name: getSessionTitle(session) })}${runningAttachedJob
+                description={`${t('dialog.delete.description', { name: getSessionTitle(session) })}${liveAttachedJob
                     ? ` ${t('dialog.delete.attachedJob')}`
                     : ''}${botHomeChat.deleteWarning
                     ? ` ${botHomeChat.deleteWarning}`

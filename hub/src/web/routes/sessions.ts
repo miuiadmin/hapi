@@ -74,6 +74,7 @@ import {
 } from '../clientSession'
 import { jsonWithWeakEtag } from '../weakEtag'
 import { requireSessionFromParam, requireSyncEngine } from './guards'
+import { sessionJobAudit, type SessionJobAuditEntry } from '../sessionJobAudit'
 import type { BlobRendezvous } from '../blobRendezvous'
 
 export {
@@ -2456,6 +2457,37 @@ export function createSessionsRoutes(
     // tiann/hapi#1404 — session-attached long-running jobs (works while agent idle).
     const JOB_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
+    /**
+     * Who is erasing which row, for the audit line the two removal routes write.
+     * The actor comes from the JWT the request was made with (`userId` is absent
+     * only when these routes run without the auth middleware, which is tests).
+     */
+    function auditEntry(
+        c: Context<WebAppEnv>,
+        via: 'delete' | 'clear-stale',
+        owner: { requestedSessionId: string; sessionId: string },
+        job: { key: string; status: string; runId?: string; heartbeatAt: number; startedAt: number },
+        confirmedBy?: string
+    ): SessionJobAuditEntry {
+        return {
+            actor: { userId: c.get('userId'), namespace: c.get('namespace') },
+            via,
+            requestedSessionId: owner.requestedSessionId,
+            sessionId: owner.sessionId,
+            job,
+            ...(confirmedBy !== undefined ? { confirmedBy } : {})
+        }
+    }
+
+    /** What the caller named beyond the key: the generation, an explicit `confirm=live`, or nothing. */
+    function namedByCaller(expectedRunId: string | undefined, confirmedLive: boolean): string | undefined {
+        const named = [
+            expectedRunId !== undefined ? 'expectedRunId' : null,
+            confirmedLive ? 'confirm=live' : null
+        ].filter((part): part is string => part !== null)
+        return named.length > 0 ? named.join('+') : undefined
+    }
+
     function resolveJobOwnerSession(
         c: Context<WebAppEnv>,
         engine: SyncEngine
@@ -2618,7 +2650,11 @@ export function createSessionsRoutes(
             return c.json({ error: 'Job changed; check its current status.', code: 'job_changed' }, 409)
         }
         const result = engine.deleteSessionJob(owner.sessionId, key, job.runId)
-        return result.outcome === 'deleted' ? c.json({ ok: true }) : c.json({ error: 'Job changed', code: 'job_changed' }, 409)
+        if (result.outcome !== 'deleted') {
+            return c.json({ error: 'Job changed', code: 'job_changed' }, 409)
+        }
+        sessionJobAudit.deleted(auditEntry(c, 'clear-stale', owner, job, 'observation'))
+        return c.json({ ok: true })
     })
 
     app.delete('/sessions/:id/jobs/:jobKey', (c) => {
@@ -2639,11 +2675,42 @@ export function createSessionsRoutes(
         const expectedRunId = expectedRunIdRaw && expectedRunIdRaw.trim()
             ? expectedRunIdRaw.trim()
             : undefined
+        // A meter whose supervisor is still reporting is work in progress: its
+        // owner cannot tell that its row is gone (it keeps PATCHing a 404 until it
+        // dies), and the client deletes every `running` meter unconditionally
+        // before it deletes a session (`clearRunningAttachedJobs`). Before the
+        // session `DELETE` stopped refusing zombie rows this hole was hard to
+        // reach; now the delete flow gets here on rows that are genuinely alive.
+        // So a live row goes only when the caller names the record it is erasing
+        // — `?confirm=live` (2026-12-11 audit, I-A). `expectedRunId` is not that
+        // confirmation: it fences a race between two generations of the same key,
+        // and every current caller sends the key alone.
+        const confirmedLive = c.req.query('confirm') === 'live'
         const result = engine.deleteSessionJob(
             sessionResult.sessionId,
             jobKey,
-            expectedRunId
+            expectedRunId,
+            { allowLive: confirmedLive }
         )
+        if (result.outcome === 'live') {
+            sessionJobAudit.refusedLive(auditEntry(
+                c,
+                'delete',
+                { requestedSessionId: sessionResult.requestedSessionId, sessionId: sessionResult.sessionId },
+                result.job,
+                namedByCaller(expectedRunId, confirmedLive)
+            ))
+            // The body `DeleteSessionDialog` and the Android dialog already read:
+            // `code` names a live attached job, `job` lets the copy name the meter,
+            // and `canClearStale: false` says there is no zombie record to clear —
+            // the row is alive, so the operator is looking at work, not at a leftover.
+            return c.json({
+                code: 'attached_job_running',
+                job: result.job,
+                canClearStale: false,
+                error: 'Cannot delete an attached job that is still running. Confirm with confirm=live, or stop it first.'
+            }, 409)
+        }
         if (result.outcome === 'not-found') {
             return c.json({ error: 'Job not found' }, 404)
         }
@@ -2652,6 +2719,13 @@ export function createSessionsRoutes(
                 error: 'Job run mismatch: expectedRunId does not match the current run (key was reused).'
             }, 409)
         }
+        sessionJobAudit.deleted(auditEntry(
+            c,
+            'delete',
+            { requestedSessionId: sessionResult.requestedSessionId, sessionId: sessionResult.sessionId },
+            result.job,
+            namedByCaller(expectedRunId, confirmedLive)
+        ))
         return c.json({ ok: true })
     })
 

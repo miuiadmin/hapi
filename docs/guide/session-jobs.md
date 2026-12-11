@@ -318,7 +318,7 @@ Requires HAPI 0.34.5 or newer on both the hub and the CLI. Run `hapi --version` 
 | `GET` | `/api/sessions/:id/jobs` | List jobs |
 | `PUT` | `/api/sessions/:id/jobs/:jobKey` | Upsert (`AttachedJobUpsert`; optional `startedAt`, `runId`) |
 | `PATCH` | `/api/sessions/:id/jobs/:jobKey` | Progress/heartbeat (`AttachedJobPatch`; **no** `startedAt`; optional `expectedRunId`) |
-| `DELETE` | `/api/sessions/:id/jobs/:jobKey?expectedRunId=` | Clear (optional fence; 409 on run mismatch) |
+| `DELETE` | `/api/sessions/:id/jobs/:jobKey?expectedRunId=` | Clear (optional fence; 409 on run mismatch). A row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` (15 min) is kept: 409 `attached_job_running` with the row, unless you add `?confirm=live`. A zombie row (heartbeat stopped, status still `running`) is removed |
 
 Primary running job is enriched onto `GET /api/sessions` as `attachedJob` and pushed on `session-updated` SSE patches.
 

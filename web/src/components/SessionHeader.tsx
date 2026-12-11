@@ -18,6 +18,8 @@ import { RestartSessionDialog } from '@/components/RestartSessionDialog'
 import { useScratchlistCount } from '@/lib/use-scratchlist-count'
 import { formatDeleteSessionError } from '@/lib/deleteSessionError'
 import { useSessionListAttachedJob } from '@/hooks/queries/useSessionListAttachedJob'
+import { useHubClock } from '@/lib/app-context'
+import { isAttachedJobStale } from '@/lib/attachedJob'
 import { useBotHomeChatGuard } from '@/hooks/queries/useBots'
 import { formatReasoningLabel, getReasoningEffortForFlavor } from '@/lib/codexStatusLabels'
 import { retargetSharePendingTransfer } from '@/lib/sharePendingState'
@@ -372,9 +374,16 @@ export function SessionHeader(props: {
     // confirm. Read-only hook reuses the cache filled by SessionChat -
     // no extra network when both components are mounted.
     const scratchlistCount = useScratchlistCount(session.id, api)
-    // The detail `session` carries no attached job; the list row does, and
-    // the hub refuses to delete while a running job outlives the session.
-    const hasRunningAttachedJob = useSessionListAttachedJob(session.id)?.status === 'running'
+    // The detail `session` carries no attached job; the list row does, and the hub refuses to delete
+    // while a *live* one outlives the session (heartbeat inside `ATTACHED_JOB_STALE_MS` — the same
+    // criterion the hub's delete asks by since v29.248). A zombie row is named by nobody and blocks
+    // nothing: the hub cascades it. Nothing is cleared before the delete either, because
+    // `DELETE /sessions/:id/jobs/:key` has no liveness guard and would end a live job's meter behind
+    // the operator's back (2026-12-11 audit, A).
+    const hubClock = useHubClock()
+    const attachedJob = useSessionListAttachedJob(session.id)
+    const hasRunningAttachedJob = attachedJob?.status === 'running'
+        && !isAttachedJobStale(attachedJob, hubClock?.now() ?? Date.now())
     // A bot lives in its home chat: archiving or deleting that conversation archives the bot too, and both confirmations say so.
     const botHomeChat = useBotHomeChatGuard(api, session.id)
     const deleteDescription = `${scratchlistCount > 0
@@ -392,7 +401,7 @@ export function SessionHeader(props: {
 
     const handleDelete = async () => {
         try {
-            await deleteSession({ clearAttachedJobs: hasRunningAttachedJob })
+            await deleteSession()
         } catch (error) {
             throw new Error(formatDeleteSessionError(error, t))
         }

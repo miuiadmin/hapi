@@ -338,7 +338,12 @@ describe('useSessionActions - deleteSession', () => {
         return { api, listSessionJobs, deleteSessionJob, deleteSession, calls }
     }
 
-    it('deletes without touching attached jobs when not asked', async () => {
+    it('deletes with one request and never touches the session\'s job meters', async () => {
+        // 2026-12-11 audit (A): the delete used to list the jobs and `DELETE` every `running` one first.
+        // That endpoint has no liveness guard, so a *live* background job's meter was erased by the
+        // client — the process outlived nothing, and its supervisor went on PATCHing a dead session.
+        // The hub asks by the live criterion itself now, so the client's job is to ask for the delete
+        // and nothing else.
         const state = createDeleteApi([createAttachedJob('import', 'running')])
         const { result } = renderHook(() => useSessionActions(state.api, 'session-A'), { wrapper: createWrapper() })
 
@@ -348,84 +353,53 @@ describe('useSessionActions - deleteSession', () => {
         expect(state.deleteSession).toHaveBeenCalledWith('session-A')
         expect(state.listSessionJobs).not.toHaveBeenCalled()
         expect(state.deleteSessionJob).not.toHaveBeenCalled()
+        expect(state.calls).toEqual(['delete'])
+    })
+
+    it('does not clear a live job even when the row it was confirmed against named one', async () => {
+        // The copy may have named a running job (the operator saw it), and the hub will refuse with a 409
+        // it explains. Ending that job's meter is not the client's to do on the way in.
+        const state = createDeleteApi([
+            createAttachedJob('sync', 'completed'),
+            createAttachedJob('import', 'running'),
+            createAttachedJob('export', 'running')
+        ])
+        state.deleteSession.mockImplementationOnce(async () => {
+            throw new ApiError('HTTP 409 Conflict: {"code":"attached_job_running"}', 409, 'attached_job_running', '{"code":"attached_job_running"}')
+        })
+        const { result } = renderHook(() => useSessionActions(state.api, 'session-A'), { wrapper: createWrapper() })
+
+        await expect(act(async () => { await result.current.deleteSession() })).rejects.toBeInstanceOf(ApiError)
+
+        expect(state.listSessionJobs).not.toHaveBeenCalled()
+        expect(state.deleteSessionJob).not.toHaveBeenCalled()
+        expect(state.deleteSession).toHaveBeenCalledOnce()
+        expect(state.deleteSession).toHaveBeenCalledWith('session-A')
     })
 
     it.each([
         ['undefined', undefined],
         ['a click event', { type: 'click', preventDefault: vi.fn(), stopPropagation: vi.fn() }],
-        ['an unrelated object', { confirm: true, clearAttachedJobs: 'yes' }],
+        ['an unrelated object', { confirm: true, clearAttachedJobs: true }],
         ['an array', ['clearAttachedJobs']]
     ])('ignores %s handed through as onConfirm and just deletes', async (_label, argument) => {
         const state = createDeleteApi([createAttachedJob('import', 'running')])
         const { result } = renderHook(() => useSessionActions(state.api, 'session-A'), { wrapper: createWrapper() })
 
         await act(async () => {
-            await (result.current.deleteSession as (options?: unknown) => Promise<void>)(argument)
+            await (result.current.deleteSession as (argument?: unknown) => Promise<void>)(argument)
         })
 
         expect(state.listSessionJobs).not.toHaveBeenCalled()
         expect(state.deleteSessionJob).not.toHaveBeenCalled()
         expect(state.deleteSession).toHaveBeenCalledOnce()
-    })
-
-    it('clears only the running jobs, in list order, before deleting the session', async () => {
-        const state = createDeleteApi([
-            createAttachedJob('sync', 'completed'),
-            createAttachedJob('import', 'running'),
-            createAttachedJob('report', 'failed'),
-            createAttachedJob('export', 'running')
-        ])
-        const { result } = renderHook(() => useSessionActions(state.api, 'session-A'), { wrapper: createWrapper() })
-
-        await act(async () => { await result.current.deleteSession({ clearAttachedJobs: true }) })
-
-        expect(state.listSessionJobs).toHaveBeenCalledOnce()
-        expect(state.listSessionJobs).toHaveBeenCalledWith('session-A')
-        expect(state.deleteSessionJob.mock.calls).toEqual([
-            ['session-A', 'import'],
-            ['session-A', 'export']
-        ])
-        expect(state.deleteSession).toHaveBeenCalledOnce()
-        expect(state.deleteSession).toHaveBeenCalledWith('session-A')
-        expect(state.calls).toEqual(['list', 'clear:import', 'clear:export', 'delete'])
-        expect(result.current.isPending).toBe(false)
-    })
-
-    it('skips a job that vanished before it could be cleared', async () => {
-        const state = createDeleteApi([createAttachedJob('import', 'running'), createAttachedJob('export', 'running')])
-        state.deleteSessionJob.mockImplementationOnce(async () => {
-            throw new ApiError('HTTP 404 Not Found: {"error":"Job not found"}', 404, 'Job not found', '{"error":"Job not found"}')
-        })
-        const { result } = renderHook(() => useSessionActions(state.api, 'session-A'), { wrapper: createWrapper() })
-
-        await act(async () => { await result.current.deleteSession({ clearAttachedJobs: true }) })
-
-        // The 404 is tolerated and the remaining running job is still cleared.
-        expect(state.deleteSessionJob.mock.calls).toEqual([
-            ['session-A', 'import'],
-            ['session-A', 'export']
-        ])
-        expect(state.deleteSession).toHaveBeenCalledOnce()
-    })
-
-    it('does not delete the session when clearing a job fails', async () => {
-        const state = createDeleteApi([createAttachedJob('import', 'running')])
-        state.deleteSessionJob.mockImplementationOnce(async () => {
-            throw new ApiError('HTTP 500 Internal Server Error: {"error":"db locked"}', 500, 'db locked', '{"error":"db locked"}')
-        })
-        const { result } = renderHook(() => useSessionActions(state.api, 'session-A'), { wrapper: createWrapper() })
-
-        await expect(act(async () => { await result.current.deleteSession({ clearAttachedJobs: true }) }))
-            .rejects.toThrow('db locked')
-
-        expect(state.deleteSession).not.toHaveBeenCalled()
-        await waitFor(() => expect(result.current.isPending).toBe(false))
+        expect(state.calls).toEqual(['delete'])
     })
 
     it('throws when api or sessionId is missing', async () => {
         const { result } = renderHook(() => useSessionActions(null, null), { wrapper: createWrapper() })
 
-        await expect(result.current.deleteSession({ clearAttachedJobs: true })).rejects.toThrow('Session unavailable')
+        await expect(result.current.deleteSession()).rejects.toThrow('Session unavailable')
     })
 
     function attachedJobConflict() {
