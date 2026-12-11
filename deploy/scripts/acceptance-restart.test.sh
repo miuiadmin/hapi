@@ -100,22 +100,22 @@ fixture_page() {
 }
 
 fixture_plan() {
-    fixture POST_api_sessions_restart-all 200 '{"plan":{"candidates":[],"decisions":[{"sessionId":"a"},{"sessionId":"b"}],"counts":{"total":2,"queued":1,"skipped":1,"staleJobs":0},"truncated":false},"counts":{"total":2,"queued":1,"skipped":1,"byReason":{},"staleJobs":0}}'
+    fixture POST_api_maintenance_sessions_restart-all 200 '{"plan":{"candidates":[],"decisions":[{"sessionId":"a"},{"sessionId":"b"}],"counts":{"total":2,"queued":1,"skipped":1,"staleJobs":0},"truncated":false},"counts":{"total":2,"queued":1,"skipped":1,"byReason":{},"staleJobs":0}}'
 }
 
-# `GET /sessions/restart-all` answers "the run of the moment": one answer per call, in order.
+# `GET /maintenance/sessions/restart-all` answers "the run of the moment": one answer per call, in order.
 fixture_current_before_after() { # before-json after-json
     printf '%s' "$1" > "$FAKE_ROOT/current-before.json"
     printf '%s' "$2" > "$FAKE_ROOT/current-after.json"
     printf '%s\n%s\n' "$FAKE_ROOT/current-before.json" "$FAKE_ROOT/current-after.json" \
-        > "$FAKE_ROOT/GET_api_sessions_restart-all.queue"
-    printf '200' > "$FAKE_ROOT/GET_api_sessions_restart-all.code"
+        > "$FAKE_ROOT/GET_api_maintenance_sessions_restart-all.queue"
+    printf '200' > "$FAKE_ROOT/GET_api_maintenance_sessions_restart-all.code"
 }
 
 fixture_current_body() { # one answer, for every call
     printf '%s' "$1" > "$FAKE_ROOT/current-only.json"
-    printf '%s\n' "$FAKE_ROOT/current-only.json" > "$FAKE_ROOT/GET_api_sessions_restart-all.queue"
-    printf '200' > "$FAKE_ROOT/GET_api_sessions_restart-all.code"
+    printf '%s\n' "$FAKE_ROOT/current-only.json" > "$FAKE_ROOT/GET_api_maintenance_sessions_restart-all.queue"
+    printf '200' > "$FAKE_ROOT/GET_api_maintenance_sessions_restart-all.code"
 }
 
 fixture_jobs() {
@@ -187,7 +187,7 @@ expect_in_output "PASS  session-jobs" "the meters answer"
 expect_in_output "PASS  restart-session" "one session restarted and came back"
 expect_in_output "RESULT pass=6 fail=0 skip=0" "the summary counts 6 passes"
 # The dry run is a POST; the only other write is the single restart that was asked for by name.
-if [ "$(grep -c 'POST /api/sessions/restart-all' "$CALLS")" = "1" ] \
+if [ "$(grep -c 'POST /api/maintenance/sessions/restart-all' "$CALLS")" = "1" ] \
     && [ "$(grep -c 'POST /api/sessions/s1/restart' "$CALLS")" = "1" ]; then
     pass "one dry run, one named restart, no other write"
 else
@@ -224,6 +224,26 @@ expect_rc 2
 expect_in_output "not a token" "the refusal says what it thinks that file is"
 expect_no_calls "nothing was sent"
 
+echo "scenario: the access token is exchanged for a JWT before /api is asked anything"
+new_case
+fixture_jobs
+fixture_restart_ok
+fixture POST_api_auth 200 '{"token":"jwt-from-hub"}'
+run_script --token-file "$FIX/settings.json#cliApiToken" --expect-version v-test-stack --session s1
+printf '%s' '{"cliApiToken":"access-token"}' > "$FIX/settings.json"
+run_script --token-file "$FIX/settings.json#cliApiToken" --expect-version v-test-stack --session s1
+expect_rc 0
+if [ "$(grep -c '^POST /api/auth$' "$CALLS")" = "1" ]; then
+    pass "one exchange"
+else
+    fail "the exchange ran $(grep -c '^POST /api/auth$' "$CALLS") times"
+fi
+if [ "$(grep '^auth ' "$CALLS" | sort -u | tr '\n' ' ')" = "auth jwt-from-hub " ]; then
+    pass "every /api call carried the JWT, not the access token"
+else
+    fail "the bearers were: $(grep '^auth ' "$CALLS" | sort -u | tr '\n' ' ')"
+fi
+
 echo "scenario: the token can come from stdin, so no argv carries it"
 new_case
 fixture_jobs
@@ -245,7 +265,7 @@ expect_in_output "RESULT pass=3 fail=1 skip=2" "one failure, and nothing after i
 
 echo "scenario: the plan's counts do not add up"
 new_case
-fixture POST_api_sessions_restart-all 200 '{"plan":{"decisions":[],"counts":{}},"counts":{"total":9,"queued":1,"skipped":1,"staleJobs":0}}'
+fixture POST_api_maintenance_sessions_restart-all 200 '{"plan":{"decisions":[],"counts":{}},"counts":{"total":9,"queued":1,"skipped":1,"staleJobs":0}}'
 run_script --token t --no-web
 expect_rc 1
 expect_in_output "FAIL  plan-dry-run" "inconsistent counts fail"
@@ -253,7 +273,7 @@ expect_in_output "do not add up" "the reason names the numbers"
 
 echo "scenario: the plan does not say what it would do"
 new_case
-fixture POST_api_sessions_restart-all 200 '{"plan":{"decisions":[{"sessionId":"a"}],"counts":{}},"counts":{"total":1,"queued":1,"skipped":0}}'
+fixture POST_api_maintenance_sessions_restart-all 200 '{"plan":{"decisions":[{"sessionId":"a"}],"counts":{}},"counts":{"total":1,"queued":1,"skipped":0}}'
 run_script --token t --no-web
 expect_rc 1
 expect_in_output "FAIL  plan-dry-run" "a plan the page cannot read fails"

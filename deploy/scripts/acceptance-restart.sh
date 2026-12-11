@@ -144,6 +144,25 @@ fi
 if [ -n "${TOKEN_FILE:-}" ]; then
     TOKEN="$(token_from_file "$TOKEN_FILE")" || exit 2
 fi
+# The hub's /api wants a JWT; the settings file holds the CLI access token. One exchange, exactly as the page does it.
+# The body is built from stdin so the access token does not appear in argv either. A hub that answers anything else is
+# taken at its word: the token is then used as it is (a JWT handed over directly, or a hub without the exchange).
+exchange_token() {
+    [ -n "$TOKEN" ] || return 0
+    local body code jwt
+    body="$(printf '%s' "$TOKEN" | python3 -c 'import json, sys; print(json.dumps({"accessToken": sys.stdin.read()}))')" || return 0
+    code="$(curl -sS --max-time "$TIMEOUT" -o "$WORK/auth.json" -w '%{http_code}' -X POST \
+        -H 'Content-Type: application/json' --data-binary "$body" "$URL/api/auth" 2>"$WORK/auth.err")" || code="000"
+    [ "$code" = "200" ] || return 0
+    jwt="$(python3 -c 'import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("token") or "")
+except Exception:
+    print("")' "$WORK/auth.json")"
+    [ -n "$jwt" ] && TOKEN="$jwt"
+    return 0
+}
+
 if [ "${#TOKEN}" -gt 8192 ]; then
     usage_error "the bearer is ${#TOKEN} bytes; that is a settings file, not a token (--token-file FILE#cliApiToken)"
 fi
@@ -180,6 +199,8 @@ request() { # method path outfile [payload] -> prints the status code
     [ -n "$code" ] || code="000"
     printf '%s' "$code"
 }
+
+exchange_token
 
 # What went wrong, in one line: the transport's own sentence when there was no answer, else the body.
 why() { # code bodyfile
@@ -271,7 +292,7 @@ step_page() {
 # The run of the moment, as the page asks for it on open. Prints "<code> <runId or empty>".
 read_current() { # outfile
     local body="$1" code run
-    code="$(request GET /api/sessions/restart-all "$body")"
+    code="$(request GET /api/maintenance/sessions/restart-all "$body")"
     run="$(json_eval "$body" 'None if d.get("current") is None else (d["current"].get("runId") or "?")' 2>/dev/null)"
     printf '%s %s' "$code" "$run"
 }
@@ -290,17 +311,17 @@ step_plan_dry_run() {
     # Read the run of the moment *before* asking, so "a dry run started nothing" is about this dry run.
     read -r -a head <<< "$(read_current "$before")"
     if [ "${head[0]:-000}" != "200" ]; then
-        fail "plan-dry-run" "GET /sessions/restart-all answered ${head[0]:-000}: $(why "${head[0]:-000}" "$before")"
+        fail "plan-dry-run" "GET /maintenance/sessions/restart-all answered ${head[0]:-000}: $(why "${head[0]:-000}" "$before")"
         return
     fi
     beforeRun="${head[1]:-}"
 
     started="$(now_ms)"
-    code="$(request POST /api/sessions/restart-all "$body" '{"dryRun":true}')"
+    code="$(request POST /api/maintenance/sessions/restart-all "$body" '{"dryRun":true}')"
     elapsed_ms=$(( $(now_ms) - started ))
 
     if [ "$code" != "200" ]; then
-        fail "plan-dry-run" "POST /sessions/restart-all {dryRun:true} answered $code: $(why "$code" "$body")"
+        fail "plan-dry-run" "POST /maintenance/sessions/restart-all {dryRun:true} answered $code: $(why "$code" "$body")"
         return
     fi
     if ! total="$(json_eval "$body" 'd["counts"]["total"]')"; then
@@ -334,7 +355,7 @@ step_plan_dry_run() {
     fi
     read -r -a head <<< "$(read_current "$after")"
     if [ "${head[0]:-000}" != "200" ]; then
-        fail "dry-run-starts" "GET /sessions/restart-all answered ${head[0]:-000}: $(why "${head[0]:-000}" "$after")"
+        fail "dry-run-starts" "GET /maintenance/sessions/restart-all answered ${head[0]:-000}: $(why "${head[0]:-000}" "$after")"
         return
     fi
     afterRun="${head[1]:-}"
