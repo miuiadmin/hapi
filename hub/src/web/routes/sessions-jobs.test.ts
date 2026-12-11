@@ -396,7 +396,7 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
             return { app, session, deleted: () => deleted }
         }
 
-        it('refuses while a live job is running, and says nothing is stale to clear', async () => {
+        it('refuses while a live job is running, and offers no leftover to clear', async () => {
             const liveJob: AttachedJob = {
                 key: 'beets',
                 label: 'beets import',
@@ -410,13 +410,15 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
             const res = await app.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
             expect(res.status).toBe(409)
             expect(deleted()).toBe(false)
-            const body = await res.json() as { code: string; error: string; job: AttachedJob; canClearStale: boolean }
+            const body = await res.json() as { code: string; error: string; job: AttachedJob }
             expect(body.code).toBe('attached_job_running')
             expect(body.error).toMatch(/attached job is running/i)
-            // The shape web and Android parse is unchanged; the value says the truth:
-            // a job that got in the way is live, so there is no zombie meter to clear.
+            // The shape web and Android parse: `code` + the job that got in the way.
             expect(body.job).toEqual(liveJob)
-            expect(body.canClearStale).toBe(false)
+            // No `canClearStale`: a job that got in the way here is live, so there is no
+            // zombie meter to clear and the field could only ever have said `false`
+            // (2026-12-11 audit, B). "Is there a leftover?" is `GET /jobs`'s `primaryState`.
+            expect(body).not.toHaveProperty('canClearStale')
         })
 
         it('deletes over a zombie row: a `running` heartbeat that stopped is not work', async () => {
@@ -459,10 +461,11 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
             raced.route('/api', createSessionsRoutes(() => engine))
             const res = await raced.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
             expect(res.status).toBe(409)
-            const body = await res.json() as { code: string; job: AttachedJob; canClearStale: boolean }
+            const body = await res.json() as { code: string; job: AttachedJob }
             expect(body.code).toBe('attached_job_running')
             expect(body.job).toEqual(lateJob)
-            expect(body.canClearStale).toBe(false)
+            // Both sides of the guard answer one shape — the one without `canClearStale`.
+            expect(body).not.toHaveProperty('canClearStale')
         })
     })
 })
@@ -685,13 +688,12 @@ describe('DELETE /sessions/:id/jobs/:key and the meters it must not erase', () =
                 code: string
                 error: string
                 job: AttachedJob
-                canClearStale: boolean
             }
             // The same code and job the session-level 409 carries: `DeleteSessionDialog`
-            // and the Android dialog parse this shape, and `canClearStale: false` is the
-            // truth — the row is alive, so there is no zombie record to offer to clear.
+            // and the Android dialog parse this shape. No `canClearStale` — the row is
+            // alive, so there is no zombie record to offer to clear (2026-12-11 audit, B).
             expect(body.code).toBe('attached_job_running')
-            expect(body.canClearStale).toBe(false)
+            expect(body).not.toHaveProperty('canClearStale')
             expect(body.job.key).toBe('beets')
             expect(body.job.runId).toBe('run-a')
             // `isAttachedJobDeleteConflict` reads the message, not the code.
@@ -887,11 +889,10 @@ describe('PATCH/PUT /sessions/:id/jobs/:key and the meters it must not end', () 
                 code: string
                 error: string
                 job: AttachedJob
-                canClearStale: boolean
             }
             // The shape the DELETE route answers with, so one client reader covers both.
             expect(body.code).toBe('attached_job_running')
-            expect(body.canClearStale).toBe(false)
+            expect(body).not.toHaveProperty('canClearStale')
             expect(body.job.key).toBe('beets')
             expect(body.error).toMatch(/still running/i)
 
@@ -1019,10 +1020,10 @@ describe('PATCH/PUT /sessions/:id/jobs/:key and the meters it must not end', () 
             const res = await put(app, 'beets', { label: 'beets import', status: 'failed' })
 
             expect(res.status).toBe(409)
-            const body = await res.json() as { code: string; job: AttachedJob; canClearStale: boolean }
+            const body = await res.json() as { code: string; job: AttachedJob }
             expect(body.code).toBe('attached_job_running')
             expect(body.job.key).toBe('beets')
-            expect(body.canClearStale).toBe(false)
+            expect(body).not.toHaveProperty('canClearStale')
             expect(store.sessionJobs.get(SESSION_ID, 'beets')?.status).toBe('running')
 
             const refused = audit.filter((line) => line.startsWith('[session-job-audit] refused-live-write'))

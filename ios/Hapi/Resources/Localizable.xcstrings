@@ -1105,6 +1105,29 @@
         }
       }
     },
+    "This session still has a live long-running job. The hub will not delete the session while it reports — wait for it to finish." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このセッションの長時間ジョブはまだ進捗を送信しています。終了するまで hub はこのセッションを削除しません。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Долгосрочная задача этой сессии всё ещё передаёт данные. Пока она работает, hub не удалит сессию."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "该会话的长时间任务仍在报送心跳。任务结束前，hub 不会删除这个会话。"
+          }
+        }
+      }
+    },
     "This session still runs on what the list said before the change, because the change could not be handed to its process (%@). Reopen it once and it runs on the list as it is now." : {
       "extractionState" : "manual",
       "localizations" : {

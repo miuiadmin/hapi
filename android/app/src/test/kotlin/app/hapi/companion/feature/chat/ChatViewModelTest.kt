@@ -1747,20 +1747,6 @@ class ChatViewModelTest {
     }
 
     @Test
-    fun `clearing a stale job record routes the job to the store and rethrows for the dialog`() = runTest {
-        val harness = Harness(this, ScriptedTransport(listOf("ok")))
-        val job = app.hapi.protocol.wire.AttachedJob(key = "import", label = "Nightly import", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000)
-
-        harness.viewModel.clearStaleSessionJob(job)
-        assertEquals(listOf(job), harness.sessionStore.clearedJobs)
-        assertTrue(harness.sessionStore.deleteFlags.value.isEmpty(), "the clearing alone deletes nothing")
-
-        harness.sessionStore.clearStaleFailure = app.hapi.data.api.ApiError(409, code = "job_changed")
-        val thrown = runCatching { harness.viewModel.clearStaleSessionJob(job) }.exceptionOrNull()
-        assertEquals("job_changed", (thrown as app.hapi.data.api.ApiError).code)
-    }
-
-    @Test
     fun `runningAttachedJob reads the live list row the header has no job on`() = runTest {
         val harness = Harness(this, ScriptedTransport(listOf("ok")))
         val job = app.hapi.protocol.wire.AttachedJob(

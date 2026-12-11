@@ -107,9 +107,16 @@ public struct HubSettingsResponse: Codable, Equatable, Sendable {
 /// Envelope of `GET /api/sessions`.
 public struct SessionsResponse: Codable, Equatable, Sendable {
     public var sessions: [SessionSummary]
+    /// The hub's clock at the time of the read (epoch ms), sent only to
+    /// `?jobStates=true` callers — the clock the rows' `attachedJobLiveUntil`
+    /// deadlines are measured on. Absent on hubs that predate the switch, so
+    /// callers fall back to the device clock (which a skewed device can be
+    /// minutes off).
+    public var serverTime: Int?
 
-    public init(sessions: [SessionSummary]) {
+    public init(sessions: [SessionSummary], serverTime: Int? = nil) {
         self.sessions = sessions
+        self.serverTime = serverTime
     }
 }
 

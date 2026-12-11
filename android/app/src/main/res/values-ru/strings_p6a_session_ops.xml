@@ -17,9 +17,6 @@
     <!-- dialog.rename.clearHint -->
     <string name="sessions_rename_clear_hint">Пустое имя и сохранение — вернуться к авто-названию диалога</string>
     <!-- dialog.delete.clearMeter -->
-    <string name="sessions_delete_clear_stale">Убрать запись задачи</string>
     <!-- dialog.delete.clearMeterDetail -->
-    <string name="sessions_delete_clear_stale_detail">«%1$s» не обновлялась более 15 минут. Убедитесь, что процесс завершён. Будет удалён только индикатор, не процесс и не сессия.</string>
     <!-- dialog.delete.jobChanged -->
-    <string name="sessions_delete_job_changed">Состояние задачи изменилось, запись сохранена. Нажмите «Удалить» ещё раз, чтобы проверить её состояние.</string>
 </resources>

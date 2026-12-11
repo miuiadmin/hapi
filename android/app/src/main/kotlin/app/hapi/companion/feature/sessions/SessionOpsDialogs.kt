@@ -59,10 +59,7 @@ import app.hapi.companion.ui.components.FueDot
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.data.api.ApiError
-import app.hapi.data.api.attachedJobDeleteConflict
 import app.hapi.data.api.isAttachedJobDeleteConflict
-import app.hapi.data.api.isJobChanged
-import app.hapi.protocol.wire.AttachedJob
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -463,15 +460,15 @@ internal fun ArchiveSessionDialog(
  * for another confirmation. The close button, back and a touch outside still
  * dismiss it, as on the web.
  *
- * A 409 `attached_job_running` whose `canClearStale` is `true` names a job
- * that stopped reporting: the dialog then asks a **second** time, about that
- * record alone (web `blockedJob` — "removing its meter does not stop the
- * process or delete the session"), and [onClearStaleJob] runs `POST
- * /sessions/:id/jobs/:key/clear-stale`. When it is gone the delete prompt is
- * back for the operator to confirm the session itself; a `job_changed` 409
- * keeps the record and the prompt says so; any other refusal stays in the red
- * block, the second prompt still open to try again. Nothing of the session is
- * deleted by the clearing.
+ * A 409 `attached_job_running` names the job that got in the way, and that is
+ * the whole answer: the hub refuses over a row that is **live** by the read that
+ * produced the refusal, so there is no stale record to offer here and nothing is
+ * cleared on the way in or after. The refusal's `job` becomes the red block's
+ * sentence (web `dialog.delete.liveMeter`), and the operator either waits for it
+ * or stops it. (The hub used to send `canClearStale` on this refusal and both
+ * dialogs branched on it; it could only ever be `false` — 2026-12-11 audit, B.
+ * What *is* clearable is the restart plan's stale meters, in [RestartSessionsDialog],
+ * and `GET /sessions/:id/jobs`'s `primaryState` is where that question is asked.)
  *
  * While an archive of this same session is still on its way (web
  * `isArchiving` over `sessionArchiveMutationKey`), Delete cannot be confirmed:
@@ -480,7 +477,6 @@ internal fun ArchiveSessionDialog(
  * running archive races the two requests on the hub. It clears with the
  * archive's own answer, refusal included.
  *
- * @param onClearStaleJob Removes the record of the stale job the hub named (web `api.clearStaleSessionJob`); throws when the hub refused. Null keeps the second prompt away.
  * @param sessionId The session this prompt is about, looked up in [archiveInFlight] (web `props.sessionId`).
  * @param archiveInFlight Sessions whose archive has not been answered yet (web `useIsMutating` over the session's archive key); empty keeps the prompt as it was.
  */
@@ -501,76 +497,15 @@ fun DeleteSessionDialog(
      * the web.
      */
     hasLiveAttachedJob: Boolean = false,
-    onClearStaleJob: (suspend (AttachedJob) -> Unit)? = null,
     sessionId: String = "",
     archiveInFlight: Set<String> = emptySet(),
 ) {
     var pending by remember { mutableStateOf(false) }
     var refusal by remember { mutableStateOf<DialogRefusal?>(null) }
-    // The job a 409 named and the hub said may go: while set, the dialog is the second prompt about it.
-    var blockedJob by remember { mutableStateOf<AttachedJob?>(null) }
-    var clearing by remember { mutableStateOf(false) }
-    var clearRefusal by remember { mutableStateOf<DialogRefusal?>(null) }
-    // The clearing answered `job_changed`: the delete prompt says that instead of its description (web `jobChanged`).
-    var jobChanged by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     // Web `isArchiving`: this session's archive is still on its way, so a delete
     // confirmed now would race it on the hub.
     val isArchiving = sessionId.isNotEmpty() && sessionId in archiveInFlight
-
-    blockedJob?.let { job ->
-        HapiAlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text(stringResource(R.string.sessions_delete_clear_stale)) },
-            text = {
-                // The web's description sits 8px under the title and reads from the left.
-                Box(Modifier.padding(top = 8.dp)) {
-                    Text(
-                        text = stringResource(R.string.sessions_delete_clear_stale_detail, job.label),
-                        style = MaterialTheme.typography.bodyMedium.copy(textAlign = TextAlign.Start),
-                    )
-                }
-            },
-            // What the clearing's refusal said, 12px under its description (`mt-3`).
-            content = clearRefusal?.let { said -> { HapiDialogError(said.words()) } },
-            confirmButton = {
-                HapiDialogConfirmButton(
-                    // Web: the same label while it works (`confirmingLabel`).
-                    stringResource(R.string.sessions_delete_clear_stale),
-                    onClick = {
-                        if (clearing) return@HapiDialogConfirmButton
-                        clearing = true
-                        clearRefusal = null
-                        scope.launch {
-                            try {
-                                onClearStaleJob?.invoke(job)
-                                // Gone: the delete prompt is back, the record no longer in its way.
-                                blockedJob = null
-                            } catch (cancellation: CancellationException) {
-                                throw cancellation
-                            } catch (error: Exception) {
-                                if (isJobChanged(error)) {
-                                    // The record moved under the confirmation and was kept: the delete prompt says so.
-                                    jobChanged = true
-                                    blockedJob = null
-                                } else {
-                                    clearRefusal = dialogRefusal(error)
-                                }
-                            } finally {
-                                clearing = false
-                            }
-                        }
-                    },
-                    enabled = !clearing && !isArchiving,
-                    variant = HapiButtonVariant.Destructive,
-                )
-            },
-            dismissButton = {
-                HapiDialogDismissButton(stringResource(R.string.sessions_cancel), onClick = onDismiss, enabled = !clearing)
-            },
-        )
-        return
-    }
 
     val said = refusal
     HapiAlertDialog(
@@ -586,12 +521,11 @@ fun DeleteSessionDialog(
             }
             val jobWarning = if (hasLiveAttachedJob) stringResource(R.string.sessions_delete_attached_job) else null
             val botWarning = botName?.let { stringResource(R.string.sessions_bot_home_delete_warning, it) }
-            // Web: `isArchiving ? t('dialog.delete.waitingForArchiveDescription')
-            // : jobChanged ? t('dialog.delete.jobChanged') : props.description`.
-            val description = when {
-                isArchiving -> stringResource(R.string.sessions_delete_waiting_for_archive_description)
-                jobChanged -> stringResource(R.string.sessions_delete_job_changed)
-                else -> listOfNotNull(base, scratchlistWarning, jobWarning, botWarning).joinToString(" ")
+            // Web: `isArchiving ? t('dialog.delete.waitingForArchiveDescription') : props.description`.
+            val description = if (isArchiving) {
+                stringResource(R.string.sessions_delete_waiting_for_archive_description)
+            } else {
+                listOfNotNull(base, scratchlistWarning, jobWarning, botWarning).joinToString(" ")
             }
             // The web's description sits 8px under the title and reads from the left.
             Box(Modifier.padding(top = 8.dp)) {
@@ -623,7 +557,6 @@ fun DeleteSessionDialog(
                     if (pending || isArchiving) return@HapiDialogConfirmButton
                     pending = true
                     refusal = null
-                    jobChanged = false
                     scope.launch {
                         try {
                             onConfirm()
@@ -632,19 +565,14 @@ fun DeleteSessionDialog(
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (error: Exception) {
-                            val conflict = attachedJobDeleteConflict(error)
-                            if (conflict != null && conflict.canClearStale && onClearStaleJob != null) {
-                                // The hub names a job that stopped reporting and says its record may go:
-                                // ask about that alone first; the delete is confirmed again after it.
-                                blockedJob = conflict.job
+                            // Both Web entry points format the conflict before it reaches the
+                            // confirm dialog, even when the 409 includes the job's label. The
+                            // refusal names a *live* meter: the sentence says which one, and
+                            // nothing here clears it (2026-12-11 audit, B).
+                            refusal = if (isAttachedJobDeleteConflict(error)) {
+                                DialogRefusal.AttachedJobConflict
                             } else {
-                                // Both Web entry points format the conflict before it reaches the
-                                // confirm dialog, even when the 409 includes the job's label.
-                                refusal = if (isAttachedJobDeleteConflict(error)) {
-                                    DialogRefusal.AttachedJobConflict
-                                } else {
-                                    deleteRefusal(error)
-                                }
+                                deleteRefusal(error)
                             }
                         } finally {
                             pending = false
@@ -734,22 +662,20 @@ private fun DeleteSessionDialogWithScratchlistPreview() {
 
 @Preview
 @Composable
-private fun DeleteSessionDialogStaleJobPreview() {
+private fun DeleteSessionDialogLiveJobPreview() {
     HapiTheme {
-        var blocked by remember { mutableStateOf(true) }
         DeleteSessionDialog(
             sessionTitle = "Fixture sweep",
             onConfirm = {
-                if (blocked) {
-                    throw ApiError(
-                        409,
-                        code = "attached_job_running",
-                        body = """{"canClearStale":true,"job":{"key":"import","label":"Nightly import","heartbeatAt":1,"startedAt":1,"updatedAt":1}}""",
-                    )
-                }
+                // The hub's refusal over a meter that is still reporting: the prompt names the
+                // conflict and leaves the delete to try again once the work is done.
+                throw ApiError(
+                    409,
+                    code = "attached_job_running",
+                    body = """{"job":{"key":"import","label":"Nightly import","heartbeatAt":1,"startedAt":1,"updatedAt":1}}""",
+                )
             },
             onDismiss = {},
-            onClearStaleJob = { blocked = false },
         )
     }
 }

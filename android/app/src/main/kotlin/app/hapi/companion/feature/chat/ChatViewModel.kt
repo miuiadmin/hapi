@@ -7001,17 +7001,6 @@ class ChatViewModel(
         runOnScope(scope) { sessionStore.updateSessionSummary(sessionId, trimmed, titleLocked) }
     }
 
-    /**
-     * `POST /sessions/:id/jobs/:jobKey/clear-stale` — suspending so the delete
-     * dialog's second confirmation stays open until the hub answers (web
-     * `DeleteSessionDialog`'s `clearStaleSessionJob`); its 409 `job_changed`
-     * and every other refusal are the dialog's to say. The row's meter goes
-     * with the hub's SSE `attachedJob` patch.
-     */
-    suspend fun clearStaleSessionJob(job: AttachedJob) {
-        runOnScope(scope) { sessionStore.clearStaleSessionJob(sessionId, job) }
-    }
-
     /** `POST /sessions/:id/external-refs/upsert` — links or updates the primary GitHub PR. */
     suspend fun upsertExternalRef(ref: GithubPrExternalRef) {
         runOnScope(scope) { sessionStore.upsertExternalRef(sessionId, ref) }

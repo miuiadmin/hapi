@@ -33,7 +33,6 @@ import app.hapi.companion.feature.chat.PendingHistoryAction
 import app.hapi.companion.feature.chat.RewindFallbackDialog
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.data.api.ApiError
-import app.hapi.protocol.wire.AttachedJob
 import java.io.IOException
 import kotlin.math.abs
 import kotlin.test.assertEquals
@@ -442,173 +441,6 @@ class SessionOpsDialogsTest {
     }
 
     @Test
-    fun `a 409 that may clear its stale job asks a second time, clears it, and returns to the delete prompt`() {
-        val staleJob = AttachedJob(key = "import", label = "Nightly import", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000)
-        var deletes = 0
-        val cleared = mutableListOf<AttachedJob>()
-        var dismissed = 0
-        compose.setContent {
-            HapiTheme(darkTheme = false, dynamicColor = false) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
-                DeleteSessionDialog(
-                    sessionTitle = "fx: event-compact-summary",
-                    onConfirm = {
-                        deletes += 1
-                        // The list this delete was confirmed against did not show the job; the hub names it.
-                        if (deletes == 1) {
-                            throw ApiError(
-                                status = 409,
-                                code = "attached_job_running",
-                                body = """{"code":"attached_job_running","canClearStale":true,"job":{"key":"import","label":"Nightly import","status":"running","runId":"run-7","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
-                            )
-                        }
-                    },
-                    onDismiss = { dismissed++ },
-                    onClearStaleJob = { cleared += it },
-                )
-            }
-        }
-        compose.waitForIdle()
-
-        compose.onNodeWithText("Delete").performClick()
-        compose.waitForIdle()
-        assertEquals(1, deletes)
-        assertTrue(cleared.isEmpty(), "nothing is cleared before the second confirmation")
-        assertEquals(0, dismissed)
-        // The second prompt (web `dialog.delete.clearMeter` / `clearMeterDetail`): the record alone.
-        compose.onAllNodesWithText("Remove stale job record").assertCountEquals(2)
-        compose.onNodeWithText(
-            "\u201cNightly import\u201d has not reported for over 15 minutes. Confirm the process has ended first. " +
-                "Removing its meter does not stop the process or delete the session.",
-        ).assertIsDisplayed()
-        compose.onNodeWithText("Delete").assertDoesNotExist()
-        compose.onNodeWithText("Are you sure you want to delete", substring = true).assertDoesNotExist()
-
-        // Confirming clears the record the hub named — exactly the one the 409 carried — and nothing else.
-        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
-        compose.waitForIdle()
-        assertEquals(listOf(staleJob), cleared)
-        assertEquals(1, deletes, "the clearing alone deletes nothing")
-        assertEquals(0, dismissed)
-        // The delete prompt is back for the session itself.
-        compose.onNodeWithText("Delete Session").assertIsDisplayed()
-        compose.onNodeWithText("Delete").assertIsDisplayed().assertIsEnabled()
-        compose.onNodeWithText("Remove stale job record").assertDoesNotExist()
-
-        compose.onNodeWithText("Delete").performClick()
-        compose.waitForIdle()
-        assertEquals(2, deletes)
-        assertEquals(1, dismissed)
-    }
-
-    @Test
-    fun `a clear-stale refusal keeps the second prompt open to try again and deletes nothing`() {
-        var attempts = 0
-        var deletes = 0
-        var dismissed = 0
-        compose.setContent {
-            HapiTheme(darkTheme = false, dynamicColor = false) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
-                DeleteSessionDialog(
-                    sessionTitle = "fx: event-compact-summary",
-                    onConfirm = {
-                        deletes += 1
-                        if (deletes == 1) throw staleJobRefusal(canClearStale = true)
-                    },
-                    onDismiss = { dismissed++ },
-                    onClearStaleJob = {
-                        attempts += 1
-                        if (attempts == 1) throw IOException("network down")
-                        if (attempts == 2) throw ApiError(500, body = """{"error":"Disk full"}""")
-                    },
-                )
-            }
-        }
-        compose.waitForIdle()
-        compose.onNodeWithText("Delete").performClick()
-        compose.waitForIdle()
-        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
-        compose.settled("Could not reach the server. Check the connection and try again.")
-        // Still the second prompt, with the record still to clear.
-        compose.onAllNodesWithText("Remove stale job record").assertCountEquals(2)
-        compose.onNodeWithText("Nightly import", substring = true).assertIsDisplayed()
-        compose.onNodeWithText("Delete").assertDoesNotExist()
-        assertEquals(1, deletes)
-        assertEquals(0, dismissed)
-
-        // The hub's own sentence for a 500, in the same red block.
-        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
-        compose.settled("Disk full")
-        compose.onAllNodesWithText("Remove stale job record").assertCountEquals(2)
-        assertEquals(1, deletes)
-    }
-
-    @Test
-    fun `a job that changed under the confirmation is kept and the delete prompt says so`() {
-        var deletes = 0
-        var dismissed = 0
-        compose.setContent {
-            HapiTheme(darkTheme = false, dynamicColor = false) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
-                DeleteSessionDialog(
-                    sessionTitle = "fx: event-compact-summary",
-                    scratchlistCount = 2,
-                    onConfirm = {
-                        deletes += 1
-                        if (deletes == 1) throw staleJobRefusal(canClearStale = true)
-                    },
-                    onDismiss = { dismissed++ },
-                    onClearStaleJob = {
-                        throw ApiError(409, code = "job_changed", body = """{"error":"Job changed; check its current status.","code":"job_changed"}""")
-                    },
-                )
-            }
-        }
-        compose.waitForIdle()
-        compose.onNodeWithText("Delete").performClick()
-        compose.waitForIdle()
-        compose.onAllNodesWithText("Remove stale job record").filter(hasClickAction()).onFirst().performClick()
-        compose.waitForIdle()
-        // Web `dialog.delete.jobChanged` stands in for the description (the warnings with it).
-        compose.onNodeWithText("The job changed and its record was kept. Try Delete again to check its current status.").assertIsDisplayed()
-        compose.onNodeWithText("scratchlist entries", substring = true).assertDoesNotExist()
-        compose.onNodeWithTag("hapi-dialog-error").assertDoesNotExist()
-        compose.onNodeWithText("Delete").assertIsEnabled()
-        assertEquals(1, deletes)
-        assertEquals(0, dismissed)
-
-        // Trying again starts from the plain description.
-        compose.onNodeWithText("Delete").performClick()
-        compose.waitForIdle()
-        assertEquals(2, deletes)
-        compose.onNodeWithText("The job changed and its record was kept. Try Delete again to check its current status.").assertDoesNotExist()
-        compose.onNodeWithText("scratchlist entries", substring = true).assertIsDisplayed()
-    }
-
-    @Test
-    fun `a stale job 409 without a way to clear it keeps the conflict sentence`() {
-        var dismissed = 0
-        compose.setContent {
-            HapiTheme(darkTheme = false, dynamicColor = false) {
-                Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { Box(Modifier.fillMaxSize()) }
-                DeleteSessionDialog(
-                    sessionTitle = "fx: event-compact-summary",
-                    onConfirm = { throw staleJobRefusal(canClearStale = true) },
-                    onDismiss = { dismissed++ },
-                )
-            }
-        }
-        compose.waitForIdle()
-        compose.onNodeWithText("Delete").performClick()
-        compose.settled(
-            "Not deleted: a background job of this session is still reporting. " +
-                "Wait for it to finish, then delete the session again.",
-        )
-        compose.onNodeWithText("Remove stale job record").assertDoesNotExist()
-        assertEquals(0, dismissed)
-    }
-
-    @Test
     @Config(qualifiers = "ru-rRU-w412dp-h915dp-xxhdpi")
     fun `delete dialog puts running job after the scratchlist and before the bot warning`() {
         val count = mutableIntStateOf(1)
@@ -718,13 +550,6 @@ class SessionOpsDialogsTest {
         assertEquals(listOf<String?>(null), saved)
         assertEquals(1, dismissed)
     }
-
-    /** The hub's 409 for a delete that found a running job (web `DeleteSessionDialog`'s `conflict`), stale or not. */
-    private fun staleJobRefusal(canClearStale: Boolean): ApiError = ApiError(
-        status = 409,
-        code = "attached_job_running",
-        body = """{"code":"attached_job_running","canClearStale":$canClearStale,"job":{"key":"import","label":"Nightly import","status":"running","runId":"run-7","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
-    )
 
     /** The dialog's window lays out again as the block's words change: looked at once the new words are on screen (and then they must be). */
     private fun androidx.compose.ui.test.junit4.ComposeContentTestRule.settled(text: String) {

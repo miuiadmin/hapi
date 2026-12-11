@@ -44,7 +44,7 @@ object SessionBuckets {
      * with this, not with [hasRunningAttachedJob]: a `running` row past the
      * stale window is a leftover the hub cascades over, and a copy promising a
      * refusal that will not come is worse than none (web `dialog.delete.attachedJob`,
-     * whose `canClearStale: false` marks the same split).
+     * whose `409 attached_job_running` marks the same split, for a row the list did not show).
      */
     fun hasLiveAttachedJob(summary: SessionSummary, nowMs: Long): Boolean =
         summary.attachedJob?.isLiveForSection(nowMs) == true

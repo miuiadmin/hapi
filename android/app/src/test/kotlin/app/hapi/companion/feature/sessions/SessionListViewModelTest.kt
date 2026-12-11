@@ -911,21 +911,6 @@ class SessionListViewModelTest {
     }
 
     @Test
-    fun `clearing a stale job record routes the job to the store and rethrows for the dialog`() = runTest {
-        val (viewModel, sessions, _) = buildViewModel()
-        sessions.set(summary("s1"))
-        val job = AttachedJob(key = "import", label = "Nightly import", runId = "run-7", heartbeatAt = 2_000, startedAt = 1_000, updatedAt = 2_000)
-
-        viewModel.clearStaleSessionJob("s1", job)
-        assertTrue("clear-stale:s1:import" in sessions.calls.value)
-        assertTrue(sessions.deleteFlags.value.isEmpty(), "the clearing alone deletes nothing")
-
-        sessions.clearStaleFailure = app.hapi.data.api.ApiError(409, code = "job_changed")
-        val thrown = runCatching { viewModel.clearStaleSessionJob("s1", job) }.exceptionOrNull()
-        assertEquals("job_changed", (thrown as app.hapi.data.api.ApiError).code)
-    }
-
-    @Test
     fun `title suggestion availability reaches ui state from the hub capability`() = runTest {
         val (on, _, _) = buildViewModel()
         assertEquals(true, on.uiState.first { it.titleSuggestionAvailable }.titleSuggestionAvailable)

@@ -290,7 +290,13 @@ struct ChatView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(SessionNameRules.deleteMessage(title: model.header.title))
+            // The hub will refuse this delete while a job of the session is
+            // still reporting, so the confirmation names that before the
+            // operator asks — the same verdict the `409` answers by.
+            Text(SessionNameRules.deleteMessage(
+                title: model.header.title,
+                attachedJobIsLive: model.attachedJobIsLive
+            ))
         }
         .alert("Fork Conversation", isPresented: $forkConfirmOpen) {
             Button("Fork") { model.interactor.forkConversation() }

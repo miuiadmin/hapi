@@ -125,9 +125,8 @@ data class SessionJobsResponse(
      *
      * A hub that said nothing — an earlier build, or a value this client does
      * not know — reads as [AttachedJobPrimaryState.NONE], because silence
-     * licenses no erase: the hub's own 409 still names the job it refuses over,
-     * and its `canClearStale` offers the clearing to the operator. Guessing a
-     * verdict from a heartbeat is what the 2026-12-11 audit removed.
+     * licenses no erase: the hub's own 409 still names the job it refuses over.
+     * Guessing a verdict from a heartbeat is what the 2026-12-11 audit removed.
      */
     val primaryVerdict: AttachedJobPrimaryState
         get() = AttachedJobPrimaryState.fromWire(primaryState)

@@ -670,8 +670,8 @@ class SessionStore(
      */
     private suspend fun clearStaleAttachedJobs(sessionId: String) {
         val answer = api.listSessionJobs(sessionId)
-        // A hub that said nothing (an earlier build) licenses nothing: the session delete
-        // goes ahead and the hub's own 409 + `canClearStale` hands the clearing to the operator.
+        // A hub that said nothing (an earlier build) licenses nothing: the session delete goes
+        // ahead, and if a meter is really still reporting the hub's own 409 names it.
         if (answer.primaryVerdict != AttachedJobPrimaryState.STALE) return
         for (job in answer.jobs) {
             if (!job.isRunning) continue

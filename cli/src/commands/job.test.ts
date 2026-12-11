@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { formatCliJobLine, formatJobLine, jobCommand, jobListNowMs, parseJobArgs } from '@/commands/job'
+import { formatCliJobLine, formatJobLine, formatWrittenJobLine, jobCommand, jobListNowMs, parseJobArgs } from '@/commands/job'
 import {
     SessionJobError,
     SESSION_JOB_GATE,
@@ -7,6 +7,79 @@ import {
     resolveSessionByPrefix,
     resolveSessionIdForJobCli
 } from '@/modules/sessionJob/sessionJob'
+
+/**
+ * The clock every `hapi job <write>` print is measured against, and the hub that
+ * answers the requests those commands make.
+ *
+ * `serverTime` is what `GET /api/sessions` names while the command resolves the
+ * session — the only hub clock a `PUT`/`PATCH`/`DELETE` answer ever has, since
+ * those answer the row (or `{ok: true}`) and nothing else. Hoisted so the env the
+ * CLI reads at import (`CLI_API_TOKEN`, `HAPI_API_URL`) is already in place.
+ */
+const hub = vi.hoisted(() => {
+    process.env.CLI_API_TOKEN = 'test-token'
+    process.env.HAPI_API_URL = 'https://hub.test'
+    const state: {
+        serverTime: number
+        /** What `GET /sessions/:id/jobs` answers with; the row is stamped by [serverTime]. */
+        jobsAnswerClock: number | null
+        row: { heartbeatAt: number; startedAt: number }
+        calls: string[]
+    } = {
+        serverTime: 1_700_000_000_000,
+        jobsAnswerClock: 1_700_000_000_000,
+        row: { heartbeatAt: 1_700_000_000_000, startedAt: 1_700_000_000_000 },
+        calls: []
+    }
+    const job = () => ({
+        key: 'import',
+        label: 'Batch',
+        status: 'running',
+        ...state.row,
+        updatedAt: state.row.heartbeatAt
+    })
+    const answer = (method: string, url: string, data: unknown) => {
+        state.calls.push(`${method} ${url}`)
+        return { status: 200, data }
+    }
+    return {
+        state,
+        get: vi.fn(async (url: string) => {
+            if (url.endsWith('/jobs')) {
+                state.calls.push(`GET ${url}`)
+                return {
+                    status: 200,
+                    data: {
+                        jobs: [job()],
+                        primary: job(),
+                        ...(state.jobsAnswerClock === null ? {} : { serverTime: state.jobsAnswerClock })
+                    }
+                }
+            }
+            return answer('GET', url, { sessions: [{ id: 'sid-1' }], serverTime: state.serverTime })
+        }),
+        post: vi.fn(async (url: string) => answer('POST', url, { token: 'jwt' })),
+        put: vi.fn(async (url: string) => answer('PUT', url, { job: job() })),
+        patch: vi.fn(async (url: string) => answer('PATCH', url, { job: job() })),
+        delete: vi.fn(async (url: string) => answer('DELETE', url, { ok: true }))
+    }
+})
+
+vi.mock('axios', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('axios')>()
+    return {
+        ...actual,
+        default: {
+            ...actual.default,
+            get: hub.get,
+            post: hub.post,
+            put: hub.put,
+            patch: hub.patch,
+            delete: hub.delete
+        }
+    }
+})
 
 describe('hapi job --help', () => {
     it('states when a job may be attached', async () => {
@@ -545,5 +618,104 @@ describe('hapi job list clock (2026-12-11 audit, C)', () => {
 
     it('keeps a heartbeat in the future at 0s rather than printing a negative age', () => {
         expect(formatCliJobLine(job(-30_000), hubNow)).toContain('heartbeat 0s ago')
+    })
+})
+
+describe('hapi job set/update/list print on the hub clock (2026-12-11 audit, C)', () => {
+    const hubNow = 1_700_000_000_000
+    const skew = 20 * 60_000
+
+    /** Run one `hapi job` command against [hub], with this machine's clock [skewMs] away from the hub's. */
+    async function runJob(args: string[], skewMs: number): Promise<string> {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(hubNow + skewMs)
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+        try {
+            await jobCommand.run({ args: ['job', ...args], subcommand: 'job', commandArgs: args })
+            return log.mock.calls.flat().join('\n')
+        } finally {
+            log.mockRestore()
+            clock.mockRestore()
+        }
+    }
+
+    function resetHub(overrides: { jobsAnswerClock?: number | null; heartbeatAt?: number; startedAt?: number } = {}) {
+        hub.state.serverTime = hubNow
+        hub.state.jobsAnswerClock = overrides.jobsAnswerClock === undefined ? hubNow : overrides.jobsAnswerClock
+        hub.state.row = {
+            heartbeatAt: overrides.heartbeatAt ?? hubNow,
+            startedAt: overrides.startedAt ?? hubNow
+        }
+        hub.state.calls.length = 0
+        for (const mock of [hub.get, hub.post, hub.put, hub.patch, hub.delete]) mock.mockClear()
+    }
+
+    it('ages the row `set` just wrote on the hub clock, not on a laptop 20 minutes fast', async () => {
+        // The hub stamped the row with its own clock and its session list said so; the laptop
+        // reads 20 minutes later. Measured against `Date.now()` the freshly written meter would
+        // print "heartbeat 1200s ago" — the row looks dead the moment it is written.
+        resetHub()
+        const out = await runJob(['set', 'sid', 'import', '--label', 'Batch', '--progress', 'unknown'], skew)
+        expect(out).toContain('heartbeat 0s ago')
+        expect(out).toContain('elapsed 0s')
+        expect(out).not.toContain('1200s ago')
+        // The clock came from the session list the PUT resolved through, not from a job answer.
+        expect(hub.state.calls).toEqual([
+            'POST https://hub.test/api/auth',
+            'GET https://hub.test/api/sessions',
+            'PUT https://hub.test/api/sessions/sid-1/jobs/import'
+        ])
+    })
+
+    it('does the same for `update`, whose PATCH answer carries no clock either', async () => {
+        resetHub()
+        const out = await runJob(['update', 'sid', 'import', '--done', '3', '--total', '10'], skew)
+        expect(out).toContain('heartbeat 0s ago')
+        expect(out).not.toContain('1200s ago')
+    })
+
+    it('measures a slow laptop the same way: a row written 4 minutes ago reads 4m', async () => {
+        // 20 minutes behind the hub: `Date.now()` would put the write in the future and clamp to
+        // 0s, hiding that the meter has not been touched since.
+        resetHub({ heartbeatAt: hubNow - 4 * 60_000, startedAt: hubNow - 4 * 60_000 })
+        const out = await runJob(['update', 'sid', 'import', '--detail', 'phase 2'], -skew)
+        expect(out).toContain('heartbeat 240s ago')
+    })
+
+    it('falls back to the resolve clock for `list` when /jobs names none (an earlier hub)', async () => {
+        // An earlier hub answers `/jobs` without `serverTime` but has always named one on the
+        // session list: the row is measured against that instead of the laptop.
+        resetHub({ jobsAnswerClock: null, heartbeatAt: hubNow - 90_000, startedAt: hubNow - 90_000 })
+        const out = await runJob(['list', 'sid'], skew)
+        expect(out).toContain('heartbeat 90s ago')
+        expect(out).toContain('elapsed 1m')
+    })
+
+    it("prefers /jobs's own clock over the resolve clock for `list`", async () => {
+        resetHub({ jobsAnswerClock: hubNow + 30_000, heartbeatAt: hubNow, startedAt: hubNow })
+        const out = await runJob(['list', 'sid'], skew)
+        expect(out).toContain('heartbeat 30s ago')
+    })
+
+    it('names no age at all for `clear`, so no clock can be wrong', async () => {
+        resetHub()
+        const out = await runJob(['clear', 'sid', 'import'], skew)
+        expect(out).toContain('cleared import on sid-1')
+        expect(out).not.toMatch(/heartbeat|elapsed/)
+    })
+
+    it('falls back to the machine clock only when no hub named one, and clamps the future', () => {
+        // The documented last resort (a hub of an earlier build that names no clock anywhere):
+        // the machine's reading, with a heartbeat still in the future clamped to 0s rather than
+        // printed negative.
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(hubNow + 30_000)
+        try {
+            const row = (heartbeatAt: number) => ({ key: 'beets', label: 'x', status: 'running', heartbeatAt, startedAt: heartbeatAt })
+            expect(formatWrittenJobLine(row(hubNow), null)).toContain('heartbeat 30s ago')
+            expect(formatWrittenJobLine(row(hubNow + 60_000), null)).toContain('heartbeat 0s ago')
+            // And the hub's own reading wins over all of it when there is one.
+            expect(formatWrittenJobLine(row(hubNow), hubNow)).toContain('heartbeat 0s ago')
+        } finally {
+            clock.mockRestore()
+        }
     })
 })

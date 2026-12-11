@@ -551,6 +551,37 @@ export function formatCliJobLine(job: {
     return formatJobLine(job, { includeTiming: true, nowMs })
 }
 
+/**
+ * The line `hapi job set` and `hapi job update` print about the row the hub just
+ * wrote, aged on the hub's own clock.
+ *
+ * `PUT`/`PATCH` answers carry no clock at all (just the row), so the reading used
+ * here is the one attached to the session list the command resolved through
+ * (`SessionJobResolvedClient.serverTime`). It was taken moments before the write,
+ * so a just-stamped heartbeat reads as 0s — and a laptop 20 minutes fast can no
+ * longer turn "just written" into "heartbeat 1200s ago" (2026-12-11 audit, C).
+ * A hub that names no clock anywhere leaves this machine's — the only remaining
+ * reading — and [jobListNowMs] clamps the future to 0s.
+ */
+export function formatWrittenJobLine(
+    job: {
+        key: string
+        label: string
+        status: string
+        done?: number
+        total?: number
+        remaining?: number
+        unit?: string
+        detail?: string
+        runId?: string
+        heartbeatAt: number
+        startedAt: number
+    },
+    hubServerTime: number | null | undefined
+): string {
+    return formatCliJobLine(job, jobListNowMs(hubServerTime))
+}
+
 export async function handleJobCommand(args: string[]): Promise<void> {
     const parsed = parseJobArgs(args)
     if (parsed.help || !parsed.action) {
@@ -608,6 +639,10 @@ export async function handleJobCommand(args: string[]): Promise<void> {
             }
             throw error
         }
+        // Nothing here ages a row — the erase answers `{ok: true}`, not a record — so this
+        // line is the one print with no clock in it. `result.serverTime` still carries the
+        // hub reading the command resolved through, for anything added here later: the ages
+        // of a `hapi job` line are the hub's to name, never this machine's.
         console.log(`cleared ${parsed.jobKey} on ${result.sessionId}`)
         if (parsed.force === true) {
             // The one thing --force buys is the ability to erase work in progress: say
@@ -656,9 +691,10 @@ export async function handleJobCommand(args: string[]): Promise<void> {
             }
             throw error
         })
-        // The write's own answer carries no hub clock; the row was just stamped by the hub, so
-        // this line's ages are read against this machine and clamp to 0s on any skew.
-        console.log(`set ${formatCliJobLine(result.job, Date.now())}`)
+        // The write's own answer carries no clock: the row was just stamped by the hub, so its
+        // ages are read against the hub clock the session list resolved through, never this
+        // machine's (`formatWrittenJobLine`).
+        console.log(`set ${formatWrittenJobLine(result.job, result.serverTime)}`)
         if (parsed.force === true) {
             console.error(chalk.yellow('hapi job hint:'), LIVE_WRITE_FORCED_HINT)
         }
@@ -735,7 +771,7 @@ export async function handleJobCommand(args: string[]): Promise<void> {
         }
         throw error
     }
-    console.log(`updated ${formatCliJobLine(result.job, Date.now())}`)
+    console.log(`updated ${formatWrittenJobLine(result.job, result.serverTime)}`)
     if (parsed.force === true) {
         console.error(chalk.yellow('hapi job hint:'), LIVE_WRITE_FORCED_HINT)
     }

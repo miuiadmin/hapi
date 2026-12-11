@@ -112,7 +112,10 @@ struct SessionListView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { row in
-            Text(SessionNameRules.deleteMessage(title: row.title))
+            Text(SessionNameRules.deleteMessage(
+                title: row.title,
+                attachedJobIsLive: row.summary.hasLiveAttachedJob(nowMs: model.hubNowMs)
+            ))
         }
         // The one place a leftover meter can be removed: the row that says it
         // stopped reporting. Offered only when the hub's own read (or the row
@@ -218,7 +221,8 @@ struct SessionListView: View {
     /// each list change, so one streaming session cost O(all rows) per
     /// update. Rows compare only what they draw and skip unchanged content.
     private func equatableRow(_ row: SessionRowUI) -> some View {
-        KeyedContent(key: RowRenderKey(row: row, selectable: selection != nil, theme: theme)) {
+        KeyedContent(key: RowRenderKey(row: row, selectable: selection != nil, theme: theme,
+                                       hubClock: model.hubClock)) {
             rowCell(row)
         }
         .equatable()
@@ -326,7 +330,7 @@ struct SessionListView: View {
     }
 
     private func rowLabel(_ row: SessionRowUI) -> some View {
-        SessionRowView(row: row)
+        SessionRowView(row: row, hubClock: model.hubClock)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
     }
@@ -365,7 +369,12 @@ struct SessionListView: View {
         // "no heartbeat …" and the hub will not let anything else erase: it can
         // only be cleared here, and only when it really is stale (the hub
         // re-checks generation, start and heartbeat before it removes it).
-        if let job = row.runningJob, job.isStale(nowMs: epochMilliseconds(Date())) {
+        //
+        // The gate is the hub's own verdict, aged on the hub's clock — not this
+        // device's arithmetic about someone else's heartbeat. `live` rows are
+        // never offered (the hub answers `409 job_changed`), and a row that
+        // reports again between the read and the clear is refused the same way.
+        if let job = row.runningJob, row.summary.hasStaleAttachedJob(nowMs: model.hubNowMs) {
             Button {
                 model.requestStaleJobClear(sessionId: row.id, jobKey: job.key)
             } label: {
@@ -448,6 +457,9 @@ private struct RowRenderKey: Equatable {
     let row: SessionRowUI
     let selectable: Bool
     let theme: HapiTheme
+    /// The hub's clock: a new sample changes what every row's badge and job
+    /// line say, so it is part of the render key.
+    let hubClock: HubClock
 }
 
 private struct ListRenderKey: Equatable {
@@ -463,14 +475,7 @@ private struct ListIdentity: Hashable {
     let order: SessionListOrder
 }
 
-// MARK: - Clock / palette
-
-/// Hub-clock milliseconds for a `TimelineView` tick. The job predicates
-/// (`AttachedJob.isStale` / `isLiveForSection`) take `nowMs` so tests pin the
-/// clock instead of racing it; views only read it here.
-private func epochMilliseconds(_ date: Date) -> Int {
-    Int(date.timeIntervalSince1970 * 1000)
-}
+// MARK: - Palette
 
 /// Amber for attention marks and for a meter that stopped reporting. Darker in
 /// light mode: thin strokes stay visible on white without a filled symbol,
@@ -485,6 +490,10 @@ struct SessionRowView: View {
     @ScaledMetric(relativeTo: .footnote) private var statusSlotSize: CGFloat = 16
 
     let row: SessionRowUI
+    /// The hub's clock: every job predicate on this row (presence badge, job
+    /// line) is aged on it, never on `Date()`. Already an unconditional
+    /// statement about the row when no sample exists (device wall clock).
+    let hubClock: HubClock
 
     private let iconSpacing: CGFloat = 12
 
@@ -512,8 +521,8 @@ struct SessionRowView: View {
         AgentFlavorIconView(flavor: row.flavor, size: iconSize * 0.8)
             .frame(width: iconSize, height: iconSize)
             .overlay(alignment: .bottomTrailing) {
-                TimelineView(.periodic(from: .now, by: 60)) { context in
-                    SessionPresenceBadge(presence: row.presence(nowMs: epochMilliseconds(context.date)),
+                TimelineView(.periodic(from: .now, by: 60)) { _ in
+                    SessionPresenceBadge(presence: row.presence(nowMs: hubClock.now()),
                                          size: iconSize * 0.3)
                 }
                 .offset(x: 2, y: 2)
@@ -547,7 +556,7 @@ struct SessionRowView: View {
     private var detailLine: some View {
         HStack(alignment: .center, spacing: 0) {
             if let job = row.runningJob {
-                AttachedJobLine(job: job)
+                AttachedJobLine(job: job, hubClock: hubClock)
             } else {
                 // Keep the same text line height when metadata is missing,
                 // so the row height does not jump.
@@ -597,16 +606,21 @@ struct SessionRowView: View {
 /// The amber is this row's *own* silence (`isStale`, web
 /// `isAttachedJobStale`), not the session's: the row that stopped reporting
 /// says so even when a sibling job in the same projection still beats — the
-/// liveness question reads the newest running heartbeat
-/// (`isLiveForSection`) and is answered on the presence badge instead.
+/// session's liveness question is answered by the hub's verdict on the presence
+/// badge instead.
+///
+/// Both ages ("elapsed", "no heartbeat …") are measured on the hub's clock: a
+/// device that is minutes off would otherwise print a duration nobody — the
+/// hub, the supervisor, or the operator's other client — agrees with.
 struct AttachedJobLine: View {
     @Environment(\.hapiTheme) private var theme
     let job: AttachedJob
+    let hubClock: HubClock
 
     var body: some View {
         // Minute ticks: elapsed and stale age are minute-granular.
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            let nowMs = epochMilliseconds(context.date)
+        TimelineView(.periodic(from: .now, by: 60)) { _ in
+            let nowMs = hubClock.now()
             let stale = job.isStale(nowMs: nowMs)
             Text(verbatim: Self.text(job, nowMs: nowMs))
                 .lineLimit(1)
@@ -700,6 +714,21 @@ enum SessionNameRules {
 
     static func deleteMessage(title: String) -> String {
         String(format: String(localized: "Delete “%@”? This can't be undone."), title)
+    }
+
+    /// Web `dialog.delete.attachedJob`: the sentence is only true of a *live*
+    /// meter. Since v29.248 the session delete asks by the same criterion (a
+    /// heartbeat inside `AttachedJob.staleAfterMs`), so a `running` row whose
+    /// supervisor is gone no longer blocks anything — the hub cascades it, and
+    /// naming it here would warn about a refusal that will not come.
+    ///
+    /// `attachedJobIsLive` is the hub's own verdict aged on the hub's clock
+    /// (`SessionSummary.hasLiveAttachedJob`), so the warning and the `409` that
+    /// can follow it come from the same answer.
+    static func deleteMessage(title: String, attachedJobIsLive: Bool) -> String {
+        let base = deleteMessage(title: title)
+        guard attachedJobIsLive else { return base }
+        return base + " " + String(localized: "This session still has a live long-running job. The hub will not delete the session while it reports — wait for it to finish.")
     }
 }
 

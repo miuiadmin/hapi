@@ -128,6 +128,21 @@ public struct SessionSummary: Codable, Equatable, Sendable {
     /// Watermark for versioned `attachedJob` patches; absent (older hub or
     /// snapshot) gates as 0.
     public var attachedJobUpdatedAt: Int?
+    /// The hub's own verdict on `attachedJob` (`?jobStates=true`, hub
+    /// v29.258+): `live` work, a `stale` record that can be cleared, or
+    /// `none`. Absent unless the list read asked for it — an un-upgraded
+    /// parser must see exactly the bytes it saw before, and this key is
+    /// deliberately *beside* `attachedJob` rather than inside it (`attachedJob`
+    /// is parsed strictly, so a semantic key there would make a shipped client
+    /// drop the whole projection). Read it through
+    /// [`SessionSummary.jobState(nowMs:)`], which ages it on the hub's clock and
+    /// falls back to the shared predicate for rows that carry none.
+    public var attachedJobState: AttachedJobPrimaryState?
+    /// Hub-clock ms after which a `live` ``attachedJobState`` stops being true
+    /// (`attachedJobLiveUntil`); `null` for `stale`/`none`. A cached row ages
+    /// the hub's answer against this instead of re-deriving liveness with its
+    /// own window and its own clock.
+    public var attachedJobLiveUntil: Int?
     public var model: String?
     public var modelReasoningEffort: String?
     public var effort: String?
@@ -158,6 +173,8 @@ public struct SessionSummary: Codable, Equatable, Sendable {
         nextScheduledAt: Int? = nil,
         attachedJob: AttachedJob? = nil,
         attachedJobUpdatedAt: Int? = nil,
+        attachedJobState: AttachedJobPrimaryState? = nil,
+        attachedJobLiveUntil: Int? = nil,
         model: String? = nil,
         modelReasoningEffort: String? = nil,
         effort: String? = nil
@@ -187,6 +204,8 @@ public struct SessionSummary: Codable, Equatable, Sendable {
         self.nextScheduledAt = nextScheduledAt
         self.attachedJob = attachedJob
         self.attachedJobUpdatedAt = attachedJobUpdatedAt
+        self.attachedJobState = attachedJobState
+        self.attachedJobLiveUntil = attachedJobLiveUntil
         self.model = model
         self.modelReasoningEffort = modelReasoningEffort
         self.effort = effort

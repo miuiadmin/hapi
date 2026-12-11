@@ -16,10 +16,28 @@ extension APIClient {
     }
 
     /// `GET /api/sessions`.
+    ///
+    /// `jobStates` opts into the hub's job verdict (`attachedJobState` /
+    /// `attachedJobLiveUntil` on each row, plus the response's `serverTime` —
+    /// the clock those deadlines are measured on, hub v29.258+). The switch
+    /// exists so a request without it gets byte-for-byte what it got before; a
+    /// hub that predates it ignores the unknown query and the rows fall back to
+    /// the shared protocol predicate.
     public func listSessions(
         limit: Int? = nil,
-        order: SessionsListOrder? = nil
+        order: SessionsListOrder? = nil,
+        jobStates: Bool = false
     ) async throws -> [SessionSummary] {
+        try await listSessionsResponse(limit: limit, order: order, jobStates: jobStates).sessions
+    }
+
+    /// `GET /api/sessions` with the envelope — the `serverTime` sample the
+    /// rows' deadlines are aged against is part of the answer, not of the rows.
+    public func listSessionsResponse(
+        limit: Int? = nil,
+        order: SessionsListOrder? = nil,
+        jobStates: Bool = false
+    ) async throws -> SessionsResponse {
         var query: [URLQueryItem] = []
         if let limit {
             query.append(URLQueryItem(name: "limit", value: String(limit)))
@@ -27,8 +45,10 @@ extension APIClient {
         if let order {
             query.append(URLQueryItem(name: "order", value: order.rawValue))
         }
-        let response: SessionsResponse = try await request(.get, "/api/sessions", query: query)
-        return response.sessions
+        if jobStates {
+            query.append(URLQueryItem(name: "jobStates", value: "true"))
+        }
+        return try await request(.get, "/api/sessions", query: query)
     }
 
     /// `GET /api/sessions/:id`.

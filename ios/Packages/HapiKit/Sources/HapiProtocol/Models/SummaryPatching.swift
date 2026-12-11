@@ -204,6 +204,54 @@ public enum SummaryPatching {
 
     // MARK: - Patch rules (web/src/hooks/useSSE.ts)
 
+    /// `upsertSessionSummary` (web `useSSE.ts`): the row a full `Session`
+    /// payload replaces — the projection plus everything only the previous row
+    /// knows.
+    ///
+    /// A `Session` record carries no job projection, so the row keeps the one it
+    /// had (`attachedJob` / `attachedJobUpdatedAt`), and the hub's verdict
+    /// describes *that* projection: `attachedJobState` / `attachedJobLiveUntil`
+    /// are carried with it. Dropping them here is exactly the iOS half of the
+    /// 2026-12-11 audit (A) — the web list lost the verdict on every full event
+    /// and silently re-derived liveness with its own clock, and this store's
+    /// carry list had the same hole.
+    public static func upsertSessionSummary(_ session: Session, existing: SessionSummary?) -> SessionSummary {
+        var summary = toSessionSummary(session)
+        // The projection cannot derive the hub-computed scheduled-message
+        // fields, the attached job, or the verdict the hub sent beside it.
+        summary.futureScheduledMessageCount = existing?.futureScheduledMessageCount ?? 0
+        summary.nextScheduledAt = existing?.nextScheduledAt
+        summary.attachedJob = existing?.attachedJob
+        summary.attachedJobUpdatedAt = existing?.attachedJobUpdatedAt
+        summary.attachedJobState = existing?.attachedJobState
+        summary.attachedJobLiveUntil = existing?.attachedJobLiveUntil
+        summary.contentRevision = [existing?.contentRevision, session.contentRevision].compactMap { $0 }.max()
+        summary.readState = SessionReadState.merge(existing?.readState, session.readState)
+        summary.lastUserMessageAt = session.lastUserMessageAt.map { max(existing?.lastUserMessageAt ?? 0, $0) } ?? existing?.lastUserMessageAt
+        return summary
+    }
+
+    /// `reconcileAttachedJobsFromCache` (web `reconcileAttachedJobs.ts`): keep a
+    /// fresher SSE job projection when a slower `/api/sessions` response would
+    /// otherwise clobber it (clear/progress race).
+    ///
+    /// The verdict describes the projection that came *with* it, so when the
+    /// cached row's job wins, the fetched row's verdict is dropped with the
+    /// projection it no longer describes — the row then answers from the shared
+    /// protocol predicate until a read replaces both. Keeping the stale verdict
+    /// would say "not busy" about a job that just appeared, or name a
+    /// `clear-stale` for one that just went live.
+    public static func reconcileAttachedJob(_ fetched: SessionSummary, cached: SessionSummary?) -> SessionSummary {
+        guard let cached else { return fetched }
+        guard (cached.attachedJobUpdatedAt ?? 0) > (fetched.attachedJobUpdatedAt ?? 0) else { return fetched }
+        var next = fetched
+        next.attachedJob = cached.attachedJob
+        next.attachedJobUpdatedAt = cached.attachedJobUpdatedAt
+        next.attachedJobState = nil
+        next.attachedJobLiveUntil = nil
+        return next
+    }
+
     /// Apply a `SessionPatch` to a list row — the pure core of the web's
     /// `patchSessionSummary`. Always returns the patched summary; the caller
     /// decides whether to keep the old row via
@@ -265,6 +313,15 @@ public enum SummaryPatching {
         if let job = patch.attachedJob, job.version > (current.attachedJobUpdatedAt ?? 0) {
             next.attachedJob = job.value
             next.attachedJobUpdatedAt = job.version
+            // The verdict described the projection this patch just replaced, so
+            // it is dropped with it rather than answering "not busy" about a
+            // job that just started (or naming a `clear-stale` for one that
+            // just came alive): the row falls back to the shared protocol
+            // predicate until the next list read answers again (web
+            // `patchSessionSummary`). A patch that leaves `attachedJob` alone
+            // keeps the verdict — nothing it describes moved.
+            next.attachedJobState = nil
+            next.attachedJobLiveUntil = nil
         }
         return next
     }
@@ -336,6 +393,11 @@ public enum SummaryPatching {
         // Heartbeats move only `heartbeatAt`, which drives the stale state.
         if current.attachedJob != next.attachedJob { return false }
         if current.attachedJobUpdatedAt != next.attachedJobUpdatedAt { return false }
+        // The hub's verdict ages on its own (a `live` row whose deadline just
+        // passed re-renders without any other field moving), so a change to
+        // either key is a render-relevant change.
+        if current.attachedJobState != next.attachedJobState { return false }
+        if current.attachedJobLiveUntil != next.attachedJobLiveUntil { return false }
         return true
     }
 

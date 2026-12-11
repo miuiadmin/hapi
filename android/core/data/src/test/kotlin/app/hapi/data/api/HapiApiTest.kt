@@ -200,24 +200,23 @@ class HapiApiTest {
     }
 
     @Test
-    fun `a 409 names the job that blocked the delete and whether its record may be cleared`() {
-        val stale = attachedJobDeleteConflict(
+    fun `a 409 names the job that blocked the delete`() {
+        val named = attachedJobDeleteConflict(
             ApiError.from(
                 409,
-                """{"code":"attached_job_running","canClearStale":true,"job":{"key":"import","label":"Nightly import","status":"running","runId":"run-7","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
+                """{"code":"attached_job_running","job":{"key":"import","label":"Nightly import","status":"running","runId":"run-7","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000},"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
             ),
         )
-        assertEquals("import", stale?.job?.key)
-        assertEquals("Nightly import", stale?.job?.label)
-        assertEquals("run-7", stale?.job?.runId)
-        assertEquals(2000L, stale?.job?.heartbeatAt)
-        assertEquals(true, stale?.canClearStale)
+        assertEquals("import", named?.job?.key)
+        assertEquals("Nightly import", named?.job?.label)
+        assertEquals("run-7", named?.job?.runId)
+        assertEquals(2000L, named?.job?.heartbeatAt)
 
-        // A job still reporting: named, but not clearable (the web shows `liveMeter`).
-        val live = attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","canClearStale":false,"job":{"key":"import","label":"Import","status":"running","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000}}"""))
-        assertEquals(false, live?.canClearStale)
-        val unsaid = attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","job":{"key":"import","label":"Import","status":"running","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000}}"""))
-        assertEquals(false, unsaid?.canClearStale, "only an explicit true clears")
+        // A `canClearStale` an older hub still sends is not modelled: no delete route of this
+        // hub can say `true` for the row it refuses over, which is live by the read that
+        // produced it (2026-12-11 audit, B). The job is read the same either way.
+        val oldHub = attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","canClearStale":true,"job":{"key":"import","label":"Import","status":"running","heartbeatAt":2000,"startedAt":1000,"updatedAt":2000}}"""))
+        assertEquals("import", oldHub?.job?.key)
 
         // No job, a half-shaped job, the other 409, another status, or a request that never got there: nothing to act on.
         assertNull(attachedJobDeleteConflict(ApiError.from(409, """{"code":"attached_job_running","error":"Cannot delete a session while an attached job is running."}""")))

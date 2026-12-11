@@ -243,7 +243,8 @@ describe('sessionJobMcp', () => {
                 heartbeatAt: 2,
                 startedAt: 1,
                 updatedAt: 2
-            }
+            },
+            serverTime: null
         })
         const result = await handleSessionJobTool(
             { action: 'update', jobKey: 'beets', remaining: 11 },

@@ -231,12 +231,29 @@ export function resolveSessionIdForJobCli(
     }
 }
 
+/**
+ * An instant the hub named in its answer, or `null` for a hub that named none.
+ * A clock is a positive finite epoch; anything else is silence, and a caller
+ * falls back for itself (`jobListNowMs`).
+ */
+function hubInstant(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null
+}
+
+/**
+ * The session list answers `{sessions, serverTime}` — the id we came for *and*
+ * the hub's own clock at the same moment (`GET /api/sessions` has carried
+ * `serverTime` since long before the job routes). Both are kept: the id resolves
+ * the command, the clock is the only hub clock a `PUT`/`PATCH`/`DELETE` answer
+ * ever has (they carry none), so it is what `job set`/`update` measure a
+ * heartbeat age against instead of the laptop (2026-12-11 audit, C).
+ */
 async function resolveSessionId(
     apiUrl: string,
     jwt: string,
     http: AxiosInstance,
     sessionIdPrefix: string
-): Promise<string> {
+): Promise<{ sessionId: string; serverTime: number | null }> {
     const response = await http.get(`${apiUrl}/api/sessions`, {
         headers: authHeaders(jwt),
         params: { limit: 500, order: 'updatedAt' },
@@ -249,7 +266,10 @@ async function resolveSessionId(
     const sessions = Array.isArray(response.data?.sessions)
         ? (response.data.sessions as SessionListItem[])
         : []
-    return resolveSessionIdForJobCli(sessions, sessionIdPrefix)
+    return {
+        sessionId: resolveSessionIdForJobCli(sessions, sessionIdPrefix),
+        serverTime: hubInstant(response.data?.serverTime)
+    }
 }
 
 /**
@@ -262,6 +282,19 @@ export type SessionJobResolvedClient = {
     jwt: string
     sessionId: string
     jwtIssuedAtMs: number
+    /**
+     * The hub's own clock when it listed the sessions this handle resolved
+     * through (`GET /api/sessions`'s `serverTime`), or `null` on a hub that
+     * named none.
+     *
+     * It is carried here because the write routes answer no clock at all: a
+     * `PUT`/`PATCH`/`DELETE` reply is the row, or `{ok: true}`. Everything this
+     * process prints about the age of a row — `job set`, `job update`, and
+     * `job list` on a hub whose `/jobs` names no clock — is measured against
+     * this reading, never against the machine's own clock, which can be minutes
+     * off and turn "just written" into "20m ago" (2026-12-11 audit, C).
+     */
+    serverTime: number | null
 }
 
 export type SessionJobClientOptions = {
@@ -290,8 +323,8 @@ export async function resolveSessionJobClient(
     const apiUrl = resolveApiUrl(options.apiUrl)
     const accessToken = resolveAccessToken(options.accessToken)
     const jwt = await exchangeJwt(apiUrl, accessToken, http)
-    const sessionId = await resolveSessionId(apiUrl, jwt, http, options.sessionIdPrefix)
-    return { apiUrl, jwt, sessionId, jwtIssuedAtMs: Date.now() }
+    const { sessionId, serverTime } = await resolveSessionId(apiUrl, jwt, http, options.sessionIdPrefix)
+    return { apiUrl, jwt, sessionId, jwtIssuedAtMs: Date.now(), serverTime }
 }
 
 async function refreshSessionJobJwt(
@@ -333,11 +366,15 @@ function httpStatusError(
 
 /**
  * Run an authed request; on 401 re-exchange JWT (keep cached sessionId) and retry once.
+ *
+ * `handle` also gets the hub's clock the call resolved through (see
+ * [SessionJobResolvedClient.serverTime]) — the only clock the write routes'
+ * answers come with, and the one every printed age is measured against.
  */
 async function withAuthedRequest<T>(
     options: SessionJobClientOptions,
     request: (ctx: { apiUrl: string; jwt: string; sessionId: string; http: AxiosInstance }) => Promise<AuthedResponse>,
-    handle: (response: AuthedResponse, sessionId: string) => T
+    handle: (response: AuthedResponse, sessionId: string, hubServerTime: number | null) => T
 ): Promise<T> {
     const http = options.http ?? axios
     const resolved = await resolveSessionJobClient(options)
@@ -355,7 +392,7 @@ async function withAuthedRequest<T>(
         await ensureFreshJwt(resolved, options, true)
         response = await run()
     }
-    return handle(response, resolved.sessionId)
+    return handle(response, resolved.sessionId, resolved.serverTime)
 }
 
 export type SessionJobList = {
@@ -363,11 +400,13 @@ export type SessionJobList = {
     jobs: AttachedJob[]
     primary: AttachedJob | null
     /**
-     * The hub's own clock when it answered (`GET /sessions/:id/jobs`'s
-     * `serverTime`), or null on a hub of an earlier build. Every age printed
-     * about these rows is measured against *this* reading, never the machine's
-     * clock: a laptop a few minutes fast turned a dead row's heartbeat into
-     * "0s ago" and a live one into "25m ago" (2026-12-11 audit, C).
+     * The hub's own clock when it answered, or null when no hub clock is known
+     * at all. `GET /sessions/:id/jobs` names one (`serverTime`) and that answer
+     * is preferred; a hub of an earlier build names none there but still names
+     * one on the session list this call resolved through, so the resolve clock
+     * answers instead. Only when both are silent does the caller fall back to
+     * the machine's clock — a few minutes of drift turned a dead row's heartbeat
+     * into "0s ago" and a live one into "25m ago" (2026-12-11 audit, C).
      */
     serverTime: number | null
 }
@@ -382,7 +421,7 @@ export async function listSessionJobs(
             timeout: 15_000,
             validateStatus: () => true
         }),
-        (response, sessionId) => {
+        (response, sessionId, hubServerTime) => {
             if (response.status < 200 || response.status >= 300) {
                 throw httpStatusError('list jobs', response)
             }
@@ -395,16 +434,29 @@ export async function listSessionJobs(
                 sessionId,
                 jobs: Array.isArray(data?.jobs) ? data.jobs : [],
                 primary: data?.primary ?? null,
-                // An epoch is a positive finite instant; anything else is a hub
-                // that named no clock, and the caller falls back for itself.
-                serverTime: typeof data?.serverTime === 'number'
-                    && Number.isFinite(data.serverTime)
-                    && data.serverTime > 0
-                    ? data.serverTime
-                    : null
+                // The freshest hub clock available: this answer's own, else the
+                // session list this call resolved through, else nothing.
+                serverTime: hubInstant(data?.serverTime) ?? hubServerTime
             }
         }
     )
+}
+
+/**
+ * What a write answer carries: the row the hub now holds, and the hub's clock
+ * this call resolved through (see [SessionJobResolvedClient.serverTime]) —
+ * the write routes themselves answer no clock at all.
+ */
+export type SessionJobWriteResult = {
+    sessionId: string
+    job: AttachedJob
+    serverTime: number | null
+}
+
+/** What an erase answer carries: the session, and the hub's clock this call resolved through. */
+export type SessionJobClearResult = {
+    sessionId: string
+    serverTime: number | null
 }
 
 /**
@@ -419,7 +471,7 @@ export async function listSessionJobs(
  */
 export async function setSessionJob(
     options: SessionJobClientOptions & { jobKey: string; body: AttachedJobUpsert; confirmLive?: boolean }
-): Promise<{ sessionId: string; job: AttachedJob }> {
+): Promise<SessionJobWriteResult> {
     return withAuthedRequest(
         options,
         ({ apiUrl, jwt, sessionId, http }) => http.put(
@@ -431,7 +483,7 @@ export async function setSessionJob(
                 validateStatus: () => true
             }
         ),
-        (response, sessionId) => {
+        (response, sessionId, hubServerTime) => {
             if (response.status === 404) {
                 throw new SessionJobError('not_found', 'session or job not found')
             }
@@ -442,7 +494,7 @@ export async function setSessionJob(
             if (response.status < 200 || response.status >= 300 || !data?.job) {
                 throw httpStatusError('set job', response, data?.error)
             }
-            return { sessionId, job: data.job }
+            return { sessionId, job: data.job, serverTime: hubServerTime }
         }
     )
 }
@@ -459,7 +511,7 @@ export async function setSessionJob(
  */
 export async function updateSessionJob(
     options: SessionJobClientOptions & { jobKey: string; body: AttachedJobPatch; confirmLive?: boolean }
-): Promise<{ sessionId: string; job: AttachedJob }> {
+): Promise<SessionJobWriteResult> {
     return withAuthedRequest(
         options,
         ({ apiUrl, jwt, sessionId, http }) => http.patch(
@@ -471,7 +523,7 @@ export async function updateSessionJob(
                 validateStatus: () => true
             }
         ),
-        (response, sessionId) => {
+        (response, sessionId, hubServerTime) => {
             if (response.status === 404) {
                 throw new SessionJobError('not_found', 'job not found')
             }
@@ -490,7 +542,7 @@ export async function updateSessionJob(
             if (response.status < 200 || response.status >= 300 || !data?.job) {
                 throw httpStatusError('update job', response, data?.error)
             }
-            return { sessionId, job: data.job }
+            return { sessionId, job: data.job, serverTime: hubServerTime }
         }
     )
 }
@@ -545,7 +597,7 @@ function liveWriteRefusal(jobKey: string, response: AuthedResponse): SessionJobE
  */
 export async function clearSessionJob(
     options: SessionJobClientOptions & { jobKey: string; expectedRunId?: string; force?: boolean }
-): Promise<{ sessionId: string }> {
+): Promise<SessionJobClearResult> {
     return withAuthedRequest(
         options,
         ({ apiUrl, jwt, sessionId, http }) => {
@@ -564,7 +616,7 @@ export async function clearSessionJob(
                 }
             )
         },
-        (response, sessionId) => {
+        (response, sessionId, hubServerTime) => {
             if (response.status === 404) {
                 throw new SessionJobError('not_found', 'job not found')
             }
@@ -588,7 +640,7 @@ export async function clearSessionJob(
             if (response.status < 200 || response.status >= 300) {
                 throw httpStatusError('clear job', response)
             }
-            return { sessionId }
+            return { sessionId, serverTime: hubServerTime }
         }
     )
 }

@@ -74,7 +74,7 @@ describe('SessionList row delete with a running attached job', () => {
     it('names the live job in the copy, then deletes the session without touching the job', async () => {
         // 2026-12-11 audit (A): the delete used to clear the meter first, through an endpoint with no
         // liveness guard — so a live background job lost its meter and its supervisor went on PATCHing a
-        // session that no longer existed. The hub asks about the live job itself (409 + `canClearStale`),
+        // session that no longer existed. The hub asks about the live job itself (409 + the job),
         // so the row's copy warns and the delete asks once.
         const state = setup([makeSession({ id: SESSION_ID, attachedJob: runningJob('import'), attachedJobUpdatedAt: 1 })],
             { jobs: [runningJob('import')] })

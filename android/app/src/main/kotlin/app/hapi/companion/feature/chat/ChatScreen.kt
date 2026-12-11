@@ -1983,7 +1983,6 @@ internal fun SessionActionsDialogs(
             hasLiveAttachedJob = hasLiveAttachedJob,
             onConfirm = { viewModel.deleteSession(homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { actions.deleteTitle = null },
-            onClearStaleJob = { job -> viewModel.clearStaleSessionJob(job) },
             sessionId = viewModel.sessionId,
             archiveInFlight = archiving,
         )

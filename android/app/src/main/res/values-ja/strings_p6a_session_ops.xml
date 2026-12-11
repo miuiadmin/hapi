@@ -17,9 +17,6 @@
     <!-- dialog.rename.clearHint -->
     <string name="sessions_rename_clear_hint">空のまま保存するとカスタム名を削除し、自動生成のタイトルに戻ります</string>
     <!-- dialog.delete.clearMeter -->
-    <string name="sessions_delete_clear_stale">応答のないジョブの記録を削除</string>
     <!-- dialog.delete.clearMeterDetail -->
-    <string name="sessions_delete_clear_stale_detail">「%1$s」は15分以上応答していません。プロセスが終了したことを確認してください。進捗の記録だけを削除し、プロセスの停止やセッションの削除は行いません。</string>
     <!-- dialog.delete.jobChanged -->
-    <string name="sessions_delete_job_changed">ジョブの状態が変わったため記録を保持しました。もう一度「削除」で現在の状態を確認してください。</string>
 </resources>

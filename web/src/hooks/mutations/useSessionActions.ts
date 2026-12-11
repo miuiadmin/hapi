@@ -461,9 +461,10 @@ export function useSessionActions(
      * the operator's back.
      *
      * Clearing a *stale* record survives, but only where an operator asked for it and named the
-     * exact row: `DeleteSessionDialog`'s `canClearStale` path calls
+     * exact row: the restart dialog's `clearStaleSessionJob` calls
      * `POST /sessions/:id/jobs/:key/clear-stale`, which re-checks liveness and the row
-     * generation on the hub before it removes anything.
+     * generation on the hub before it removes anything. A session delete never offers it — its
+     * 409 names a live meter, which is not a record anybody may remove (2026-12-11 audit, B).
      *
      * `deleteSession` is also wired straight through as a dialog's `onConfirm`, which may hand
      * it a React event or some other object; no argument means anything, so "just delete" is

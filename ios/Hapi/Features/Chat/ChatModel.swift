@@ -167,7 +167,23 @@ final class ChatModel {
     /// list row is loaded (the header defaults to inactive before that).
     var sessionIsActive: Bool? {
         hub.sessionStore.detail(for: sessionId)?.active
-            ?? hub.sessionStore.sessions.first { $0.id == sessionId }?.active
+            ?? sessionListRow?.active
+    }
+
+    /// This session's list row as it is now (web `useSessionListJobRow`): the
+    /// chat's detail record carries no attached job, so the delete
+    /// confirmation's sentence about one has to be read from the list.
+    var sessionListRow: SessionSummary? {
+        hub.sessionStore.sessions.first { $0.id == sessionId }
+    }
+
+    /// "Busy" is the hub's answer for this row, aged on the hub's clock
+    /// (`?jobStates=true`): `live` while the deadline the hub sent has not
+    /// passed, `stale` after (a record nobody names and nothing blocks), `none`
+    /// with no running row. A row that predates the switch falls back to the
+    /// same predicate the hub used — a second caller, never a second opinion.
+    var attachedJobIsLive: Bool {
+        sessionListRow?.hasLiveAttachedJob(nowMs: hub.sessionStore.hubClock.now()) == true
     }
 
     // MARK: Wiring

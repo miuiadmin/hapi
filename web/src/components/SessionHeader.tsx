@@ -404,9 +404,8 @@ export function SessionHeader(props: {
 
     const handleDelete = async () => {
         // Let the dialog see the error it knows how to answer: a 409
-        // `attached_job_running` carries the job and `canClearStale`, and
-        // flattening it into a plain `Error` here made the clear path
-        // unreachable and the copy generic (2026-12-11 audit).
+        // `attached_job_running` carries the job, and flattening it into a plain
+        // `Error` here made the copy generic (2026-12-11 audit).
         await deleteSession()
         // The conversation first; only once it is gone does the bot that lived in it go with it.
         await botHomeChat.archiveBotAfterRemoval()
@@ -823,7 +822,6 @@ export function SessionHeader(props: {
             />
 
             <DeleteSessionDialog
-                api={api}
                 isOpen={deleteOpen}
                 sessionId={session.id}
                 onClose={() => setDeleteOpen(false)}

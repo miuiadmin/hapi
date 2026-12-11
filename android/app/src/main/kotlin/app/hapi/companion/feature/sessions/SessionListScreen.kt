@@ -1094,7 +1094,6 @@ fun SessionListScreen(
             hasLiveAttachedJob = hasLiveAttachedJob,
             onConfirm = { viewModel.deleteSession(target.id, homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { deleteRow = null },
-            onClearStaleJob = { job -> viewModel.clearStaleSessionJob(target.id, job) },
             sessionId = target.id,
             archiveInFlight = archiving,
         )

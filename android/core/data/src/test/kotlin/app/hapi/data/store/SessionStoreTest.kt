@@ -659,7 +659,8 @@ class SessionStoreTest {
     fun `a hub that names no verdict licenses no erase, and its 409 says what it refuses over`() = runStoreTest { store, server ->
         // An earlier hub sends neither `primaryState` nor `serverTime`: silence is not a stale
         // verdict, so nothing is pre-cleared. The session DELETE is attempted, and the hub's own
-        // 409 (`canClearStale`) is what hands the clearing to the operator.
+        // 409 names the job it refuses over (`canClearStale` here is that old hub's field: this
+        // build's routes never send it — 2026-12-11 audit, B).
         server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
         store.refresh()
         server.enqueueJson("""{"jobs":[$staleJobJson],"primary":$staleJobJson}""")

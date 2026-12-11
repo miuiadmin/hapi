@@ -2109,16 +2109,20 @@ export function createSessionsRoutes(
         // (`sessionCache.deleteSession` → `getPrimaryLiveRunning`). Asking the raw row
         // here refused a delete the layer below performs — up to sixteen minutes of "a
         // job is running" for a job that is not (2026-12-11 audit, I-8).
+        //
+        // No `canClearStale` in this body: the read above keeps a reporting row over a
+        // stopped one, so `job` is live and there is no zombie meter to clear — the
+        // field could only ever have said `false`, and a client that read `true` as
+        // "clear that record and retry" had a branch no hub can reach (2026-12-11
+        // audit, B). "Is there a leftover at all?" is `GET /sessions/:id/jobs`'s
+        // `primaryState`, answered from the whole projection — this route would need a
+        // second store read per refusal to answer it, and that is the cost the field's
+        // removal avoids.
         const job = engine.getPrimaryLiveAttachedJob(sessionResult.sessionId)
         if (job) {
             return c.json({
                 code: 'attached_job_running',
                 job,
-                // A row that got in the way here is live by the read above, so there is
-                // no zombie meter to clear; the field stays in the body because the web
-                // and Android dialogs read it (`canClearStale === true` offers the clear,
-                // anything else says "a live meter is running" — 2026-12-11 audit, I-8).
-                canClearStale: isAttachedJobStale(job),
                 error: 'Cannot delete a session while an attached job is running. Complete or clear it first.'
             }, 409)
         }
@@ -2134,7 +2138,7 @@ export function createSessionsRoutes(
             if (message.includes('attached job')) {
                 const liveJob = engine.getPrimaryLiveAttachedJob(sessionResult.sessionId)
                 return c.json(liveJob
-                    ? { code: 'attached_job_running', job: liveJob, canClearStale: isAttachedJobStale(liveJob), error: message }
+                    ? { code: 'attached_job_running', job: liveJob, error: message }
                     : { code: 'attached_job_running', error: message }, 409)
             }
             // Map lifecycle conflicts to 409 (active race)
@@ -2523,16 +2527,17 @@ export function createSessionsRoutes(
      * The 409 body for a write to a live meter.
      *
      * Deliberately the same shape as the `DELETE` route's refusal (`code`, `job`,
-     * `canClearStale`, `error`): a client that already knows how to read "the job
-     * you asked about is still running" reads this one too. `canClearStale:
-     * false` because the row is alive — there is no zombie record being offered,
-     * the operator has to stop the work (or say `confirm=live`).
+     * `error`): a client that already knows how to read "the job you asked about
+     * is still running" reads this one too. It carries no `canClearStale`: the row
+     * is alive, so there is no zombie record being offered and the field could only
+     * ever say `false` (2026-12-11 audit, B). The operator has to stop the work (or
+     * say `confirm=live`).
      */
     function attachedJobLiveWriteRefusal(
         job: import('@hapi/protocol').AttachedJob,
         error: string
-    ): { code: 'attached_job_running'; job: import('@hapi/protocol').AttachedJob; canClearStale: false; error: string } {
-        return { code: 'attached_job_running', job, canClearStale: false, error }
+    ): { code: 'attached_job_running'; job: import('@hapi/protocol').AttachedJob; error: string } {
+        return { code: 'attached_job_running', job, error }
     }
 
     function resolveJobOwnerSession(
@@ -2816,13 +2821,14 @@ export function createSessionsRoutes(
                 namedByCaller(expectedRunId, confirmedLive)
             ))
             // The body `DeleteSessionDialog` and the Android dialog already read:
-            // `code` names a live attached job, `job` lets the copy name the meter,
-            // and `canClearStale: false` says there is no zombie record to clear —
-            // the row is alive, so the operator is looking at work, not at a leftover.
+            // `code` names a live attached job and `job` lets the copy name the meter.
+            // No `canClearStale`: the row is alive, so there is no zombie record to
+            // offer — the operator is looking at work, not at a leftover, and a field
+            // that could only ever be `false` invited a branch no hub reaches
+            // (2026-12-11 audit, B).
             return c.json({
                 code: 'attached_job_running',
                 job: result.job,
-                canClearStale: false,
                 error: 'Cannot delete an attached job that is still running. Confirm with confirm=live, or stop it first.'
             }, 409)
         }

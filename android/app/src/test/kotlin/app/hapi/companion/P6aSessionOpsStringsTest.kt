@@ -24,15 +24,14 @@ class P6aSessionOpsStringsTest {
         "sessions_rename_lock_title" to "dialog.rename.lockTitle",
         "sessions_rename_unlock_title" to "dialog.rename.unlockTitle",
         "sessions_rename_clear_hint" to "dialog.rename.clearHint",
-        "sessions_delete_clear_stale" to "dialog.delete.clearMeter",
-        "sessions_delete_clear_stale_detail" to "dialog.delete.clearMeterDetail",
-        "sessions_delete_job_changed" to "dialog.delete.jobChanged",
     )
 
-    /** Their placeholders: one positional each, as Android writes the web's `{job}`. */
-    private val placeholders = mapOf(
-        "sessions_delete_clear_stale_detail" to "%1\\\$s",
-    )
+    /**
+     * No placeholders: the delete dialog's stale-job sentences are gone with the
+     * `canClearStale` branch they belonged to — the hub's delete refusal names a
+     * *live* meter, which is not a record to remove (2026-12-11 audit, B).
+     */
+    private val placeholders = emptyMap<String, String>()
 
     private val resDir: File by lazy {
         var dir = File(System.getProperty("user.dir") ?: ".")

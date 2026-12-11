@@ -2394,17 +2394,6 @@ class SessionListViewModel(
     }
 
     /**
-     * `POST /sessions/:id/jobs/:jobKey/clear-stale` — suspending so the delete
-     * dialog's second confirmation stays open until the hub answers (web
-     * `DeleteSessionDialog`'s `clearStaleSessionJob`); its 409 `job_changed`
-     * and every other refusal are the dialog's to say. The row's meter goes
-     * with the hub's SSE `attachedJob` patch.
-     */
-    suspend fun clearStaleSessionJob(sessionId: String, job: AttachedJob) {
-        runOnScope(scope) { sessionStore.clearStaleSessionJob(sessionId, job) }
-    }
-
-    /**
      * `POST /sessions/:id/title-suggestion` — suspending (the rename dialog
      * awaits it inline); failures propagate to the caller's catch → dialog error.
      */

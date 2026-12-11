@@ -67,6 +67,79 @@ struct SessionListStoreTests {
         #expect(store.sessions.map(\.id) == ["s1"])
     }
 
+    // MARK: - Job verdict (`?jobStates=true`)
+
+    /// The list read opts into the hub's verdict and samples the hub's clock —
+    /// the clock the rows' `attachedJobLiveUntil` deadlines are measured on.
+    /// Without the sample every job predicate would fall back to the device's
+    /// wall clock (2026-12-11 audit, A).
+    @Test func refreshAsksForTheJobVerdictAndSamplesTheHubClock() async throws {
+        let (performer, store) = try makeStore()
+        await performer.enqueue(json: try jobVerdictResponseJSON(hubNow: 1_700_000_000_000))
+        try await store.refresh()
+
+        let query = await performer.requests.last?.url?.query ?? ""
+        #expect(query.contains("jobStates=true"), "the list read must opt in: \(query)")
+        #expect(store.hubClock.sample?.hubMs == 1_700_000_000_000)
+
+        let row = try #require(store.sessions.first)
+        #expect(row.attachedJobState == .live)
+        #expect(row.attachedJobLiveUntil == 1_700_000_000_000)
+        // The deadline is exclusive: at it the row is still work in progress.
+        #expect(row.jobState(nowMs: 1_700_000_000_000) == .live)
+        #expect(row.jobState(nowMs: 1_700_000_000_001) == .stale)
+    }
+
+    /// Both keys survive every rebuild path the store owns: a full `Session`
+    /// event, and a patch that leaves the projection alone. A patch that
+    /// *replaces* the projection drops the verdict with it.
+    @Test func theJobVerdictSurvivesTheRebuildPaths() async throws {
+        let (performer, store) = try makeStore()
+        await performer.enqueue(json: try jobVerdictResponseJSON(hubNow: 1_700_000_000_000))
+        try await store.refresh()
+
+        store.applySessionEvent(try sessionUpdatedEvent(
+            "verdict",
+            dataJSON: fullSessionJSON(storeSession("verdict", updatedAt: 5_000))
+        ))
+        let afterFull = try #require(store.sessions.first)
+        #expect(afterFull.attachedJobState == .live, "a full session event must keep the verdict")
+        #expect(afterFull.attachedJobLiveUntil == 1_700_000_000_000)
+
+        store.applySessionEvent(try sessionUpdatedEvent("verdict", dataJSON: #"{"thinking":true}"#))
+        let afterPatch = try #require(store.sessions.first)
+        #expect(afterPatch.thinking)
+        #expect(afterPatch.attachedJobState == .live, "a patch that keeps the projection keeps the verdict")
+
+        store.applySessionEvent(try sessionUpdatedEvent(
+            "verdict",
+            dataJSON: #"{"attachedJob":{"version":8,"value":null}}"#
+        ))
+        let afterJobPatch = try #require(store.sessions.first)
+        #expect(afterJobPatch.attachedJobState == nil, "a replaced projection drops the verdict with it")
+        #expect(afterJobPatch.attachedJobLiveUntil == nil)
+        #expect(afterJobPatch.jobState(nowMs: 1_700_000_000_000) == AttachedJobPrimaryState.none)
+    }
+
+    /// A row as `?jobStates=true` renders it, plus the envelope's `serverTime`.
+    private func jobVerdictResponseJSON(hubNow: Int) throws -> String {
+        let job = """
+            {"key":"build","label":"build the docs","status":"running","runId":"run-1",\
+            "heartbeatAt":\(hubNow - AttachedJob.staleAfterMs),\
+            "latestRunningHeartbeatAt":\(hubNow - AttachedJob.staleAfterMs),\
+            "startedAt":\(hubNow - 60_000),"updatedAt":\(hubNow - AttachedJob.staleAfterMs)}
+            """
+        let row = """
+            {"id":"verdict","active":false,"thinking":false,"activeAt":0,"updatedAt":0,\
+            "metadataVersion":0,"agentStateVersion":0,"todosUpdatedAt":0,\
+            "pendingRequestsCount":0,"pendingRequestKinds":[],"pendingRequests":[],\
+            "backgroundTaskCount":0,"futureScheduledMessageCount":0,\
+            "attachedJob":\(job),"attachedJobUpdatedAt":7,\
+            "attachedJobState":"live","attachedJobLiveUntil":\(hubNow)}
+            """
+        return "{\"sessions\":[\(row)],\"serverTime\":\(hubNow)}"
+    }
+
     // MARK: - Event: full session
 
     @Test func fullSessionEventReplacesTheDetailAndUpsertsTheSummary() async throws {

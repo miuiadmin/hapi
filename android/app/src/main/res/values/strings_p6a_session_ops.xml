@@ -17,9 +17,6 @@
     <!-- dialog.rename.clearHint -->
     <string name="sessions_rename_clear_hint">Save empty to drop the custom name and restore the auto-generated title</string>
     <!-- dialog.delete.clearMeter -->
-    <string name="sessions_delete_clear_stale">Remove stale job record</string>
     <!-- dialog.delete.clearMeterDetail -->
-    <string name="sessions_delete_clear_stale_detail">“%1$s” has not reported for over 15 minutes. Confirm the process has ended first. Removing its meter does not stop the process or delete the session.</string>
     <!-- dialog.delete.jobChanged -->
-    <string name="sessions_delete_job_changed">The job changed and its record was kept. Try Delete again to check its current status.</string>
 </resources>

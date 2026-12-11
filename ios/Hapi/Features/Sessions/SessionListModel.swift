@@ -32,17 +32,10 @@ extension SessionSummary {
     /// A running *row* for display (tiann/hapi#1404; web `hasRunningAttachedJob`):
     /// the meter chip and the list lenses keep it visible even after its
     /// supervisor stopped reporting. Not the "busy" answer — that is
-    /// [`hasLiveAttachedJob(nowMs:)`], the one predicate the hub and the delete
-    /// confirmations share.
+    /// `jobState(nowMs:)` (`HapiProtocol.SessionSummary.hasLiveAttachedJob`),
+    /// the one predicate the hub and the delete confirmations share.
     var runningAttachedJob: AttachedJob? {
         attachedJob?.isRunning == true ? attachedJob : nil
-    }
-
-    /// Work in progress: a running job whose supervisor is still reporting
-    /// (web `hasInProgressJobSession` over `isAttachedJobLive`). A `running`
-    /// row past the stale window is a leftover the hub cascades over.
-    func hasLiveAttachedJob(nowMs: Int) -> Bool {
-        attachedJob?.isLiveForSection(nowMs: nowMs) == true
     }
 }
 
@@ -66,16 +59,20 @@ enum SessionPresence: Equatable {
     case stalled
 
     init(summary: SessionSummary, nowMs: Int) {
+        // The hub's own verdict, aged on the hub's clock (`?jobStates=true`):
+        // `live` work, a `stale` record, or no running row at all. A row that
+        // carries no verdict falls back to the same predicate the hub used.
+        let job = summary.jobState(nowMs: nowMs)
         // Same precedence as web: background-only before an attached job.
         if summary.active && !summary.thinking && summary.backgroundTaskCount > 0 {
             self = .background
-        } else if (summary.active && summary.thinking) || summary.hasLiveAttachedJob(nowMs: nowMs) {
+        } else if (summary.active && summary.thinking) || job == .live {
             self = .working
         } else if summary.active {
             // Connected: the agent owns the mark, and a leftover meter says its
             // own piece on the row's amber line instead of the badge.
             self = .waiting
-        } else if summary.runningAttachedJob != nil {
+        } else if job == .stale {
             // Gone, but its meter is still on the row: a record, not work.
             self = .stalled
         } else {
@@ -244,6 +241,21 @@ final class SessionListModel {
     }
 
     // MARK: - Derived state
+
+    /// The hub's clock, advanced by measured elapsed time since the last
+    /// `serverTime` sample. Every job predicate (presence badge, stale-record
+    /// menu gate, delete confirmations) is evaluated on it: heartbeat instants
+    /// belong to the hub, and a device a few minutes off must not age a live
+    /// meter into a record — or keep a dead one pulsing.
+    ///
+    /// Falls back to the device's wall clock until the first sample (hubs older
+    /// than v29.258 send no `serverTime` at all).
+    var hubNowMs: Int { hubClock.now() }
+
+    /// The sample the job predicates are evaluated on, for views that tick
+    /// their own clock (`TimelineView`): reading it at each tick keeps elapsed
+    /// time measured rather than compared against the device's wall clock.
+    var hubClock: HubClock { sessionStore.hubClock }
 
     /// True once either the snapshot or a refresh produced a list.
     var hasLoaded: Bool {

@@ -2034,13 +2034,13 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     const liveAttachedJob = sessionJobState(session, hubClock?.now() ?? Date.now()) === 'live'
     const handleDelete = async () => {
         // The dialog answers a 409 `attached_job_running` by name; a plain
-        // `Error` here would hide the job and its `canClearStale`.
+        // `Error` here would hide the job the refusal carries.
         await deleteSession()
         await botHomeChat.archiveBotAfterRemoval()
     }
     return (
         <Suspense fallback={null}>
-            <DeleteSessionDialog isOpen api={api} sessionId={session.id} onClose={onClose}
+            <DeleteSessionDialog isOpen sessionId={session.id} onClose={onClose}
                 description={`${t('dialog.delete.description', { name: getSessionTitle(session) })}${liveAttachedJob
                     ? ` ${t('dialog.delete.attachedJob')}`
                     : ''}${botHomeChat.deleteWarning

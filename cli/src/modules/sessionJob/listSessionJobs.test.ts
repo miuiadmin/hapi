@@ -16,12 +16,13 @@ const jobJson = {
  * session-list round trip and the JWT exchange, so one call is one HTTP request and
  * the assertions read the answer, not the plumbing.
  */
-function hubAnswering(data: unknown, status = 200) {
+function hubAnswering(data: unknown, status = 200, resolvedServerTime: number | null = null) {
     const resolved = {
         apiUrl: 'https://hub.example',
         jwt: 'jwt',
         sessionId: 'sid-1',
-        jwtIssuedAtMs: Date.now()
+        jwtIssuedAtMs: Date.now(),
+        serverTime: resolvedServerTime
     }
     const http = {
         get: vi.fn(async () => ({ status, data })),
@@ -49,9 +50,27 @@ describe('listSessionJobs clock sample (2026-12-11 audit, C)', () => {
         expect(hub.http.get).toHaveBeenCalledTimes(1)
     })
 
-    it('reports null when an earlier hub names no clock', async () => {
+    it('reports null when no hub anywhere names a clock', async () => {
         const hub = hubAnswering({ jobs: [jobJson], primary: jobJson })
         expect((await hub.run()).serverTime).toBeNull()
+    })
+
+    it("falls back to the clock the session list named when /jobs names none", async () => {
+        // An earlier hub answers `/jobs` without `serverTime` but has always named one on
+        // `GET /api/sessions` — the reading this call resolved through. The laptop is the
+        // last resort, not the first (2026-12-11 audit, C).
+        const resolveClock = 1_700_000_000_000
+        const hub = hubAnswering({ jobs: [jobJson], primary: jobJson }, 200, resolveClock)
+        expect((await hub.run()).serverTime).toBe(resolveClock)
+    })
+
+    it('prefers the clock of the answer it is printing over the resolve clock', async () => {
+        const hub = hubAnswering(
+            { jobs: [jobJson], primary: jobJson, serverTime: 1_700_000_123_456 },
+            200,
+            1_700_000_000_000
+        )
+        expect((await hub.run()).serverTime).toBe(1_700_000_123_456)
     })
 
     it('reports null for a serverTime that is not an instant', async () => {

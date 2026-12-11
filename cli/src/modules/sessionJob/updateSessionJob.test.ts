@@ -6,7 +6,8 @@ import {
     exitCodeForSessionJobError,
     formatSessionJobLiveWriteHint,
     setSessionJob,
-    updateSessionJob
+    updateSessionJob,
+    type SessionJobResolvedClient
 } from './sessionJob'
 
 type MockResponse = { status: number; data: unknown }
@@ -17,11 +18,12 @@ type MockResponse = { status: number; data: unknown }
  * one call is one HTTP request — the request the assertions read).
  */
 function createHttp(reply: MockResponse) {
-    const resolved = {
+    const resolved: SessionJobResolvedClient = {
         apiUrl: 'https://hub.example',
         jwt: 'jwt',
         sessionId: 'sid-1',
-        jwtIssuedAtMs: Date.now()
+        jwtIssuedAtMs: Date.now(),
+        serverTime: 1_700_000_000_000
     }
     const http = {
         patch: vi.fn(async (_url: string, _body?: unknown, _config?: unknown) => reply),
@@ -33,6 +35,7 @@ function createHttp(reply: MockResponse) {
     const client = http as unknown as AxiosInstance
     return {
         http,
+        resolved,
         runUpdate: (extra: { confirmLive?: boolean; body?: AttachedJobPatch } = {}) => updateSessionJob({
             sessionIdPrefix: 'sid',
             resolved,
@@ -132,6 +135,24 @@ describe('setSessionJob and the same guard on the upsert', () => {
         const error = (await hub.runSet().catch((caught: unknown) => caught)) as SessionJobError
         expect(error.code).toBe('attached_job_live')
         expect(exitCodeForSessionJobError(error)).toBe(7)
+    })
+})
+
+describe('the clock a write answer comes with (2026-12-11 audit, C)', () => {
+    it('carries the hub clock the session list resolved through, for both routes', async () => {
+        const ok = { status: 200, data: { job: { key: 'import', label: 'x', status: 'failed', heartbeatAt: 1, startedAt: 1, updatedAt: 1 } } }
+        const hub = createHttp(ok)
+        // `resolved.serverTime` is the reading `GET /api/sessions` named while this handle was
+        // built: a PUT/PATCH answer has no clock of its own, and the printed age of the row it
+        // returns is measured against this one, never the laptop's.
+        expect((await hub.runUpdate()).serverTime).toBe(1_700_000_000_000)
+        expect((await hub.runSet()).serverTime).toBe(1_700_000_000_000)
+    })
+
+    it('carries null when the resolve named no clock, so the caller falls back knowingly', async () => {
+        const hub = createHttp({ status: 200, data: { job: { key: 'import', label: 'x', status: 'failed', heartbeatAt: 1, startedAt: 1, updatedAt: 1 } } })
+        hub.resolved.serverTime = null
+        expect((await hub.runUpdate()).serverTime).toBeNull()
     })
 })
 

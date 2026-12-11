@@ -14,7 +14,8 @@ function createHttp(clear: MockResponse) {
         apiUrl: 'https://hub.example',
         jwt: 'jwt',
         sessionId: 'sid-1',
-        jwtIssuedAtMs: Date.now()
+        jwtIssuedAtMs: Date.now(),
+        serverTime: 1_700_000_000_000
     }
     const http = {
         delete: vi.fn(async (_url: string, _config?: unknown) => clear),
@@ -99,6 +100,14 @@ describe('clearSessionJob', () => {
         const refusal = (await hub.run().catch((caught: unknown) => caught)) as SessionJobError
         expect(refusal.code).toBe('not_found')
         expect(exitCodeForSessionJobError(refusal)).toBe(4)
+    })
+
+    it('carries the hub clock the session list resolved through, though it prints no age', async () => {
+        // The erase answers `{ok: true}` and this command ages nothing, but the clock travels
+        // with every job answer so no future line has to reach for the laptop's (2026-12-11
+        // audit, C).
+        const hub = createHttp({ status: 200, data: { ok: true } })
+        expect((await hub.run()).serverTime).toBe(1_700_000_000_000)
     })
 
     it('says what a live refusal means and what the operator can do', () => {

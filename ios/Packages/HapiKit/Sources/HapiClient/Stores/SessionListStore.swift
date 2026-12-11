@@ -56,6 +56,21 @@ public protocol SessionListStoring: AnyObject {
         jobKey: String,
         observation: SessionJobObservation
     ) async throws
+
+    /// The hub's clock, sampled from the last response that carried
+    /// `serverTime` (`?jobStates=true` list reads, `/jobs` reads).
+    ///
+    /// Heartbeat instants belong to the hub: every job predicate a view or a
+    /// model evaluates must be handed `hubClock.now()`, never `Date()`. Without
+    /// a sample it answers with the device's wall clock — the pre-v29.256
+    /// behaviour, kept only for hubs that never send `serverTime`.
+    var hubClock: HubClock { get }
+}
+
+extension SessionListStoring {
+    /// Stores that never see a response (test doubles, offline fakes) answer
+    /// with the device clock — the documented fallback.
+    public var hubClock: HubClock { HubClock() }
 }
 
 /// Session list + detail cache for one hub, fed by the global SSE pipe
@@ -101,6 +116,13 @@ public final class SessionListStore: SessionListStoring {
     /// applied event does not necessarily move it — tests (and diff-averse
     /// UI) can use it where the reference asserts object identity.
     public private(set) var listRevision = 0
+
+    /// The hub's clock, sampled from every response that carries `serverTime`.
+    /// Job predicates (`SessionSummary.jobState(nowMs:)`) are evaluated on it,
+    /// never on `Date()`: a device a few minutes off must not age a live meter
+    /// into a record. Observing here (rather than in each view) keeps one
+    /// sample for the whole app.
+    public private(set) var hubClock = HubClock()
 
     /// Fired with the session id when a `session-updated` patch carries
     /// `scratchlistUpdatedAt` — a bare refetch trigger for that session's
@@ -180,20 +202,33 @@ public final class SessionListStore: SessionListStoring {
     public func refresh() async throws {
         refreshGeneration += 1
         let generation = refreshGeneration
-        let list = try await api.listSessions()
+        // Sample order = request start, so a response to an older in-flight
+        // request cannot overwrite a newer clock observation.
+        let clockOrder = hubClock.beginSample()
+        // `jobStates=true`: the row's busy/clearable answer is the hub's, not
+        // one this client re-derives from the raw projection with its own clock
+        // (2026-12-11 audit, A). A hub that predates the switch ignores the
+        // unknown query, and those rows fall back to the shared predicate.
+        let response = try await api.listSessionsResponse(jobStates: true)
         // A later-started refresh already applied fresher server truth.
         guard generation > lastAppliedRefresh else { return }
         lastAppliedRefresh = generation
+        if let serverTime = response.serverTime {
+            hubClock.observe(hubMs: serverTime, order: clockOrder)
+        }
         // A user-input SSE patch can overtake an in-flight REST snapshot.
         let cachedRows = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
-        let reconciled = list.map { row in
+        let reconciled = response.sessions.map { row in
             var next = row
             next.contentRevision = [cachedRows[row.id]?.contentRevision, row.contentRevision].compactMap { $0 }.max()
             next.readState = SessionReadState.merge(cachedRows[row.id]?.readState, row.readState)
             if let cached = cachedRows[row.id]?.lastUserMessageAt, cached > (row.lastUserMessageAt ?? Int.min) {
                 next.lastUserMessageAt = cached
             }
-            return next
+            // A newer SSE job projection survives the slower read, and the
+            // verdict that came with the read is dropped with the projection it
+            // no longer describes.
+            return SummaryPatching.reconcileAttachedJob(next, cached: cachedRows[row.id])
         }
         setSessions(sortSessionSummaries(reconciled))
     }
@@ -346,7 +381,14 @@ public final class SessionListStore: SessionListStoring {
     }
 
     public func sessionJobs(sessionId: String) async throws -> SessionJobsResponse {
-        try await api.sessionJobs(id: sessionId)
+        let clockOrder = hubClock.beginSample()
+        let response = try await api.sessionJobs(id: sessionId)
+        // The answer carries the hub's clock: the same sample every other read
+        // uses, so "how old is this heartbeat" is answered on one clock.
+        if let serverTime = response.serverTime {
+            hubClock.observe(hubMs: serverTime, order: clockOrder)
+        }
+        return response
     }
 
     public func clearStaleSessionJob(
@@ -422,18 +464,10 @@ public final class SessionListStore: SessionListStoring {
     private func upsertSummary(_ session: Session) {
         var list = sessions
         let index = list.firstIndex { $0.id == session.id }
-        let existing = index.map { list[$0] }
         // The projection cannot derive the hub-computed scheduled-message
-        // fields or the attached job — carry them over from the previous row
-        // (web `upsertSessionSummary`).
-        var summary = SummaryPatching.toSessionSummary(session)
-        summary.futureScheduledMessageCount = existing?.futureScheduledMessageCount ?? 0
-        summary.nextScheduledAt = existing?.nextScheduledAt
-        summary.attachedJob = existing?.attachedJob
-        summary.attachedJobUpdatedAt = existing?.attachedJobUpdatedAt
-        summary.contentRevision = [existing?.contentRevision, session.contentRevision].compactMap { $0 }.max()
-        summary.readState = SessionReadState.merge(existing?.readState, session.readState)
-        summary.lastUserMessageAt = session.lastUserMessageAt.map { max(existing?.lastUserMessageAt ?? 0, $0) } ?? existing?.lastUserMessageAt
+        // fields, the attached job, or the verdict beside it — carry them over
+        // from the previous row (web `upsertSessionSummary`).
+        let summary = SummaryPatching.upsertSessionSummary(session, existing: index.map { list[$0] })
         if let index {
             list[index] = summary
         } else {

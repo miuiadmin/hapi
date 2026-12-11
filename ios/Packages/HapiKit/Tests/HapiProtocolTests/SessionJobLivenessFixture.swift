@@ -77,12 +77,14 @@ enum SessionJobLivenessFixture {
         try JSONDecoder().decode(Document.self, from: Data(contentsOf: url))
     }
 
-    /// The word the hub sends for a row, derived exactly as
-    /// `attachedJobPrimaryState` derives it: only a `running` row can be
-    /// `live` or `stale`, and everything else is `none`.
+    /// The word the hub sends for a row (`attachedJobPrimaryState`).
+    ///
+    /// This is a *caller* of `AttachedJob.primaryState(nowMs:)`, not a second
+    /// implementation of it: the derivation lives in `HapiProtocol` so the app,
+    /// the list verdict (`SessionSummary.jobState(nowMs:)`) and this verifier
+    /// cannot drift apart (2026-12-11 audit, A).
     static func primaryState(of job: AttachedJob?, nowMs: Int) -> String {
-        guard let job, job.isRunning else { return "none" }
-        return job.isLiveForSection(nowMs: nowMs) ? "live" : "stale"
+        (job?.primaryState(nowMs: nowMs) ?? .none).rawValue
     }
 
     /// Every disagreement, in words. Empty means the two ports agree.

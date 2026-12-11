@@ -1118,13 +1118,15 @@ class HapiApi internal constructor(
 
     /**
      * `POST /api/sessions/:id/jobs/:jobKey/clear-stale` (web
-     * `clearStaleSessionJob`): removes the record of a job the hub said may go
-     * (`DELETE /sessions/:id` 409 `canClearStale`), echoing the generation and
-     * heartbeat of the exact job the operator confirmed — the hub answers 409
-     * `job_changed` when the record moved under the confirmation, and an older
-     * hub without the route never sees this as an unconditional clear. The
-     * process itself is not stopped; the row's meter goes via the SSE
-     * `attachedJob` patch the hub emits.
+     * `clearStaleSessionJob`): removes the record of a job the hub said is a
+     * leftover — `GET /sessions/:id/jobs`'s `primaryState: "stale"`, or a meter
+     * the restart plan named — echoing the generation and heartbeat of the exact
+     * job the operator confirmed. The hub answers 409 `job_changed` when the
+     * record moved under the confirmation, and an older hub without the route
+     * never sees this as an unconditional clear. A session delete's 409 names a
+     * *live* meter instead, which is not this: nothing is cleared on that path
+     * (2026-12-11 audit, B). The process itself is not stopped; the row's meter
+     * goes via the SSE `attachedJob` patch the hub emits.
      */
     suspend fun clearStaleSessionJob(sessionId: String, job: AttachedJob) {
         request<Unit>(

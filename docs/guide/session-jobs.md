@@ -340,7 +340,7 @@ Requires HAPI 0.34.5 or newer on both the hub and the CLI. Run `hapi --version` 
 | `PUT` | `/api/sessions/:id/jobs/:jobKey?confirm=live` | Upsert (`AttachedJobUpsert`; optional `startedAt`, `runId`). A **terminal** `status` over a live row is kept: 409 `attached_job_running` unless the body carries that row's own `runId` or the request adds `?confirm=live` |
 | `PATCH` | `/api/sessions/:id/jobs/:jobKey?confirm=live` | Progress/heartbeat (`AttachedJobPatch`; **no** `startedAt`; optional `expectedRunId`). A **terminal** `status` over a live row is kept the same way — naming the current `expectedRunId` is the supervisor's own write and passes |
 | `POST` | `/api/sessions/:id/jobs/:jobKey/clear-stale` | Remove one stale record. Body is the row as shown: `{startedAt, heartbeatAt, runId?}`. 409 `job_changed` when the row moved, is not `running`, or is still live |
-| `DELETE` | `/api/sessions/:id/jobs/:jobKey?expectedRunId=` | Clear (optional fence; 409 on run mismatch). A row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` (15 min) is kept: 409 `attached_job_running` with the row and `canClearStale: false`, unless you add `?confirm=live`. A zombie row (heartbeat stopped, status still `running`) is removed |
+| `DELETE` | `/api/sessions/:id/jobs/:jobKey?expectedRunId=` | Clear (optional fence; 409 on run mismatch). A row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` (15 min) is kept: 409 `attached_job_running` with the row, unless you add `?confirm=live`. A zombie row (heartbeat stopped, status still `running`) is removed |
 
 ### Live or stale
 
@@ -371,21 +371,28 @@ questions, and so must a client:
 The same question, asked by the write routes:
 
 - `DELETE /api/sessions/:id` — while a **live** job holds the session: `409 {code:
-  'attached_job_running', job, canClearStale: false, error}`. A zombie row does not hold it: the
-  delete cascades the record. (The CLI reports the same refusal as `attached_job_live`, and the
-  audit notes use that name; the wire code is and stays `attached_job_running` — Android and web
-  match on it, so it is not renamed.)
-- `DELETE /api/sessions/:id/jobs/:jobKey` — same 409 for a live row (`canClearStale: false`,
-  `?confirm=live` to erase it anyway), plain `{ok: true}` for a zombie row. `canClearStale: true`
-  can only come from an older hub that still asked raw status; a current hub never offers to
-  clear a row that is live.
+  'attached_job_running', job, error}`. A zombie row does not hold it: the delete cascades the
+  record. (The CLI reports the same refusal as `attached_job_live`, and the audit notes use that
+  name; the wire code is and stays `attached_job_running` — Android and web match on it, so it is
+  not renamed.)
+- `DELETE /api/sessions/:id/jobs/:jobKey` — same 409 for a live row (`?confirm=live` to erase it
+  anyway), plain `{ok: true}` for a zombie row.
 - `PATCH`/`PUT` `/api/sessions/:id/jobs/:jobKey` — the same 409 for a *status* write onto a live
   row (`completed`/`failed`; a heartbeat or progress patch is never refused). Naming the row's own
   generation (`expectedRunId` on `PATCH`, the same `runId` on `PUT`) is what a supervisor does, and
   it passes; `?confirm=live` is the operator's way through. `409 run_mismatch` is the *other* 409:
   the key was reused and the generation moved — not a live refusal.
-- `POST …/clear-stale` — the only route that removes a stale record, and only while the row still
-  matches what the operator confirmed (`409 job_changed`).
+
+These refusals carry no `canClearStale`. The row they name is live by the read that produced them
+(the primary selection keeps a reporting row over a stopped one), so a "you may clear that record"
+flag there could only ever be `false` — a client branch that read `true` as "clear it and retry"
+could never run, and the dialogs' second prompts were dead code. Whether the session has a leftover
+at all is `primaryState` above, answered from the whole projection; making a delete route answer it
+would cost a second store read on every refusal. A pre-audit hub still sends the field for a zombie
+that held it; clients read the refusal and ignore it.
+
+`POST …/clear-stale` is the only route that removes a stale record, and only while the row still
+matches what the operator confirmed (`409 job_changed`).
 
 The primary running job is also enriched onto `GET /api/sessions` as `attachedJob` and pushed on
 `session-updated` SSE patches. That projection carries `latestRunningHeartbeatAt` (the newest

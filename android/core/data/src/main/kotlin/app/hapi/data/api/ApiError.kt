@@ -125,13 +125,17 @@ fun isLiveAttachedJobRefusal(error: Throwable): Boolean {
 
 /**
  * What a 409 `attached_job_running` says of the job that kept the session from
- * being deleted (web `DeleteSessionDialog`'s `conflict`): the [job] itself, and
- * whether the hub would let the operator remove its record — [canClearStale]
- * is `true` only for a job that has not reported for the stale window
- * (`canClearStale: isAttachedJobStale(job)`), and then the dialog asks a
- * second time before `POST /sessions/:id/jobs/:key/clear-stale`.
+ * being deleted (web `DeleteSessionDialog`'s `conflict`): the [job] itself.
+ *
+ * It carries no "may clear" flag any more. The hub's delete routes refuse over a
+ * row that is **live** by the read that produced the refusal, so a
+ * `canClearStale` there could only ever say `false`, and a client branch that read
+ * `true` as "clear that record and retry" could never run (2026-12-11 audit, B).
+ * "Does this session have a stale record at all?" is `GET /sessions/:id/jobs`'s
+ * `primaryState`, and a record the restart plan named is removed through
+ * `POST /sessions/:id/jobs/:key/clear-stale` — not through a delete.
  */
-class AttachedJobDeleteConflict(val job: AttachedJob, val canClearStale: Boolean)
+class AttachedJobDeleteConflict(val job: AttachedJob)
 
 /**
  * The [AttachedJobDeleteConflict] a delete refusal names, or null when the
@@ -154,7 +158,7 @@ fun attachedJobDeleteConflict(error: Throwable): AttachedJobDeleteConflict? {
     } catch (_: Exception) {
         return null
     }
-    return AttachedJobDeleteConflict(job, canClearStale = parsed["canClearStale"].boolOrNull == true)
+    return AttachedJobDeleteConflict(job)
 }
 
 /** The hub's stable code of a refused stale-job clearing: the record moved under the confirmation (`POST .../clear-stale` 409). */
