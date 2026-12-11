@@ -127,6 +127,14 @@ matching rows.
 - **Session list status hints** chooses Basic (runtime state) or Extended
   (also permission, input, background-task, new-activity and scheduled-message
   hints).
+- **Top status bar** (Settings → Display) chooses how the status strips —
+  reconnecting, syncing, offline, a machine needs a restart, update available —
+  and the toasts sit at the top of the page. **In place** (the default) gives
+  them their own band above the page, so they never cover anything and the page
+  starts below them. **Floating** puts them in one overlay over the page, so a
+  strip appearing does not move the page down; the trade is that the first few
+  lines of the open route are covered while a strip is up. The strips still
+  stack in a column in both modes, so they never cover each other.
 
 ## Row and group actions
 

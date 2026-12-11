@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useSyncExternalStore } from 'react'
 
 /**
  * How the top status column sits on the page.
@@ -12,6 +12,11 @@ import { useCallback, useEffect, useState } from 'react'
  * `StatusStack` renders both from this one preference.
  *
  * The default stays `inline` because the overlap bug the column was built to fix is the worse of the two.
+ *
+ * **One shared snapshot, not one `useState` per reader.** The preference has three readers in the same document (the
+ * signed-in shell, the signed-out shell around the update card, and the settings page that changes it), and a
+ * `storage` event only fires in *other* documents — so a `useState` per caller left the column where it was until the
+ * page was reloaded, which is the one thing a switch must not do. Same shape as `useConciseChatMode`.
  */
 export type StatusStackMode = 'inline' | 'float'
 
@@ -41,25 +46,18 @@ function safeGetItem(key: string): string | null {
     }
 }
 
-function safeSetItem(key: string, value: string): void {
+function persistPreference(mode: StatusStackMode): void {
     if (!isBrowser()) {
         return
     }
     try {
-        localStorage.setItem(key, value)
+        if (mode === DEFAULT_STATUS_STACK_MODE) {
+            localStorage.removeItem(STATUS_STACK_MODE_STORAGE_KEY)
+        } else {
+            localStorage.setItem(STATUS_STACK_MODE_STORAGE_KEY, mode)
+        }
     } catch {
-        // Ignore storage errors
-    }
-}
-
-function safeRemoveItem(key: string): void {
-    if (!isBrowser()) {
-        return
-    }
-    try {
-        localStorage.removeItem(key)
-    } catch {
-        // Ignore storage errors
+        // Keep the in-memory value when storage is unavailable (Safari private mode throws on write).
     }
 }
 
@@ -75,38 +73,61 @@ export function getInitialStatusStackMode(): StatusStackMode {
     return parseStatusStackMode(safeGetItem(STATUS_STACK_MODE_STORAGE_KEY))
 }
 
+// The one snapshot every reader in this document sees.
+let currentValue: StatusStackMode = getInitialStatusStackMode()
+const listeners = new Set<() => void>()
+
+function setCurrentValue(mode: StatusStackMode): void {
+    if (mode === currentValue) {
+        return
+    }
+    currentValue = mode
+    for (const listener of listeners) {
+        listener()
+    }
+}
+
+function handleStorage(event: StorageEvent): void {
+    if (event.key !== STATUS_STACK_MODE_STORAGE_KEY) {
+        return
+    }
+    // Another tab is another shell: the column has to move with it, or the two tabs disagree about the top edge.
+    setCurrentValue(parseStatusStackMode(event.newValue))
+}
+
+function subscribe(listener: () => void): () => void {
+    if (listeners.size === 0 && isBrowser()) {
+        window.addEventListener('storage', handleStorage)
+    }
+    listeners.add(listener)
+    return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0 && isBrowser()) {
+            window.removeEventListener('storage', handleStorage)
+        }
+    }
+}
+
+function getSnapshot(): StatusStackMode {
+    return currentValue
+}
+
 export function useStatusStackMode(): {
     statusStackMode: StatusStackMode
     setStatusStackMode: (mode: StatusStackMode) => void
 } {
-    const [statusStackMode, setStatusStackModeState] = useState<StatusStackMode>(getInitialStatusStackMode)
-
-    useEffect(() => {
-        if (!isBrowser()) {
-            return
-        }
-
-        // Another tab is another shell: the column has to move with it, or the two tabs disagree about the top edge.
-        const onStorage = (event: StorageEvent) => {
-            if (event.key !== STATUS_STACK_MODE_STORAGE_KEY) {
-                return
-            }
-            setStatusStackModeState(parseStatusStackMode(event.newValue))
-        }
-
-        window.addEventListener('storage', onStorage)
-        return () => window.removeEventListener('storage', onStorage)
-    }, [])
+    const statusStackMode = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 
     const setStatusStackMode = useCallback((mode: StatusStackMode) => {
-        setStatusStackModeState(mode)
-
-        if (mode === DEFAULT_STATUS_STACK_MODE) {
-            safeRemoveItem(STATUS_STACK_MODE_STORAGE_KEY)
-        } else {
-            safeSetItem(STATUS_STACK_MODE_STORAGE_KEY, mode)
-        }
+        // In-memory first, so a storage that refuses the write is still a switch that works.
+        setCurrentValue(mode)
+        persistPreference(mode)
     }, [])
 
     return { statusStackMode, setStatusStackMode }
+}
+
+/** Tests only: the snapshot outlives a `localStorage.clear()`, so a suite has to put it back. */
+export function resetStatusStackModeForTests(): void {
+    currentValue = DEFAULT_STATUS_STACK_MODE
 }

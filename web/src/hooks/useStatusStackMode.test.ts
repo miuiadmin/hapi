@@ -1,10 +1,11 @@
-import { describe, expect, it, beforeEach, vi, afterEach } from 'vitest'
+import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest'
 import {
     DEFAULT_STATUS_STACK_MODE,
     STATUS_STACK_MODE_STORAGE_KEY,
     getInitialStatusStackMode,
     getStatusStackModeOptions,
     parseStatusStackMode,
+    resetStatusStackModeForTests,
     useStatusStackMode,
 } from '@/hooks/useStatusStackMode'
 import { act, renderHook } from '@testing-library/react'
@@ -39,10 +40,12 @@ describe('getStatusStackModeOptions', () => {
 describe('useStatusStackMode', () => {
     beforeEach(() => {
         localStorage.clear()
+        resetStatusStackModeForTests()
     })
 
     afterEach(() => {
         localStorage.clear()
+        resetStatusStackModeForTests()
         vi.restoreAllMocks()
     })
 
@@ -62,6 +65,25 @@ describe('useStatusStackMode', () => {
         expect(result.current.statusStackMode).toBe('float')
         expect(localStorage.getItem(STATUS_STACK_MODE_STORAGE_KEY)).toBe('float')
         expect(getInitialStatusStackMode()).toBe('float')
+    })
+
+    it('moves every reader in this document at once', () => {
+        // The regression this locks: the preference has three readers in the same document (signed-in shell,
+        // signed-out shell, settings page) and `storage` does not fire in the tab that wrote it. With a `useState`
+        // per caller the column stayed where it was until a reload — a switch that does not switch.
+        const shell = renderHook(() => useStatusStackMode())
+        const signedOut = renderHook(() => useStatusStackMode())
+        const settings = renderHook(() => useStatusStackMode())
+
+        act(() => settings.result.current.setStatusStackMode('float'))
+
+        expect(settings.result.current.statusStackMode).toBe('float')
+        expect(shell.result.current.statusStackMode).toBe('float')
+        expect(signedOut.result.current.statusStackMode).toBe('float')
+
+        act(() => shell.result.current.setStatusStackMode('inline'))
+        expect(settings.result.current.statusStackMode).toBe('inline')
+        expect(signedOut.result.current.statusStackMode).toBe('inline')
     })
 
     it('follows another tab, or the two tabs disagree about the top edge', () => {
