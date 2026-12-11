@@ -126,3 +126,56 @@ object SessionBuckets {
         visibleKeys: Set<String>,
     ): List<SessionDirectoryGroups.GroupUi> = allGroups.filter { it.key !in visibleKeys }
 }
+
+/**
+ * The list's REST fallback while the SSE pipe is down (web `eagerRefetchInterval`
+ * in `web/src/hooks/queries/useSessions.ts`, which the web only lets fall to its
+ * fast cadence when no stream is up).
+ *
+ * SSE is the list's live source: one page's list is patched sub-second while the
+ * stream is up, and a poll on top of it would be a second, slower answer to the
+ * same question. With the stream down that answer is all there is — but not at
+ * once: an outage shorter than [LIST_FALLBACK_AFTER_MS] is a reconnect, and a
+ * list that started polling on every blink would ask four times a minute for
+ * data that arrives on its own a second later.
+ *
+ * The cadence is not fixed either. A session that is connected or thinking is
+ * what the list's own spinner is about, and a stale spinner reads as a wrong
+ * answer rather than a late one ([LIST_FALLBACK_ACTIVE_POLL_MS]); a list with
+ * nothing under way is only a freshness floor ([LIST_FALLBACK_IDLE_POLL_MS]).
+ * Nothing here runs in the background: a hidden page has no one reading its
+ * spinner (web: `refetchIntervalInBackground` is off).
+ */
+object SessionListFallbackPoll {
+
+    /** How long the stream may be out before the list starts asking by itself. */
+    const val LIST_FALLBACK_AFTER_MS: Long = 30_000L
+
+    /** The cadence while a session is connected or thinking: the spinner must be trustworthy. */
+    const val LIST_FALLBACK_ACTIVE_POLL_MS: Long = 5_000L
+
+    /** The cadence for a list with nothing under way: a freshness floor, no more. */
+    const val LIST_FALLBACK_IDLE_POLL_MS: Long = 15_000L
+
+    /**
+     * Whether the list should be polling at all: the page is open and in front
+     * of the operator, the stream is not carrying anything, and the outage has
+     * outlived [LIST_FALLBACK_AFTER_MS]. A stream that comes back ends the
+     * polling there and then.
+     */
+    fun shouldPoll(
+        screenActive: Boolean,
+        foreground: Boolean,
+        connected: Boolean,
+        outageStartedAtMs: Long?,
+        nowMs: Long,
+    ): Boolean {
+        if (!screenActive || !foreground || connected) return false
+        val startedAt = outageStartedAtMs ?: return false
+        return nowMs - startedAt >= LIST_FALLBACK_AFTER_MS
+    }
+
+    /** How long one poll interval lasts for these rows: fast while anything is up to something, slow otherwise. */
+    fun intervalFor(sessions: List<SessionSummary>): Long =
+        if (sessions.any { it.active || it.thinking }) LIST_FALLBACK_ACTIVE_POLL_MS else LIST_FALLBACK_IDLE_POLL_MS
+}

@@ -216,4 +216,81 @@ class HapiApiSessionRestartTest {
         assertEquals(503, refusal.status)
         assertTrue(isSessionRestartPollFatal(refusal))
     }
+
+    @Test
+    fun `a dry run asks for the plan and reads the counts and the stale records it named`() {
+        server.enqueue(
+            response(
+                """
+                {
+                  "plan": {
+                    "decisions": [
+                      { "sessionId": "s1", "machineId": "m1", "status": "queued", "jobStale": true,
+                        "staleJob": { "jobKey": "batch.001", "runId": "r7", "startedAt": 1000, "heartbeatAt": 2000 } },
+                      { "sessionId": "s2", "machineId": "m1", "status": "skipped", "reason": "busy_turn" }
+                    ],
+                    "truncated": false
+                  },
+                  "counts": { "total": 2, "queued": 1, "skipped": 1, "byReason": { "busy_turn": 1 }, "staleJobs": 1 }
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val counts = runBlocking {
+            session.api.previewSessionRestartAll(SessionRestartAllRequest(machineIds = listOf("m1")))
+        }
+
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/api/maintenance/sessions/restart-all", request.path)
+        val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+        // Nothing is started: the one thing this ask says that a start does not is `dryRun`.
+        assertEquals("true", body.getValue("dryRun").jsonPrimitive.content)
+        assertEquals("1", counts.queued.toString())
+        assertEquals(1, counts.staleJobsOrNull)
+        // One answer carries both the number and the records: a clear cannot name a row the plan did not list.
+        assertEquals(
+            listOf(app.hapi.protocol.wire.SessionRestartStaleJob("s1", "batch.001", "r7", 1000, 2000)),
+            counts.staleMeters,
+        )
+    }
+
+    @Test
+    fun `a stale record is cleared by the whole record the plan named`() {
+        server.enqueue(response("""{"ok":true}"""))
+
+        runBlocking {
+            session.api.clearRestartStaleJob(
+                "s1",
+                app.hapi.protocol.wire.SessionRestartStaleJob("s1", "batch.001", "r7", 1000, 2000),
+            )
+        }
+
+        val request = server.takeRequest()
+        assertEquals("POST", request.method)
+        assertEquals("/api/sessions/s1/jobs/batch.001/clear-stale", request.path)
+        val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+        // The hub compares all three with the row it holds, and refuses one that moved rather than removing it.
+        assertEquals("r7", body.getValue("runId").jsonPrimitive.content)
+        assertEquals("1000", body.getValue("startedAt").jsonPrimitive.content)
+        assertEquals("2000", body.getValue("heartbeatAt").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `a record the hub holds differently is its 409 saying so`() {
+        server.enqueue(response("""{"error":"Job changed; check its current status.","code":"job_changed"}""", status = 409))
+
+        val refusal = assertFailsWith<ApiError> {
+            runBlocking {
+                session.api.clearRestartStaleJob(
+                    "s1",
+                    app.hapi.protocol.wire.SessionRestartStaleJob("s1", "batch.001", null, 1000, 2000),
+                )
+            }
+        }
+
+        assertEquals(409, refusal.status)
+        assertEquals("job_changed", refusal.code)
+    }
 }

@@ -11,12 +11,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
@@ -36,8 +38,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -48,8 +52,15 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -69,6 +80,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.ui.components.HapiIcons
+import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
@@ -95,6 +107,7 @@ import app.hapi.protocol.chat.threadKey
 import app.hapi.protocol.chat.visibleBlockRole
 import app.hapi.protocol.wire.SessionReadState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -212,6 +225,169 @@ internal fun countUnseenBlocks(blocks: List<VisibleChatBlock>, watermark: Unseen
 /** The cap the pill shows before it stops counting ("99+", web `HappyThread`). */
 internal const val UNSEEN_COUNT_CAP: Int = 99
 
+// --------------------------------------------------- pull to load older (P6s) --
+
+/**
+ * How far the top of the thread is pulled before letting go asks for the page
+ * before it. A finger's own reach — the same 64dp the web's pull-to-refresh
+ * arms at — and the point the top row's words change from "keep pulling" to
+ * "release".
+ */
+internal const val PULL_LOAD_TRIGGER_DP = 64f
+
+/**
+ * A pull past the top of the thread: [PULLING] says keep going, [READY] says
+ * the release will load, [IDLE] is no pull at all (nothing is drawn).
+ */
+internal enum class PullToLoadPhase { IDLE, PULLING, READY }
+
+/** Where a pull stands, given how far past the top the finger has dragged it. */
+internal fun pullToLoadPhase(distancePx: Float, triggerPx: Float): PullToLoadPhase = when {
+    distancePx <= 0f -> PullToLoadPhase.IDLE
+    triggerPx > 0f && distancePx >= triggerPx -> PullToLoadPhase.READY
+    else -> PullToLoadPhase.PULLING
+}
+
+/** Whether letting go now asks for the page before the window. */
+internal fun pullToLoadRelease(phase: PullToLoadPhase, canLoad: Boolean): Boolean =
+    canLoad && phase == PullToLoadPhase.READY
+
+/**
+ * What the viewport reports to the view model: whether the reader follows the
+ * tail, and whether a page before the window is wanted now — a window too
+ * short to scroll, or a reader who reached the top.
+ *
+ * A pull under the finger is NOT answered here: the release asks for the same
+ * page, and the automatic top report would ask for it a moment earlier and
+ * then again, which is the double load P6s closes. A target being located owns
+ * the viewport too.
+ */
+internal fun readingDemand(
+    following: Boolean,
+    locating: Boolean,
+    short: Boolean,
+    nearTop: Boolean,
+    pulling: Boolean,
+): Pair<Boolean, Boolean> =
+    following to (!locating && !pulling && (short || (!following && nearTop)))
+
+// ------------------------------------------------- nested scroll tail gate (P6s) --
+
+/**
+ * Web `useInnerScrollGuard`: while a reader scrolls INSIDE a card (a
+ * reasoning panel, a long result) the thread stops chasing its tail — the
+ * follow correction would otherwise drag the list out from under the finger
+ * every time the agent wrote a line. It resumes once that panel reports it has
+ * nothing left to consume (the reader scrolled it back to its end), which the
+ * nested scroll system says by handing the delta back to this node.
+ *
+ * Installed on the thread's own container, so it sees the LazyColumn's scroll
+ * and an inner card's scroll alike: the list's own frames are left to the
+ * follow logic (`ownScrolling`), anything else that consumed is a card's.
+ */
+internal class InnerScrollGuard {
+    var paused by mutableStateOf(false)
+        private set
+
+    /**
+     * The thread itself is the reader's again (a drag on the list, or the list
+     * back at its end): a card's pause ends with it, so a panel closed without
+     * its last scroll cannot leave the thread off the tail for the rest of the
+     * session.
+     */
+    fun resume() {
+        paused = false
+    }
+
+    /** One nested-scroll report; returns whether the tail is paused after it. */
+    fun onPostScroll(consumedY: Float, availableY: Float, ownScrolling: Boolean): Boolean {
+        paused = when {
+            // The thread itself is moving: its own logic owns the follow.
+            ownScrolling -> paused
+            // A card consumed the delta: the reader is reading inside it.
+            consumedY != 0f -> true
+            // A card could take no more: it is back at its end.
+            availableY != 0f -> false
+            else -> paused
+        }
+        return paused
+    }
+}
+
+// ------------------------------------------------------ transient scrollbar (P6s) --
+
+/** How long the scrollbar stays after the last movement before it is gone (P6s: one second). */
+internal const val SCROLL_BAR_FADE_MS = 1_000L
+
+/** The shortest a thumb is drawn, as a fraction of the track: a long conversation still has a grabbable-looking mark. */
+internal const val SCROLL_BAR_MIN_HEIGHT_FRACTION = 0.08f
+
+/** The thumb of the thread's transient scrollbar, as fractions of its track. */
+internal data class ScrollBarThumb(val topFraction: Float, val heightFraction: Float)
+
+/**
+ * The scrollbar's thumb for a window of [totalCount] rows of which
+ * [visibleCount] are on screen, [firstVisibleIndex] rows in and
+ * [firstVisibleOffsetFraction] of the way through the first of them. Null when
+ * there is nothing to scroll (a conversation that fits its viewport shows no
+ * scrollbar at all).
+ */
+internal fun scrollBarThumb(
+    firstVisibleIndex: Int,
+    firstVisibleOffsetFraction: Float,
+    visibleCount: Int,
+    totalCount: Int,
+): ScrollBarThumb? {
+    if (totalCount <= 1 || visibleCount <= 0 || visibleCount >= totalCount) return null
+    val height = (visibleCount.toFloat() / totalCount).coerceIn(SCROLL_BAR_MIN_HEIGHT_FRACTION, 1f)
+    val maxFirst = (totalCount - visibleCount).toFloat()
+    if (maxFirst <= 0f) return null
+    val position = (firstVisibleIndex + firstVisibleOffsetFraction.coerceIn(0f, 1f)).coerceIn(0f, maxFirst)
+    return ScrollBarThumb(topFraction = position / maxFirst * (1f - height), heightFraction = height)
+}
+
+/**
+ * How visible the scrollbar is [nowMs] after the last movement: full while a
+ * finger drags, then one second of fade. It is drawn only — the thread's
+ * touches are never taken by it.
+ */
+internal fun scrollBarAlpha(
+    nowMs: Long,
+    lastMovementAt: Long,
+    dragging: Boolean,
+    fadeMs: Long = SCROLL_BAR_FADE_MS,
+): Float {
+    if (dragging) return 1f
+    if (fadeMs <= 0L) return 0f
+    val elapsed = nowMs - lastMovementAt
+    if (elapsed <= 0L) return 1f
+    if (elapsed >= fadeMs) return 0f
+    return 1f - elapsed.toFloat() / fadeMs.toFloat()
+}
+
+// --------------------------------------------------------- branch at a message (P6s) --
+
+/**
+ * Web `MessageActions`' branch entry, gated the way the hub will judge it: a
+ * row is branchable only where the conversation has a native point the hub can
+ * cut at (`invokedAt` — the agent has taken the message; a send still in the
+ * box has none), with something to name that point by (its local id, or its
+ * thread key for a hub-stored row), and with the history gate permitting a
+ * message-level fork. Anything else would draw a button whose only outcome is
+ * the hub's refusal.
+ */
+internal fun canBranchAtMessage(
+    role: String,
+    localId: String?,
+    messageAnchorId: String?,
+    invokedAt: Long?,
+    gate: ChatHistoryGate?,
+): Boolean {
+    if (gate == null || invokedAt == null) return false
+    if (localId.isNullOrBlank() && messageAnchorId.isNullOrBlank()) return false
+    return gate.permits(role, HistoryIntent.MESSAGE)
+}
+
 
 /** Positive-order keys preserve the TOP reading anchor, including tall rows
  * whose bottom is still streaming. Ordinary prepends never request a jump. */
@@ -254,6 +430,13 @@ internal fun ChatTranscript(
     targetVersion: Int = 0,
     targetScrollPending: Boolean = true,
     onTargetConsumed: () -> Unit = {},
+    /**
+     * The header's own height, as the screen above measured it (P6s): a wide
+     * header's metadata row can wrap and grow, and a reader who is not at the
+     * tail keeps the row they were on where it is when it does — the change is
+     * taken out of the scroll, never out of the thread's own padding.
+     */
+    headerHeightPx: Int = 0,
 ) {
     val rowState = rememberSaveableStateHolder()
     val stateKeys = remember(state.sessionId) { mutableSetOf<String>() }
@@ -370,6 +553,52 @@ internal fun ChatTranscript(
     // stamp is what keeps a layout frame from asking twice for the same one.
     var forwardRequestedAt by remember(state.sessionId) { mutableLongStateOf(-1L) }
 
+    // ------------------------------------------- P6s: pull, inner scroll, scrollbar --
+    // The pull past the top: how far the finger has taken it, which decides
+    // the two words the top row says, and whether letting go loads.
+    val pullTriggerPx = with(density) { PULL_LOAD_TRIGGER_DP.dp.toPx() }
+    var pullDistance by remember(state.sessionId) { mutableFloatStateOf(0f) }
+    val pullPhase = pullToLoadPhase(pullDistance, pullTriggerPx)
+    val pullPhaseNow by rememberUpdatedState(pullPhase)
+    // A reader inside a card takes the thread off the tail while it moves.
+    val innerScrollGuard = remember(state.sessionId) { InnerScrollGuard() }
+    val canPullLoadNow = rememberUpdatedState(state.hasMore && !state.isLoadingOlder && !state.isSyncingTail)
+    val requestOlderPage = rememberUpdatedState(onRetryHistory)
+    // One connection for both: the pull is an over-scroll of the top the list
+    // itself cannot take, an inner card's scroll is what the list did NOT
+    // consume.
+    val nestedConnection = remember(state.sessionId, listState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.Drag) return Offset.Zero
+                // Only a downward drag the list cannot follow — a thread at its
+                // top — is a pull; anything else is the list's own scroll.
+                if (available.y <= 0f || listState.canScrollBackward) return Offset.Zero
+                if (!canPullLoadNow.value) return Offset.Zero
+                pullDistance = (pullDistance + available.y).coerceAtMost(pullTriggerPx * 2f)
+                return Offset(0f, available.y)
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.Drag) {
+                    innerScrollGuard.onPostScroll(
+                        consumedY = consumed.y,
+                        availableY = available.y,
+                        ownScrolling = listState.isScrollInProgress,
+                    )
+                }
+                return Offset.Zero
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                val release = pullToLoadRelease(pullToLoadPhase(pullDistance, pullTriggerPx), canPullLoadNow.value)
+                pullDistance = 0f
+                if (release) requestOlderPage.value()
+                return Velocity.Zero
+            }
+        }
+    }
+
     fun requestForwardPageIfDue() {
         val window = currentState
         if (!window.hasMoreNewer || window.isLoadingOlder) return
@@ -432,6 +661,9 @@ internal fun ChatTranscript(
                 lastDisplayedRevision = null
             }
             if (!report.matches) return@collect
+            // Back at the thread's end: whatever a card was holding is over,
+            // and the follow may take the tail again (P6s).
+            if (report.atBottom && !report.scrolling) innerScrollGuard.resume()
             if (report.hasContent && !firstViewportReady) {
                 // A pre-correction measure must not be reported as painted or
                 // become an anchor for history/read tracking during entry.
@@ -446,7 +678,16 @@ internal fun ChatTranscript(
                 readerWasScrolling = false
             }
             val following = followsTail && currentTargetId == null && !currentState.hasMoreNewer
-            val demand = following to (!report.locating && (report.short || (!following && report.nearTop)))
+            // A pull under the finger owns the top: its release is the load,
+            // and the automatic near-top report would ask for the same page
+            // twice (P6s).
+            val demand = readingDemand(
+                following = following,
+                locating = report.locating,
+                short = report.short,
+                nearTop = report.nearTop,
+                pulling = pullPhaseNow != PullToLoadPhase.IDLE,
+            )
             if (demand != lastReadingDemand) {
                 lastReadingDemand = demand
                 reportViewport(demand.first, demand.second)
@@ -502,6 +743,8 @@ internal fun ChatTranscript(
     LaunchedEffect(isDragged) {
         if (isDragged) {
             followsTail = false
+            // A finger on the thread itself is not a card's scroll.
+            innerScrollGuard.resume()
             // Publish history mode at gesture start, before a live update can
             // use tail-mode trimming while the reader is moving away.
             // snapshotFlow observes followsTail and reports actual demand;
@@ -523,7 +766,7 @@ internal fun ChatTranscript(
     // immediately when a reader takes over the scroll.
     LaunchedEffect(state.sessionId, listState) {
         snapshotFlow {
-            if (currentTargetId != null || !followsTail || isDragged) null else {
+            if (currentTargetId != null || !followsTail || isDragged || innerScrollGuard.paused) null else {
                 val info = listState.layoutInfo
                 // The waiting row, when there is one, is what the tail follows to.
                 val lastIndex = currentRows.size + (if (currentWaiting != null) 1 else 0)
@@ -630,6 +873,16 @@ internal fun ChatTranscript(
         }
         locateScroll { listState.scrollBy(changed.scrollBy) }
     }
+    // A header that grew (a wide metadata row wrapping) moves the viewport's
+    // top; a reader who is not at the tail keeps the row they were on, so the
+    // change is taken out of the scroll. The thread's own padding is untouched
+    // either way (P6s).
+    var measuredHeaderHeight by remember(state.sessionId) { mutableIntStateOf(headerHeightPx) }
+    LaunchedEffect(headerHeightPx) {
+        val delta = headerGrowthCompensation(measuredHeaderHeight, headerHeightPx, followsTail)
+        measuredHeaderHeight = headerHeightPx
+        if (delta != 0f) listState.scrollBy(-delta)
+    }
     LaunchedEffect(rows) {
         val live = rows.mapTo(mutableSetOf()) { it.key }
         heights.keys.retainAll(live)
@@ -640,7 +893,7 @@ internal fun ChatTranscript(
         stateKeys.addAll(retained)
     }
 
-    Box(modifier.fillMaxSize()) {
+    Box(modifier.fillMaxSize().nestedScroll(nestedConnection)) {
         // Only the assistant's trailing reasoning part is live; every other
         // card reads an empty set and draws itself as it always does.
         CompositionLocalProvider(LocalStreamingBlocks provides streamingBlocks) {
@@ -673,7 +926,7 @@ internal fun ChatTranscript(
             // web: the thread's content box is `p-3`, and its messages sit
             // 12px apart (`happy-thread-messages gap-3`), the first right under
             // the padding.
-            contentPadding = PaddingValues(vertical = 12.dp),
+            contentPadding = PaddingValues(vertical = TRANSCRIPT_VERTICAL_PADDING_DP.dp),
             // web: the thread is a column from the top — a short conversation
             // starts under the padding, it does not sink to the composer.
             verticalArrangement = Arrangement.Top,
@@ -828,7 +1081,20 @@ internal fun ChatTranscript(
                             )
                             if (showsRow) {
                                 val messageAnchorId = blockKey.takeIf { it.isNotBlank() && localId == null }
-                                val branchAction = if (onBranchMessage != null && (localId != null || messageAnchorId != null)) {
+                                // P6s: the branch entry only where the hub could
+                                // actually cut — a taken message (`invokedAt`), a
+                                // point to name it by, and the history gate's
+                                // message-level fork. Anything else is a button
+                                // whose only outcome is a refusal.
+                                val branchAction = if (
+                                    onBranchMessage != null && canBranchAtMessage(
+                                        role = historyRole,
+                                        localId = localId,
+                                        messageAnchorId = messageAnchorId,
+                                        invokedAt = (row.block as? ChatBlock)?.invokedAt,
+                                        gate = historyGate,
+                                    )
+                                ) {
                                     { onBranchMessage(localId, messageAnchorId) }
                                 } else {
                                     null
@@ -877,6 +1143,21 @@ internal fun ChatTranscript(
             }
         }
         }
+        // The pull's own two words (P6s): over the thread's top, never a row —
+        // a row would change the list's indices and the reading anchor with them.
+        if (pullPhase != PullToLoadPhase.IDLE) {
+            PullToLoadIndicator(pullPhase, Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
+        }
+        // The transient scrollbar: a long conversation says where it is for a
+        // second after the last movement, and never takes a touch.
+        TranscriptScrollBar(
+            listState = listState,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(4.dp)
+                .padding(vertical = 4.dp),
+        )
         // Web: the count pill shows whenever something is unseen
         // (`NewMessagesIndicator`); the plain button shows only while nothing
         // is (`shouldRenderScrollToBottomButton`).
@@ -987,6 +1268,95 @@ internal fun JumpToLatestButton(
             }
         }
     }
+}
+
+/**
+ * The pull past the top of the thread (P6s): "keep pulling" until the trigger,
+ * then "release" — the same two states a system pull-to-refresh has, over the
+ * thread's own top rather than as a list row, so nothing below it shifts.
+ */
+@Composable
+private fun PullToLoadIndicator(phase: PullToLoadPhase, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    Surface(
+        shape = CircleShape,
+        color = tokens.dialogBg,
+        contentColor = tokens.fg,
+        border = BorderStroke(1.dp, tokens.border),
+        shadowElevation = 2.dp,
+        tonalElevation = 0.dp,
+        modifier = modifier.testTag("chat-pull-to-load"),
+    ) {
+        Text(
+            text = stringResource(
+                if (phase == PullToLoadPhase.READY) R.string.chat_pull_to_load_release
+                else R.string.chat_pull_to_load_keep_pulling,
+            ),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.hapi.hint,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+/**
+ * The thread's transient scrollbar (P6s): a 3dp mark on the right edge while a
+ * long conversation moves, gone a second after it stops. It is DRAWN only — no
+ * pointer input at all — so it cannot take a touch from the row under it.
+ */
+@Composable
+private fun TranscriptScrollBar(listState: LazyListState, modifier: Modifier = Modifier) {
+    var lastMovementAt by remember(listState) { mutableLongStateOf(-SCROLL_BAR_FADE_MS) }
+    var nowMs by remember(listState) { mutableLongStateOf(0L) }
+    val thumb by produceState<ScrollBarThumb?>(null, listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull() ?: return@snapshotFlow null
+            scrollBarThumb(
+                firstVisibleIndex = first.index,
+                firstVisibleOffsetFraction = listState.firstVisibleItemScrollOffset.toFloat() / first.size.coerceAtLeast(1),
+                visibleCount = info.visibleItemsInfo.size,
+                totalCount = info.totalItemsCount,
+            )
+        }.collect { value = it }
+    }
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                listState.isScrollInProgress,
+            )
+        }.collect {
+            lastMovementAt = System.currentTimeMillis()
+            // Fade in place until the second is up (the next movement restarts
+            // this loop with a fresh stamp).
+            while (true) {
+                nowMs = System.currentTimeMillis()
+                if (scrollBarAlpha(nowMs, lastMovementAt, listState.isScrollInProgress) <= 0f) break
+                delay(64L)
+            }
+        }
+    }
+    val current = thumb ?: return
+    val alpha = scrollBarAlpha(nowMs, lastMovementAt, listState.isScrollInProgress)
+    if (alpha <= 0f) return
+    val tokens = MaterialTheme.hapiTokens
+    Box(
+        modifier.drawBehind {
+            val line = 3.dp.toPx()
+            val top = size.height * current.topFraction
+            val height = size.height * current.heightFraction
+            drawRoundRect(
+                color = tokens.fg,
+                topLeft = Offset(size.width - line, top),
+                size = Size(line, height),
+                cornerRadius = CornerRadius(line / 2f, line / 2f),
+                alpha = alpha * 0.35f,
+            )
+        },
+    )
 }
 
 /** Web `PendingUserMessage`: words and the actions affordance share the settled message's footer. */

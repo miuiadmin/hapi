@@ -6,6 +6,8 @@ import app.hapi.data.api.isSessionRestartRunNotRunning
 import app.hapi.data.api.sessionRestartRunInProgressId
 import app.hapi.protocol.wire.SessionRestartAllRequest
 import app.hapi.protocol.wire.SessionRestartCancelResponse
+import app.hapi.protocol.wire.SessionRestartPlanCounts
+import app.hapi.protocol.wire.SessionRestartStaleJob
 import app.hapi.protocol.wire.SessionRestartCodes
 import app.hapi.protocol.wire.SessionRestartResponse
 import app.hapi.protocol.wire.SessionRestartRun
@@ -58,6 +60,13 @@ const val SESSION_RESTART_RETRY_TICK_MS: Long = 60_000L
 private const val RESTART_TOO_SOON = "restart_too_soon"
 
 /**
+ * The hub's code for a stale job record that moved between the plan and the
+ * clear (`POST /sessions/:id/jobs/:key/clear-stale` 409): the hub holds a
+ * different record now, which is an answer rather than a failed click.
+ */
+private const val JOB_CHANGED = "job_changed"
+
+/**
  * Where the page is: nothing open ([IDLE]), asking ([CONFIRM]), the ask is on
  * its way ([STARTING]), a run is being watched ([RUNNING]), or it came to an
  * end ([DONE], [CANCELLED]).
@@ -88,8 +97,8 @@ enum class RestartFailure {
 
 /**
  * The page's state: what is open, the run as last seen (kept after it ends so
- * the page can say what came of it), the machines this ask is about, and why
- * nothing could be started or watched.
+ * the page can say what came of it), the plan behind the confirm, the machines
+ * this ask is about, and why nothing could be started or watched.
  */
 data class RestartSessionsState(
     val stage: RestartStage = RestartStage.IDLE,
@@ -114,6 +123,29 @@ data class RestartSessionsState(
      * then says the words without a countdown rather than invent one.
      */
     val retryAtMillis: Long? = null,
+    /**
+     * What the hub's own plan says this ask would do (`dryRun`, web
+     * `preview`), or null while it is being asked and when it could not be
+     * answered. The confirm reads its numbers from here: the count of *online*
+     * sessions the page happens to hold is not the count a run restarts
+     * (2026-12-11 audit, R-14/C5 — the page promised 82 and the plan would
+     * restart 11).
+     */
+    val preview: SessionRestartPlanCounts? = null,
+    /** Whether the plan is being asked for right now. */
+    val previewing: Boolean = false,
+    /**
+     * The stale background-job records the plan named, one per session — what
+     * the confirm's clear buttons act on. Read apart from `preview.staleJobs`,
+     * which is only the count: a hub that counts them but cannot name them
+     * leaves the confirm the sentence and no button, which is the honest
+     * answer (2026-12-11 audit, I-4).
+     */
+    val staleMeters: List<SessionRestartStaleJob> = emptyList(),
+    /** The session whose record is being cleared right now, or null. */
+    val clearingMeter: String? = null,
+    /** What came of the last clear, said next to the list it was pressed in. */
+    val meterClear: RestartMeterClear? = null,
 ) {
     /** The sessions of the run that failed: the only ones a retry names. */
     val failed: List<SessionRestartRunResult> get() = run?.failed ?: emptyList()
@@ -128,10 +160,42 @@ data class RestartSessionsState(
     val watching: Boolean get() = stage == RestartStage.RUNNING
 }
 
+/** What a clear of one stale background-job record came to (web `meterClear`). */
+data class RestartMeterClear(
+    /** The session whose record was asked about. */
+    val sessionId: String,
+    val outcome: RestartMeterOutcome,
+)
+
+/** `cleared`: the record is gone; `changed`: the hub holds a different record now; `failed`: the ask did not land. */
+enum class RestartMeterOutcome {
+    CLEARED,
+    CHANGED,
+    FAILED,
+}
+
 /** Transport seam over the restart endpoints (fake in JVM tests); a page restarts machines or sessions through a run. */
 interface SessionRestartGateway {
     /** `POST /api/maintenance/sessions/restart-all` — 202, and the run to watch. */
     suspend fun runAll(request: SessionRestartAllRequest): SessionRestartRunStarted
+
+    /**
+     * `POST /api/maintenance/sessions/restart-all` with `dryRun: true` — the
+     * plan's counts and the stale records it named, and nothing started (web
+     * `previewSessionRestartAll`). A gateway that cannot answer leaves the
+     * confirm estimating from the sessions the page holds.
+     */
+    suspend fun plan(request: SessionRestartAllRequest): SessionRestartPlanCounts =
+        throw UnsupportedOperationException("restart planning not wired")
+
+    /**
+     * `POST /api/sessions/:id/jobs/:jobKey/clear-stale` — removes one stale
+     * meter the plan named, provided the hub still holds exactly that record
+     * (web `clearStaleSessionJob`; `409 job_changed` when it has moved).
+     */
+    suspend fun clearStale(meter: SessionRestartStaleJob) {
+        throw UnsupportedOperationException("stale meter clearing not wired")
+    }
 
     /** `GET /api/maintenance/sessions/restart-all` — the run of the moment, or null. */
     suspend fun currentRun(): SessionRestartRun?
@@ -231,6 +295,16 @@ class RestartSessionsMachine(
     private var watchJob: Job? = null
 
     /**
+     * The `includeBusy` the plan was last asked with. A clear reads the plan
+     * again after it, and a page that forgot the box would answer the next
+     * clear with a plan of a different ask.
+     */
+    private var lastPreviewIncludeBusy: Boolean = false
+
+    /** Bumped by every plan ask: an answer to an older ask is not this page's. */
+    private var previewGeneration: Int = 0
+
+    /**
      * Opens the confirm, and picks up a run another page left going in this
      * namespace: that run is what this click would start, so its progress is
      * shown rather than a second confirm asking about the same thing.
@@ -239,6 +313,9 @@ class RestartSessionsMachine(
         machineIds = machines?.takeIf { it.isNotEmpty() }
         stopWatching()
         mutableState.value = RestartSessionsState(stage = RestartStage.CONFIRM, machineIds = machineIds)
+        // The plan is asked for whatever the current-run probe says: a run already going means this confirm is not
+        // shown at all, and a probe that cannot answer must not leave the confirm without its numbers (web `ask`).
+        previewPlan(includeBusy = false)
         scope.launch {
             val current = try {
                 gateway.currentRun()
@@ -282,6 +359,82 @@ class RestartSessionsMachine(
     suspend fun start(includeBusy: Boolean = false) {
         mutableState.value = mutableState.value.copy(stage = RestartStage.STARTING, error = null)
         begin(machineIds = machineIds, sessionIds = null, includeBusy = includeBusy, refusalStage = RestartStage.CONFIRM)
+    }
+
+    /**
+     * Asks the hub what a run would do (`dryRun`) and keeps the answer for the
+     * confirm — its numbers, the reasons the rest are left alone, and the stale
+     * job records it can clear (web `previewPlan`).
+     *
+     * [includeBusy] is the confirm's box: ticking it changes what would be
+     * queued, so the plan is read again with it, and the next clear re-reads it
+     * with the same answer. An answer that arrives after the page moved on (a
+     * newer plan, a dismissed dialog) is dropped rather than drawn over the
+     * newer one; a hub that cannot answer leaves no plan at all, and the confirm
+     * then says it is estimating.
+     */
+    fun previewPlan(includeBusy: Boolean = false) {
+        val askedWith = includeBusy || lastPreviewIncludeBusy
+        lastPreviewIncludeBusy = askedWith
+        val request = SessionRestartAllRequest(
+            machineIds = machineIds,
+            includeBusy = askedWith,
+            dryRun = true,
+        )
+        previewGeneration += 1
+        val generation = previewGeneration
+        mutableState.value = mutableState.value.copy(previewing = true)
+        scope.launch {
+            val counts = try {
+                gateway.plan(request)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                null
+            }
+            if (generation != previewGeneration) return@launch
+            mutableState.value = mutableState.value.copy(
+                preview = counts,
+                previewing = false,
+                staleMeters = counts?.staleMeters ?: emptyList(),
+            )
+        }
+    }
+
+    /**
+     * Clears one stale background-job record the plan named, then reads the plan
+     * again whatever came of it (web `clearStaleMeter`): a record that is gone
+     * must stop being listed, and one that moved is a different record than the
+     * sentence next to the button.
+     *
+     * A refusal is the hub saying what it holds now, not the click failing:
+     * `409 job_changed` is said as [RestartMeterOutcome.CHANGED], and anything
+     * else (a 403, a dropped connection) as a clear that did not land. One clear
+     * at a time — two in flight would both re-read the plan, and the second read
+     * would answer the first click.
+     */
+    suspend fun clearStaleMeter(meter: SessionRestartStaleJob) {
+        if (mutableState.value.clearingMeter != null) return
+        if (mutableState.value.stage == RestartStage.STARTING) return
+        mutableState.value = mutableState.value.copy(clearingMeter = meter.sessionId, meterClear = null)
+        val outcome = try {
+            gateway.clearStale(meter)
+            RestartMeterOutcome.CLEARED
+        } catch (cancellation: CancellationException) {
+            mutableState.value = mutableState.value.copy(clearingMeter = null)
+            throw cancellation
+        } catch (thrown: Exception) {
+            if (thrown is app.hapi.data.api.ApiError && thrown.code == JOB_CHANGED) {
+                RestartMeterOutcome.CHANGED
+            } else {
+                RestartMeterOutcome.FAILED
+            }
+        }
+        mutableState.value = mutableState.value.copy(
+            clearingMeter = null,
+            meterClear = RestartMeterClear(meter.sessionId, outcome),
+        )
+        previewPlan(includeBusy = lastPreviewIncludeBusy)
     }
 
     /**
@@ -352,6 +505,9 @@ class RestartSessionsMachine(
     fun dismiss() {
         stopWatching()
         machineIds = null
+        // A plan in flight is for a confirm that is gone: its answer is dropped, and the next ask starts from nothing.
+        previewGeneration += 1
+        lastPreviewIncludeBusy = false
         mutableState.value = RestartSessionsState()
     }
 

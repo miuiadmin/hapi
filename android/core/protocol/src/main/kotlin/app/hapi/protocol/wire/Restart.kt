@@ -103,6 +103,161 @@ data class SessionRestartAllRequest(
     val dryRun: Boolean? = null,
 )
 
+/**
+ * One `session_jobs` row a plan named as stale: the row still says `running`
+ * while the supervisor that owns it stopped reporting. Nothing is under way —
+ * the restart is not held back by it — but a restart does not clear it either,
+ * so the confirm offers to, and the offer needs the whole record rather than a
+ * count (web `SessionRestartStaleJob`, 2026-12-11 audit I-4).
+ *
+ * The four fields are exactly what `POST /api/sessions/:id/jobs/:jobKey/clear-stale`
+ * compares with the row it holds, and the hub answers `409 job_changed` rather
+ * than removing a record nobody confirmed.
+ */
+@Serializable
+data class SessionRestartStaleJob(
+    val sessionId: String,
+    /** The job's key, as the clear takes it in its path. */
+    val jobKey: String,
+    /**
+     * The generation the key belongs to; absent when the row was written
+     * without one (the hub's `StaleJobMeter.runId` is optional). The clear then
+     * names none either, and a hub that does have a generation refuses a caller
+     * that has none rather than removing another run's meter.
+     */
+    val runId: String? = null,
+    val startedAt: Long,
+    val heartbeatAt: Long,
+)
+
+/**
+ * What a dry run answered: the plan itself, and the counts a confirm reads.
+ * The hub answers `{ plan, counts }` (200) and starts nothing.
+ */
+@Serializable
+data class SessionRestartDryRun(
+    val plan: SessionRestartPlan? = null,
+    val counts: SessionRestartPlanCounts = SessionRestartPlanCounts(),
+)
+
+/**
+ * The hub's plan for one ask (`hub/src/sync/restartPlan.ts` `RestartPlan`):
+ * every session it looked at, queued or skipped, and the cap it applied — a
+ * decision table, not an action.
+ */
+@Serializable
+data class SessionRestartPlan(
+    val candidates: List<SessionRestartCandidate> = emptyList(),
+    val decisions: List<SessionRestartDecision> = emptyList(),
+    /** Some queued session fell past the cap; `decisions` still carries it, as `over_cap`. */
+    val truncated: Boolean = false,
+)
+
+/** One session the plan would open again, and the build its machine was of when it was planned. */
+@Serializable
+data class SessionRestartCandidate(
+    val sessionId: String,
+    val machineId: String = "",
+    val flavor: String = "",
+    val startedCliMtimeMs: Long? = null,
+    val activeAt: Long? = null,
+    val buildAtStart: Long? = null,
+)
+
+/**
+ * One session as the plan decided about it. `busyBy` and `jobStale`/`staleJob`
+ * ride on a queued row: what a restart would end itself first, and the stale
+ * background-job meter it would leave saying `running` afterwards.
+ */
+@Serializable
+data class SessionRestartDecision(
+    val sessionId: String,
+    val machineId: String = "",
+    /** [SessionRestartStatuses.QUEUED] or [SessionRestartStatuses.SKIPPED]. */
+    val status: String = SessionRestartStatuses.SKIPPED,
+    /** Why the session is left alone (`SessionRestartCodes.SKIP_CODES`). */
+    val reason: String? = null,
+    /** `thinking` | `requests` | `derived_tool_work` | `session_job`. */
+    val busyBy: String? = null,
+    val jobStale: Boolean? = null,
+    val staleJob: SessionRestartStaleMeter? = null,
+)
+
+/**
+ * The row as the hub's plan carries it, in the hub's own field names — the
+ * `jobKey` it writes, and the `key` a hub of an earlier build wrote (`key` is
+ * the row's own name; both are read, as the web reads them).
+ */
+@Serializable
+data class SessionRestartStaleMeter(
+    val jobKey: String? = null,
+    val key: String? = null,
+    val runId: String? = null,
+    val startedAt: Long? = null,
+    val heartbeatAt: Long? = null,
+)
+
+/**
+ * The numbers a confirm reads (web `SessionRestartPlanCounts`): how many
+ * sessions a run would restart of the ones the plan looked at, how many it
+ * leaves alone and why, and how many of the queued ones keep a stale job meter.
+ */
+@Serializable
+data class SessionRestartPlanCounts(
+    val total: Int = 0,
+    val queued: Int = 0,
+    val skipped: Int = 0,
+    /** The skip reason (`RestartSkipReason`) and how many sessions it left alone. */
+    val byReason: Map<String, Int> = emptyMap(),
+    /**
+     * Of [queued], how many still show a `running` background job whose
+     * supervisor stopped reporting. Null on a hub from before the field: a page
+     * that read a missing number as zero would claim there is nothing to say.
+     */
+    val staleJobs: Int? = null,
+    /**
+     * The records behind [staleJobs], read off the same dry run's decisions
+     * (the hub names them there, one per session) — enough for `clear-stale` to
+     * remove exactly what the confirm showed. Empty when the hub counts them
+     * but cannot name them, which leaves the confirm the sentence and no button.
+     */
+    val staleMeters: List<SessionRestartStaleJob> = emptyList(),
+) {
+    /** The sentence's number of stale meters, or nothing at all when the hub could not say. */
+    val staleJobsOrNull: Int? get() = staleJobs ?: staleMeters.size.takeIf { it > 0 }
+}
+
+/**
+ * The stale meters a plan named, one per session (`staleJobMetersOf` in the
+ * web's client): a decision without a usable record is left out rather than
+ * guessed at — a clear needs all four fields, and a record this page cannot
+ * name is one it will not claim to be able to clear.
+ */
+fun staleJobMetersOf(plan: SessionRestartPlan?): List<SessionRestartStaleJob> {
+    if (plan == null) return emptyList()
+    val meters = mutableListOf<SessionRestartStaleJob>()
+    for (decision in plan.decisions) {
+        val row = decision.staleJob ?: continue
+        val jobKey = row.jobKey?.takeIf { it.isNotEmpty() } ?: row.key?.takeIf { it.isNotEmpty() } ?: continue
+        val startedAt = row.startedAt ?: continue
+        val heartbeatAt = row.heartbeatAt ?: continue
+        meters += SessionRestartStaleJob(
+            sessionId = decision.sessionId,
+            jobKey = jobKey,
+            runId = row.runId?.takeIf { it.isNotEmpty() },
+            startedAt = startedAt,
+            heartbeatAt = heartbeatAt,
+        )
+    }
+    return meters
+}
+
+/** The dry run's counts with the records the same answer named, which is what the confirm keeps. */
+fun SessionRestartDryRun.countsWithMeters(): SessionRestartPlanCounts {
+    val meters = staleJobMetersOf(plan)
+    return if (meters.isEmpty()) counts else counts.copy(staleMeters = meters)
+}
+
 /** The hub's answer to a restart-all that started (202): the run to watch. */
 @Serializable
 data class SessionRestartRunStarted(

@@ -265,3 +265,67 @@ internal fun restartProgressLine(run: SessionRestartRun?): RestartProgressLine {
     val current = run.current ?: return RestartProgressLine.Count(run.done, run.total)
     return RestartProgressLine.Current(run.done, run.total, current.sessionId)
 }
+
+// ------------------------------------------------------------ the plan --
+//
+// What a run *would* do, before anyone presses the button (`dryRun`, web
+// `settings.machines.restartAll.plan.*`). The confirm reads the hub's own
+// numbers: the count of online sessions a page happens to hold is not the count
+// a run restarts, and a confirm that promised the larger one was wrong about
+// every session a restart leaves alone (2026-12-11 audit, R-14/C5).
+
+/** One gate of the plan's line: how many sessions it left alone, and the words for it. */
+internal data class RestartPlanReason(
+    val count: Int,
+    @StringRes val words: Int,
+    /** The one reason that names a machine (`permission_needed`), which the line fills with a stand-in. */
+    val namesMachine: Boolean = false,
+)
+
+/**
+ * The gates that leave the most sessions alone, biggest first, at most [limit]
+ * (web `planReasons`): "11 of 82" without a reason reads as a bug. A gate this
+ * version has no words for is left out rather than shown as its code — the
+ * count line still says how many are left alone, and a code is not a sentence
+ * in the operator's language.
+ */
+internal fun restartPlanReasons(byReason: Map<String, Int>, limit: Int = 3): List<RestartPlanReason> =
+    byReason.entries
+        .mapNotNull { (reason, count) ->
+            val words = restartPlanReasonWords(reason) ?: return@mapNotNull null
+            if (count <= 0) null else RestartPlanReason(
+                count = count,
+                words = words,
+                namesMachine = reason == SessionRestartCodes.PERMISSION_NEEDED,
+            )
+        }
+        .sortedByDescending { it.count }
+        .take(limit)
+
+/**
+ * The words of one skip reason — the same table a run's row reads
+ * ([RESTART_SKIP_WORDS]), which is why a reason cannot be said one way in the
+ * confirm and another in the run. Null for a reason this version has not
+ * learned.
+ */
+@StringRes
+internal fun restartPlanReasonWords(reason: String): Int? =
+    RESTART_SKIP_WORDS[reason] ?: when (reason) {
+        // Not a failure and not in the skip table (a run's row says it with the machine's own name): a plan can leave a
+        // session alone for it too, and the confirm's line says it with a stand-in for the machine.
+        SessionRestartCodes.PERMISSION_NEEDED -> R.string.restart_all_skip_permission_needed
+        else -> null
+    }
+
+/**
+ * What a stale background-job record's clear came to, said next to the list it
+ * was pressed in (web `settings.machines.restartAll.staleJobs.*`). `changed` is
+ * not a failure: the hub holds a different record now, and the plan has just
+ * been read again under the sentence.
+ */
+@StringRes
+internal fun restartMeterClearWords(clear: RestartMeterClear): Int = when (clear.outcome) {
+    RestartMeterOutcome.CLEARED -> R.string.restart_all_stale_cleared
+    RestartMeterOutcome.CHANGED -> R.string.restart_all_stale_changed
+    RestartMeterOutcome.FAILED -> R.string.restart_all_stale_failed
+}

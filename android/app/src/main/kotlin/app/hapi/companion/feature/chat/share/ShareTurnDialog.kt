@@ -10,13 +10,18 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -30,14 +35,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.IntSize
 import androidx.core.content.FileProvider
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
@@ -49,6 +55,8 @@ import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.protocol.chat.VisibleChatBlock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -202,28 +210,57 @@ internal fun ShareTurnDialog(
     var zoom by remember(target, blocks, info) { mutableStateOf<ShareZoom?>(null) }
     val scope = rememberCoroutineScope()
 
-    // D: picture bytes are resolved before layout — the layout needs their
-    // aspect ratios, and a key that cannot be read never reaches it.
+    // A: every formula of the turn, keyed by the content layer, rendered
+    // off-screen before layout exactly like the pictures.
+    val mathRequests = remember(segments) { ShareCardMath.requestsOf(segments) }
+    // D: picture bytes and formula bitmaps are resolved before layout — the
+    // layout needs their sizes, and a key that cannot be resolved never
+    // reaches it (the card falls back to the file name / the LaTeX source).
     var pictures by remember(target, blocks, info) { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
-    // Layout waits for the pictures: a card drawn before they arrive would
-    // print file names and then flash the real thing.
-    var picturesReady by remember(target, blocks, info) { mutableStateOf(mediaRefs.isEmpty()) }
-    LaunchedEffect(mediaRefs, media, interactions) {
-        if (mediaRefs.isEmpty()) {
+    // Layout waits for both: a card drawn before they arrive would print file
+    // names and LaTeX and then flash the real thing.
+    var picturesReady by remember(target, blocks, info) {
+        mutableStateOf(mediaRefs.isEmpty() && mathRequests.isEmpty())
+    }
+    LaunchedEffect(mediaRefs, mathRequests, media, interactions, context, metrics) {
+        if (mediaRefs.isEmpty() && mathRequests.isEmpty()) {
             pictures = emptyMap()
             picturesReady = true
             return@LaunchedEffect
         }
         picturesReady = false
         val box = ShareCardImages.boxFor(metrics)
-        val resolved = ShareCardImages.resolve(
-            refs = mediaRefs,
-            maxWidth = box.first,
-            maxHeight = box.second,
-            fetchGenerated = media.fetchGeneratedMedia,
-            generatedUrl = media.generatedImageUrl,
-            fetchAttachmentPreview = interactions?.attachmentPreviewBytes,
-        )
+        // One pipeline, two sources: pictures decode and formulas render side by
+        // side, and both land in the same key → bitmap map the layout reads.
+        val resolved = coroutineScope {
+            val imageJob = async {
+                ShareCardImages.resolve(
+                    refs = mediaRefs,
+                    maxWidth = box.first,
+                    maxHeight = box.second,
+                    fetchGenerated = media.fetchGeneratedMedia,
+                    generatedUrl = media.generatedImageUrl,
+                    fetchAttachmentPreview = interactions?.attachmentPreviewBytes,
+                )
+            }
+            val mathJob = async {
+                // A card-wide budget: a dozen formulas must not hold the preview
+                // hostage — the ones past it fall back to their source.
+                val deadline = System.currentTimeMillis() + ShareCardMath.BATCH_BUDGET_MS
+                ShareCardMath.resolve(mathRequests) { request ->
+                    if (System.currentTimeMillis() > deadline) return@resolve null
+                    ShareCardMathCapture.capture(
+                        context = context,
+                        request = request,
+                        widthPx = metrics.contentWidth.toInt().coerceAtLeast(1),
+                        heightCapPx = metrics.imageMaxHeight.toInt().coerceAtLeast(1),
+                        textColorArgb = ShareCardBitmap.AGENT_INK,
+                        fontSizePx = ShareCardBitmap.BODY_SIZE.toInt(),
+                    )
+                }
+            }
+            imageJob.await() + mathJob.await()
+        }
         pictures = resolved
         picturesReady = true
     }
@@ -363,9 +400,7 @@ internal fun ShareTurnDialog(
                         prepared?.let { card ->
                             ShareCardPreview(
                                 card = card,
-                                onTap = { x, y, boxWidth, boxHeight ->
-                                    zoom = zoomTarget(card, boxWidth, boxHeight, x, y)
-                                },
+                                onTap = { cardX, cardY -> zoom = zoomTarget(card, cardX, cardY) },
                             )
                         }
                         if (failure) {
@@ -467,42 +502,71 @@ internal fun ShareTurnDialog(
 }
 
 /**
- * The card picture in the dialog: tap a drawn picture to open it full screen,
- * or the card itself when the tap lands on prose (E).
+ * The card picture in the dialog (B): drawn **1:1 by screen width** — the card
+ * keeps its own ratio at exactly the width the dialog offers — inside a window
+ * capped at [ShareCardPreviewGeometry.windowHeightDp]. A card taller than the
+ * window scrolls (both directions, the window being the only fixed box)
+ * instead of being squeezed by a `Fit` into a thin strip.
+ *
+ * A tap is mapped back through the same scale and the current scroll offsets,
+ * so tapping a picture still opens it full screen (E).
  */
 @Composable
 private fun ShareCardPreview(
     card: PreparedCard,
-    onTap: (x: Float, y: Float, boxWidth: Float, boxHeight: Float) -> Unit,
+    onTap: (cardX: Float, cardY: Float) -> Unit,
 ) {
-    var box by remember(card) { mutableStateOf(IntSize.Zero) }
-    // Fitted into the dialog's box (a tall card is shown whole and opened at
-    // full size on tap), so a tap maps back through one known scale.
-    Image(
-        bitmap = card.image.asImageBitmap(),
-        contentDescription = stringResource(R.string.chat_share_turn_preview),
-        contentScale = ContentScale.Fit,
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 384.dp)
-            .testTag("share-turn-preview")
-            .onSizeChanged { box = it }
-            .pointerInput(card) {
-                detectTapGestures { offset ->
-                    onTap(offset.x, offset.y, box.width.toFloat(), box.height.toFloat())
-                }
-            },
-    )
+    val density = LocalDensity.current
+    val viewportHeightDp = with(density) { LocalWindowInfo.current.containerSize.height.toDp().value }
+    val windowCap = ShareCardPreviewGeometry.windowHeightDp(viewportHeightDp).dp
+    val vertical = rememberScrollState()
+    val horizontal = rememberScrollState()
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth().testTag("share-turn-preview")) {
+        // An unbounded parent would make the card infinitely wide; it is shown
+        // at nothing rather than measured into a crash.
+        val boxWidthPx = if (constraints.hasBoundedWidth) constraints.maxWidth.toFloat() else 0f
+        val scale = ShareCardPreviewGeometry.scale(boxWidthPx, card.image.width.toFloat())
+        val contentWidth = with(density) { (card.image.width * scale).toDp() }
+        val contentHeight = with(density) {
+            ShareCardPreviewGeometry.contentHeight(scale, card.image.height.toFloat()).toDp()
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(minOf(windowCap, contentHeight))
+                .clipToBounds()
+                .verticalScroll(vertical)
+                .horizontalScroll(horizontal)
+                .pointerInput(card, scale) {
+                    detectTapGestures { offset ->
+                        onTap(
+                            ShareCardPreviewGeometry.cardX(offset.x, horizontal.value, scale),
+                            ShareCardPreviewGeometry.cardY(offset.y, vertical.value, scale),
+                        )
+                    }
+                },
+        ) {
+            Image(
+                bitmap = card.image.asImageBitmap(),
+                contentDescription = stringResource(R.string.chat_share_turn_preview),
+                // The card is already the right shape: stretch it to the box it
+                // was measured into, never re-fit it.
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.width(contentWidth).height(contentHeight),
+            )
+        }
+    }
 }
 
 /**
- * What a preview tap opens: the picture under the finger when the card has
- * one there, else the card itself. Every drawn picture joins the gallery, so
- * a tap can swipe on to its neighbours.
+ * What a preview tap opens: the picture under the finger when the card has one
+ * there, else the card itself. Every drawn picture joins the gallery, so a tap
+ * can swipe on to its neighbours — formulas stay out of it (A): they are the
+ * card's text, not a photo to open.
  */
-private fun zoomTarget(card: PreparedCard, boxWidth: Float, boxHeight: Float, x: Float, y: Float): ShareZoom {
-    val hit = card.layout.imageAt(boxWidth, boxHeight, x, y)
-    val gallery = card.layout.images.mapNotNull { image ->
+private fun zoomTarget(card: PreparedCard, cardX: Float, cardY: Float): ShareZoom {
+    val hit = card.layout.imageAt(cardX, cardY)?.takeUnless { it.math }
+    val gallery = card.layout.pictures.mapNotNull { image ->
         card.pictures[image.key]?.let { bitmap -> image.key to bitmap }
     }
     if (hit != null && gallery.any { it.first == hit.key }) {

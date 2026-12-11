@@ -30,6 +30,10 @@ import app.hapi.protocol.wire.UpdateModelCatalogSourceRequest
 import app.hapi.protocol.wire.SessionReadStateRequest
 import app.hapi.protocol.wire.SessionRestartAllRequest
 import app.hapi.protocol.wire.SessionRestartCancelResponse
+import app.hapi.protocol.wire.SessionRestartDryRun
+import app.hapi.protocol.wire.SessionRestartPlanCounts
+import app.hapi.protocol.wire.SessionRestartStaleJob
+import app.hapi.protocol.wire.countsWithMeters
 import app.hapi.protocol.wire.SessionRestartCurrentRun
 import app.hapi.protocol.wire.SessionRestartRequest
 import app.hapi.protocol.wire.SessionRestartResponse
@@ -894,6 +898,52 @@ class HapiApi internal constructor(
             request.toJsonBody(),
             tier = CallTimeoutTier.EXEMPT,
         )
+
+    /**
+     * `POST /api/maintenance/sessions/restart-all` with `dryRun: true` — the
+     * hub's own plan for this ask (200) and nothing started: how many sessions a
+     * run would restart of the ones it looked at, how many it leaves alone and
+     * why, and the stale background-job records it would leave behind (web
+     * `previewSessionRestartAll`).
+     *
+     * The count of online sessions a page happens to hold is not this number:
+     * the two differ by every session a restart would not touch (2026-12-11
+     * audit, R-14/C5).
+     */
+    suspend fun previewSessionRestartAll(
+        request: SessionRestartAllRequest = SessionRestartAllRequest(),
+    ): SessionRestartPlanCounts =
+        this.request<SessionRestartDryRun>(
+            "POST",
+            url("api", "maintenance", "sessions", "restart-all").build(),
+            SessionRestartAllRequest(
+                machineIds = request.machineIds,
+                sessionIds = request.sessionIds,
+                includeBusy = request.includeBusy,
+                dryRun = true,
+            ).toJsonBody(),
+            tier = CallTimeoutTier.EXEMPT,
+        ).countsWithMeters()
+
+    /**
+     * `POST /api/sessions/:id/jobs/:jobKey/clear-stale` for a record the
+     * restart plan named (web `clearStaleSessionJob`): the key in the path and
+     * the generation, start and heartbeat in the body, all four of which the hub
+     * compares with the row it holds. `409 job_changed` when the record moved —
+     * a key reused by a newer run, or a heartbeat that went on — which is the
+     * hub saying what it has, not the click failing.
+     */
+    suspend fun clearRestartStaleJob(sessionId: String, meter: SessionRestartStaleJob) {
+        request<Unit>(
+            "POST",
+            url("api", "sessions", sessionId, "jobs", meter.jobKey, "clear-stale").build(),
+            ClearStaleSessionJobRequest(
+                runId = meter.runId,
+                startedAt = meter.startedAt,
+                heartbeatAt = meter.heartbeatAt,
+            ).toJsonBody(),
+        )
+    }
 
     /**
      * `GET /api/maintenance/sessions/restart-all` — the run of the moment in

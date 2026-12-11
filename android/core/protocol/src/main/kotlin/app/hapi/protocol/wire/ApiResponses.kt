@@ -132,13 +132,26 @@ data class AuthUser(
 data class HubHealthResponse(
     val status: String,
     val protocolVersion: Int,
+    /**
+     * The build the hub runs, as the one who installed it named it
+     * (`HAPI_BUILD_TAG`, `v29.247-stack`). Null on a hub installed without a
+     * tag, and absent on one from before the field: the page then says nothing
+     * rather than the app's own version, which is a different program's number
+     * (2026-12-11 audit, D8).
+     */
+    val version: String? = null,
     val capabilities: HubCapabilities? = null,
-)
+) {
+    /** The build's name when the hub gave one (blank and absent are the same answer). */
+    val buildName: String? get() = version?.trim()?.takeIf { it.isNotEmpty() }
+}
 
 @Serializable
 data class HubCapabilities(
     val workGraph: Boolean? = null,
     val titleSuggestion: Boolean? = null,
+    /** Calls between runners: a hub of a build that relays them says so. */
+    val modelRelay: Boolean? = null,
 )
 
 /**

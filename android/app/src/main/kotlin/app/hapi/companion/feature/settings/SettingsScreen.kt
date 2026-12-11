@@ -538,11 +538,7 @@ internal fun SettingsGeneralContent(
                 value = hubUrl,
                 description = when (val info = hubInfo) {
                     is HubInfoState.Loading -> stringResource(R.string.settings_hub_checking)
-                    is HubInfoState.Loaded -> stringResource(
-                        R.string.settings_hub_health,
-                        info.health.status,
-                        info.health.protocolVersion,
-                    )
+                    is HubInfoState.Loaded -> hubHealthLine(info.health)
                     is HubInfoState.Failed -> stringResource(R.string.settings_hub_unreachable)
                 },
                 onClick = if (unreachable) onRetryHubInfo else null,
@@ -825,3 +821,15 @@ internal fun systemAppLanguage(): AppLanguage {
     val locales = if (applied.isEmpty) LocaleListCompat.getAdjustedDefault() else applied
     return appLanguageForLocaleTag(locales.toLanguageTags().substringBefore(','))
 }
+
+/**
+ * The hub row's line: what `/health` says it is, and — P6s — the build it names
+ * when it names one. A hub from before the field, or one installed without a
+ * build tag, says nothing of it rather than being given this app's version, which
+ * is a different program's number (2026-12-11 audit, D8).
+ */
+@Composable
+internal fun hubHealthLine(health: app.hapi.protocol.wire.HubHealthResponse): String =
+    health.buildName?.let { build ->
+        stringResource(R.string.settings_hub_health_build, health.status, health.protocolVersion, build)
+    } ?: stringResource(R.string.settings_hub_health, health.status, health.protocolVersion)

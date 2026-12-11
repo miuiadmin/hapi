@@ -112,20 +112,44 @@ data class ModelCatalogStatusResponse(
     val machines: List<ModelCatalogMachineStatus> = emptyList(),
 )
 
+/**
+ * One call that went through the hub's entry (`ModelCallAuditRowSchema` in
+ * `shared/src/modelCatalog.ts`), as the settings page reads it: which machine
+ * asked, which held the key, which gateway and model, how it ended, why, what
+ * the gateway answered, and how much went both ways.
+ *
+ * The field names are the hub's own (`bytesIn` / `bytesOut` / `ms`): a client
+ * that renamed them in its DTO read null and 0 for every call, and the page said
+ * "0 B" about a call that moved a megabyte (P6s).
+ */
 @Serializable
 data class ModelCallAuditRow(
     val at: Long,
     val sessionId: String? = null,
+    /** The machine whose session asked. */
     val caller: String? = null,
+    /** The machine that holds the gateway's key and made the call. */
     val provider: String? = null,
     val gateway: String = "",
     val model: String? = null,
+    /** `ok` | `cancelled` | `error` | `refused`. */
     val end: String = "ok",
+    /** What the gateway answered, when anything was heard from it. */
     val status: Int? = null,
+    /**
+     * The hub's code for why the call did not end well (`MODEL_CALL_REASON_CODES`,
+     * or `gateway-<status>`), which is what the page can say in its own language.
+     * Absent in rows the hub kept before it had codes.
+     */
     val reasonCode: String? = null,
-    val durationMs: Long = 0L,
-    val requestBytes: Long? = null,
-    val responseBytes: Long? = null,
+    /** The hub's own sentence for the same thing, in English: shown only where a code has no words here. */
+    val reason: String? = null,
+    /** How long the call took. */
+    val ms: Long = 0L,
+    /** What the session sent the gateway (its request), in bytes. */
+    val bytesIn: Long? = null,
+    /** What came back (the answer), in bytes. */
+    val bytesOut: Long? = null,
 )
 
 @Serializable

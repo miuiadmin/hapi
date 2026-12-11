@@ -343,7 +343,16 @@ fun SessionListScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(viewModel, context, lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshTimeZone()
+            when (event) {
+                // P6s: the list polls by itself only while the process is in front of the operator, and coming
+                // back is the one moment worth a silent catch-up read (web's `visibilitychange` resync).
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.refreshTimeZone()
+                    viewModel.onForeground()
+                }
+                Lifecycle.Event.ON_STOP -> viewModel.onBackground()
+                else -> Unit
+            }
         }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {

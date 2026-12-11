@@ -133,6 +133,10 @@ data class ShareCardTable(
  * A placed picture (D): the exact rectangle the bitmap fills, already
  * scaled to the source aspect ratio inside the card's width and height
  * budgets.
+ *
+ * A display formula (A) travels the same way — same rect, same bitmap map —
+ * and only marks itself with [math] so the preview knows not to offer it in
+ * the picture gallery and the renderer draws it square-cornered.
  */
 data class ShareCardImage(
     val key: String,
@@ -141,6 +145,7 @@ data class ShareCardImage(
     val right: Float,
     val bottom: Float,
     val radius: Float,
+    val math: Boolean = false,
 ) {
     /** True when [x], [y] (card coordinates) land inside this picture. */
     fun contains(x: Float, y: Float): Boolean = x >= left && x <= right && y >= top && y <= bottom
@@ -179,8 +184,18 @@ data class ShareCard(
         val dy = (boxHeight - height * scale) / 2f
         val cardX = (x - dx) / scale
         val cardY = (y - dy) / scale
-        return images.firstOrNull { it.contains(cardX, cardY) }
+        return imageAt(cardX, cardY)
     }
+
+    /**
+     * Which placed picture a tap at ([x], [y]) in the card's own coordinates
+     * lands on — the preview scrolls the card 1:1 by screen width (B), so it
+     * maps its scroll offsets itself and asks this directly.
+     */
+    fun imageAt(x: Float, y: Float): ShareCardImage? = images.firstOrNull { it.contains(x, y) }
+
+    /** The drawn pictures, formulas excluded: what the preview's gallery may open. */
+    val pictures: List<ShareCardImage> get() = images.filterNot { it.math }
 }
 
 /**
@@ -249,13 +264,20 @@ object ShareCardLayout {
         return out
     }
 
-    /** Rendered width of one run, inline-code chips included. */
+    /**
+     * Rendered width of one run, inline-code chips and inline formulas
+     * included. A run whose [ShareInlineRun.mathKey] resolved to a bitmap is as
+     * wide as the drawn formula ([inlineMathSize]); without one it measures as
+     * the code-styled LaTeX source it falls back to (A).
+     */
     fun runWidth(
         run: ShareInlineRun,
         style: ShareCardTextStyle,
         measurer: ShareTextMeasurer,
         metrics: ShareCardMetrics = ShareCardMetrics(width = 1080f),
+        mathSizes: Map<String, ShareImageSize> = emptyMap(),
     ): Float {
+        inlineMathBox(run, style, measurer, mathSizes)?.let { return it.width.toFloat() }
         val text = measurer.measureRun(run.text, style, run.inline)
         return if (run.inline.code) text + 2 * metrics.inlineCodePadding else text
     }
@@ -266,7 +288,32 @@ object ShareCardLayout {
         style: ShareCardTextStyle,
         measurer: ShareTextMeasurer,
         metrics: ShareCardMetrics = ShareCardMetrics(width = 1080f),
-    ): Float = runs.fold(0f) { sum, run -> sum + runWidth(run, style, measurer, metrics) }
+        mathSizes: Map<String, ShareImageSize> = emptyMap(),
+    ): Float = runs.fold(0f) { sum, run -> sum + runWidth(run, style, measurer, metrics, mathSizes) }
+
+    /**
+     * The box an inline formula is drawn in: its own aspect ratio, exactly one
+     * line tall, so an inline formula never changes a line's height (A).
+     */
+    fun inlineMathSize(size: ShareImageSize, lineHeight: Float): ShareImageSize {
+        if (size.width <= 0 || size.height <= 0 || lineHeight <= 0f) return ShareImageSize(0, 0)
+        val height = lineHeight.coerceAtLeast(1f)
+        val width = height * size.width / size.height
+        return ShareImageSize(width.roundToInt().coerceAtLeast(1), height.roundToInt().coerceAtLeast(1))
+    }
+
+    /** The inline formula box of [run], or null when it is plain text or unresolved. */
+    private fun inlineMathBox(
+        run: ShareInlineRun,
+        style: ShareCardTextStyle,
+        measurer: ShareTextMeasurer,
+        mathSizes: Map<String, ShareImageSize>,
+    ): ShareImageSize? {
+        val key = run.mathKey ?: return null
+        val size = mathSizes[key] ?: return null
+        val box = inlineMathSize(size, measurer.lineHeight(style))
+        return box.takeIf { it.width > 0 && it.height > 0 }
+    }
 
     /**
      * Wrap rich [runs] to [maxWidth]: words fill greedily, a token wider than
@@ -279,6 +326,7 @@ object ShareCardLayout {
         style: ShareCardTextStyle,
         measurer: ShareTextMeasurer,
         metrics: ShareCardMetrics = ShareCardMetrics(width = 1080f),
+        mathSizes: Map<String, ShareImageSize> = emptyMap(),
     ): List<List<ShareInlineRun>> {
         if (maxWidth <= 0f) return listOf(runs)
         val lines = mutableListOf<MutableList<ShareInlineRun>>()
@@ -297,19 +345,20 @@ object ShareCardLayout {
             // Adjacent slices of the same style stay one run, so a word's own
             // leading blank does not become a run of its own.
             val last = line.lastOrNull()
-            if (last != null && last.inline == run.inline) {
+            // Only plain text slices join: a formula is looked up whole by key.
+            if (last != null && last.mathKey == null && run.mathKey == null && last.inline == run.inline) {
                 line[line.lastIndex] = last.copy(text = last.text + run.text)
             } else {
                 line += run
             }
-            width += runWidth(run, style, measurer, metrics)
+            width += runWidth(run, style, measurer, metrics, mathSizes)
         }
 
         fun breakByChar(part: ShareInlineRun) {
             var rest = part.text
             while (rest.isNotEmpty()) {
                 var take = rest.length
-                while (take > 1 && runWidth(part.copy(text = rest.substring(0, take)), style, measurer, metrics) > maxWidth) {
+                while (take > 1 && runWidth(part.copy(text = rest.substring(0, take)), style, measurer, metrics, mathSizes) > maxWidth) {
                     take--
                 }
                 append(part.copy(text = rest.substring(0, take)))
@@ -319,18 +368,25 @@ object ShareCardLayout {
         }
 
         fun placeToken(raw: ShareInlineRun) {
+            // A formula is atomic (A): it is never split, and its LaTeX source
+            // is never broken by character. It moves to the next line whole.
+            if (raw.mathKey != null) {
+                if (line.isNotEmpty() && width + runWidth(raw, style, measurer, metrics, mathSizes) > maxWidth) flush()
+                append(raw)
+                return
+            }
             // A token carries its own trailing blanks; its leading blanks belong
             // to the previous word (or are dropped at a line start).
             val token = if (line.isEmpty()) raw.copy(text = raw.text.trimStart()) else raw
             if (token.text.isEmpty()) return
-            if (line.isNotEmpty() && width + runWidth(token, style, measurer, metrics) <= maxWidth) {
+            if (line.isNotEmpty() && width + runWidth(token, style, measurer, metrics, mathSizes) <= maxWidth) {
                 append(token)
                 return
             }
             if (line.isNotEmpty()) flush()
             val fresh = token.copy(text = token.text.trimStart())
             if (fresh.text.isEmpty()) return
-            if (runWidth(fresh, style, measurer, metrics) <= maxWidth) {
+            if (runWidth(fresh, style, measurer, metrics, mathSizes) <= maxWidth) {
                 append(fresh)
                 return
             }
@@ -339,6 +395,10 @@ object ShareCardLayout {
         }
 
         for (run in runs) {
+            if (run.mathKey != null) {
+                placeToken(run)
+                continue
+            }
             val pieces = run.text.split('\n')
             pieces.forEachIndexed { index, piece ->
                 if (index > 0) flush()
@@ -550,6 +610,7 @@ object ShareCardLayout {
                         is ShareContentBlock.Code -> placeCode(block, gap)
                         is ShareContentBlock.Table -> placeTable(block, gap)
                         is ShareContentBlock.Picture -> placePicture(block, gap)
+                        is ShareContentBlock.Math -> placeMath(block, gap)
                     }
                     firstBlock = false
                     if (!fits) break@loop
@@ -566,7 +627,7 @@ object ShareCardLayout {
             val maxWidth = if (isUser) bubbleMaxWidth else contentWidth
             val lineHeight = measurer.lineHeight(style)
             val paddingY = if (isUser) 2 * metrics.bubblePaddingY else 0f
-            val wrapped = ShareCardLayout.wrapRuns(block.runs, maxWidth, style, measurer, metrics)
+            val wrapped = ShareCardLayout.wrapRuns(block.runs, maxWidth, style, measurer, metrics, imageSizes)
             if (wrapped.isEmpty()) return true
 
             var take = wrapped.size
@@ -587,7 +648,7 @@ object ShareCardLayout {
             val height = shown.size * lineHeight + paddingY
             val top = y + gap
             if (isUser) {
-                val widest = shown.maxOf { ShareCardLayout.runsWidth(it, style, measurer, metrics) }
+                val widest = shown.maxOf { ShareCardLayout.runsWidth(it, style, measurer, metrics, imageSizes) }
                 val bubbleWidth = (widest + 2 * metrics.bubblePaddingX).coerceAtMost(contentWidth)
                 val left = metrics.width - metrics.padding - bubbleWidth
                 bubbles += ShareCardBubble(left, top, left + bubbleWidth, top + height, metrics.bubbleRadius)
@@ -766,6 +827,26 @@ object ShareCardLayout {
                     gap = gap,
                 )
             }
+            return placeBox(block.key, size, gap, radius = metrics.imageRadius, math = false)
+        }
+
+        /**
+         * A display formula (A): its rendered bitmap in a picture's box, or —
+         * when the renderer gave nothing back — the LaTeX source as the code
+         * block the card always drew, so the formula is never simply missing.
+         */
+        private fun placeMath(block: ShareContentBlock.Math, gap: Float): Boolean {
+            val size = imageSizes[block.key]
+            if (size == null || size.width <= 0 || size.height <= 0) {
+                return placeCode(ShareContentBlock.Code(language = "math", text = block.latex), gap)
+            }
+            // Square corners: a formula is not a photo, and it keeps its own
+            // rendered ratio inside the picture budgets.
+            return placeBox(block.key, size, gap, radius = 0f, math = true)
+        }
+
+        /** Place one bitmap box (picture or formula) inside the card's budgets. */
+        private fun placeBox(key: String, size: ShareImageSize, gap: Float, radius: Float, math: Boolean): Boolean {
             val box = fittedImageSize(size, metrics.imageMaxWidth, metrics.imageMaxHeight)
             val height = box.height.toFloat()
             if (height > remaining(gap)) {
@@ -781,12 +862,13 @@ object ShareCardLayout {
             val left = metrics.padding + (contentWidth - width) / 2f
             val top = y + gap
             images += ShareCardImage(
-                key = block.key,
+                key = key,
                 left = left,
                 top = top,
                 right = left + width,
                 bottom = top + height,
-                radius = metrics.imageRadius,
+                radius = radius,
+                math = math,
             )
             y = top + height
             placedAnything = true

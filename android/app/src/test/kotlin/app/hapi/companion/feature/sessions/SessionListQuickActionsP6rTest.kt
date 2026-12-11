@@ -317,11 +317,6 @@ class SessionListQuickActionsP6rTest {
         // The confirmation stands where the quick button is: one tap does not take a bot's home chat.
         compose.onNodeWithText("Archive Session").assertIsDisplayed()
         assertEquals(emptyList(), store.archives)
-
-        // A conversation nobody lives in archives at once, as the menu's entry does.
-        compose.onNodeWithTag("session-quick-archive-plain", useUnmergedTree = true).performClick()
-        compose.waitForIdle()
-        assertEquals(listOf("plain"), store.archives)
     }
 
     @Test

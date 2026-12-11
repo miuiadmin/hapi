@@ -1,0 +1,181 @@
+package app.hapi.companion.feature.settings
+
+import androidx.annotation.StringRes
+import app.hapi.companion.R
+import app.hapi.data.api.ApiError
+import app.hapi.protocol.wire.ModelCallAuditRow
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import app.hapi.protocol.wire.HapiJson
+import app.hapi.protocol.wire.ModelCatalogMachineStatus
+
+/**
+ * What the model page says of a machine and of a call that went through the hub
+ * — the native twin of `web/src/components/settings/ModelCatalogMachines.tsx`,
+ * `ModelCatalogCalls.tsx` and `web/src/lib/modelCatalogLabels.ts`.
+ *
+ * The hub writes codes and the page has the words: a call's `reasonCode`, the
+ * `code` of a failed read, and the `end` a call came to. A code this version has
+ * not learned falls back to the hub's own sentence where it wrote one, and to
+ * the code itself otherwise — never to a made-up translation.
+ */
+
+/** Why a read of a machine failed, in the page's words; a code it has no words for is shown as the code. */
+@StringRes
+internal fun modelCatalogReadErrorRes(code: String?): Int? = when (code) {
+    "timeout" -> R.string.settings_models_machine_read_error_timeout
+    "runner-not-connected" -> R.string.settings_models_machine_read_error_runner_not_connected
+    "bad-answer" -> R.string.settings_models_machine_read_error_bad_answer
+    "runner-error" -> R.string.settings_models_machine_read_error_runner_error
+    "busy" -> R.string.settings_models_machine_read_error_busy
+    "not-capable" -> R.string.settings_models_machine_read_error_not_capable
+    else -> null
+}
+
+/** The hub's code of a refused model-list action that is not a failure (`web MACHINE_ACTION_WORDS`). */
+internal const val MACHINE_HANDLERS_NOT_REGISTERED: String = "handlers-not-registered"
+
+/**
+ * When any of a machine's gateways was last tried from it, as the hub's status
+ * has it (-1 when none was): a note that a machine's runner is "not back yet" is
+ * true against this, and goes once the status shows a later moment (web
+ * `machineLastTriedAt`).
+ */
+internal fun machineLastTriedAt(machine: ModelCatalogMachineStatus): Long =
+    machine.reachability.values.fold(-1L) { latest, entry -> maxOf(latest, entry.checkedAt ?: -1L) }
+
+/** What an ask of a machine came to: a failure, or an answer that is merely a note. */
+internal sealed interface MachineActionOutcome {
+    /** The hub's own sentence (or the page's when there is none), said as a failure. */
+    data class Error(val message: String) : MachineActionOutcome
+
+    /**
+     * Not a failure: the machine's runner is not connected yet, nothing was tried,
+     * and its gateways are tried again on their own once it is (the hub's
+     * `handlers-not-registered`). Said under the row, and gone once the machine's
+     * last `checkedAt` moves.
+     */
+    data object NotYetConnected : MachineActionOutcome
+}
+
+/**
+ * What an ask of a machine came to, by the hub's refusal code (web
+ * `machineActionOutcome`): the one code that is not a failure is a note; anything
+ * else is an error, said in the hub's own sentence where its body carries one
+ * (`{error: …}`) and in the ask's fallback where it does not.
+ */
+internal fun machineActionOutcome(error: Throwable, fallback: String): MachineActionOutcome =
+    if (error is ApiError && error.code == MACHINE_HANDLERS_NOT_REGISTERED) {
+        MachineActionOutcome.NotYetConnected
+    } else {
+        // Only the hub's answer is worth quoting. A socket that closed has a Java sentence for a reader of stack
+        // traces, not for an operator: the page's own words stand in.
+        MachineActionOutcome.Error(
+            (error as? ApiError)
+                ?.let { hubSentence(it.body) ?: it.message?.takeIf { message -> message.isNotBlank() } }
+                ?: fallback,
+        )
+    }
+
+/** The hub's own `error` sentence of a refusal body, when it wrote one. */
+private fun hubSentence(body: String?): String? {
+    if (body.isNullOrBlank()) return null
+    val parsed = try {
+        HapiJson.parseToJsonElement(body)
+    } catch (_: Exception) {
+        return null
+    } as? JsonObject ?: return null
+    return (parsed["error"] as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * How a call ended, in the page's words: `Done`, `Cancelled`, `Failed`, or
+ * `Refused` for one the hub would not pass on at all (web `calls.end.*`).
+ */
+@StringRes
+internal fun modelCatalogCallEndRes(tone: String): Int = when (tone) {
+    "ok" -> R.string.settings_models_calls_end_ok
+    "cancelled" -> R.string.settings_models_calls_end_cancelled
+    "error" -> R.string.settings_models_calls_end_error
+    "refused" -> R.string.settings_models_calls_end_refused
+    else -> R.string.settings_models_calls_end_ok
+}
+
+/** `gateway-<status>`: the hub kept only the status the gateway answered with, in the code. */
+private val GATEWAY_STATUS_CODE = Regex("^gateway-(\\d{3})$")
+
+/**
+ * The status the gateway answered with, when the hub has one for the call: from
+ * the row, or from the code of a row that kept only that. Null when nothing was
+ * heard from the gateway (web `callGatewayStatus`).
+ */
+internal fun modelCatalogCallGatewayStatus(call: ModelCallAuditRow): Int? {
+    call.status?.let { return it }
+    val code = call.reasonCode ?: return null
+    return GATEWAY_STATUS_CODE.matchEntire(code)?.groupValues?.get(1)?.toIntOrNull()
+}
+
+/**
+ * Why the call did not end well, by the hub's reason code (web `REASON_KEY_OF`,
+ * the 23 codes the hub keeps a row for). Null when the gateway's status says it
+ * all (`gateway-<status>`) and when there is no code at all — the caller then
+ * says the hub's own sentence, which is what a row from before the hub kept
+ * codes has.
+ */
+@StringRes
+internal fun modelCatalogCallReasonRes(code: String?): Int? = when (code) {
+    null -> null
+    "token-unknown" -> R.string.settings_models_calls_reason_token_unknown
+    "token-expired" -> R.string.settings_models_calls_reason_token_expired
+    "gateway-not-given" -> R.string.settings_models_calls_reason_gateway_not_given
+    "gateway-unknown" -> R.string.settings_models_calls_reason_gateway_unknown
+    "body-too-large" -> R.string.settings_models_calls_reason_body_too_large
+    "holder-offline" -> R.string.settings_models_calls_reason_holder_offline
+    "holder-relay-disconnected" -> R.string.settings_models_calls_reason_holder_relay_disconnected
+    "holder-not-connected" -> R.string.settings_models_calls_reason_holder_not_connected
+    "runner-not-admitted" -> R.string.settings_models_calls_reason_runner_not_admitted
+    "runner-no-key" -> R.string.settings_models_calls_reason_runner_no_key
+    "runner-ack-timeout" -> R.string.settings_models_calls_reason_runner_ack_timeout
+    "gateway-unreachable" -> R.string.settings_models_calls_reason_gateway_unreachable
+    "gateway-unreachable-timeout" -> R.string.settings_models_calls_reason_gateway_unreachable_timeout
+    "gateway-unreachable-tls" -> R.string.settings_models_calls_reason_gateway_unreachable_tls
+    "gateway-first-byte-timeout" -> R.string.settings_models_calls_reason_gateway_first_byte_timeout
+    "gateway-stream-idle-timeout" -> R.string.settings_models_calls_reason_gateway_stream_idle_timeout
+    "holder-went-away" -> R.string.settings_models_calls_reason_holder_went_away
+    "holder-frame-dropped" -> R.string.settings_models_calls_reason_holder_frame_dropped
+    "hub-time-limit" -> R.string.settings_models_calls_reason_hub_time_limit
+    "catalog-switched-off" -> R.string.settings_models_calls_reason_catalog_switched_off
+    "runner-error" -> R.string.settings_models_calls_reason_runner_error
+    "cancelled" -> R.string.settings_models_calls_reason_cancelled
+    else -> null
+}
+
+/** A call's reason as the page can say it: its own words, or text the hub wrote (which is never translated here). */
+internal sealed interface ModelCallReasonText {
+    /** A sentence of this app's own, resolved by the caller (a composable resolves it, a test reads its id). */
+    data class Words(@StringRes val res: Int) : ModelCallReasonText
+
+    /** The hub's own sentence, or the bare code when it wrote none. */
+    data class Raw(val text: String) : ModelCallReasonText
+}
+
+/**
+ * Why a call did not end well (web `callReasonText`): the page's words for the
+ * hub's code, the hub's own sentence for a code this version has not learned, and
+ * the code itself when the hub wrote neither. Null when the gateway's status says
+ * it all (`gateway-<status>`) and when there is no code at all.
+ */
+internal fun modelCatalogCallReasonText(call: ModelCallAuditRow): ModelCallReasonText? {
+    val code = call.reasonCode
+    if (code == null) return call.reason?.takeIf { it.isNotBlank() }?.let(ModelCallReasonText::Raw)
+    if (GATEWAY_STATUS_CODE.matches(code)) return null
+    modelCatalogCallReasonRes(code)?.let { return ModelCallReasonText.Words(it) }
+    return ModelCallReasonText.Raw(call.reason?.takeIf { it.isNotBlank() } ?: code)
+}
+
+/** `ms` under a second, and as long as it took above one (`820 ms`, `8.2 s`, `2 min 5 s`). */
+internal fun modelCatalogCallDuration(ms: Long): String = when {
+    ms < 1_000L -> "$ms ms"
+    ms < 60_000L -> "${(ms / 100L).toDouble() / 10} s"
+    else -> "${ms / 60_000L} min ${(ms % 60_000L) / 1_000L} s"
+}

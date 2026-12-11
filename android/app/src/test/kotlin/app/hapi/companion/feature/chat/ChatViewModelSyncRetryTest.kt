@@ -160,12 +160,13 @@ class ChatViewModelSyncRetryTest {
         openWithRows(h)
         failSyncWithRows(h)
         val store = h.messageWindows.open(SESSION_ID)
-        val before = tailAsks(api)
 
         // An epoch reset: the cursors are gone, so a cursor catch-up would only fail again. The fresh first
         // page is what `loadMessageContext`'s `200 null` answer asks for, with the rows still there.
         store.loadMessageContext("m1")
         runCurrent()
+        // A fallback poll already on its way before the reset may land after it; measure from the reset.
+        val before = tailAsks(api)
         assertTrue(store.state.value.requiresLatestReset, "the window must fetch a fresh first page")
         assertTrue(store.state.value.loadFailed, "and the failure it already had is untouched")
 

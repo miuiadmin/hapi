@@ -29,7 +29,7 @@ object ShareCardBitmap {
 
     private const val TITLE_SIZE = 46f
     private const val META_SIZE = 27f
-    private const val BODY_SIZE = 31f
+    internal const val BODY_SIZE = 31f
     private const val FOOTER_SIZE = 24f
     private const val CODE_SIZE = 26f
     private const val CODE_LABEL_SIZE = 17f
@@ -40,7 +40,7 @@ object ShareCardBitmap {
     private const val TITLE_INK = 0xFF111827.toInt()
     private const val META_INK = 0xFF6B7280.toInt()
     private const val USER_INK = 0xFF111827.toInt()
-    private const val AGENT_INK = 0xFF1F2937.toInt()
+    internal const val AGENT_INK = 0xFF1F2937.toInt()
     private const val FOOTER_INK = 0xFF9CA3AF.toInt()
     private const val BUBBLE_FILL = 0xFFEFF2F5.toInt()
     private const val RULE_INK = 0xFFE5E7EB.toInt()
@@ -164,7 +164,7 @@ object ShareCardBitmap {
 
         val paints = PaintCache()
         layout.lines.forEach { line ->
-            drawLine(canvas, line, paints)
+            drawLine(canvas, line, paints, pictures)
         }
 
         val rule = Paint().apply { color = RULE_INK; strokeWidth = 2f }
@@ -175,9 +175,16 @@ object ShareCardBitmap {
 
     /**
      * Draw one placed line: its runs left to right when it carries them (A),
-     * else its text under the style's plain paint.
+     * else its text under the style's plain paint. A run that resolved to a
+     * formula bitmap (A) is drawn as that bitmap, one line tall, and only falls
+     * back to its LaTeX text when the bitmap is missing.
      */
-    private fun drawLine(canvas: Canvas, line: ShareCardLine, paints: PaintCache) {
+    private fun drawLine(
+        canvas: Canvas,
+        line: ShareCardLine,
+        paints: PaintCache,
+        pictures: Map<String, Bitmap>,
+    ) {
         val lineHeight = lineHeightFor(line.style)
         if (line.runs.isEmpty()) {
             val paint = paints.paint(line.style, ShareInlineStyle.Plain)
@@ -188,6 +195,22 @@ object ShareCardBitmap {
         val chipPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = INLINE_CODE_FILL }
         line.runs.forEach { run ->
             if (run.text.isEmpty()) return@forEach
+            val formula = run.mathKey?.let { pictures[it] }
+            if (formula != null) {
+                val box = ShareCardLayout.inlineMathSize(
+                    ShareImageSize(formula.width, formula.height),
+                    lineHeight,
+                )
+                val top = line.top + (lineHeight - box.height) / 2f
+                canvas.drawBitmap(
+                    formula,
+                    null,
+                    RectF(x, top, x + box.width, top + box.height),
+                    Paint(Paint.FILTER_BITMAP_FLAG),
+                )
+                x += box.width
+                return@forEach
+            }
             val paint = paints.paint(line.style, run.inline)
             val width = paint.measureText(run.text)
             if (run.inline.code) {
@@ -308,14 +331,23 @@ object ShareCardBitmap {
         }
     }
 
-    /** Draw one picture into its reserved rect, clipped to a rounded corner (D). */
+    /**
+     * Draw one picture into its reserved rect, clipped to a rounded corner (D).
+     * A formula's box carries no radius (A): it is painted straight, its own
+     * transparent background letting the card show through.
+     */
     private fun drawPicture(canvas: Canvas, image: ShareCardImage, picture: Bitmap) {
         val rect = RectF(image.left, image.top, image.right, image.bottom)
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        if (image.radius <= 0f) {
+            canvas.drawBitmap(picture, null, rect, paint)
+            return
+        }
         canvas.save()
         canvas.clipPath(
             Path().apply { addRoundRect(rect, image.radius, image.radius, Path.Direction.CW) },
         )
-        canvas.drawBitmap(picture, null, rect, Paint(Paint.FILTER_BITMAP_FLAG))
+        canvas.drawBitmap(picture, null, rect, paint)
         canvas.restore()
     }
 

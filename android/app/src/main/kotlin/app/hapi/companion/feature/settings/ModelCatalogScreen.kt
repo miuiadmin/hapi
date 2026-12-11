@@ -362,6 +362,7 @@ internal fun SettingsModelsContent(
                 machines = machines,
                 busy = state.machineBusy,
                 error = state.machineError,
+                note = state.machineNote,
                 onRecollect = onRecollectMachine,
                 onProbe = onProbeMachine,
                 onForget = onForgetMachine,
@@ -371,6 +372,9 @@ internal fun SettingsModelsContent(
         if (catalog != null && machines.isNotEmpty()) {
             RecentCallsSection(
                 machines = machines,
+                // A gateway the list no longer has is still named by its id, and a machine the hub no longer knows
+                // by the id the call came from (web `sources.find(...) ?? call.gateway`).
+                sources = catalog.sources,
                 selectedMachineId = state.selectedCallsMachineId,
                 callsState = state.selectedCallsMachineId?.let { state.callsByMachine[it] },
                 onSelectMachine = onSelectCallsMachine,
@@ -829,6 +833,8 @@ private fun MachinesSection(
     machines: List<ModelCatalogMachineStatus>,
     busy: MachineBusyAction?,
     error: Pair<String, String>?,
+    /** A machine's runner not being connected yet, which is not a failure (P6s). */
+    note: MachineNote? = null,
     onRecollect: (String) -> Unit,
     onProbe: (String) -> Unit,
     onForget: (String) -> Unit,
@@ -884,11 +890,41 @@ private fun MachinesSection(
                         color = MaterialTheme.hapi.hint,
                         modifier = Modifier.testTag("machine-agent-dsh-${m.machineId}"),
                     )
+                    // Why the last read of this machine failed, and when: the hub's code in the page's words, and
+                    // the code itself for one this build has not learned (web `machine.lastReadFailed`).
+                    m.lastReadError?.let { failed ->
+                        val reason = modelCatalogReadErrorRes(failed.code)?.let { stringResource(it) } ?: failed.code
+                        Text(
+                            text = stringResource(
+                                R.string.settings_models_machine_last_read_failed,
+                                formatCallAuditTime(failed.at),
+                                reason,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (m.online) {
+                                if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600
+                            } else {
+                                MaterialTheme.hapi.hint
+                            },
+                            modifier = Modifier.testTag("machine-last-read-failed-${m.machineId}"),
+                        )
+                    }
                     if (error?.first == m.machineId) {
                         Text(
                             text = error.second.ifEmpty { stringResource(R.string.settings_models_machine_action_failed) },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                            modifier = Modifier.testTag("machine-error-${m.machineId}"),
+                        )
+                    }
+                    if (note?.machineId == m.machineId) {
+                        // Not a failure: nothing was tried and nothing was marked unreachable. Goes once the hub has
+                        // tried this machine again (the note is dropped when the status shows a later check).
+                        Text(
+                            text = stringResource(R.string.settings_models_machine_notice_handlers_not_registered),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.hapi.hint,
+                            modifier = Modifier.testTag("machine-note-${m.machineId}"),
                         )
                     }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -907,13 +943,16 @@ private fun MachinesSection(
                             size = HapiButtonSize.Small,
                             variant = HapiButtonVariant.Outline,
                         )
-                        if (m.gone == true) {
+                        // A machine the hub no longer knows, or one that is away and not wanted in the list: forgotten
+                        // until it is back (web `machine.gone || !machine.online`).
+                        if (m.gone == true || !m.online) {
                             HapiButton(
                                 label = stringResource(R.string.settings_models_machine_forget),
                                 onClick = { onForget(m.machineId) },
                                 enabled = machineBusy == null,
                                 size = HapiButtonSize.Small,
                                 variant = HapiButtonVariant.Destructive,
+                                modifier = Modifier.testTag("machine-forget-${m.machineId}"),
                             )
                         }
                     }
@@ -926,6 +965,8 @@ private fun MachinesSection(
 @Composable
 private fun RecentCallsSection(
     machines: List<ModelCatalogMachineStatus>,
+    /** The list's gateways, so a call names the gateway it was made to rather than its id (P6s). */
+    sources: List<ModelCatalogSourceView> = emptyList(),
     selectedMachineId: String?,
     callsState: ModelCallsAuditState?,
     onSelectMachine: (String) -> Unit,
@@ -985,7 +1026,7 @@ private fun RecentCallsSection(
                         Text(stringResource(R.string.settings_models_calls_empty), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.hapi.hint)
                     } else {
                         res.calls.take(25).forEach { call ->
-                            CallAuditRowItem(call)
+                            CallAuditRowItem(call, sources = sources, machines = machines)
                         }
                     }
                 }
@@ -994,8 +1035,22 @@ private fun RecentCallsSection(
     }
 }
 
+/**
+ * One call that went through the hub: when, to which gateway and model, how it
+ * ended (and, when it did not end well, the gateway's status and why — by the
+ * hub's reason code, in this page's words), which machine the hub was waiting on
+ * when it refused, and how much went both ways (web `ModelCatalogCalls.tsx`
+ * `CallRow`).
+ *
+ * A refused call never left the hub: nothing was sent or received and it took no
+ * time, so those three are not claimed for it.
+ */
 @Composable
-private fun CallAuditRowItem(call: ModelCallAuditRow) {
+private fun CallAuditRowItem(
+    call: ModelCallAuditRow,
+    sources: List<ModelCatalogSourceView> = emptyList(),
+    machines: List<ModelCatalogMachineStatus> = emptyList(),
+) {
     val tokens = MaterialTheme.hapiTokens
     val tone = modelCatalogCallTone(call)
     val badgeColor = when (tone) {
@@ -1004,21 +1059,50 @@ private fun CallAuditRowItem(call: ModelCallAuditRow) {
         "refused" -> tokens.badgeWarningText
         else -> MaterialTheme.hapi.hint
     }
-    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+    // A gateway the list no longer has is still named, by its id; so is a machine the hub no longer knows.
+    val gatewayName = sources.firstOrNull { it.id == call.gateway }?.name ?: call.gateway
+    val providerName = call.provider?.let { id -> machines.firstOrNull { it.machineId == id }?.name ?: id }
+    val refused = call.end == "refused"
+    val status = modelCatalogCallGatewayStatus(call)
+    // The page's words for the hub's code; the hub's own sentence for a code this build has not learned, and the
+    // code itself when the hub wrote neither. Null when the gateway's status says it all (`gateway-<status>`).
+    val reason = when (val words = modelCatalogCallReasonText(call)) {
+        null -> null
+        is ModelCallReasonText.Words -> stringResource(words.res)
+        is ModelCallReasonText.Raw -> words.text
+    }
+    // Of a refusal the hub names the machine that holds the gateway's key, the one it was waiting on.
+    val waitedFor = providerName?.takeIf { refused }
+    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).testTag("model-call-row")) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(formatCallAuditTime(call.at), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
-            Text(call.gateway, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = tokens.fg, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(gatewayName, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = tokens.fg, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            // How the call ended, in the page's words: a status alone reads as a number nobody can act on.
             Text(
-                text = call.status?.toString() ?: tone,
+                text = stringResource(modelCatalogCallEndRes(tone)),
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.SemiBold,
                 color = badgeColor,
             )
-            Text("${call.durationMs}ms", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+            Text(modelCatalogCallDuration(call.ms), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
         }
-        val subtitle = listOfNotNull(call.model, call.caller?.let { c -> call.provider?.let { p -> "$c → $p" } ?: c }, call.reasonCode).joinToString(" · ")
-        if (subtitle.isNotBlank()) {
-            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val details = buildList {
+            call.model?.let(::add)
+            call.caller?.let { caller -> add(call.provider?.let { provider -> "$caller → $provider" } ?: caller) }
+            status?.let { add(stringResource(R.string.settings_models_calls_gateway_status, it)) }
+            reason?.let(::add)
+            waitedFor?.let { add(stringResource(R.string.settings_models_calls_provider, it)) }
+            if (!refused) {
+                call.bytesIn?.let { add(stringResource(R.string.settings_models_calls_sent, UsageMath.formatBytes(it))) }
+                call.bytesOut?.let { add(stringResource(R.string.settings_models_calls_received, UsageMath.formatBytes(it))) }
+            }
+        }
+        if (details.isNotEmpty()) {
+            Text(
+                details.joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+            )
         }
     }
 }

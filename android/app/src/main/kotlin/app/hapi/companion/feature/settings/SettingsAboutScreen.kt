@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,6 +23,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.BuildConfig
 import app.hapi.companion.R
+import app.hapi.companion.di.LocalAppGraph
 import app.hapi.companion.di.localizedForAppLanguage
 import app.hapi.companion.ui.components.HapiToastWords
 import app.hapi.companion.ui.components.LocalHapiToasts
@@ -44,6 +47,21 @@ internal fun SettingsAboutScreen(gateway: SettingsBackupGateway, onBack: () -> U
     val toasts = LocalHapiToasts.current
     var busy by remember { mutableStateOf(false) }
     var error by rememberSaveable { mutableStateOf<Int?>(null) }
+    // The hub's own build, as its `/health` names it (P6s): asked once per entry through the bare pre-pairing client,
+    // so the row says what the hub is rather than what this app is (2026-12-11 audit, D8).
+    val graph = LocalAppGraph.current
+    val hubUrl = graph.hubRegistry.activeHubUrl
+    val about = remember(hubUrl) {
+        SettingsAboutViewModel(
+            fetchHealth = {
+                val url = hubUrl ?: error("no active hub")
+                graph.pairingClientFactory.create(url).health()
+            },
+            scope = scope,
+        )
+    }
+    LaunchedEffect(about) { about.load() }
+    val hubBuild by about.hubBuild.collectAsState()
 
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -90,6 +108,7 @@ internal fun SettingsAboutScreen(gateway: SettingsBackupGateway, onBack: () -> U
         onBack = onBack,
         busy = busy,
         error = error,
+        hubBuild = hubBuild,
         onExportBackup = {
             error = null
             try {
@@ -116,6 +135,8 @@ internal fun SettingsAboutContent(
     onImportBackup: () -> Unit,
     busy: Boolean = false,
     error: Int? = null,
+    /** What `/health` said the hub is; [AboutHubBuild.Unknown] draws the stand-in rather than the app's own version. */
+    hubBuild: AboutHubBuild = AboutHubBuild.Unknown,
 ) {
     SettingsPage(
         title = stringResource(R.string.settings_section_about),
@@ -126,6 +147,14 @@ internal fun SettingsAboutContent(
             SettingsWebsiteRow()
             SettingsDivider()
             SettingsRow(label = stringResource(R.string.settings_app_version), value = BuildConfig.VERSION_NAME)
+            SettingsDivider()
+            // The hub is its own program: its build is what its `/health` names, and the row says so rather than
+            // repeating the app's version under a different label (P6s).
+            SettingsRow(
+                label = stringResource(R.string.settings_about_hub_build),
+                value = hubBuildValue(hubBuild) ?: stringResource(R.string.settings_value_missing),
+                modifier = Modifier.testTag("settings-about-hub-build"),
+            )
             SettingsDivider()
             SettingsRow(label = stringResource(R.string.settings_protocol_version), value = SUPPORTED_PROTOCOL_VERSION.toString())
             SettingsDivider()

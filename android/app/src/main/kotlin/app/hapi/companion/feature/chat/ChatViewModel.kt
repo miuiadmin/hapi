@@ -112,8 +112,9 @@ import app.hapi.protocol.catalog.Flavors
 import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
-import app.hapi.protocol.chat.ConversationOutlineItem
+import app.hapi.protocol.chat.AgentEvent
 import app.hapi.protocol.chat.ChatBlock
+import app.hapi.protocol.chat.ConversationOutlineItem
 import app.hapi.protocol.chat.ForkPreviewView
 import app.hapi.protocol.chat.NormalizedMessage
 import app.hapi.protocol.chat.SessionStatusData
@@ -492,6 +493,13 @@ data class ChatHeaderUi(
      * web's phone order that is switched on and known; null when there is none.
      */
     val secondary: HeaderSecondary? = null,
+    /**
+     * Every item the header could show of the session — the same list
+     * [secondary] is picked from, in the web's order. A wide screen draws the
+     * whole row (P6s; web `SessionHeader`'s `sm:` layout), a narrow one keeps
+     * [secondary] alone.
+     */
+    val secondaryAll: List<HeaderSecondary> = emptyList(),
     /** The Display switch "Show field labels": whether [secondary] carries its "Project: "-style label. */
     val showLabels: Boolean = true,
     /** Raw `metadata.flavor` — drives the brand icon next to the meta line. */
@@ -1299,6 +1307,73 @@ sealed interface PermissionAction {
 
     /** request_user_input: nested `{"<fieldId>": {"answers": […]}}`. */
     data class NestedAnswers(val answers: Map<String, List<String>>) : PermissionAction
+}
+
+/**
+ * The prompt a stop took back (P6s): the PTY launcher's `abort-restore` event
+ * carries the exact words of the turn the user interrupted — [eventId] is the
+ * event's own id, which is what keeps one event from being handed back twice.
+ */
+internal data class AbortRestorePrompt(val eventId: String, val text: String)
+
+/**
+ * The line above the composer that says a stop interrupted a prompt —
+ * [restored] tells whether the words went back into an empty box, or stayed
+ * out because the box already had the reader's own draft in it.
+ */
+internal data class InterruptedPromptNotice(val restored: Boolean)
+
+/**
+ * Web `AbortRestoreConsumer` (`SessionChat.tsx:477-520`): walk the normalized
+ * messages backwards and take the launcher's `abort-restore` event — the exact
+ * prompt an abort took back, carried on the event itself, so nothing has to be
+ * guessed from earlier user turns.
+ *
+ * The walk stops at the first USER message: a message sent after the event
+ * means the reader already resubmitted the prompt, so the event is stale and
+ * consumed — which is what keeps the same prompt from coming back on every
+ * resync, and what makes re-entering a session it already answered quiet.
+ */
+internal fun abortRestorePrompt(messages: List<NormalizedMessage>): AbortRestorePrompt? {
+    for (index in messages.indices.reversed()) {
+        val message = messages[index]
+        if (message is NormalizedMessage.User) return null
+        val event = message as? NormalizedMessage.Event ?: continue
+        val restore = event.event as? AgentEvent.AbortRestore ?: continue
+        val text = (restore.raw["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
+        return AbortRestorePrompt(event.id, text)
+    }
+    return null
+}
+
+/**
+ * How an `abort-restore` is answered (web `AbortRestoreConsumer`): the words go
+ * back into an empty composer ([Restore]); a composer that already holds the
+ * reader's draft keeps it and the prompt stays out ([KeptOut] — the line still
+ * says what happened, since the prompt really was interrupted); and a stale or
+ * already-applied event asks for nothing ([Nothing]).
+ */
+internal sealed interface AbortRestoreVerdict {
+    data class Restore(val prompt: AbortRestorePrompt) : AbortRestoreVerdict
+    data class KeptOut(val prompt: AbortRestorePrompt) : AbortRestoreVerdict
+    data object Nothing : AbortRestoreVerdict
+}
+
+/**
+ * The verdict on the reduce's abort-restore: stale events are out (a user
+ * message followed them, see [abortRestorePrompt]), so is an event this view
+ * model already handed back ([handled]), and so is one with no words to give.
+ * The restored prompt IS the composer's draft, so re-entering a session shows
+ * it from there — once.
+ */
+internal fun abortRestoreVerdict(
+    messages: List<NormalizedMessage>,
+    handled: Set<String>,
+    composerText: String,
+): AbortRestoreVerdict {
+    val prompt = abortRestorePrompt(messages) ?: return AbortRestoreVerdict.Nothing
+    if (prompt.eventId in handled || prompt.text.isBlank()) return AbortRestoreVerdict.Nothing
+    return if (composerText.isBlank()) AbortRestoreVerdict.Restore(prompt) else AbortRestoreVerdict.KeptOut(prompt)
 }
 
 /**
@@ -2669,6 +2744,23 @@ class ChatViewModel(
 
     private val openTraceTracker = SessionOpenTraceTracker(nowMs = now)
     val openTrace: StateFlow<SessionOpenTrace?> = openTraceTracker.trace
+
+    /**
+     * The line a stop leaves over the composer (P6s, web `AbortRestoreConsumer`
+     * → the composer's own restore): the words the stop interrupted are back in
+     * the box, and the line says so. Null while no stop has taken anything
+     * back, and once the reader sends or types again.
+     */
+    private val mutableInterruptedPrompt = MutableStateFlow<InterruptedPromptNotice?>(null)
+    internal val interruptedPrompt: StateFlow<InterruptedPromptNotice?> = mutableInterruptedPrompt.asStateFlow()
+
+    /** The `abort-restore` events this view model already applied, by event id: one event is handed back once. */
+    private val handledAbortRestores = MutableStateFlow<Set<String>>(emptySet())
+
+    /** Closes the "interrupted" line: the reader has seen it (sent, typed, or pressed it away). */
+    fun dismissInterruptedPrompt() {
+        mutableInterruptedPrompt.value = null
+    }
 
     /**
      * The stop of this session and what is becoming of it (web `useStopSession`;
@@ -4930,6 +5022,8 @@ class ChatViewModel(
         if (composerQuery(before, '/') == null && composerQuery(next, '/') != null) loadSlashCommands()
         if (composerQuery(before, '$') == null && composerQuery(next, '$') != null) loadSkills()
         if (before.edit.segments == next.edit.segments) return // caret/selection/composition only
+        // Typing over the line a stop left is the reader answering it.
+        if (before.text != next.text) mutableInterruptedPrompt.value = null
         val text = next.text
         draftJob?.cancel()
         draftSnapshots?.set(sessionId, ComposerDraftSnapshot(text, attachments.draftRefs()))
@@ -5378,6 +5472,9 @@ class ChatViewModel(
      */
     fun sendMessage(steer: Boolean = false) {
         if (composerLocked() || importingShare.value) return
+        // A send answers the line a stop left over the composer: whatever it
+        // said has been read, and the words are on their way again.
+        mutableInterruptedPrompt.value = null
         if (attachments.hasUnsettled()) return
         // Web `shouldRouteToScratchlist` park interception: in scratchlist
         // mode Send parks the draft (both tap and steer long-press — the web
@@ -6659,6 +6756,54 @@ class ChatViewModel(
      * under way.
      */
     fun abortSession() = stopFlow.stop()
+
+    /**
+     * The hub's side of a stop (P6s, web `AbortRestoreConsumer`): the
+     * launcher's `abort-restore` event carries the words of the turn that was
+     * interrupted, and those words go back into the composer the reader left
+     * empty. The event is a composer side-effect, never a chat row, so this
+     * runs where the normalized messages still hold it — the pipeline — and
+     * hops to the composer's own thread to put the words there.
+     *
+     * An event the reader already answered (a user message after it) never
+     * comes back; neither does one this view model already applied, and one
+     * whose words would double a draft the reader is holding is left alone.
+     */
+    private fun reconcileAbortRestore(messages: List<NormalizedMessage>) {
+        val event = abortRestorePrompt(messages) ?: return
+        if (event.eventId in handledAbortRestores.value) return
+        when (val verdict = abortRestoreVerdict(messages, handledAbortRestores.value, composerDraft.value.text)) {
+            is AbortRestoreVerdict.Nothing -> {
+                handledAbortRestores.value = handledAbortRestores.value + event.eventId
+            }
+            is AbortRestoreVerdict.KeptOut -> {
+                // The reader's own draft stays; the line says the interrupted
+                // prompt was not put back over it.
+                handledAbortRestores.value = handledAbortRestores.value + verdict.prompt.eventId
+                mutableInterruptedPrompt.value = InterruptedPromptNotice(restored = false)
+            }
+            is AbortRestoreVerdict.Restore -> uiScope.launch {
+                // Read again on this thread: the composer may have been filled
+                // between the pipeline's look and this hop.
+                if (composerDraft.value.text.isNotBlank()) {
+                    mutableInterruptedPrompt.value = InterruptedPromptNotice(restored = false)
+                    return@launch
+                }
+                handledAbortRestores.value = handledAbortRestores.value + verdict.prompt.eventId
+                replaceComposerTextRaw(verdict.prompt.text)
+                persistComposerRestore(verdict.prompt.text)
+                mutableInterruptedPrompt.value = InterruptedPromptNotice(restored = true)
+            }
+        }
+    }
+
+    /** The restored words are a draft like any other: the store and this session's snapshot both hold them. */
+    private fun persistComposerRestore(text: String) {
+        draftJob?.cancel()
+        draftSnapshots?.set(sessionId, ComposerDraftSnapshot(text, attachments.draftRefs()))
+        val store = drafts ?: return
+        draftJob = scope.launch { runCatching { store.save(sessionId, text) } }
+    }
 
     fun syncCodexFromDesktop() {
         val syncCall = onSyncCodex ?: return
@@ -10009,6 +10154,11 @@ class ChatViewModel(
         normalizeCache.keys.retainAll(seen)
         truncatedMessageIdsByBlockKey = truncatedIndex
 
+        // P6s: the launcher's `abort-restore` event never reaches the thread
+        // (the reducer drops it, as the web's timeline does) — it is read here,
+        // off the same normalized messages the web's consumer reads.
+        reconcileAbortRestore(normalized)
+
         val agentState = inputs.detail?.agentState
         val reduced = reduceChatBlocks(normalized, agentState)
         // Web `useGoalModeTransitionBanner` (GoalModeBanner.tsx): a banner when the session's goal changes under
@@ -10376,7 +10526,9 @@ class ChatViewModel(
         // switched on and known (`selectMobileSessionHeaderSecondary`).
         val prefs = inputs.headerMetadata
         val worktree = detail?.metadata?.worktree ?: summary?.metadata?.worktree
-        val secondary = selectHeaderSecondary(
+        // Every item switched on and known, in the web's order: the narrow
+        // header takes the first (P6s keeps the list for a wide one).
+        val secondaryAll = selectHeaderSecondaryRow(
             listOfNotNull(
                 HeaderSecondary(
                     HeaderSecondary.Kind.PROJECT,
@@ -10418,6 +10570,7 @@ class ChatViewModel(
                     .takeIf { prefs.worktree },
             ),
         )
+        val secondary = secondaryAll.firstOrNull()
         // The line above the composer reads the live agent state; the list
         // summary's projection stands in until the detail carries one.
         val agentState = detail?.agentState
@@ -10425,6 +10578,7 @@ class ChatViewModel(
             title = title,
             agentLabel = flavor?.trim()?.takeIf { it.isNotEmpty() && prefs.agent },
             secondary = secondary,
+            secondaryAll = secondaryAll,
             showLabels = prefs.showLabels,
             flavor = flavor,
             name = detail?.metadata?.name ?: summary?.metadata?.name,

@@ -1,14 +1,19 @@
 package app.hapi.companion.feature.chat.blocks
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -27,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -51,6 +57,10 @@ import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.AgentEvent
+import app.hapi.protocol.chat.GoalResult
+import app.hapi.protocol.chat.GoalTokenBudget
+import app.hapi.protocol.chat.parseGoalToolResult
+import app.hapi.protocol.wire.HapiJson
 import app.hapi.protocol.chat.AgentEventBlock
 import app.hapi.protocol.chat.getCompactionPresentation
 import app.hapi.protocol.chat.getEventPresentation
@@ -74,6 +84,182 @@ import kotlinx.serialization.json.JsonPrimitive
 private val lineTime = HapiTypography.wholeLines(
     HapiTypography.caption.copy(fontSize = 10.sp, lineHeight = (40f / 3).sp, fontFeatureSettings = "tnum"),
 )
+
+/**
+ * Web `parseGoalStatusMessage` (`ToolCard/goalTools.ts`): the shared Codex
+ * `/goal` command emits a standalone status message whose only key is
+ * `goal` — `{"goal": {…}}`, `{"goal": null}` for "no goal any more".
+ *
+ * Only that one document is a goal card: a message with any other key, and a
+ * message that does not parse at all, is not one — the event draws its ordinary
+ * status line instead (P6s). The snapshot's own rules (objective + status,
+ * `phase` accepted as an alias, numbers only when they are non-negative) are
+ * the shared parser's, so the card and the `/goal` tool card can never
+ * disagree about a snapshot.
+ */
+internal fun parseGoalStatusMessage(message: String): GoalResult? {
+    val trimmed = message.trim()
+    if (!trimmed.startsWith("{")) return null
+    val parsed = runCatching { HapiJson.parseToJsonElement(trimmed) }.getOrNull() as? JsonObject ?: return null
+    if (parsed.keys.size != 1 || !parsed.containsKey("goal")) return null
+    return parseGoalToolResult(parsed)
+}
+
+/** The stand-in line a goal message that would not parse keeps: the event's own words (`getEventPresentation`). */
+internal fun goalStatusText(event: AgentEvent): String? =
+    (event as? AgentEvent.Message)?.message
+
+/**
+ * The goal status card (P6s, web `SystemMessage.tsx`'s goal branch +
+ * `GoalSummary` on the inline surface): the status pill beside the objective,
+ * the usage line, and the raw JSON behind its own fold. The words are the ones
+ * the `/goal` tool card already says, so the two read alike.
+ */
+@Composable
+private fun GoalStatusCard(block: AgentEventBlock, result: GoalResult, raw: String) {
+    var expanded by rememberSaveable(block.id) { mutableStateOf(false) }
+    val tokens = MaterialTheme.hapiTokens
+    val hint = MaterialTheme.hapi.hint
+    val body = HapiTypography.wholeLines(MaterialTheme.typography.bodySmall)
+    // web: a message padded 4px above and below, the card at most 92% wide,
+    // `rounded-[20px] bg-[var(--app-tool-card-bg)] p-3`.
+    Box(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(0.92f).testTag("goal-status-card-${block.id}"),
+            shape = RoundedCornerShape(20.dp),
+            color = tokens.toolCardBg,
+        ) {
+            Column(Modifier.padding(12.dp)) {
+                // "Goal" · the time (web: a 14px medium line, the stamp 10px under it).
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.session_status_goal),
+                        style = body.copy(fontWeight = FontWeight.Medium),
+                        color = tokens.fg,
+                    )
+                    Text(
+                        text = rememberMessageTimestamp(block.createdAt),
+                        style = lineTime,
+                        color = hint,
+                    )
+                }
+                GoalInlineSummary(result)
+                // The raw JSON, folded away: a status message is read for its
+                // words, the document is what an operator checks it against.
+                Box(
+                    Modifier
+                        .padding(top = 12.dp)
+                        .fillMaxWidth()
+                        .clickable(role = Role.Button) { expanded = !expanded }
+                        .testTag("goal-status-raw-toggle-${block.id}"),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Icon(
+                            imageVector = HapiIcons.ChevronDown,
+                            contentDescription = null,
+                            tint = hint,
+                            modifier = Modifier.size(12.dp).rotate(if (expanded) 180f else 0f),
+                        )
+                        Text(stringResource(R.string.tool_goal_raw), style = body, color = hint)
+                    }
+                }
+                if (expanded) {
+                    Markdown(
+                        text = "```json\n" + raw + "\n```",
+                        modifier = Modifier.padding(top = 4.dp).testTag("goal-status-raw-${block.id}"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Web `GoalSummary` on the inline surface: the status word, the objective, and what the goal used. */
+@Composable
+private fun GoalInlineSummary(result: GoalResult) {
+    val tokens = MaterialTheme.hapiTokens
+    val hint = MaterialTheme.hapi.hint
+    if (result is GoalResult.Empty) {
+        Text(stringResource(R.string.tool_goal_empty), style = MaterialTheme.typography.bodyMedium, color = hint)
+        return
+    }
+    val goal = (result as GoalResult.Goal).goal
+    val locale = LocalConfiguration.current.locales[0] ?: java.util.Locale.getDefault()
+    val budget = (goal.tokenBudget as? GoalTokenBudget.Limited)?.tokens
+    val numbers = buildList {
+        goal.tokensUsed?.let { used ->
+            add(
+                stringResource(
+                    R.string.tool_goal_tokens,
+                    if (budget != null) {
+                        "${java.text.NumberFormat.getIntegerInstance(locale).format(used)} / " +
+                            java.text.NumberFormat.getIntegerInstance(locale).format(budget)
+                    } else {
+                        java.text.NumberFormat.getIntegerInstance(locale).format(used)
+                    },
+                ),
+            )
+        } ?: budget?.let {
+            add(stringResource(R.string.tool_goal_budget, java.text.NumberFormat.getIntegerInstance(locale).format(it)))
+        }
+        if (goal.tokenBudget is GoalTokenBudget.Unlimited) add(stringResource(R.string.tool_goal_unlimited))
+        goal.timeUsedSeconds?.let { seconds -> add(formatGoalDuration(seconds * 1000L)) }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // `max-w-[45%] shrink-0 … rounded-full px-2 py-0.5 text-[11px] font-medium`
+            Text(
+                text = goalStatusWord(goal.status),
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                color = hint,
+                modifier = Modifier
+                    .widthIn(max = 130.dp)
+                    .background(tokens.subtleBg, RoundedCornerShape(50))
+                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                    .testTag("goal-status-word"),
+            )
+            Text(
+                text = goal.objective,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg,
+                modifier = Modifier.weight(1f).testTag("goal-status-objective"),
+            )
+        }
+        if (numbers.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.testTag("goal-status-numbers"),
+            ) {
+                numbers.forEach { Text(it, style = MaterialTheme.typography.labelMedium, color = hint) }
+            }
+        }
+    }
+}
+
+/** The status word the app already says for a goal (`session.status.goal.*`), the raw status for anything else. */
+@Composable
+private fun goalStatusWord(status: String): String = when (status) {
+    "active" -> stringResource(R.string.session_status_goal_active)
+    "paused" -> stringResource(R.string.session_status_goal_paused)
+    "budgetLimited" -> stringResource(R.string.session_status_goal_budget_limited_camel)
+    "usageLimited" -> stringResource(R.string.session_status_goal_usage_limited_camel)
+    "blocked" -> stringResource(R.string.session_status_goal_blocked)
+    "complete" -> stringResource(R.string.session_status_goal_complete)
+    else -> status
+}
+
+/** Web `formatDuration`'s plain form: minutes and seconds of a used time. */
+private fun formatGoalDuration(ms: Long): String {
+    val totalSeconds = ms / 1000
+    if (totalSeconds < 60) return "${totalSeconds}s"
+    val minutes = totalSeconds / 60
+    val seconds = totalSeconds % 60
+    return if (seconds == 0L) "${minutes}m" else "${minutes}m ${seconds}s"
+}
 
 @Composable
 fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
@@ -169,6 +355,17 @@ fun AgentEventBlockView(block: AgentEventBlock, modifier: Modifier = Modifier) {
             }
         }
         }
+        return
+    }
+    // Web `SystemMessage.tsx`: a `message` event whose words are the /goal
+    // status document is the goal card; anything else — including one that
+    // would not parse — keeps the status line below.
+    val goal = remember(block) {
+        val text = goalStatusText(block.event) ?: return@remember null
+        parseGoalStatusMessage(text)
+    }
+    if (goal != null) {
+        GoalStatusCard(block, goal, goalStatusText(block.event).orEmpty())
         return
     }
     val presentation = remember(block) { getEventPresentation(block.event) }

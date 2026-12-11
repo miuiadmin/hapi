@@ -23,6 +23,21 @@ data class MachineBusyAction(
     enum class Kind { RECOLLECT, PROBE }
 }
 
+/**
+ * A note under a machine's row that is not a failure (web `machineNote`): the
+ * machine's runner is not connected yet, nothing was tried, and its gateways are
+ * tried again on their own once it is.
+ *
+ * [lastTriedAt] is the machine's last gateway check as the status had it when
+ * the note was raised ([machineLastTriedAt]): once the status shows a later
+ * moment the hub has tried the machine again, the note is no longer true, and it
+ * goes. A failure's words stay — that attempt did fail.
+ */
+data class MachineNote(
+    val machineId: String,
+    val lastTriedAt: Long = -1L,
+)
+
 data class ModelCallsAuditState(
     val loading: Boolean = false,
     val response: ModelCallAuditResponse? = null,
@@ -39,6 +54,8 @@ data class ModelCatalogScreenState(
     val discoveringSourceId: String? = null,
     val machineBusy: MachineBusyAction? = null,
     val machineError: Pair<String, String>? = null,
+    /** Not a failure, said under the row it was asked from (P6s); gone once that machine has been tried again. */
+    val machineNote: MachineNote? = null,
     /** Web `mutations.recollectAll.isPending`: every machine is being asked for its list. */
     val recollectingAll: Boolean = false,
     /** Web `readAllError`: why reading every machine again did not work. */
@@ -95,7 +112,19 @@ class ModelCatalogViewModel(
             ?.takeIf { id -> response.machines.any { it.machineId == id } }
             ?: response.machines.firstOrNull { it.gone != true }?.machineId
             ?: response.machines.firstOrNull()?.machineId
-        return cur.copy(status = response, selectedCallsMachineId = defaultMachine)
+        return cur.copy(status = response, selectedCallsMachineId = defaultMachine, machineNote = freshNote(cur.machineNote, response))
+    }
+
+    /**
+     * The note, when it is still true: a machine that is gone from the status, or
+     * one the hub has tried again since (a later `checkedAt` on any of its
+     * gateways), is not a machine whose runner "is not back yet" any more
+     * (web `models.tsx`'s effect over `machineLastTriedAt`).
+     */
+    private fun freshNote(note: MachineNote?, response: ModelCatalogStatusResponse): MachineNote? {
+        if (note == null) return null
+        val machine = response.machines.firstOrNull { it.machineId == note.machineId } ?: return null
+        return if (machineLastTriedAt(machine) == note.lastTriedAt) note else null
     }
 
     fun toggleModelShown(modelId: String, shown: Boolean) {
@@ -220,12 +249,22 @@ class ModelCatalogViewModel(
         }
     }
 
+    /**
+     * Forgets a machine the hub no longer knows, or one that is away (web
+     * `mutations.removeMachine`): the row goes, and comes back if the machine
+     * does. The note under the row is not a failure and goes with the ask.
+     */
     fun forgetMachine(machineId: String) {
-        mutableState.update { it.copy(machineError = null) }
+        mutableState.update { it.copy(machineError = null, machineNote = null) }
         scope.launch {
             try {
                 val updated = api.deleteModelCatalogMachine(machineId)
-                mutableState.update { it.copy(status = updated) }
+                mutableState.update { cur ->
+                    cur.copy(
+                        status = updated,
+                        selectedCallsMachineId = cur.selectedCallsMachineId?.takeIf { id -> updated.machines.any { it.machineId == id } },
+                    )
+                }
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
@@ -303,25 +342,43 @@ class ModelCatalogViewModel(
         mutableState.update { it.copy(status = updated, mutationError = null) }
     }
 
+    /**
+     * Asks one machine for its list, or for its gateways to be tried. A refusal
+     * that is not a failure — the machine's runner is not back yet
+     * (`handlers-not-registered`) — is a note under the row rather than an error,
+     * because nothing was tried and nothing was marked unreachable; everything
+     * else is the failure it is (web `runMachineAction`).
+     */
     private fun runMachineAction(
         machineId: String,
         kind: MachineBusyAction.Kind,
         call: suspend () -> ModelCatalogStatusResponse,
     ) {
         if (mutableState.value.machineBusy != null) return
-        mutableState.update { it.copy(machineBusy = MachineBusyAction(machineId, kind), machineError = null) }
+        mutableState.update { it.copy(machineBusy = MachineBusyAction(machineId, kind), machineError = null, machineNote = null) }
         scope.launch {
             try {
                 val updated = call()
-                mutableState.update { it.copy(status = updated, machineBusy = null) }
+                mutableState.update { cur ->
+                    cur.copy(status = updated, machineBusy = null, machineNote = freshNote(cur.machineNote, updated))
+                }
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                mutableState.update {
-                    it.copy(
-                        machineBusy = null,
-                        machineError = machineId to (e.message?.takeIf { m -> m.isNotBlank() } ?: ""),
-                    )
+                val asked = mutableState.value.status?.machines?.firstOrNull { it.machineId == machineId }
+                when (val outcome = machineActionOutcome(e, "")) {
+                    MachineActionOutcome.NotYetConnected -> mutableState.update { cur ->
+                        cur.copy(
+                            machineBusy = null,
+                            machineNote = MachineNote(
+                                machineId = machineId,
+                                lastTriedAt = asked?.let(::machineLastTriedAt) ?: -1L,
+                            ),
+                        )
+                    }
+                    is MachineActionOutcome.Error -> mutableState.update { cur ->
+                        cur.copy(machineBusy = null, machineError = machineId to outcome.message)
+                    }
                 }
             }
         }

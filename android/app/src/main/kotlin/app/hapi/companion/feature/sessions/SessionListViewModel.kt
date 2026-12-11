@@ -656,8 +656,34 @@ class SessionListViewModel(
     private val isOffline = MutableStateFlow(false)
     private val hasRefreshedOnce = MutableStateFlow(false)
     private val lastRefreshedAt = MutableStateFlow<Long?>(null)
-    private val connectionStatus = delayedConnectionStatus(connectionState)
+    /**
+     * The SSE pipe as this page reads it, read once: the banner's delayed status
+     * and the fallback poll below both need it, and a flow collected twice would
+     * be two subscriptions to one engine.
+     */
+    private val sseState: StateFlow<ConnectionState> =
+        connectionState.stateIn(scope, SharingStarted.Eagerly, ConnectionState())
+    private val connectionStatus = delayedConnectionStatus(sseState)
         .stateIn(scope, SharingStarted.Eagerly, null)
+
+    /** The screen is composed (between [start] and [stop]): nothing of this page's polls runs outside that. */
+    private val screenActive = MutableStateFlow(false)
+
+    /**
+     * The process is in front of the operator. A page nobody is looking at does
+     * not poll (web `refetchIntervalInBackground: false`), and coming back is
+     * the one moment worth a silent catch-up read as well.
+     */
+    private val appForeground = MutableStateFlow(true)
+
+    /**
+     * When the process last came back in front of the operator. The fallback
+     * poll's grace counts from here as well as from the outage: a stream found
+     * down on return may have been down for hours, and the catch-up read of
+     * [onForeground] is the one thing that should answer for it — not that read
+     * and a poll a moment later asking the hub the same question twice.
+     */
+    private val foregroundResumedAt = MutableStateFlow(0L)
 
     val botListState: StateFlow<BotListState> = botStore?.bots ?: MutableStateFlow(BotListState.Unsupported)
     val machinesList: StateFlow<List<Machine>> get() = machineStore.machines
@@ -1041,6 +1067,9 @@ class SessionListViewModel(
                 if (stored != null) unreadOnly.value = stored
             }
         }
+        // The list's REST fallback while the stream is down (P6s): one collector, gated on the screen, the
+        // foreground and the length of the outage — so a list nobody is looking at never asks by itself.
+        scope.launch { fallbackPoll() }
         // The machine pick (web `hapi-session-list-machine-filter`): restored
         // before the first list is built, so a list the operator narrowed
         // last time opens narrowed instead of flashing All. A pick no machine
@@ -1349,6 +1378,7 @@ class SessionListViewModel(
      * every back swipe. The empty state covers a first load with no rows.
      */
     fun start() {
+        screenActive.value = true
         refresh(showIndicator = false)
         // Re-entry after an interrupted content search re-runs it (web
         // remounts its effect); settled results survive screen exit, as the
@@ -1363,6 +1393,7 @@ class SessionListViewModel(
 
     /** Screen exit. The hub-lifetime global pipe stays up by design. */
     fun stop() {
+        screenActive.value = false
         refreshJob?.cancel()
         synchronized(contentSearchGate) {
             contentSearchGeneration += 1
@@ -1436,6 +1467,74 @@ class SessionListViewModel(
     /** Re-evaluate local dates on timezone broadcasts and foreground resume, even offline. */
     fun refreshTimeZone() {
         timeZone.value = zoneProvider()
+    }
+
+    /**
+     * The process came back in front of the operator (the web's
+     * `visibilitychange` resync): one silent read of the list, because the
+     * stream is suspended while the page is hidden and the patches sent in the
+     * meantime are not owed to it.
+     */
+    fun onForeground() {
+        val resumed = !appForeground.value
+        appForeground.value = true
+        if (resumed) {
+            foregroundResumedAt.value = nowMs()
+            refresh(showIndicator = false)
+        }
+    }
+
+    /** The process went behind something else: nothing of this page polls until it is back ([onForeground]). */
+    fun onBackground() {
+        appForeground.value = false
+    }
+
+    /**
+     * The list's own polling while the SSE pipe is down — the one thing this
+     * page asks for when no stream carries the answer ([SessionListFallbackPoll]).
+     *
+     * One collector over one gate: the stream comes back, the screen leaves, or
+     * the process goes behind something, and the loop is cancelled where it
+     * stands (`collectLatest`); a list with nothing under way waits longer than
+     * one with a session connected or thinking. Nothing here touches the
+     * indicator — a fallback read is not a pull-to-refresh, and a spinner that
+     * appeared by itself every ten seconds would read as the list being broken.
+     */
+    private suspend fun fallbackPoll() {
+        data class Inputs(
+            val active: Boolean,
+            val foreground: Boolean,
+            val connection: ConnectionState,
+            val resumedAt: Long,
+        )
+        combine(screenActive, appForeground, sseState, foregroundResumedAt) { active, foreground, connection, resumedAt ->
+            Inputs(active, foreground, connection, resumedAt)
+        }
+            .distinctUntilChanged()
+            .collectLatest { inputs ->
+                val connected = inputs.connection.phase == ConnectionState.Phase.Connected
+                val outageStartedAt = inputs.connection.outageStartedAtMs
+                if (outageStartedAt == null || !inputs.active || !inputs.foreground || connected) return@collectLatest
+                // The grace counts from the wake as well: a page that comes back to a stream that has been down for
+                // hours does not owe the hub a second read a moment after its own catch-up one.
+                val startedAt = maxOf(outageStartedAt, inputs.resumedAt)
+                // The outage has to outlive its grace before the first ask: a reconnect inside 30 s is not a fallback.
+                val remaining = startedAt + SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS - nowMs()
+                if (remaining > 0) delay(remaining)
+                while (SessionListFallbackPoll.shouldPoll(
+                        screenActive = inputs.active,
+                        foreground = inputs.foreground,
+                        connected = connected,
+                        outageStartedAtMs = startedAt,
+                        nowMs = nowMs(),
+                    )
+                ) {
+                    // The first ask lands as soon as the grace is over: the list has been stale for 30 s by then, and
+                    // the interval is how often it is asked after that.
+                    refresh(showIndicator = false)
+                    delay(SessionListFallbackPoll.intervalFor(sessionStore.sessions.value))
+                }
+            }
     }
 
     /** Search-box input; blank disables filtering/ranking entirely. */

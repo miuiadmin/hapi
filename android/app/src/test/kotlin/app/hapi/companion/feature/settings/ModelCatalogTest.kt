@@ -55,7 +55,7 @@ private class FakeModelCatalogApi(
                 provider = "Home",
                 end = "ok",
                 status = 200,
-                durationMs = 420L,
+                ms = 420L,
             ),
         ),
     ),

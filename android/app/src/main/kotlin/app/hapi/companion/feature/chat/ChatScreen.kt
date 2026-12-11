@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -382,6 +383,8 @@ internal fun ChatScreen(
     val modelNotes by viewModel.modelNotes.notes.collectAsState()
     val modelError by viewModel.modelErrorBanner.collectAsState()
     val goalBanner by viewModel.goalBanner.collectAsState()
+    // The line a stop leaves over the composer (P6s): the prompt it took back.
+    val interruptedPrompt by viewModel.interruptedPrompt.collectAsState()
     // Web `resolveCursorReopenGate` text mapping: the definitive-missing and
     // checking reasons disable the affordances; a probe error keeps them
     // enabled with the unverified hint (#1084).
@@ -811,6 +814,8 @@ internal fun ChatScreen(
     }
 
     BoxWithConstraints(modifier.fillMaxSize()) {
+    // P6s: from 600dp the conversation header draws its whole metadata row.
+    val wideHeader = maxWidth >= HEADER_WIDE_MIN_DP.dp
     val ledgerWidth = botLedgerDockWidth(maxWidth, ledgerSheetOpen)
     Box(Modifier.fillMaxSize().padding(end = ledgerWidth)) {
     Scaffold(
@@ -877,6 +882,7 @@ internal fun ChatScreen(
         topBar = {
             ChatHeader(
                 header = state.header,
+                wide = wideHeader,
                 reconnecting = reconnecting && !isOffline,
                 isOffline = isOffline,
                 disconnectFailure = sessionOutage?.failure,
@@ -1057,14 +1063,27 @@ internal fun ChatScreen(
                         // Where the web draws it: under the status line and 8 above the card (web `composer-send-error`).
                         // A session-inactive error keeps its Reopen action visible, disabled while the request is out.
                         // The composer can report an error even while the history can't load.
-                        val sendErrorLine: (@Composable () -> Unit)? = sendError?.let { line ->
+                        // One line over the composer: a send that could not be
+                        // made first (it is the reader's to act on), then what a
+                        // stop left (P6s).
+                        val interruption = interruptedPrompt
+                        val sendErrorLine: (@Composable () -> Unit)? = if (sendError != null) {
                             {
                                 ComposerSendErrorLine(
-                                    error = line,
+                                    error = sendError,
                                     reopenPending = reopenCard.reopenPending,
                                     onReopen = { viewModel.reopenSession(fromSendFailure = true) },
                                 )
                             }
+                        } else if (interruption != null) {
+                            {
+                                InterruptedPromptLine(
+                                    notice = interruption,
+                                    onDismiss = viewModel::dismissInterruptedPrompt,
+                                )
+                            }
+                        } else {
+                            null
                         }
                         // The line above the composer carries the context meter,
                         // the effort and the permission mode (web `StatusBar`); the
@@ -1401,11 +1420,16 @@ internal fun ChatScreen(
                             messageAggregates = state.messageAggregates,
                             onShowMessageInfo = { messageInfoBlock = it },
                             onShareTurn = { shareTurnBlock = it },
-                            onBranchMessage = if (state.header.machineId != null && !state.header.thinking) {
+                            // P6s: whether a row MAY be branched from is the row's
+                            // own call (history gate + a message the agent took);
+                            // all this decides is whether the session can branch at
+                            // all (it has a machine).
+                            onBranchMessage = if (state.header.machineId != null) {
                                 { localId, msgId -> branchPoint = localId to msgId }
                             } else {
                                 null
                             },
+                            headerHeightPx = headerHeight,
                             waitingRow = threadWaiting,
                             targetMessageId = targetMessageId,
                             targetSearch = targetSearch,
@@ -2226,6 +2250,8 @@ internal fun ChatHeader(
     modifier: Modifier = Modifier,
     isOffline: Boolean = false,
     disconnectFailure: ConnectionFailure? = null,
+    /** A screen with the room for the whole metadata row (P6s, `>= 600dp`). */
+    wide: Boolean = false,
     actions: @Composable RowScope.() -> Unit,
 ) {
     val toolbarHeight = maxOf(64.dp, with(LocalDensity.current) { 24.sp.toDp() + 16.sp.toDp() } + 16.dp)
@@ -2253,6 +2279,7 @@ internal fun ChatHeader(
                     reconnecting = reconnecting,
                     isOffline = isOffline,
                     disconnectFailure = disconnectFailure,
+                    wide = wide,
                     retry = onRetry,
                 )
             }
@@ -2310,12 +2337,15 @@ internal fun HeaderAction(
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatTitle(
     header: ChatHeaderUi,
     reconnecting: Boolean,
     isOffline: Boolean = false,
     disconnectFailure: ConnectionFailure? = null,
+    /** A screen with the room for the whole metadata row (P6s, `>= 600dp`). */
+    wide: Boolean = false,
     retry: () -> Unit,
 ) {
     Column(Modifier.heightIn(min = 48.dp).then(if (reconnecting) Modifier.clickable(onClick = retry) else Modifier),
@@ -2334,8 +2364,14 @@ internal fun ChatTitle(
         // web (phone): one metadata line under the title —
         // `flex-nowrap items-center gap-2 text-xs text-[var(--app-hint)]` — the
         // agent's glyph and name, then the one further item the web picks.
-        // Always reserved: reconnect phases never resize the transcript.
-        val secondary = header.secondary
+        // A wide screen (P6s, `>= 600dp`) draws the whole row instead: every
+        // item switched on and known, in the web's order, wrapping inside the
+        // line rather than being cut. Always reserved: reconnect phases never
+        // resize the transcript, and the row's own growth is taken out of the
+        // thread's scroll, not its padding (see [headerGrowthCompensation]).
+        val available = header.secondaryAll.ifEmpty { listOfNotNull(header.secondary) }
+        val items = headerSecondaryForWidth(available, if (wide) HEADER_WIDE_MIN_DP else 0f)
+        val secondary = items.firstOrNull()
         val now by produceState(System.currentTimeMillis(), secondary?.takeIf { it.kind == HeaderSecondary.Kind.LAST_ACTIVE }?.at) {
             if (secondary?.kind == HeaderSecondary.Kind.LAST_ACTIVE) {
                 while (true) {
@@ -2345,7 +2381,7 @@ internal fun ChatTitle(
             }
         }
         Row(
-            modifier = Modifier.fillMaxWidth().height(16.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -2361,32 +2397,76 @@ internal fun ChatTitle(
                     Text(agent, style = LocalHapiTypeStyles.current.caption, color = hint, maxLines = 1, softWrap = false)
                 }
             }
-            val text = when {
+            val status = when {
                 isOffline -> stringResource(R.string.chat_header_offline)
                 reconnecting && disconnectFailure != null ->
                     stringResource(R.string.chat_reconnecting_with_reason, connectionFailureReasonText(disconnectFailure))
                 reconnecting -> stringResource(R.string.chat_reconnecting_retry)
-                secondary != null -> headerSecondaryText(secondary, header.showLabels, now)
-                else -> ""
+                else -> null
             }
-            Text(
-                text,
-                style = LocalHapiTypeStyles.current.caption,
-                // web: Fast mode's one item is the success green.
-                color = when {
-                    isOffline || reconnecting -> MaterialTheme.colorScheme.error
-                    secondary?.kind == HeaderSecondary.Kind.FAST_MODE -> StatusColors.Green
-                    else -> hint
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .testTag("chat-header-secondary"),
-            )
+            val itemColor = when {
+                isOffline || reconnecting -> MaterialTheme.colorScheme.error
+                secondary?.kind == HeaderSecondary.Kind.FAST_MODE -> StatusColors.Green
+                else -> hint
+            }
+            if (status != null || items.isEmpty()) {
+                Text(
+                    status.orEmpty(),
+                    style = LocalHapiTypeStyles.current.caption,
+                    // web: Fast mode's one item is the success green.
+                    color = itemColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .testTag("chat-header-secondary"),
+                )
+            } else if (items.size > 1) {
+                // The wide row: each item its own word, a middot between them,
+                // wrapping onto the line under when the screen is not wide
+                // enough for all of them at once.
+                FlowRow(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .testTag("chat-header-secondary"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp),
+                ) {
+                    items.forEachIndexed { index, item ->
+                        if (index > 0) {
+                            Text(
+                                "·",
+                                style = LocalHapiTypeStyles.current.caption,
+                                color = hint,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        Text(
+                            headerSecondaryText(item, header.showLabels, now),
+                            style = LocalHapiTypeStyles.current.caption,
+                            color = if (item.kind == HeaderSecondary.Kind.FAST_MODE) StatusColors.Green else itemColor,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.testTag("chat-header-secondary-item-" + item.kind.name),
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    headerSecondaryText(items.first(), header.showLabels, now),
+                    style = LocalHapiTypeStyles.current.caption,
+                    color = itemColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .testTag("chat-header-secondary"),
+                )
+            }
             // Web `SessionHeader.tsx:559`: beside the model name while a config
             // change is on its way — the change lands when the task finishes.
-            if (header.modelChangePending && secondary?.kind == HeaderSecondary.Kind.MODEL && !isOffline && !reconnecting) {
+            if (header.modelChangePending && items.any { it.kind == HeaderSecondary.Kind.MODEL } && !isOffline && !reconnecting) {
                 ModelChangingStatus(hint)
             }
         }

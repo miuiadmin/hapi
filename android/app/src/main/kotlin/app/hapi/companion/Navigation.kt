@@ -174,6 +174,8 @@ import app.hapi.data.auth.AuthTerminalReason
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.wire.PasskeySummary
 import app.hapi.protocol.wire.SessionRestartAllRequest
+import app.hapi.protocol.wire.SessionRestartPlanCounts
+import app.hapi.protocol.wire.SessionRestartStaleJob
 import app.hapi.protocol.wire.SessionRestartCancelResponse
 import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.protocol.wire.SessionRestartRunStarted
@@ -2512,6 +2514,15 @@ private class MachinesViewModelHolder(hubGraph: HubGraph) : ViewModel() {
 
             override suspend fun cancelRun(runId: String): SessionRestartCancelResponse =
                 hubGraph.session.api.cancelSessionRestartRun(runId)
+
+            // P6s: what a run *would* do before anyone presses the button, and the one stale meter the operator can
+            // clear from the confirm.
+            override suspend fun plan(request: SessionRestartAllRequest): SessionRestartPlanCounts =
+                hubGraph.session.api.previewSessionRestartAll(request)
+
+            override suspend fun clearStale(meter: SessionRestartStaleJob) {
+                hubGraph.session.api.clearRestartStaleJob(meter.sessionId, meter)
+            }
         },
     )
 

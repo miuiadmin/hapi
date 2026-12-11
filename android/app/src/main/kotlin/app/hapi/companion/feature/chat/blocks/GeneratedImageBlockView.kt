@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -50,10 +52,14 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
@@ -70,10 +76,11 @@ import app.hapi.protocol.chat.GeneratedImageBlock
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.network.HttpException
-import coil.request.ErrorResult
-import coil.request.ImageResult
+import coil.request.ImageRequest
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -141,30 +148,176 @@ private fun mediaLabel(block: GeneratedImageBlock): String =
     stringResource(generatedMediaKind(block.mimeType).labelRes)
 
 /**
- * What the web's loader reports for a failed load, which is what it shows
- * after "{label} is unavailable": for a bad status "HTTP 404", for an I/O
- * error its message; nothing for the rest (a decode error), and the caller's
- * own wording stands in.
+ * Why a generated media load failed, in the five buckets the card words
+ * separately (C): a request that timed out, the hub answering 503 or 504, a
+ * plain network failure, and everything else.
  */
-private fun mediaFailureText(result: ImageResult): String? = when (val cause = (result as? ErrorResult)?.throwable) {
-    is HttpException -> "HTTP ${cause.response.code}"
-    is IOException -> cause.message?.takeIf { it.isNotBlank() }
+internal enum class GeneratedMediaFailure { TIMEOUT, UNAVAILABLE, GATEWAY_TIMEOUT, NETWORK, GENERIC }
+
+/** Localized wording for one [GeneratedMediaFailure] bucket. */
+internal val GeneratedMediaFailure.messageRes: Int
+    get() = when (this) {
+        GeneratedMediaFailure.TIMEOUT -> R.string.media_error_timeout
+        GeneratedMediaFailure.UNAVAILABLE -> R.string.media_error_unavailable
+        GeneratedMediaFailure.GATEWAY_TIMEOUT -> R.string.media_error_gateway_timeout
+        GeneratedMediaFailure.NETWORK -> R.string.media_error_network
+        GeneratedMediaFailure.GENERIC -> R.string.media_load_failed
+    }
+
+/** `HTTP 503` — the wording the shared fetch layer throws (`IOException("HTTP 503")`). */
+private val HTTP_STATUS_PATTERN = Regex("""\bHTTP\s+(\d{3})\b""")
+
+/** The HTTP status a failure carries, when it carries one at all. */
+internal fun generatedMediaHttpStatus(throwable: Throwable?): Int? {
+    if (throwable == null) return null
+    (throwable as? HttpException)?.let { return it.response.code }
+    val message = throwable.message ?: return null
+    return HTTP_STATUS_PATTERN.find(message)?.groupValues?.get(1)?.toIntOrNull()
+}
+
+/**
+ * The bucket [throwable] belongs to (C). Status codes win over the exception
+ * type (a 504 is a gateway timeout even when it arrives as a plain
+ * [IOException]), a timeout is a timeout whatever carried it, and any other
+ * I/O failure is the reader's network.
+ */
+internal fun generatedMediaFailure(throwable: Throwable?): GeneratedMediaFailure {
+    if (throwable == null) return GeneratedMediaFailure.GENERIC
+    when (generatedMediaHttpStatus(throwable)) {
+        503 -> return GeneratedMediaFailure.UNAVAILABLE
+        504 -> return GeneratedMediaFailure.GATEWAY_TIMEOUT
+    }
+    val message = throwable.message?.lowercase().orEmpty()
+    return when {
+        throwable is SocketTimeoutException -> GeneratedMediaFailure.TIMEOUT
+        throwable is InterruptedIOException -> GeneratedMediaFailure.TIMEOUT
+        message.contains("timeout") || message.contains("timed out") -> GeneratedMediaFailure.TIMEOUT
+        // Any other status (404…) keeps the generic wording instead of a code.
+        generatedMediaHttpStatus(throwable) != null -> GeneratedMediaFailure.GENERIC
+        throwable is IOException -> GeneratedMediaFailure.NETWORK
+        else -> GeneratedMediaFailure.GENERIC
+    }
+}
+
+/**
+ * Identity of one load attempt (C): the block plus its retry nonce. A retry
+ * asks for a *new* key, so neither Compose's composition nor Coil's caches can
+ * answer it with the failed attempt.
+ */
+internal fun generatedMediaAttemptKey(blockId: String, nonce: Int): String = "$blockId#$nonce"
+
+/** The nonce a retry asks for: never the failed one. */
+internal fun nextGeneratedMediaRetryNonce(nonce: Int): Int = nonce + 1
+
+/** Coil request for one attempt; a retry gets a memory-cache key of its own. */
+private fun generatedMediaImageRequest(context: android.content.Context, url: String, nonce: Int): ImageRequest =
+    ImageRequest.Builder(context)
+        .data(url)
+        .apply { if (nonce > 0) memoryCacheKey("$url#retry$nonce") }
+        .build()
+
+/** Longest edge a small generated picture is drawn at, so an icon is not a speck. */
+internal const val GENERATED_MEDIA_MIN_EDGE_DP: Float = 64f
+
+/** Most a tiny picture is magnified on its way to that edge. */
+internal const val GENERATED_MEDIA_MAX_UPSCALE: Float = 16f
+
+/** Drawn size of a magnified generated picture, in dp. */
+internal data class GeneratedImageDisplaySize(val widthDp: Float, val heightDp: Float)
+
+/**
+ * Drawn size for a picture smaller than [GENERATED_MEDIA_MIN_EDGE_DP] on its
+ * longest edge (C): the longest edge grows to that floor, capped at
+ * [GENERATED_MEDIA_MAX_UPSCALE]× magnification, the aspect ratio untouched.
+ * Null means "draw it as it is" — a picture already big enough, or one whose
+ * intrinsic size is not known yet.
+ */
+internal fun generatedImageDisplaySize(
+    intrinsicWidth: Int,
+    intrinsicHeight: Int,
+    density: Float,
+): GeneratedImageDisplaySize? {
+    if (intrinsicWidth <= 0 || intrinsicHeight <= 0 || density <= 0f) return null
+    val longestEdgeDp = maxOf(intrinsicWidth, intrinsicHeight) / density
+    if (longestEdgeDp >= GENERATED_MEDIA_MIN_EDGE_DP) return null
+    val factor = minOf(GENERATED_MEDIA_MIN_EDGE_DP / longestEdgeDp, GENERATED_MEDIA_MAX_UPSCALE)
+    return GeneratedImageDisplaySize(
+        widthDp = intrinsicWidth / density * factor,
+        heightDp = intrinsicHeight / density * factor,
+    )
+}
+
+/** Tallest a generated media box may get, in dp, before the viewport has a say. */
+internal const val GENERATED_MEDIA_MAX_HEIGHT_DP: Float = 448f
+
+/** Share of the viewport a generated media box may use on a short screen. */
+internal const val GENERATED_MEDIA_VIEWPORT_FRACTION: Float = 0.6f
+
+/**
+ * Height budget every generated media box shares (C) — image, video and the
+ * gated placeholder alike: `min(448dp, 60% of the viewport)`, so a card never
+ * takes more than the reader can see at once. An unknown viewport keeps the
+ * historical 448dp cap.
+ */
+internal fun generatedMediaMaxHeightDp(viewportHeightDp: Float): Float {
+    if (viewportHeightDp <= 0f) return GENERATED_MEDIA_MAX_HEIGHT_DP
+    return minOf(GENERATED_MEDIA_MAX_HEIGHT_DP, viewportHeightDp * GENERATED_MEDIA_VIEWPORT_FRACTION)
+}
+
+/** The shared height budget, read off the window the card is drawn in. */
+@Composable
+private fun generatedMediaMaxHeight(): Dp = with(LocalDensity.current) {
+    generatedMediaMaxHeightDp(LocalWindowInfo.current.containerSize.height.toDp().value).dp
+}
+
+/**
+ * What the loader reports for a failure the card has no bucket for: the web's
+ * own wording — "HTTP 404" for a bad status, the I/O message otherwise (C's
+ * generic bucket keeps that detail rather than swallowing it).
+ */
+internal fun generatedMediaDetail(throwable: Throwable?): String? = when (throwable) {
+    null -> null
+    is HttpException -> "HTTP ${throwable.response.code}"
+    is IOException -> throwable.message?.takeIf { it.isNotBlank() }
     else -> null
 }
 
-/** Web: `{label} is unavailable. {error}` in `text-sm text-[app-hint]`. */
+/**
+ * Web: `{label} is unavailable. {error}` in `text-sm text-[app-hint]`, with a
+ * retry beside it (C) — the row a failed load turns into, whatever its kind.
+ * The four buckets the card can word itself (timeout, 503, 504, network) say
+ * their piece in the reader's language; anything else keeps the loader's own
+ * detail, as the web does.
+ */
 @Composable
-private fun GeneratedMediaErrorLine(label: String, error: String?, modifier: Modifier = Modifier) {
-    Text(
-        text = stringResource(
-            R.string.media_displayed_unavailable,
-            label,
-            error ?: stringResource(R.string.media_load_failed),
-        ),
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.hapi.hint,
-        modifier = modifier,
-    )
+private fun GeneratedMediaErrorRow(
+    label: String,
+    throwable: Throwable?,
+    modifier: Modifier = Modifier,
+    onRetry: (() -> Unit)? = null,
+) {
+    val failure = generatedMediaFailure(throwable)
+    val reason = when (failure) {
+        GeneratedMediaFailure.GENERIC ->
+            generatedMediaDetail(throwable) ?: stringResource(R.string.media_load_failed)
+
+        else -> stringResource(failure.messageRes)
+    }
+    Column(modifier = modifier.fillMaxWidth()) {
+        Text(
+            text = stringResource(R.string.media_displayed_unavailable, label, reason),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+        )
+        if (onRetry != null) {
+            TextButton(
+                onClick = onRetry,
+                modifier = Modifier.testTag("generated-media-retry"),
+            ) {
+                Text(stringResource(R.string.media_retry))
+            }
+        }
+    }
 }
 
 /**
@@ -176,9 +329,17 @@ private fun GeneratedMediaErrorLine(label: String, error: String?, modifier: Mod
 @Composable
 private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modifier = Modifier) {
     val media = LocalChatMedia.current
+    val context = LocalContext.current
+    val density = LocalDensity.current.density
     val url = remember(block.imageId) { media.generatedImageUrl(block.imageId) }
+    // C: a retry is a new attempt — its own key, so nothing composed (or
+    // cached) for the failed one can answer it.
+    var nonce by remember(block.id) { mutableIntStateOf(0) }
     var viewerOpen by remember(block.id) { mutableStateOf(false) }
-    var failure by remember(block.id) { mutableStateOf<String?>(null) }
+    var failure by remember(block.id) { mutableStateOf<Throwable?>(null) }
+    // C: a picture far smaller than the card is drawn at its natural size by
+    // `Fit` — a few pixels of nothing. This is the size it is magnified to.
+    var tiny by remember(block.id) { mutableStateOf<GeneratedImageDisplaySize?>(null) }
     // Web `GeneratedImageCard` keeps the `fileSize` of the blob it fetched
     // (`ToolMessage.tsx:218`) and hands it to `ImagePreview`. Native renders the
     // hub URL through Coil and never holds the blob, so the size is asked for
@@ -187,6 +348,7 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
     var mediaSize by remember(block.id) { mutableStateOf<Long?>(null) }
     val label = mediaLabel(block)
     val loader = media.imageLoader
+    val maxHeight = generatedMediaMaxHeight()
 
     LaunchedEffect(block.id, viewerOpen, url) {
         val fetch = media.fetchGeneratedMedia ?: return@LaunchedEffect
@@ -218,13 +380,20 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
     }
 
     GeneratedMediaCard(block, modifier) {
-        if (failure != null) {
-            GeneratedMediaErrorLine(label, error = failure)
+        val currentFailure = failure
+        if (currentFailure != null) {
+            // C: the failed row carries a retry; the retry rebuilds the key and
+            // starts the load over instead of leaving a dead card behind.
+            GeneratedMediaErrorRow(label, currentFailure) {
+                nonce = nextGeneratedMediaRetryNonce(nonce)
+                failure = null
+                tiny = null
+            }
             return@GeneratedMediaCard
         }
         // `flex min-h-32 min-w-[12rem] items-center justify-center rounded-xl
         // bg-[app-subtle-bg]` around the picture, `max-h-[min(28rem,60vh)]
-        // max-w-full rounded-xl` itself.
+        // max-w-full rounded-xl` itself — the shared budget (C).
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -233,18 +402,41 @@ private fun GeneratedImageCardContent(block: GeneratedImageBlock, modifier: Modi
                 .background(MaterialTheme.hapiTokens.subtleBg),
             contentAlignment = Alignment.Center,
         ) {
-            AsyncImage(
-                model = url,
-                imageLoader = loader,
-                contentDescription = block.fileName,
-                contentScale = ContentScale.Fit,
-                onState = { state -> failure = (state as? AsyncImagePainter.State.Error)?.let { mediaFailureText(it.result) } },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 448.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable { viewerOpen = true },
-            )
+            // Keyed by the attempt: a retry composes a fresh painter instead of
+            // reusing the failed one (C).
+            key(generatedMediaAttemptKey(block.id, nonce)) {
+                AsyncImage(
+                    model = generatedMediaImageRequest(context, url, nonce),
+                    imageLoader = loader,
+                    contentDescription = block.fileName,
+                    contentScale = ContentScale.Fit,
+                    onState = { state ->
+                        when (state) {
+                            is AsyncImagePainter.State.Error -> {
+                                failure = state.result.throwable
+                                tiny = null
+                            }
+
+                            is AsyncImagePainter.State.Success -> {
+                                failure = null
+                                tiny = generatedImageDisplaySize(
+                                    intrinsicWidth = state.result.drawable.intrinsicWidth,
+                                    intrinsicHeight = state.result.drawable.intrinsicHeight,
+                                    density = density,
+                                )
+                            }
+
+                            else -> Unit
+                        }
+                    },
+                    modifier = (
+                        tiny?.let { Modifier.width(it.widthDp.dp).height(it.heightDp.dp) }
+                            ?: Modifier.fillMaxWidth().heightIn(max = maxHeight)
+                        )
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { viewerOpen = true },
+                )
+            }
         }
     }
 
@@ -276,9 +468,13 @@ private fun GeneratedGatedMediaCardContent(block: GeneratedImageBlock, modifier:
     var loadRequested by remember(block.id) { mutableStateOf(false) }
     var file by remember(block.id) { mutableStateOf<File?>(null) }
     var error by remember(block.id) { mutableStateOf<Throwable?>(null) }
+    // C: a retry is a new attempt — a new nonce re-runs the fetch instead of
+    // re-reading the failed state.
+    var nonce by remember(block.id) { mutableIntStateOf(0) }
     val label = mediaLabel(block)
+    val maxHeight = generatedMediaMaxHeight()
 
-    LaunchedEffect(block.imageId, loadRequested) {
+    LaunchedEffect(block.imageId, loadRequested, nonce) {
         if (!loadRequested || file != null) return@LaunchedEffect
         val fetcher = media.fetchGeneratedMedia
         if (fetcher == null || url == null) {
@@ -297,29 +493,42 @@ private fun GeneratedGatedMediaCardContent(block: GeneratedImageBlock, modifier:
 
     GeneratedMediaCard(block, modifier) {
         val current = file
+        val failure = error
         when {
             current != null -> when (kind) {
-                GeneratedMediaKind.VIDEO -> GeneratedVideoPlayer(current, block, label)
+                GeneratedMediaKind.VIDEO -> GeneratedVideoPlayer(current, block, label, maxHeight)
                 GeneratedMediaKind.AUDIO -> GeneratedAudioPlayer(current, label)
                 GeneratedMediaKind.FILE -> GeneratedFileActions(current, block)
                 GeneratedMediaKind.IMAGE -> Unit // unreachable: images never gate
             }
-            error != null -> GeneratedMediaErrorLine(label, error!!.message)
-            !loadRequested -> GeneratedMediaGateButton(kind) { loadRequested = true }
-            else -> GeneratedMediaSkeleton()
+            failure != null -> GeneratedMediaErrorRow(label, failure) {
+                // C: rebuild the attempt key and ask again.
+                nonce = nextGeneratedMediaRetryNonce(nonce)
+                file = null
+                error = null
+            }
+            !loadRequested -> GeneratedMediaGateButton(kind, maxHeight) { loadRequested = true }
+            else -> GeneratedMediaSkeleton(maxHeight)
         }
     }
 }
 
-/** Web G4 gate: h-48 w-72 subtle box whose label is the Load / Prepare button. */
+/**
+ * Web G4 gate: h-48 w-72 subtle box whose label is the Load / Prepare button —
+ * the 192 dp placeholder yields to the shared height budget on a short screen
+ * (C), so the gate never pushes its own card off the page.
+ */
 @Composable
-private fun GeneratedMediaGateButton(kind: GeneratedMediaKind, onLoad: () -> Unit) {
+private fun GeneratedMediaGateButton(kind: GeneratedMediaKind, maxHeight: Dp, onLoad: () -> Unit) {
     Surface(
         onClick = onLoad,
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.hapiTokens.subtleBg,
         border = BorderStroke(1.dp, MaterialTheme.hapiTokens.border),
-        modifier = Modifier.widthIn(max = 288.dp).fillMaxWidth().height(192.dp),
+        modifier = Modifier
+            .widthIn(max = 288.dp)
+            .fillMaxWidth()
+            .height(minOf(192.dp, maxHeight)),
     ) {
         Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
             Text(
@@ -331,16 +540,16 @@ private fun GeneratedMediaGateButton(kind: GeneratedMediaKind, onLoad: () -> Uni
     }
 }
 
-/** Web G7 loading skeleton: gray pulsing h-48 w-72 block. */
+/** Web G7 loading skeleton: gray pulsing h-48 w-72 block, same budget as the gate (C). */
 @Composable
-private fun GeneratedMediaSkeleton() {
+private fun GeneratedMediaSkeleton(maxHeight: Dp) {
     // P6f: 1 to 0.4 and back, and a plain block when the device asks for reduced motion.
     val alpha = rememberPulseAlpha(label = "generated-media-pulse", from = 1f, to = 0.4f, periodMillis = 700)
     Box(
         modifier = Modifier
             .widthIn(max = 288.dp)
             .fillMaxWidth()
-            .height(192.dp)
+            .height(minOf(192.dp, maxHeight))
             .clip(RoundedCornerShape(12.dp))
             .alpha(alpha)
             .background(MaterialTheme.hapiTokens.subtleBg),
@@ -356,14 +565,24 @@ private fun GeneratedMediaSkeleton() {
  * Codec failures surface the web's unavailable line with a playback reason.
  */
 @Composable
-private fun GeneratedVideoPlayer(file: File, block: GeneratedImageBlock, label: String) {
+private fun GeneratedVideoPlayer(file: File, block: GeneratedImageBlock, label: String, maxHeight: Dp) {
     var playbackFailed by remember(block.id) { mutableStateOf(false) }
     val videoView = remember { mutableStateOf<VideoView?>(null) }
     DisposableEffect(file) {
         onDispose { videoView.value?.stopPlayback() }
     }
     if (playbackFailed) {
-        GeneratedMediaErrorLine(label, stringResource(R.string.media_playback_failed))
+        // A codec failure is not a fetch failure: it keeps the playback wording
+        // and gets no retry button (re-preparing would fail the same way).
+        Text(
+            text = stringResource(
+                R.string.media_displayed_unavailable,
+                label,
+                stringResource(R.string.media_playback_failed),
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+        )
         return
     }
     Box(
@@ -391,7 +610,7 @@ private fun GeneratedVideoPlayer(file: File, block: GeneratedImageBlock, label: 
             },
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 448.dp)
+                .heightIn(max = maxHeight)
                 .clip(RoundedCornerShape(12.dp)),
         )
     }
@@ -417,7 +636,15 @@ private fun GeneratedAudioPlayer(file: File, label: String) {
     var dragFraction by remember(file) { mutableFloatStateOf(0f) }
 
     if (playbackFailed) {
-        GeneratedMediaErrorLine(label, stringResource(R.string.media_playback_failed))
+        Text(
+            text = stringResource(
+                R.string.media_displayed_unavailable,
+                label,
+                stringResource(R.string.media_playback_failed),
+            ),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+        )
         return
     }
 

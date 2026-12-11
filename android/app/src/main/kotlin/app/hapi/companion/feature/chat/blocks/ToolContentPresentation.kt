@@ -44,6 +44,7 @@ internal fun toolPresentationName(name: String): String = when (val local = name
     "write_file" -> "Write"
     "grep" -> "Grep"
     "glob" -> "Glob"
+    "ls" -> "LS"
     "search_files" -> "Glob"
     "web_fetch" -> "WebFetch"
     "web_extract" -> "WebFetch"
@@ -62,6 +63,36 @@ internal fun toolSourceInput(input: JsonElement?, keys: List<String>): String? =
 private fun JsonElement?.textValue(): String? = (this as? JsonPrimitive)?.takeIf { it.isString }?.content
 
 internal fun isPlanProposalTool(name: String): Boolean = name == "ExitPlanMode" || name == "exit_plan_mode"
+
+// ------------------------------------------------ line lists and reasoning (P6s) --
+
+/**
+ * Web `_results.tsx:1082-1122`: the tools whose result is a list of lines — the
+ * hits of a search, the files of a glob, a directory's entries — and which the
+ * web draws as a line list rather than in a terminal box. Aliases count: a
+ * flavor that sends `grep`/`glob`/`ls` in lower case is the same card.
+ */
+internal fun isLineListTool(name: String): Boolean = when (toolPresentationName(name)) {
+    "Glob", "Grep", "LS" -> true
+    else -> false
+}
+
+/** Web `isProbablyMarkdownList`: a result that already reads as a list is Markdown, and rendered as such. */
+internal fun looksLikeMarkdownList(text: String): Boolean {
+    val trimmed = text.trimStart()
+    return trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("1. ")
+}
+
+/** Web `extractLineList`: one trimmed, non-empty line per row. */
+internal fun lineListLines(text: String): List<String> =
+    text.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+/**
+ * Web `CodexReasoningResultView` (:771-790): Codex's own reasoning result is
+ * prose, drawn through the Markdown renderer (`renderText`'s `auto` mode), not
+ * as a terminal block.
+ */
+internal fun isReasoningResultTool(name: String): Boolean = toolPresentationName(name) == "CodexReasoning"
 
 /** A to-do or plan tool: its checklist (when it has one) is drawn in the card itself, as on the web (`TodoWriteView`, `UpdatePlanView`). */
 internal fun isChecklistTool(name: String): Boolean = name == "TodoWrite" || name == "update_plan"

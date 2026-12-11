@@ -984,6 +984,12 @@ internal sealed interface ResultRendering {
      */
     data class Read(val text: String, val language: String?, val path: String?, val startLine: Int?) : ResultRendering
     data class Prose(val text: String) : ResultRendering
+    /**
+     * Web `LineListResultView` (:616-660): a search's hits, a glob's files or a
+     * directory's entries, one row per line — never a terminal box, which would
+     * lend a file list a command's frame.
+     */
+    data class Lines(val lines: List<String>) : ResultRendering
 }
 
 /** The inspector's Result section: its label, then the generic rendering of the result. */
@@ -1051,7 +1057,31 @@ private fun ToolResultBody(tool: ChatToolCall, basePath: String?) {
             is ResultRendering.Code -> ToolTextContent(code = rendering.text, language = rendering.language)
             is ResultRendering.Read -> ReadResultContent(rendering, basePath)
             is ResultRendering.Prose -> Markdown(text = rendering.text)
+            is ResultRendering.Lines -> LineListContent(rendering.lines)
             null -> Unit
+        }
+    }
+}
+
+/**
+ * A line list (web `LineListResultView`): one mono row per line, the rows 4px
+ * apart, breaking anywhere a path does. No frame, no gutter, no wrapping
+ * chrome — a list of hits is read as a list.
+ */
+@Composable
+private fun LineListContent(lines: List<String>) {
+    val tokens = MaterialTheme.hapiTokens
+    Column(
+        modifier = Modifier.testTag("tool-line-list"),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        lines.forEach { line ->
+            Text(
+                text = line,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = HapiTypography.monoFamily),
+                color = tokens.fg,
+                modifier = Modifier.fillMaxWidth().testTag("tool-line-list-row"),
+            )
         }
     }
 }
@@ -1125,6 +1155,23 @@ private fun ReadResultContent(read: ResultRendering.Read, basePath: String?) {
 internal fun resultRendering(tool: ChatToolCall): ResultRendering? {
     val result = tool.result ?: return null
     if (result is JsonNull) return null
+    // P6s, web `_results.tsx`: a search/glob/directory listing is a list of
+    // lines, and Codex's own reasoning is prose — both are read before the
+    // terminal style can claim them (a listing wrapped in `stdout` would
+    // otherwise draw a command's box around a list of paths).
+    val name = toolPresentationName(tool.name)
+    if (isLineListTool(name) || isReasoningResultTool(name)) {
+        val text = extractResultText(result)
+        if (text != null) {
+            if (isLineListTool(name)) {
+                // A listing of nothing is no rows at all — never a terminal box
+                // around a blank stdout, and never a paragraph of whitespace.
+                if (looksLikeMarkdownList(text)) return ResultRendering.Prose(text)
+                return lineListLines(text).takeIf { it.isNotEmpty() }?.let(ResultRendering::Lines)
+            }
+            if (text.isNotBlank()) return ResultRendering.Prose(text)
+        }
+    }
     val style = toolResultStyle(tool)
     if (style == ToolResultStyle.Terminal) {
         // A command result's own streams beat the merged paragraph: the two

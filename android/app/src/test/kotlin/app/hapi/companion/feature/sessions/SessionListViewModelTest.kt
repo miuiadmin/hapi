@@ -2563,4 +2563,119 @@ class SessionListViewModelTest {
         viewModel.setStatusFilter(SessionListStatus.Active)
         assertEquals(listOf("live"), viewModel.uiState.first { rows -> rows.rows.map { it.id } == listOf("live") }.rows.map { it.id })
     }
+
+    // ------------------------------------------------- P6s B: SSE fallback --
+
+    /** How many times the list has asked its store for a REST snapshot (the initial entry read included). */
+    private fun FakeSessionStore.refreshes(): Int = calls.value.count { it == "refresh" }
+
+    @Test
+    fun `a stream that stays down has the list ask for itself, fast while a session is up to something`() = runTest {
+        val connection = MutableStateFlow(ConnectionState(ConnectionState.Phase.Connected))
+        val (viewModel, sessions) = buildViewModel(connection = connection, nowMs = { testScheduler.currentTime })
+        runCurrent()
+        sessions.set(summary("s1", active = true))
+        viewModel.start()
+        runCurrent()
+        val entryRead = sessions.refreshes()
+        assertEquals(1, entryRead, "the entry reads the list once")
+
+        // The stream drops: nothing is asked while the outage could still be a blink.
+        connection.value = ConnectionState(
+            ConnectionState.Phase.Backoff,
+            outageStartedAtMs = testScheduler.currentTime,
+        )
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS - 1)
+        runCurrent()
+        assertEquals(entryRead, sessions.refreshes(), "no ask inside the 30 s grace")
+
+        // Past the grace the list asks by itself, and keeps asking on the fast cadence: a session is active, and a
+        // spinner that stale reads as a wrong answer rather than a late one.
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(entryRead + 1, sessions.refreshes())
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_ACTIVE_POLL_MS)
+        runCurrent()
+        assertEquals(entryRead + 2, sessions.refreshes())
+
+        // The stream comes back: the fallback stops there and then.
+        connection.value = ConnectionState(ConnectionState.Phase.Connected)
+        runCurrent()
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_ACTIVE_POLL_MS * 4)
+        runCurrent()
+        assertEquals(entryRead + 2, sessions.refreshes(), "a connected stream is the live source; nothing else asks")
+    }
+
+    @Test
+    fun `a quiet list waits fifteen seconds between asks`() = runTest {
+        val connection = MutableStateFlow(ConnectionState(ConnectionState.Phase.Connected))
+        val (viewModel, sessions) = buildViewModel(connection = connection, nowMs = { testScheduler.currentTime })
+        runCurrent()
+        sessions.set(summary("s1", active = false))
+        viewModel.start()
+        runCurrent()
+        val entryRead = sessions.refreshes()
+
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtMs = testScheduler.currentTime)
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS)
+        runCurrent()
+        assertEquals(entryRead + 1, sessions.refreshes())
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_ACTIVE_POLL_MS)
+        runCurrent()
+        assertEquals(entryRead + 1, sessions.refreshes(), "an idle list is a freshness floor, not a fast poll")
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_IDLE_POLL_MS - SessionListFallbackPoll.LIST_FALLBACK_ACTIVE_POLL_MS)
+        runCurrent()
+        assertEquals(entryRead + 2, sessions.refreshes())
+    }
+
+    @Test
+    fun `nothing polls while the page is behind something else, and coming back reads once`() = runTest {
+        val connection = MutableStateFlow(ConnectionState(ConnectionState.Phase.Connected))
+        val (viewModel, sessions) = buildViewModel(connection = connection, nowMs = { testScheduler.currentTime })
+        runCurrent()
+        sessions.set(summary("s1", active = true))
+        viewModel.start()
+        runCurrent()
+        val entryRead = sessions.refreshes()
+
+        viewModel.onBackground()
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtMs = testScheduler.currentTime)
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS * 3)
+        runCurrent()
+        assertEquals(entryRead, sessions.refreshes(), "a page nobody is looking at does not poll")
+
+        // Back in front: one silent catch-up read, and the fallback's grace counts from the wake — the read that just
+        // happened is the answer, and the hub is not asked the same question again a moment later.
+        viewModel.onForeground()
+        runCurrent()
+        assertEquals(entryRead + 1, sessions.refreshes())
+        assertTrue(viewModel.uiState.value.isRefreshing.not(), "a catch-up is silent: no indicator")
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS - 1)
+        runCurrent()
+        assertEquals(entryRead + 1, sessions.refreshes())
+        // A stream that is still down is still polled once the grace from the wake is over.
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(entryRead + 2, sessions.refreshes())
+    }
+
+    @Test
+    fun `leaving the page ends its polling`() = runTest {
+        val connection = MutableStateFlow(ConnectionState(ConnectionState.Phase.Connected))
+        val (viewModel, sessions) = buildViewModel(connection = connection, nowMs = { testScheduler.currentTime })
+        runCurrent()
+        sessions.set(summary("s1", active = true))
+        viewModel.start()
+        runCurrent()
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtMs = testScheduler.currentTime)
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS)
+        runCurrent()
+        val afterGrace = sessions.refreshes()
+        assertEquals(2, afterGrace)
+
+        viewModel.stop()
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_ACTIVE_POLL_MS * 4)
+        runCurrent()
+        assertEquals(afterGrace, sessions.refreshes(), "a screen that is gone has nobody to answer")
+    }
 }

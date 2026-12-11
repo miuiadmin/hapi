@@ -51,10 +51,18 @@ data class ShareInlineStyle(
     }
 }
 
-/** One styled slice of a card line. */
+/**
+ * One styled slice of a card line.
+ *
+ * [mathKey] marks an inline formula (A): [text] is then its LaTeX source — the
+ * fallback the run draws as a code chip when no rendered bitmap resolved — and
+ * the key names the bitmap the dialog rendered before layout, in the same map
+ * the pictures use.
+ */
 data class ShareInlineRun(
     val text: String,
     val inline: ShareInlineStyle = ShareInlineStyle.Plain,
+    val mathKey: String? = null,
 )
 
 /** Pixel size of a picture, as the layout needs it to reserve a box (D). */
@@ -91,6 +99,14 @@ sealed interface ShareContentBlock {
      */
     data class Picture(val key: String, val fallbackLabel: String) : ShareContentBlock
 
+    /**
+     * A display formula (A). [key] identifies the bitmap the dialog rendered
+     * off-screen before layout — the same map the pictures travel in — and
+     * [latex] is the source the block falls back to when that bitmap never
+     * arrived, so a hostile or unrenderable formula still prints as text.
+     */
+    data class Math(val key: String, val latex: String) : ShareContentBlock
+
     /** True when the block would draw nothing. */
     val isEmpty: Boolean
         get() = when (this) {
@@ -98,6 +114,7 @@ sealed interface ShareContentBlock {
             is Code -> text.isBlank()
             is Table -> header.isEmpty() && rows.isEmpty()
             is Picture -> key.isBlank()
+            is Math -> latex.isBlank()
         }
 }
 
@@ -166,7 +183,10 @@ object ShareCardMarkdown {
                 listOf(ShareInlineRun(node.literal.orEmpty().trimEnd('\n'), ShareInlineStyle(code = true))),
             )?.let(out::add)
 
-            is MathBlockNode -> out += ShareContentBlock.Code(language = "math", text = node.latex.trim())
+            is MathBlockNode -> out += ShareContentBlock.Math(
+                key = ShareCardMath.keyFor(node.latex, display = true),
+                latex = node.latex.trim(),
+            )
             // A thematic rule has no line on the card; a bare container
             // (document, list item) is walked through.
             is ThematicBreak -> Unit
@@ -289,7 +309,11 @@ object ShareCardMarkdown {
                 is Image -> out.addInline(imageAltText(child), inline)
                 is SoftLineBreak, is HardLineBreak -> out.addInline("\n", inline)
                 is HtmlInline -> out.addInline(child.literal, inline)
-                is MathInlineNode -> out.addInline(child.latex, inline.copy(code = true))
+                is MathInlineNode -> out.addInline(
+                    child.latex,
+                    inline.copy(code = true),
+                    ShareCardMath.keyFor(child.latex, display = false),
+                )
                 else -> collectInline(child, inline, out)
             }
             child = child.next
@@ -305,13 +329,19 @@ object ShareCardMarkdown {
     }
 
     /** Append [text] to the run list, merging with a neighbouring run of the same style. */
-    private fun MutableList<ShareInlineRun>.addInline(text: String, inline: ShareInlineStyle) {
+    private fun MutableList<ShareInlineRun>.addInline(
+        text: String,
+        inline: ShareInlineStyle,
+        mathKey: String? = null,
+    ) {
         if (text.isEmpty()) return
         val last = lastOrNull()
-        if (last != null && last.inline == inline) {
+        // A formula never merges: its key is its identity, and the renderer
+        // looks the key up whole, so only plain text runs may be joined.
+        if (last != null && last.mathKey == null && mathKey == null && last.inline == inline) {
             this[lastIndex] = last.copy(text = last.text + text)
         } else {
-            add(ShareInlineRun(text, inline))
+            add(ShareInlineRun(text, inline, mathKey))
         }
     }
 }

@@ -42,6 +42,7 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.MACHINE_DISPLAY_NAME_MAX_LENGTH
 import app.hapi.protocol.wire.Machine
+import app.hapi.protocol.wire.SessionRestartStaleJob
 import kotlinx.coroutines.launch
 
 /**
@@ -94,6 +95,8 @@ fun MachinesScreen(
         onCancel = { scope.launch { viewModel.restart.cancel() } },
         onRetryFailed = { scope.launch { viewModel.restart.retryFailed() } },
         onResumeWatching = viewModel.restart::resumeWatching,
+        onPreviewPlan = viewModel.restart::previewPlan,
+        onClearStaleMeter = { meter -> scope.launch { viewModel.restart.clearStaleMeter(meter) } },
         onDismiss = viewModel.restart::dismiss,
     )
 }
@@ -122,6 +125,10 @@ internal fun MachinesScreenContent(
     onCancel: () -> Unit = {},
     onRetryFailed: () -> Unit = {},
     onResumeWatching: () -> Unit = {},
+    /** Ticking the confirm's box asks the hub's plan again with it (P6s). */
+    onPreviewPlan: (Boolean) -> Unit = {},
+    /** Removes one stale background-job record the plan named (P6s). */
+    onClearStaleMeter: (SessionRestartStaleJob) -> Unit = {},
     onDismiss: () -> Unit = {},
 ) {
     // The restart controls stand down while a run of this page's own is open (web `restart.stage === 'idle'`).
@@ -159,6 +166,8 @@ internal fun MachinesScreenContent(
         onCancel = onCancel,
         onRetryFailed = onRetryFailed,
         onResumeWatching = onResumeWatching,
+        onPreviewPlan = onPreviewPlan,
+        onClearStaleMeter = onClearStaleMeter,
         onDismiss = onDismiss,
     )
 }

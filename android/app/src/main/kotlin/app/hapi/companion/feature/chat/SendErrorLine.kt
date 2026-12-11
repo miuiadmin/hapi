@@ -108,6 +108,57 @@ internal fun ComposerSendErrorLine(error: ComposerSendError, modifier: Modifier 
     }
 }
 
+/**
+ * The line above the composer after a stop (P6s): the stop interrupted a
+ * prompt. When the words went back into an empty composer the line says so and
+ * is done — sending them again is the composer's own button; when the box
+ * already held the reader's draft the line says the prompt was not put back,
+ * and offers to dismiss. Drawn in the same place the send error uses (web
+ * `useStopSession` hands the prompt back through the keyboard's own seam,
+ * where the composer's notices live).
+ */
+@Composable
+internal fun InterruptedPromptLine(
+    notice: InterruptedPromptNotice,
+    modifier: Modifier = Modifier,
+    onDismiss: (() -> Unit)? = null,
+) {
+    Row(
+        modifier
+            .padding(bottom = 8.dp)
+            .testTag("composer-interrupted-prompt")
+            .fillMaxWidth()
+            .background(MaterialTheme.hapiTokens.subtleBg, RoundedCornerShape(6.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+    ) {
+        Text(
+            text = stringResource(
+                if (notice.restored) R.string.chat_interrupted_prompt_restored else R.string.chat_interrupted_prompt_kept,
+            ),
+            style = HapiTypography.wholeLines(TextStyle(fontSize = 14.sp, lineHeight = 20.sp, letterSpacing = 0.sp)),
+            color = HapiPalette.red700,
+            modifier = Modifier.weight(1f),
+        )
+        if (onDismiss != null) {
+            Text(
+                text = stringResource(R.string.chat_interrupted_prompt_dismiss),
+                style = HapiTypography.wholeLines(HapiTypography.caption.copy(fontWeight = FontWeight.Medium)),
+                color = HapiPalette.red700,
+                modifier = Modifier
+                    .testTag("composer-interrupted-prompt-dismiss")
+                    .clip(RoundedCornerShape(6.dp))
+                    .border(1.dp, HapiPalette.red300, RoundedCornerShape(6.dp))
+                    .clickable(onClick = onDismiss)
+                    .heightIn(min = 26.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .wrapContentHeight(Alignment.CenterVertically),
+            )
+        }
+    }
+}
+
 /** The line's action (web `composer-send-error-action`): a small outlined word in `red-700`. */
 @Composable
 private fun ReopenWordButton(pending: Boolean, onClick: () -> Unit) {
