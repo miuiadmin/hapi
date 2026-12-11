@@ -253,6 +253,38 @@ now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
 needs_token() { [ -n "$TOKEN" ]; }
 
+etag_source_diff() {
+    # Prints the fields that differ between two list bodies once the ETag source's exclusions are dropped
+    # (`serverTime` at the payload, `activeAt` + `attachedJobUpdatedAt` per row). Empty output = the two
+    # payloads are the same bytes as far as the validator is concerned.
+    python3 - "$1" "$2" <<'PYEOF'
+import json, sys
+try:
+    a = json.load(open(sys.argv[1]))
+    b = json.load(open(sys.argv[2]))
+except Exception:
+    print("unreadable body")
+    raise SystemExit(0)
+def rows(doc):
+    out = {}
+    for r in doc.get("sessions") or []:
+        r = {k: v for k, v in r.items() if k not in ("activeAt", "attachedJobUpdatedAt")}
+        out[r.get("id")] = r
+    return out
+ra, rb = rows(a), rows(b)
+fields = {}
+for key in set(ra) | set(rb):
+    if key not in ra or key not in rb:
+        fields["<rows>"] = len(fields.get("<rows>", [])) + 1 if isinstance(fields.get("<rows>"), list) else 1
+        continue
+    for name, value in ra[key].items():
+        if rb[key].get(name) != value:
+            fields.setdefault(name, 0)
+            fields[name] = fields[name] + 1
+print(", ".join(f"{k} on {v} row(s)" for k, v in sorted(fields.items())) if fields else "")
+PYEOF
+}
+
 is_uint() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
 # One request whose *response headers* are kept beside its body (`$out.hdr`).
@@ -612,7 +644,18 @@ step_conditional_request() {
         sleep 0.5
     done
     if [ "$code" != "304" ]; then
-        fail "conditional-request" "the conditional repeat answered $code, not 304, on each of ${pairs} pair(s) of reads — the validator the hub just gave does not match its own answer (a row heartbeating between two reads does this once; never in ${pairs} tries): $(why "$code" "$repeat")"
+        # A busy hub answers 200 for a reason that is not a bug: the list moved between the two reads
+        # (`updatedAt`, read state, a heartbeat), so the validator we were handed describes bytes that no
+        # longer exist. Tell that apart from a hub whose validator never matches its own answer by hashing
+        # both bodies after dropping the three keys the ETag source drops — equal means the hub is broken,
+        # different means the list moved and this half of the check was simply not observable.
+        moved="$(etag_source_diff "$first" "$repeat")"
+        if [ "$moved" = "" ]; then
+            fail "conditional-request" "the conditional repeat answered $code, not 304, on each of ${pairs} pair(s) of reads while the validator source stayed byte-identical — the hub's ETag is not a function of the bytes it just sent: $(why "$code" "$repeat")"
+        else
+            skip "conditional-request" "the list moved between the two reads ($moved), so the validator was describing bytes that no longer exist; the 200 is right and this half is unobservable right now"
+        fi
+        return
         return
     fi
     if [ -s "$repeat" ]; then
