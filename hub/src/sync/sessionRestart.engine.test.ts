@@ -53,6 +53,12 @@ type Internals = {
     forgetRestartStateOfGoneSessions(): void
     /** Cleanup from a path that runs whether or not the sweep does (see `forgetRestartStateFromTick`). */
     forgetRestartStateFromTick(): void
+    /** The runs a page no longer asks about, dropped for their age and count (`pruneRestartRuns`). */
+    pruneRestartRuns(now: number): void
+    /** One pass over the sessions, per caller that asks the macOS permission question of many of them (R2-04). */
+    permissionWitnessIndex(): Map<string, Map<string, number>>
+    /** Whether an OpenCode rewind is unresolved — read from the cache, not from a row per session (R2-03). */
+    openCodeRewindPending(sessionId: string): boolean
     sweepIdleDshRecycleFromTick(): void
     planRestartOf(namespace: string, opts: { includeBusy?: boolean }): { decisions: Array<{ sessionId: string; status: string; reason?: string }> }
     restartRunActive: Map<string, number>
@@ -138,6 +144,8 @@ function make() {
             machineId?: string
             startedBy?: 'runner' | 'terminal'
             modelCatalogLaunch?: boolean
+            /** A process that took the machine's own routes: what counts as a witness of the macOS permission (see `permissionWitnessIndex`). */
+            modelCatalogRoutes?: boolean
             startingMode?: string
             concurrentClients?: boolean
             flavor?: string
@@ -153,6 +161,7 @@ function make() {
             capabilities: {
                 modelCatalogLaunch: options.modelCatalogLaunch !== false,
                 modelRelay: true,
+                ...(options.modelCatalogRoutes === true ? { modelCatalogRoutes: true } : {}),
                 ...(options.concurrentClients === true ? { concurrentClients: true } : {}),
             },
         }, {
@@ -1034,6 +1043,57 @@ describe('the job meters of a session whose supervisor is gone', () => {
         expect(dry.plan.counts.skipped).toBe(0)
     })
 
+    it('says which row the meter is, so the page can offer to clear that one', async () => {
+        // The page had the count and nothing else: "1 session keeps a meter that says running" with no way to act on
+        // it. The confirmation box offers one clear per row, and the clear endpoint names the row's key and the run it
+        // belongs to, plus the started/heartbeat it was read at — a newer run's row is not the one it clears
+        // (2026-12-11 audit, I-4).
+        const { engine, store, dshSession } = make()
+        const zombie = dshSession('plan-named-meter', { hostPid: 4242 })
+        const heartbeatAt = staleHeartbeat()
+        const startedAt = heartbeatAt - 60_000
+        store.sessionJobs.upsert(zombie.id, 'r11s-hub', { label: 'R11s VM', status: 'running' }, heartbeatAt)
+
+        const dry = await engine.startSessionRestartRun('default', { dryRun: true })
+
+        const decision = dry.plan.decisions.find((row) => row.sessionId === zombie.id)!
+        expect(decision).toMatchObject({
+            status: 'queued',
+            jobStale: true,
+            staleJob: {
+                jobKey: 'r11s-hub',
+                // The run the write above belongs to: what the clear names so a reused key is not another run's meter.
+                runId: store.sessionJobs.get(zombie.id, 'r11s-hub')!.runId,
+                startedAt: store.sessionJobs.get(zombie.id, 'r11s-hub')!.startedAt,
+                heartbeatAt,
+            },
+        })
+        expect(typeof decision.staleJob!.startedAt).toBe('number')
+        expect(store.sessionJobs.get(zombie.id, 'r11s-hub')!.startedAt).toBeGreaterThanOrEqual(startedAt - 1_000)
+    })
+
+    it('deletes a session held by a zombie meter, and still refuses one with a job that is reporting', async () => {
+        // `sessionCache.deleteSession` read the raw `status = 'running'` of the row: a supervisor that died left the
+        // row saying so, and the session could not be deleted for as long as it took the settle sweep to reach it
+        // (2026-12-11 audit, I-8). The live read is the one the plan and the UI make.
+        const { engine, store, internals, dshSession } = make()
+        const zombie = dshSession('delete-zombie-meter', { hostPid: 4242 })
+        const live = dshSession('delete-live-meter', { hostPid: 4343 })
+        store.sessionJobs.upsert(zombie.id, 'stale-one', { label: 'Stale', status: 'running' }, staleHeartbeat())
+        store.sessionJobs.upsert(live.id, 'live-one', { label: 'Live', status: 'running' }, Date.now() - 1_000)
+        for (const session of [zombie, live]) {
+            ;(engine.getSession(session.id) as { active: boolean }).active = false
+            internals.sessionCache.refreshSession(session.id)
+        }
+
+        await engine.deleteSession(zombie.id)
+        expect(store.sessions.getSession(zombie.id)).toBeNull()
+
+        // The job that is still there is still a reason to keep the row: its supervisor PATCHes it.
+        await expect(engine.deleteSession(live.id)).rejects.toThrow('while an attached job is running')
+        expect(store.sessions.getSession(live.id)).not.toBeNull()
+    })
+
     it('counts a session whose meter says running but reports nothing as idle, so the sweep can reach it', async () => {
         // The sweep kept its own account of "how long has this session had nothing going on" from the raw `running`
         // rows, while the candidate filter under it read the same session through `getPrimaryLiveRunning` and found it
@@ -1066,6 +1126,103 @@ describe('the job meters of a session whose supervisor is gone', () => {
         expect(dry.plan.decisions.find((decision) => decision.sessionId === session.id))
             .toMatchObject({ status: 'skipped', reason: 'session_job_running' })
         expect(dry.plan.counts.staleJobs).toBe(0)
+    })
+})
+
+/**
+ * What one press of the button costs the hub's one thread. Three reads that were per session and are one per caller:
+ * the macOS permission index (R2-04), the rewind phase a row was read for (R2-03), and the runs a page no longer asks
+ * about (R2-05).
+ */
+describe('what a run, a sweep round and a rewind question read', () => {
+    afterEach(() => {
+        delete process.env.HAPI_SESSION_RESTART
+        delete process.env.HAPI_DSH_IDLE_RECYCLE
+    })
+
+    it('builds the permission index once for a run of many sessions', async () => {
+        // The plan built the index once and then handed every restart to `restartBlockedBy`, which asks the same
+        // question with no index and walked every session of the hub for it — twice per restart, so one run was
+        // O(restarts × sessions), with the event loop held for the length of it (2026-12-11 audit, R2-04).
+        const { engine, internals, addMachine, dshSession, processCame } = make()
+        // A machine whose every build is a new code identity: the gate is the index itself, not the machine's word.
+        addMachine('m-adhoc', { capabilities: [] })
+        // Two processes of the installed build that came up with the machine's own routes: they answered the dialog.
+        dshSession('witness-one', { hostPid: 6101, build: BUILD, machineId: 'm-adhoc', modelCatalogRoutes: true })
+        dshSession('witness-two', { hostPid: 6102, build: BUILD, machineId: 'm-adhoc', modelCatalogRoutes: true })
+        const first = dshSession('adhoc-first', { hostPid: 6201, machineId: 'm-adhoc' })
+        dshSession('adhoc-second', { hostPid: 6202, machineId: 'm-adhoc' })
+        let pid = 7000
+        ;(internals.rpcGateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = (async (method: string, params: unknown) => {
+            if (method !== 'm-adhoc:spawn-happy-session') return { type: 'error', message: method }
+            const sessionId = (params as { sessionId?: string }).sessionId
+            if (sessionId !== undefined) processCame(sessionId, pid++)
+            return { type: 'success', sessionId: sessionId ?? 'spawned' }
+        }) as never
+        const built = spyOn(internals, 'permissionWitnessIndex')
+
+        const started = await engine.startSessionRestartRun('default')
+        const run = await untilDone(engine, started.runId)
+
+        // Four sessions restarted, and one pass over the sessions for all of them.
+        expect(run.total).toBe(4)
+        expect(run.results.filter((row) => row.status === 'restarted')).toHaveLength(4)
+        expect(engine.getSession(first.id)?.metadata?.hostPid).toBeGreaterThan(6201)
+        expect(built).toHaveBeenCalledTimes(1)
+        built.mockRestore()
+    })
+
+    it('builds the permission index once per sweep round, however many sessions the round looks at', async () => {
+        const { internals, addMachine, dshSession } = make()
+        addMachine('m-adhoc', { capabilities: [] })
+        // Older builds on a machine with no witness: every candidate is refused by the permission gate, and each one
+        // asks the index to be told so.
+        const sessions = [0, 1, 2].map((index) => dshSession(`sweep-adhoc-${index}`, { hostPid: 6300 + index, machineId: 'm-adhoc' }))
+        // Seen with nothing going on for long enough, by what the sweep remembers of the sessions it has watched.
+        const now = Date.now() + 300_000
+        for (const session of sessions) internals.dshIdleSince.set(session.id, now - 200_000)
+        const built = spyOn(internals, 'permissionWitnessIndex')
+
+        await internals.sweepIdleDshRecycleOnce(now)
+
+        expect(built).toHaveBeenCalledTimes(1)
+        // Nothing was opened again: the machine would have to be answered by hand first.
+        expect(internals.inFlightDshRecycles.size).toBe(0)
+        built.mockRestore()
+    })
+
+    it('asks the cache whether an OpenCode rewind is pending, not the row', () => {
+        // The inactivity tick asks it of every session it holds back, the plan of every candidate, the sweep again: a
+        // `SELECT *` of the row per question, on the hub's one thread (2026-12-11 audit, R2-03).
+        const { engine, store, internals, dshSession } = make()
+        const session = dshSession('rewind-cached', { hostPid: 4242 })
+        const row = engine.getSession(session.id)!
+        // A whole operation, the shape `MetadataSchema` keeps: a partial one parses to nothing and the session's cached
+        // metadata is then null (which is the fallback's own case, not this one).
+        store.sessions.updateSessionMetadata(session.id, {
+            ...row.metadata!,
+            opencodeRewind: {
+                operationId: 'rewind-cached', nativeSessionId: 'native', workerId: 'worker', workerPid: 1,
+                workerStartMarker: 'marker', requestedLocalId: 'turn', nativeMessageId: 'native-turn',
+                cutoffSeq: 1, sourceEpoch: 0, sourceMaxSeq: 1, reservationVersion: 1,
+                sourceTranscriptHash: 'a'.repeat(64), phase: 'reserved',
+            },
+        }, row.metadataVersion, 'default')
+        internals.sessionCache.refreshSession(session.id)
+        let reads = 0
+        const original = store.sessions.getSession.bind(store.sessions)
+        const rows = spyOn(store.sessions, 'getSession').mockImplementation((sessionId: string) => {
+            reads += 1
+            return original(sessionId)
+        })
+
+        try {
+            // Still the answer the history actions are held back by — from the metadata the hub already holds.
+            expect(internals.openCodeRewindPending(session.id)).toBe(true)
+        } finally {
+            rows.mockRestore()
+        }
+        expect(reads).toBe(0)
     })
 })
 
@@ -1112,6 +1269,33 @@ describe('a run this hub has dropped but still remembers the end of', () => {
             state: 'done',
             results: dropped.results,
         })
+    })
+
+    it('drops a run page no longer asks about on the five-second tick, not only when the next run starts', () => {
+        // A run was dropped for its age and count only inside `startSessionRestartRun`: a hub that runs for days
+        // between two presses of the button kept every run of the interval, and a page polling one of them for an hour
+        // was answered 404 with no end to it (2026-12-11 audit, R2-05). The tick runs the same prune, beside the rest
+        // of what a restart leaves behind (`forgetRestartStateFromTick`).
+        const { internals } = make()
+        const dropped = finishedRun(0)
+        internals.restartRuns.set(dropped.runId, dropped)
+        for (let index = 1; index < RESTART_RUNS_KEPT + 1; index += 1) {
+            const run = finishedRun(index)
+            internals.restartRuns.set(run.runId, run)
+        }
+        // A run still going is never the one that goes, however old it is.
+        const running: RestartRun = { ...finishedRun(0), runId: 'restart-still-going', state: 'running', finishedAt: undefined }
+        internals.restartRuns.set(running.runId, running)
+        process.env.HAPI_DSH_IDLE_RECYCLE = 'off'
+        internals.stopped = false
+
+        internals.sweepIdleDshRecycleFromTick()
+
+        expect(internals.restartRuns.size).toBe(RESTART_RUNS_KEPT)
+        expect(internals.restartRuns.has(dropped.runId)).toBe(false)
+        expect(internals.restartRuns.has(running.runId)).toBe(true)
+        // Dropped from the table, not forgotten: the page asking about it is told how it ended (`410 run_expired`).
+        expect(internals.restartTombstones.get(dropped.runId)).toMatchObject({ runId: dropped.runId, state: 'done' })
     })
 
     it('does not hand a run of another namespace to a caller', async () => {

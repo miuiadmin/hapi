@@ -129,6 +129,16 @@ export function RestartSessionsDialog(props: {
     const staleJobsLine = staleJobCount > 0
         ? t('settings.machines.restartAll.plan.staleJobs', { count: count(staleJobCount) })
         : null
+    // The records behind that count, when the hub names them: each is a row the operator can remove here, because a
+    // restart will not, and a sentence that said so and stopped left the meter there with nothing to do about it
+    // (2026-12-11 audit, I-4).
+    const staleMeters = restart.staleMeters
+    // What came of the last clear, said next to the list it was pressed in. `changed` is not a failure: the hub holds a
+    // different record now, and the plan has just been read again under this line.
+    const meterClear = restart.meterClear
+    const meterClearLine = meterClear === null
+        ? null
+        : t(`settings.machines.restartAll.staleJobs.${meterClear.outcome}`, { name: sessionName(meterClear.sessionId) })
 
     // A destructive default that is remembered is one click away from interrupting every turn on the hub: the box goes
     // back to "off" whenever the confirm is closed, however it was closed (2026-12-11 audit).
@@ -244,6 +254,54 @@ export function RestartSessionsDialog(props: {
                     ) : null}
                     {staleJobsLine ? (
                         <p data-testid="restart-stale-jobs" className="text-xs leading-snug text-[var(--app-hint)]">{staleJobsLine}</p>
+                    ) : null}
+                    {staleMeters.length > 0 ? (
+                        <ul
+                            role="list"
+                            aria-label={t('settings.machines.restartAll.staleJobs.list')}
+                            data-testid="restart-stale-meters"
+                            className="mt-0.5 flex flex-col gap-1"
+                        >
+                            {staleMeters.map((meter) => {
+                                const name = sessionName(meter.sessionId)
+                                const clearing = restart.clearingMeter === meter.sessionId
+                                return (
+                                    <li key={meter.sessionId} className="flex items-center justify-between gap-2">
+                                        {/* For the eye: the button below carries the name in its own label, and a row
+                                            read twice ("Session A", then "clear Session A's record") is one sentence
+                                            too many in a dialog a reader is already listening to. */}
+                                        <span aria-hidden="true" className="min-w-0 truncate text-xs text-[var(--app-fg)]">{name}</span>
+                                        <Button
+                                            type="button"
+                                            variant="outline"
+                                            size="sm"
+                                            data-testid="restart-clear-stale"
+                                            // The name is in the button's own label: a list of identical "Clear the
+                                            // record" buttons tells a screen reader nothing about which one it is on.
+                                            aria-label={t('settings.machines.restartAll.staleJobs.clearFor', { name })}
+                                            // One clear at a time: two in flight would both re-read the plan, and the
+                                            // second read would answer the first click. Not while the run is being
+                                            // started either — the numbers under it are already on their way.
+                                            disabled={restart.clearingMeter !== null || restart.stage === 'starting'}
+                                            onClick={() => void restart.clearStaleMeter(meter)}
+                                        >
+                                            {clearing
+                                                ? t('settings.machines.restartAll.staleJobs.clearing')
+                                                : t('settings.machines.restartAll.staleJobs.clear')}
+                                        </Button>
+                                    </li>
+                                )
+                            })}
+                        </ul>
+                    ) : null}
+                    {meterClearLine ? (
+                        <p
+                            role="status"
+                            data-testid="restart-stale-result"
+                            className={`text-xs leading-snug ${meterClear?.outcome === 'failed' ? 'text-red-600 dark:text-red-400' : 'text-[var(--app-hint)]'}`}
+                        >
+                            {meterClearLine}
+                        </p>
                     ) : null}
                 </div>
             </ConfirmDialog>

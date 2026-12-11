@@ -15,6 +15,10 @@ function restartState(over: Partial<SessionRestartAll>): SessionRestartAll {
         watching: false,
         preview: null,
         previewing: false,
+        staleMeters: [],
+        clearingMeter: null,
+        meterClear: null,
+        clearStaleMeter: vi.fn(async () => {}),
         previewPlan: vi.fn(async () => {}),
         ask: vi.fn(),
         start: vi.fn(async () => {}),
@@ -84,6 +88,73 @@ describe('RestartSessionsDialog', () => {
         renderDialog(restart, 4)
 
         expect(screen.queryByTestId('restart-stale-jobs')).toBeNull()
+    })
+
+    it('offers to clear each stale meter the plan named, with the record the hub has to be shown', () => {
+        // The count alone left the operator with a sentence and no way to act on it: the meter outlived the restart and
+        // the confirm had no entry that removed it (2026-12-11 audit, I-4).
+        const meter = { sessionId: 'session-a', jobKey: 'import', runId: 'gen-1', startedAt: 10, heartbeatAt: 20 }
+        const clearStaleMeter = vi.fn(async () => {})
+        const restart = restartState({
+            stage: 'confirm',
+            preview: { total: 4, queued: 2, skipped: 2, byReason: { not_running: 2 }, staleJobs: 1, staleMeters: [meter] },
+            staleMeters: [meter],
+            clearStaleMeter
+        })
+        renderDialog(restart, 4)
+
+        // The name is in the button, not only next to it: a column of identical "Clear the record" buttons says nothing
+        // to a reader about which session it is on.
+        fireEvent.click(screen.getByRole('button', { name: 'Clear the background-job record of Session session-a' }))
+
+        // The whole record, not the session id: `clear-stale` compares key, generation, start and heartbeat.
+        expect(clearStaleMeter).toHaveBeenCalledWith(meter)
+    })
+
+    it('clears one meter at a time and says which one is being cleared', () => {
+        const first = { sessionId: 'session-a', jobKey: 'import', runId: 'gen-1', startedAt: 10, heartbeatAt: 20 }
+        const second = { sessionId: 'session-b', jobKey: 'export', runId: 'gen-2', startedAt: 11, heartbeatAt: 21 }
+        const restart = restartState({
+            stage: 'confirm',
+            preview: { total: 4, queued: 2, skipped: 2, byReason: { not_running: 2 }, staleJobs: 2, staleMeters: [first, second] },
+            staleMeters: [first, second],
+            clearingMeter: 'session-a'
+        })
+        renderDialog(restart, 4)
+
+        const buttons = screen.getAllByTestId('restart-clear-stale')
+        expect(buttons[0]).toHaveTextContent('Clearing…')
+        // Two in flight would both re-read the plan, and the second read would answer the first click.
+        expect(buttons[1]).toBeDisabled()
+    })
+
+    it.each([
+        ['cleared', 'settings.machines.restartAll.staleJobs.cleared'],
+        ['changed', 'settings.machines.restartAll.staleJobs.changed'],
+        ['failed', 'settings.machines.restartAll.staleJobs.failed'],
+    ] as const)('says what came of the clear: %s', (outcome, key) => {
+        const restart = restartState({
+            stage: 'confirm',
+            meterClear: { sessionId: 'session-a', outcome }
+        })
+        renderDialog(restart, 4)
+
+        const line = screen.getByTestId('restart-stale-result')
+        expect(line.textContent).toBe(en[key].replace('{name}', 'Session session-a'))
+        // Polite: the answer to a click the reader made, not an interruption.
+        expect(line).toHaveAttribute('role', 'status')
+    })
+
+    it('flags a clear that did not come off, and leaves a refusal as information', () => {
+        const failed = restartState({ stage: 'confirm', meterClear: { sessionId: 'session-a', outcome: 'failed' } })
+        const { unmount } = renderDialog(failed, 4)
+        expect(screen.getByTestId('restart-stale-result').className).toContain('text-red-600')
+        unmount()
+
+        // `changed` is the hub saying what it holds now — not an error of the click.
+        const changed = restartState({ stage: 'confirm', meterClear: { sessionId: 'session-a', outcome: 'changed' } })
+        renderDialog(changed, 4)
+        expect(screen.getByTestId('restart-stale-result').className).toContain('text-[var(--app-hint)]')
     })
 
     it('asks the hub for a fresh plan when the box that changes it is ticked', () => {

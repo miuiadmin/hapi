@@ -2263,7 +2263,12 @@ export class SessionCache {
             throw new Error('Cannot delete active session')
         }
 
-        if (this.store.sessionJobs.getPrimaryRunning(sessionId)) {
+        // Live only, the same read the plan and the UI make (`getPrimaryLiveRunning`): a
+        // `running` row whose heartbeat stopped is a zombie — its supervisor is gone, and
+        // it will never write the terminal status that would let this row go — so it must
+        // not hold the session's record for as long as it says `running` (2026-12-11
+        // audit, I-8: up to sixteen minutes of "a job is running" for a job that is not).
+        if (this.store.sessionJobs.getPrimaryLiveRunning(sessionId)) {
             throw new Error(
                 'Cannot delete a session while an attached job is running. Complete or clear it first.'
             )

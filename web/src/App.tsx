@@ -33,6 +33,7 @@ import { useTranslation } from '@/lib/use-translation'
 import { translateIncomingToast } from '@/lib/incoming-toast'
 import { VoiceProvider } from '@/lib/voice-context'
 import { requireHubUrlForLogin } from '@/lib/runtime-config'
+import { statusStackHeight } from '@/lib/statusStackHeight'
 import { getAppGlobalSseSubscription, getAppSessionSseSubscription } from '@/lib/appSseSubscriptions'
 import { canUseAppBadging, useAppBadge } from '@/hooks/useAppBadge'
 import { useAppBadgePreference } from '@/hooks/useAppBadgePreference'
@@ -68,13 +69,23 @@ const REQUIRE_SERVER_URL = requireHubUrlForLogin()
 /** Matches the native apps: transient connection states show after 2s. */
 const CONNECTION_STATUS_DELAY_MS = 2_000
 
-function withPwaBanner(content: ReactNode) {
+/**
+ * The signed-out screens carry the update banner too, and they are outside the app shell that reserves the space for
+ * it: the same number is kept here, so the card floats over nothing a reader has to press — the login form's own
+ * top-right control sat underneath it (2026-12-11 audit, W2).
+ */
+function LoginScreenWithUpdateBanner({ children }: { children: ReactNode }) {
+    const [bannerHeight, setBannerHeight] = useState(0)
     return (
-        <>
-            <PwaUpdateBanner />
-            {content}
-        </>
+        <div className="h-full min-h-0" style={{ paddingTop: bannerHeight }}>
+            <PwaUpdateBanner onHeightChange={setBannerHeight} />
+            {children}
+        </div>
     )
+}
+
+function withPwaBanner(content: ReactNode) {
+    return <LoginScreenWithUpdateBanner>{content}</LoginScreenWithUpdateBanner>
 }
 
 export function App() {
@@ -688,6 +699,15 @@ function AppInner() {
         ? 'reconnecting'
         : (revealAuthRefresh && streamConnected ? 'auth-refresh' : null)
     const [connectionBannerHeight, setConnectionBannerHeight] = useState(0)
+    /**
+     * How much of the top of the page the update banner floats over: its bottom edge, safe area and offset included.
+     * Reserved in the same field as the connection banner's height, because it is the same band of the page — a
+     * route's header has to start below whatever floats there, and the settings header did not (2026-12-11 audit, W2).
+     */
+    const [updateBannerHeight, setUpdateBannerHeight] = useState(0)
+    // One band, not two: while a connection banner is up the update banner is a block of the column (`inStatusStack`),
+    // so it takes its space in the flow and adds nothing here (`statusStackHeight` has the rule and its tests).
+    const topBandHeight = statusStackHeight(connectionBannerHeight, updateBannerHeight)
     const revealSyncing = useDelayedFlag(isSyncing, CONNECTION_STATUS_DELAY_MS)
 
     useVisibilityReporter({
@@ -857,13 +877,14 @@ function AppInner() {
                     isReconnecting={showReconnectingBanner}
                 />
                 <div className="h-full min-h-0 flex flex-col" style={{
-                    paddingTop: connectionBannerHeight,
-                    '--route-safe-area-top': connectionBannerHeight ? '0px' : undefined
+                    paddingTop: topBandHeight,
+                    '--route-safe-area-top': topBandHeight ? '0px' : undefined
                 } as CSSProperties}>
                     <PwaUpdateBannerWithStatusOffset
                         isSyncing={revealSyncing}
                         isReconnecting={activeConnectionBanner !== null}
                         inStatusStack={connectionBannerHeight > 0}
+                        onHeightChange={setUpdateBannerHeight}
                     />
                     <RunnerVersionSkewBanner inStatusStack={connectionBannerHeight > 0} />
                     <div className="flex min-h-0 flex-1 flex-col">

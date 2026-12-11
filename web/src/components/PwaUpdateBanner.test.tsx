@@ -101,6 +101,50 @@ describe('PwaUpdateBanner', () => {
         expect(screen.getByTestId('pwa-update-banner')).toHaveClass('top-12')
     })
 
+    it('reports the band it covers at the top of the page, so no header renders under it', () => {
+        // The card floats below the safe-area inset, and the shell reserves exactly this much above the routes: the
+        // settings header used to sit underneath it (2026-12-11 audit, W2). Its height alone is not the number — the
+        // inset and the offset above it are part of what the card covers.
+        usePwaUpdateMock.mockReturnValue({
+            needRefresh: true,
+            reload: vi.fn(),
+        })
+        const onHeightChange = vi.fn()
+        const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+            .mockReturnValue({ top: 47, bottom: 147, height: 100, left: 0, right: 0, width: 0, x: 0, y: 47, toJSON: () => ({}) } as DOMRect)
+
+        const view = render(
+            <I18nProvider>
+                <PwaUpdateBanner onHeightChange={onHeightChange} />
+            </I18nProvider>,
+        )
+
+        expect(onHeightChange).toHaveBeenCalledWith(147)
+
+        // Gone: nothing is reserved any more, or the page keeps a band of empty space at the top for ever.
+        view.unmount()
+        expect(onHeightChange).toHaveBeenLastCalledWith(0)
+        measure.mockRestore()
+    })
+
+    it('reserves nothing while it is a block of the status stack', () => {
+        // In the stack it takes its space in the flow; adding its height to the shell's padding would reserve it twice.
+        usePwaUpdateMock.mockReturnValue({
+            needRefresh: true,
+            reload: vi.fn(),
+        })
+        const onHeightChange = vi.fn()
+
+        render(
+            <I18nProvider>
+                <PwaUpdateBanner inStatusStack onHeightChange={onHeightChange} />
+            </I18nProvider>,
+        )
+
+        expect(screen.getByTestId('pwa-update-banner')).not.toHaveClass('fixed')
+        expect(onHeightChange).not.toHaveBeenCalled()
+    })
+
     it('announces the update as a status without putting the button inside it', () => {
         usePwaUpdateMock.mockReturnValue({
             needRefresh: true,

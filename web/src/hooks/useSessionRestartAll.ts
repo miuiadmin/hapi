@@ -5,7 +5,8 @@ import {
     type ApiClient,
     type SessionRestartPlanCounts,
     type SessionRestartRun,
-    type SessionRestartRunResult
+    type SessionRestartRunResult,
+    type SessionRestartStaleJob
 } from '@/api/client'
 
 /** How long the page waits before the first question, and the base of the backoff after a failed one. */
@@ -78,6 +79,22 @@ export type SessionRestartAll = {
     preview: SessionRestartPlanCounts | null
     /** Whether the plan is being asked for right now. */
     previewing: boolean
+    /**
+     * The stale background-job meters the plan named, one per session — the records `clear-stale` needs. Read apart
+     * from `preview.staleJobs`, which is only the count: a hub that counts them but cannot name them leaves the confirm
+     * with the sentence and no button, which is the honest answer (2026-12-11 audit, I-4).
+     */
+    staleMeters: SessionRestartStaleJob[]
+    /** The session whose meter is being cleared right now, or null. */
+    clearingMeter: string | null
+    /**
+     * What came of the last clear, for the confirm to say: `cleared` (the record is gone), `changed` (the hub holds a
+     * different record now — a reused key, a newer heartbeat — and refused, the plan having been read again) or
+     * `failed` (the hub could not be asked, or answered something else).
+     */
+    meterClear: { sessionId: string; outcome: 'cleared' | 'changed' | 'failed' } | null
+    /** Removes the record the plan named, then reads the plan again whatever came of it. */
+    clearStaleMeter: (meter: SessionRestartStaleJob) => Promise<void>
     /** Asks for the plan again — `includeBusy` is the confirm's box, which changes what would be queued. */
     previewPlan: (includeBusy?: boolean) => Promise<void>
     /** Opens the confirm, and picks up a run another page left going in this namespace. */
@@ -172,6 +189,13 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
     const [watching, setWatching] = useState(false)
     const [preview, setPreview] = useState<SessionRestartPlanCounts | null>(null)
     const [previewing, setPreviewing] = useState(false)
+    const [clearingMeter, setClearingMeter] = useState<string | null>(null)
+    const [meterClear, setMeterClear] = useState<{ sessionId: string; outcome: 'cleared' | 'changed' | 'failed' } | null>(null)
+    /**
+     * The `includeBusy` the plan was last asked with. The clear below reads the plan again after it, and a page that
+     * asked with the confirm's box ticked must not get the untouched numbers back under it.
+     */
+    const planIncludeBusyRef = useRef(false)
     const targetRef = useRef<SessionRestartTarget>({})
     const watchRef = useRef<{ stop: () => void } | null>(null)
     const askAbortRef = useRef<AbortController | null>(null)
@@ -360,10 +384,12 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         previewAbortRef.current?.abort()
         const controller = new AbortController()
         previewAbortRef.current = controller
+        const askedWith = includeBusy || targetRef.current.includeBusy === true
+        planIncludeBusyRef.current = askedWith
         setPreviewing(true)
         try {
             const counts = await api.previewSessionRestartAll(
-                { ...targetRef.current, includeBusy: includeBusy || targetRef.current.includeBusy === true },
+                { ...targetRef.current, includeBusy: askedWith },
                 { signal: controller.signal }
             )
             if (previewAbortRef.current !== controller) return
@@ -379,11 +405,50 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         }
     }, [api])
 
+    /**
+     * Clears one stale background-job meter, and reads the plan again afterwards. The record is handed over whole (key,
+     * generation, start, heartbeat) because that is what the hub compares: it removes the row only while its own copy
+     * still says exactly this, and answers `409 job_changed` when it does not — a key reused by a newer run, or a
+     * heartbeat that moved on, is a record nobody confirmed (2026-12-11 audit, I-4).
+     *
+     * The plan is re-read either way, and before the answer is spoken: a record that is gone must stop being listed,
+     * and one that moved is a different record than the sentence next to the button.
+     */
+    const clearStaleMeter = useCallback(async (meter: SessionRestartStaleJob) => {
+        const generation = generationRef.current
+        setClearingMeter(meter.sessionId)
+        setMeterClear(null)
+        let outcome: 'cleared' | 'changed' | 'failed' = 'cleared'
+        if (!api) {
+            outcome = 'failed'
+        } else {
+            try {
+                await api.clearStaleSessionJob(meter.sessionId, {
+                    key: meter.jobKey,
+                    runId: meter.runId,
+                    startedAt: meter.startedAt,
+                    heartbeatAt: meter.heartbeatAt
+                })
+            } catch (thrown) {
+                // A refusal is the hub saying what it holds now, not the click failing: `job_changed` is that answer,
+                // and anything else (a 403, a dropped connection) is a clear that did not land.
+                outcome = thrown instanceof ApiError && thrown.code === 'job_changed' ? 'changed' : 'failed'
+            }
+        }
+        if (!mountedRef.current || generationRef.current !== generation) return
+        setClearingMeter(null)
+        setMeterClear({ sessionId: meter.sessionId, outcome })
+        await previewPlan(planIncludeBusyRef.current)
+    }, [api, previewPlan])
+
     const ask = useCallback((target: SessionRestartTarget = {}) => {
         targetRef.current = target
         setError(null)
         setRun(null)
         setPreview(null)
+        // A meter's answer belongs to the confirm it was given in: the next ask starts without one.
+        setMeterClear(null)
+        setClearingMeter(null)
         setStage('confirm')
         // The plan is asked for whatever the current-run probe says: a run already going means this confirm is not
         // shown at all, and a probe that cannot answer must not leave the confirm without its numbers.
@@ -510,6 +575,8 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         setRun(null)
         setError(null)
         setPreview(null)
+        setMeterClear(null)
+        setClearingMeter(null)
     }, [stopWatching])
 
     return {
@@ -520,6 +587,11 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         watching,
         preview,
         previewing,
+        // The records behind `preview.staleJobs`: what the confirm's clear buttons act on.
+        staleMeters: preview?.staleMeters ?? [],
+        clearingMeter,
+        meterClear,
+        clearStaleMeter,
         previewPlan,
         ask,
         start,

@@ -1,4 +1,5 @@
 import type { Database } from 'bun:sqlite'
+import { ATTACHED_JOB_STALE_MS } from '@hapi/protocol'
 import { prepareCached } from './statementCache'
 import { bumpSessionDeletionEpoch } from './sessionInvalidation'
 import { randomUUID } from 'node:crypto'
@@ -1131,10 +1132,17 @@ export function clearSessionNameLocks(db: Database): number {
     return cleared
 }
 
-export function deleteSession(db: Database, id: string, namespace: string): boolean {
+export function deleteSession(db: Database, id: string, namespace: string, now: number = Date.now()): boolean {
     // Refuse while a running attached job exists — CASCADE would erase the live
     // meter for idle (active=false) outliving work. Callers must transfer/clear first.
     // Also drop FTS rows before the session DELETE (#1598).
+    //
+    // "Running" means a supervisor that is still reporting, the same read the plan
+    // and the UI make (`getPrimaryLiveRunningBySessionIds`): a row whose heartbeat
+    // stopped is a zombie, it will never write its own terminal status, and it
+    // held the session's record here until the settle sweep reached it
+    // (2026-12-11 audit, I-8). Its row goes with the session, which is what
+    // deleting the session means.
     return runInTransaction(db, () => {
         const existing = prepareCached(db,
             'SELECT 1 FROM sessions WHERE id = ? AND namespace = ?'
@@ -1142,9 +1150,9 @@ export function deleteSession(db: Database, id: string, namespace: string): bool
         if (!existing) return false
         const blocked = prepareCached(db, `
             SELECT 1 FROM session_jobs
-            WHERE session_id = ? AND status = 'running'
+            WHERE session_id = ? AND status = 'running' AND heartbeat_at > ?
             LIMIT 1
-        `).get(id)
+        `).get(id, now - ATTACHED_JOB_STALE_MS)
         if (blocked) return false
         removeMessageContentSearchForSession(db, id)
         const result = prepareCached(db,

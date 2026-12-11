@@ -543,6 +543,103 @@ describe('useSessionRestartAll', () => {
         expect(seen?.aborted).toBe(true)
     })
 
+    it('clears the exact record the plan named, then reads the plan again', async () => {
+        // The meter outlived the restart and the confirm could only describe it (2026-12-11 audit, I-4). `clear-stale`
+        // compares key, generation, start and heartbeat, so the whole record goes over — and the plan is read again,
+        // or the sentence next to the button keeps claiming a record that is gone.
+        const meter = { sessionId: 'session-a', jobKey: 'import', runId: 'gen-1', startedAt: 10, heartbeatAt: 20 }
+        const previewSessionRestartAll = vi.fn()
+            .mockResolvedValueOnce({ total: 4, queued: 2, skipped: 2, byReason: {}, staleJobs: 1, staleMeters: [meter] })
+            .mockResolvedValueOnce({ total: 4, queued: 2, skipped: 2, byReason: {}, staleJobs: 0 })
+        const clearStaleSessionJob = vi.fn(async () => {})
+        const api = createApi({ previewSessionRestartAll, clearStaleSessionJob })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { hook.current.ask({ machineIds: ['machine-a'] }) })
+        await act(async () => { await Promise.resolve() })
+        expect(hook.current.staleMeters).toEqual([meter])
+
+        await act(async () => { await hook.current.clearStaleMeter(meter) })
+
+        expect(clearStaleSessionJob).toHaveBeenCalledWith('session-a', {
+            key: 'import',
+            runId: 'gen-1',
+            startedAt: 10,
+            heartbeatAt: 20
+        })
+        expect(hook.current.meterClear).toEqual({ sessionId: 'session-a', outcome: 'cleared' })
+        expect(hook.current.clearingMeter).toBeNull()
+        // Read again with the same ask: the plan says the meter is gone, and nothing is listed any more.
+        expect(previewSessionRestartAll).toHaveBeenCalledTimes(2)
+        expect(previewSessionRestartAll).toHaveBeenLastCalledWith(
+            { machineIds: ['machine-a'], includeBusy: false },
+            expect.anything()
+        )
+        expect(hook.current.preview?.staleJobs).toBe(0)
+        expect(hook.current.staleMeters).toEqual([])
+    })
+
+    it('says a record moved on when the hub refuses it, not that the click failed', async () => {
+        // `409 job_changed` is the hub saying what it holds now — a key reused by a newer run, a heartbeat that moved.
+        // The plan is read again so the list says what the hub has, and the answer is told as information.
+        const meter = { sessionId: 'session-a', jobKey: 'import', runId: 'gen-1', startedAt: 10, heartbeatAt: 20 }
+        const previewSessionRestartAll = vi.fn(async () => ({
+            total: 4, queued: 2, skipped: 2, byReason: {}, staleJobs: 1, staleMeters: [meter]
+        }))
+        const api = createApi({
+            previewSessionRestartAll,
+            clearStaleSessionJob: vi.fn(async () => { throw refuse(409, 'job_changed', {}) })
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { hook.current.ask() })
+        await act(async () => { await Promise.resolve() })
+        await act(async () => { await hook.current.clearStaleMeter(meter) })
+
+        expect(hook.current.meterClear).toEqual({ sessionId: 'session-a', outcome: 'changed' })
+        expect(previewSessionRestartAll).toHaveBeenCalledTimes(2)
+        // The record the hub still holds is the one it listed: nothing is dropped from the page on a refusal.
+        expect(hook.current.staleMeters).toEqual([meter])
+    })
+
+    it('says a clear did not come off when the ask itself failed', async () => {
+        const meter = { sessionId: 'session-a', jobKey: 'import', runId: 'gen-1', startedAt: 10, heartbeatAt: 20 }
+        const previewSessionRestartAll = vi.fn(async () => ({ total: 1, queued: 1, skipped: 0, byReason: {}, staleJobs: 1, staleMeters: [meter] }))
+        const api = createApi({
+            previewSessionRestartAll,
+            clearStaleSessionJob: vi.fn(async () => { throw refuse(503, 'hub_not_connected', {}) })
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { hook.current.ask() })
+        await act(async () => { await Promise.resolve() })
+        await act(async () => { await hook.current.clearStaleMeter(meter) })
+
+        expect(hook.current.meterClear).toEqual({ sessionId: 'session-a', outcome: 'failed' })
+        expect(hook.current.clearingMeter).toBeNull()
+        // Still asked again: a hub that could not answer one write may answer the next read, and a page that stopped
+        // reading would keep whatever it happened to hold.
+        expect(previewSessionRestartAll).toHaveBeenCalledTimes(2)
+    })
+
+    it('re-reads the plan with the confirm\'s box as it was left', async () => {
+        // The box changes what would be queued. A refresh that reset it to off would show the untouched numbers under a
+        // box the operator had already ticked.
+        const meter = { sessionId: 'session-a', jobKey: 'import', runId: 'gen-1', startedAt: 10, heartbeatAt: 20 }
+        const previewSessionRestartAll = vi.fn(async () => ({ total: 4, queued: 3, skipped: 1, byReason: {}, staleJobs: 1, staleMeters: [meter] }))
+        const api = createApi({ previewSessionRestartAll, clearStaleSessionJob: vi.fn(async () => {}) })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { hook.current.ask() })
+        await act(async () => { await hook.current.previewPlan(true) })
+        await act(async () => { await hook.current.clearStaleMeter(meter) })
+
+        expect(previewSessionRestartAll).toHaveBeenLastCalledWith(
+            { includeBusy: true },
+            expect.anything()
+        )
+    })
+
     it('says nothing of its own when the ask is refused', async () => {
         const api = createApi({
             runSessionRestartAll: vi.fn(async () => {

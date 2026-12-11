@@ -711,6 +711,82 @@ export type SessionRestartPlanCounts = {
      * missing number as zero would claim there is nothing to say.
      */
     staleJobs?: number
+    /**
+     * The records behind `staleJobs`, when the hub names them: one entry per session, enough for `clear-stale` to
+     * remove exactly what the confirm showed. It rides on the counts rather than in a second field because the confirm
+     * reads one answer — the same dry run — and a page holding the count without the records could only say "there is
+     * no way to clear this" (2026-12-11 audit, I-4).
+     */
+    staleMeters?: SessionRestartStaleJob[]
+}
+
+/**
+ * The record `POST /api/sessions/:id/jobs/:key/clear-stale` is asked to remove, as the page was shown it: the key in the
+ * path and the generation, start and heartbeat in the body. The hub compares all four with the row it holds and answers
+ * `409 job_changed` rather than removing a record nobody confirmed — a key reused by a newer run, or a heartbeat that
+ * moved on, is a different record (2026-12-11 audit, I-4).
+ */
+export type SessionJobObservation = {
+    key: string
+    runId?: string
+    startedAt: number
+    heartbeatAt: number
+}
+
+/**
+ * One background-job meter a restart plan names as stale: its session's `session_jobs` row still says `running` while
+ * the supervisor that owns it stopped reporting. Nothing is under way — the restart is not held back by it — but a
+ * restart does not clear it either, so the confirm offers to, and the offer needs the whole record rather than a count
+ * (2026-12-11 audit, I-4).
+ */
+export type SessionRestartStaleJob = {
+    sessionId: string
+    /** The job's key, as `clear-stale` takes it in its path. */
+    jobKey: string
+    /**
+     * The generation the key belongs to. Absent when the row was written without one (`StaleJobMeter.runId` is
+     * optional): the clear then names none, and a hub that does have a generation refuses a caller that has none
+     * (`job_changed`) rather than removing another run's meter.
+     */
+    runId?: string
+    startedAt: number
+    heartbeatAt: number
+}
+
+function stringOrNull(value: unknown): string | null {
+    return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+function finiteOrNull(value: unknown): number | null {
+    return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/**
+ * The stale meters a dry run's `plan` names, read from `decisions[].staleJob` — the records behind the `jobStale`
+ * decisions. Read defensively: a hub from before the field cannot say, and one malformed row must not cost the confirm
+ * the entries it can read. An empty list is the ordinary answer for a hub whose meters are all live.
+ */
+export function staleJobMetersOf(plan: unknown): SessionRestartStaleJob[] {
+    if (plan === null || typeof plan !== 'object') return []
+    const decisions = (plan as { decisions?: unknown }).decisions
+    if (!Array.isArray(decisions)) return []
+    const meters: SessionRestartStaleJob[] = []
+    for (const decision of decisions) {
+        if (decision === null || typeof decision !== 'object') continue
+        const row = decision as { sessionId?: unknown; staleJob?: unknown }
+        const sessionId = stringOrNull(row.sessionId)
+        if (sessionId === null || row.staleJob === null || typeof row.staleJob !== 'object') continue
+        const job = row.staleJob as { key?: unknown; jobKey?: unknown; runId?: unknown; startedAt?: unknown; heartbeatAt?: unknown }
+        const jobKey = stringOrNull(job.key) ?? stringOrNull(job.jobKey)
+        const startedAt = finiteOrNull(job.startedAt)
+        const heartbeatAt = finiteOrNull(job.heartbeatAt)
+        // A generation the hub did not write is absent, not empty; one it wrote wrong is a record this page will not
+        // claim to be able to clear.
+        const runId = job.runId === undefined ? undefined : stringOrNull(job.runId)
+        if (jobKey === null || runId === null || startedAt === null || heartbeatAt === null) continue
+        meters.push({ sessionId, jobKey, ...(runId === undefined ? {} : { runId }), startedAt, heartbeatAt })
+    }
+    return meters
 }
 
 /** The hub's answer to a restart-all that started: the run to watch. */
@@ -2143,7 +2219,10 @@ export class ApiClient {
             '/api/maintenance/sessions/restart-all',
             { method: 'POST', body: JSON.stringify({ ...body, dryRun: true }), signal: options?.signal }
         )
-        return answer.counts
+        // The one plan, with its stale meters: the confirm's numbers and the records it can clear both come from the
+        // same dry run, so a page cannot offer to clear a meter the plan would not list (2026-12-11 audit, I-4).
+        const staleMeters = staleJobMetersOf(answer.plan)
+        return staleMeters.length > 0 ? { ...answer.counts, staleMeters } : answer.counts
     }
 
     /**
@@ -3144,7 +3223,7 @@ export class ApiClient {
         })
     }
 
-    async clearStaleSessionJob(sessionId: string, job: AttachedJob): Promise<void> {
+    async clearStaleSessionJob(sessionId: string, job: SessionJobObservation): Promise<void> {
         await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/jobs/${encodeURIComponent(job.key)}/clear-stale`, {
             method: 'POST', body: JSON.stringify({ runId: job.runId, startedAt: job.startedAt, heartbeatAt: job.heartbeatAt })
         })

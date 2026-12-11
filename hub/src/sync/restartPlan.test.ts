@@ -459,3 +459,54 @@ describe('planRestartSessions — determinism', () => {
         expect(JSON.stringify(build())).toBe(JSON.stringify(build()))
     })
 })
+
+describe('planRestartSessions — the meter a queued session keeps', () => {
+    it('says only that there is one when the caller gave ids', () => {
+        const decision = only(plan({ staleJobs: new Set(['s1']) }))
+        expect(decision.status).toBe('queued')
+        expect(decision.jobStale).toBe(true)
+        // Nothing to name, so nothing is named: the old shape, byte for byte.
+        expect(decision.staleJob).toBeUndefined()
+    })
+
+    it('carries the row itself when the caller gave the rows: what clearing it takes', () => {
+        // The confirmation box offers "clear this meter" per row, and the clear endpoint names exactly these
+        // three (`POST /sessions/:id/jobs/:key/clear-stale`). A count of 1 was all the page had (2026-12-11 audit, I-4).
+        const result = plan({
+            staleJobs: new Map([['s1', { jobKey: 'r11s-hub', runId: 'run-7', startedAt: 1_000, heartbeatAt: 2_000 }]]),
+        })
+        const decision = only(result)
+        expect(decision).toMatchObject({
+            status: 'queued',
+            jobStale: true,
+            staleJob: { jobKey: 'r11s-hub', runId: 'run-7', startedAt: 1_000, heartbeatAt: 2_000 },
+        })
+        expect(result.counts.staleJobs).toBe(1)
+    })
+
+    it('leaves a row without a run generation without one, and a clean session with neither field', () => {
+        const result = plan({
+            sessions: [session({ id: 's1' }), session({ id: 's2', activeAt: NOW - 30_000 })],
+            staleJobs: new Map([['s1', { jobKey: 'adhoc', startedAt: 1_000, heartbeatAt: 2_000 }]]),
+        })
+        const withMeter = result.decisions.find((decision) => decision.sessionId === 's1')
+        const clean = result.decisions.find((decision) => decision.sessionId === 's2')
+        expect(withMeter).toMatchObject({ status: 'queued', staleJob: { jobKey: 'adhoc' } })
+        expect(withMeter?.staleJob).not.toHaveProperty('runId')
+        expect(clean).toMatchObject({ status: 'queued' })
+        expect(clean).not.toHaveProperty('jobStale')
+        expect(clean).not.toHaveProperty('staleJob')
+    })
+
+    it('says nothing about a meter on a session it leaves alone', () => {
+        // The row is the plan's note on a queued session, not a second reason to hold it back: a skipped session's
+        // verdict is its reason alone.
+        const decision = only(plan({
+            sessions: [session({ id: 's1', thinking: true })],
+            staleJobs: new Map([['s1', { jobKey: 'zombie', startedAt: 1_000, heartbeatAt: 2_000 }]]),
+        }))
+        expect(decision).toMatchObject({ status: 'skipped', reason: 'busy_turn' })
+        expect(decision).not.toHaveProperty('jobStale')
+        expect(decision).not.toHaveProperty('staleJob')
+    })
+})

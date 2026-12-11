@@ -771,6 +771,39 @@ describe('dictionary parity with English', () => {
     })
 })
 
+describe('stale background-job meter copy', () => {
+    const english: LocaleDict = en
+    // The confirm lists a meter the restart will not clear and offers the one action that removes it. A key missing from
+    // a locale falls back to English silently, which would put "Clear the record" in the middle of a Chinese dialog and
+    // a button whose name says nothing about the session it belongs to (2026-12-11 audit, I-4).
+    const keys = [
+        'settings.machines.restartAll.staleJobs.list',
+        'settings.machines.restartAll.staleJobs.clear',
+        'settings.machines.restartAll.staleJobs.clearFor',
+        'settings.machines.restartAll.staleJobs.clearing',
+        'settings.machines.restartAll.staleJobs.cleared',
+        'settings.machines.restartAll.staleJobs.changed',
+        'settings.machines.restartAll.staleJobs.failed',
+    ]
+
+    it.each(keys)('translates %s in every shipped locale, with the same placeholders', (key) => {
+        expect(english[key], `en should define ${key}`).toBeTruthy()
+        for (const [locale, dict] of shippedLocales) {
+            expect(dict[key], `${locale} should define ${key}`).toBeTruthy()
+            expect(dict[key], `${locale} should not ship the English copy`).not.toBe(english[key])
+            expect(placeholderNames(dict[key] ?? ''), `${locale} ${key}`).toEqual(placeholderNames(english[key] ?? ''))
+        }
+    })
+
+    it("names the session in the button's own label, not only beside it", () => {
+        // `clearFor` is the accessible name of a row's button: a list of identical names tells a reader nothing.
+        expect(placeholderNames(english['settings.machines.restartAll.staleJobs.clearFor'])).toEqual(['name'])
+        for (const [locale, dict] of shippedLocales) {
+            expect(placeholderNames(dict['settings.machines.restartAll.staleJobs.clearFor'] ?? ''), `${locale}`).toEqual(['name'])
+        }
+    })
+})
+
 describe('the gap-filling translations are written in the target language', () => {
     const english: LocaleDict = en
     // Keys a translator cannot leave in English; product names and PR chips are

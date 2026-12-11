@@ -121,7 +121,8 @@ import {
     type MachineView,
     type RestartCandidate,
     type RestartPlan,
-    type SessionView
+    type SessionView,
+    type StaleJobMeter
 } from './restartPlan'
 
 /** What receipts and bots watch in a session; snapshotted before an in-place patch. */
@@ -419,6 +420,21 @@ const RESTART_TOMBSTONE_KEEP_MS = 60 * 60_000
 const RESTART_TOMBSTONES_KEPT = 20
 /** How many times the restart's own mark on a session's row is tried past a lost version race. */
 const RESTART_MARK_ATTEMPTS = 5
+
+/**
+ * What each machine has shown about the operating system's permission, by build
+ * (`permissionWitnessIndex`): machine id → build (`any` for a session that cannot
+ * say one) → how many sessions are witnesses of it.
+ */
+type PermissionWitnessIndex = Map<string, Map<string, number>>
+/**
+ * How a caller that asks the permission question of many sessions gets its index:
+ * built once per run or per sweep round, on the first session that needs it
+ * (2026-12-11 audit, R2-04 — it was built per question, and asked twice per
+ * restart: O(restarts × sessions) for one run).
+ */
+type PermissionWitnessSource = () => PermissionWitnessIndex
+
 /**
  * How often the inactivity tick settles the job meters of supervisors that are
  * gone. Twelve ticks of five seconds: once a minute, at the same rate the
@@ -4747,7 +4763,7 @@ export class SyncEngine {
      * terminal of the user's own, or on a machine where that may wait for a
      * permission given by hand.
      */
-    private async earlierDshProcess(sessionId: string): Promise<Session | null> {
+    private async earlierDshProcess(sessionId: string, witness?: PermissionWitnessIndex): Promise<Session | null> {
         const session = this.sessionCache.getSession(sessionId)
         const metadata = session?.metadata
         if (!session?.active || !metadata || metadata.flavor !== 'dsh' || !metadata.machineId) return null
@@ -4762,7 +4778,7 @@ export class SyncEngine {
             && await this.modelCatalog.wantsNewDshProcess(metadata.machineId)
         const needsBuildUpgrade = this.isSessionWrapperOlderThanRunner(session)
         if (!needsBesideUpgrade && !needsBuildUpgrade) return null
-        return this.newDshProcessNeedsNoByHandPermission(session) ? session : null
+        return this.newDshProcessNeedsNoByHandPermission(session, witness) ? session : null
     }
 
     /**
@@ -4778,8 +4794,8 @@ export class SyncEngine {
      * first three segments of its path): whatever was asked there was
      * answered.
      */
-    private newDshProcessNeedsNoByHandPermission(session: Session): boolean {
-        return this.permissionWitnessed(session)
+    private newDshProcessNeedsNoByHandPermission(session: Session, index?: PermissionWitnessIndex): boolean {
+        return this.permissionWitnessed(session, index)
     }
 
     /**
@@ -4790,7 +4806,7 @@ export class SyncEngine {
      * every session of the hub for every session of a plan: O(n²) with nothing
      * awaited, so one press of the button froze the event loop (2026-12-11 audit).
      */
-    private permissionWitnessIndex(): Map<string, Map<string, number>> {
+    private permissionWitnessIndex(): PermissionWitnessIndex {
         const index = new Map<string, Map<string, number>>()
         for (const other of this.sessionCache.getSessions()) {
             if (!this.countsAsPermissionWitness(other)) continue
@@ -4819,7 +4835,7 @@ export class SyncEngine {
      * per folder left a session locked while the answer had been given in
      * another folder). A session is never its own witness.
      */
-    private permissionWitnessed(session: Session, index?: Map<string, Map<string, number>>): boolean {
+    private permissionWitnessed(session: Session, index?: PermissionWitnessIndex): boolean {
         const machineId = session.metadata?.machineId
         if (!machineId) return false
         const machine = this.getMachineByNamespace(machineId, session.namespace)
@@ -4838,6 +4854,20 @@ export class SyncEngine {
             if (selfKey === key) count -= 1
         }
         return count > 0
+    }
+
+    /**
+     * The index one caller asks the permission question through: the one it was
+     * given (a run hands every session its plan's own, a sweep round one per
+     * round), or one built at the first question and kept for the rest of that
+     * caller — a single restart asked the same question twice per run through
+     * `restartBlockedBy`, and each ask walked every session of the hub
+     * (2026-12-11 audit, R2-04: one run was O(restarts × sessions)).
+     */
+    private permissionWitnessSource(index?: PermissionWitnessIndex): PermissionWitnessSource {
+        if (index !== undefined) return () => index
+        let built: PermissionWitnessIndex | undefined
+        return () => (built ??= this.permissionWitnessIndex())
     }
 
     /**
@@ -4911,8 +4941,14 @@ export class SyncEngine {
      * the session back (one it could not is left as it is). Whether the
      * session's process is gone.
      */
-    private async endEarlierDshProcess(session: Session): Promise<boolean> {
-        const end = await this.endProcessForReopen(session, { requireIdle: true, requireOldBuild: true, markReplaced: true, backoff: true })
+    private async endEarlierDshProcess(session: Session, witness?: PermissionWitnessSource): Promise<boolean> {
+        const end = await this.endProcessForReopen(session, {
+            requireIdle: true,
+            requireOldBuild: true,
+            markReplaced: true,
+            backoff: true,
+            ...(witness === undefined ? {} : { witness }),
+        })
         return end.ended
     }
 
@@ -4942,7 +4978,7 @@ export class SyncEngine {
      */
     private restartBlockedBy(
         session: Session,
-        opts: { busy: 'all' | 'turn' | 'none'; allowStopped?: boolean } = { busy: 'all' }
+        opts: { busy: 'all' | 'turn' | 'none'; allowStopped?: boolean; witness?: PermissionWitnessSource } = { busy: 'all' }
     ): string | null {
         if (session.active !== true && opts.allowStopped !== true) return 'not_running'
         if (session.metadata?.lifecycleState === 'archived') return 'archived'
@@ -4982,7 +5018,9 @@ export class SyncEngine {
         // dialog nobody is there to answer, with every other process of that
         // machine waiting behind it. The plan has always said so; this side did
         // not, and the single-session route does not go through the plan at all.
-        if (!this.newDshProcessNeedsNoByHandPermission(session)) return 'permission_needed'
+        // The index comes from the caller (`opts.witness`): a run builds it once
+        // for all of its sessions, and this gate is asked more than once per one.
+        if (!this.newDshProcessNeedsNoByHandPermission(session, opts.witness?.())) return 'permission_needed'
         return null
     }
 
@@ -5005,7 +5043,7 @@ export class SyncEngine {
      */
     private async endProcessForReopen(
         session: Session,
-        opts: { requireIdle: boolean; requireOldBuild: boolean; markReplaced: boolean; backoff: boolean }
+        opts: { requireIdle: boolean; requireOldBuild: boolean; markReplaced: boolean; backoff: boolean; witness?: PermissionWitnessSource }
     ): Promise<EndForReopenResult> {
         const sessionId = session.id
         const namespace = session.namespace
@@ -5026,12 +5064,12 @@ export class SyncEngine {
             // was under way itself, the ones a turn does not decide.
             const blocked = opts.requireIdle
                 ? (this.dshProcessMayBeEndedNow(live) ? null : 'blocked')
-                : this.restartBlockedBy(live, { busy: 'turn' })
+                : this.restartBlockedBy(live, { busy: 'turn', ...(opts.witness === undefined ? {} : { witness: opts.witness }) })
             if (blocked !== null) return { ended: false, reason: blocked }
             const meta = live.metadata
             if (!meta || !meta.machineId) return { ended: false, reason: 'no_machine' }
             // A process of the build the runner starts already: nothing to end for.
-            if (opts.requireOldBuild && await this.earlierDshProcess(sessionId) === null) return { ended: false, reason: 'not_old_build' }
+            if (opts.requireOldBuild && await this.earlierDshProcess(sessionId, opts.witness?.()) === null) return { ended: false, reason: 'not_old_build' }
             // Once per runner build in this hub's run — and the mark is taken back when the attempt does not come off (see below).
             const replacedKey = this.targetDshRecycleKey(live)
             if (opts.markReplaced) this.dshProcessesReplaced.set(sessionId, replacedKey)
@@ -5274,14 +5312,14 @@ export class SyncEngine {
      * `endEarlierDshProcess`). `beforeResume` runs once the process is gone and before the session is opened again —
      * where a pick puts what the next process is to run on into the row. Whether the session runs again.
      */
-    private reopenEarlierDshProcess(session: Session, beforeResume?: () => void): Promise<boolean> {
+    private reopenEarlierDshProcess(session: Session, beforeResume?: () => void, witness?: PermissionWitnessSource): Promise<boolean> {
         const existing = this.inFlightDshRecycles.get(session.id)
         if (existing) return existing
         const run = (async () => {
             const startedAt = Date.now()
             // The process on record, before it is gone: what tells the one that comes from it (see `waitForNewProcess`).
             const before = this.processOfRecord(session)
-            const ended = await this.endEarlierDshProcess(session)
+            const ended = await this.endEarlierDshProcess(session, witness)
             if (!ended) {
                 // Its process is still there: nothing to open again, and the attempt is already taken back and owed a wait
                 // (see `endProcessForReopen`). Said as one sentence, which is what the sweep's log has always ended with.
@@ -5355,6 +5393,20 @@ export class SyncEngine {
         namespace: string,
         opts: { machineIds?: string[]; sessionIds?: string[]; includeBusy?: boolean }
     ): RestartPlan {
+        return this.planRestartRunOf(namespace, opts).plan
+    }
+
+    /**
+     * The same plan, and the permission index it was decided on. A run that goes
+     * on to act on this plan hands the index to every session it restarts: the
+     * action side asks the same question (`restartBlockedBy`), and building it
+     * again per session is what made one run O(restarts × sessions)
+     * (2026-12-11 audit, R2-04). A caller that only reads the plan drops it.
+     */
+    private planRestartRunOf(
+        namespace: string,
+        opts: { machineIds?: string[]; sessionIds?: string[]; includeBusy?: boolean }
+    ): { plan: RestartPlan; witness: PermissionWitnessIndex } {
         const wanted = opts.sessionIds === undefined ? null : new Set(opts.sessionIds)
         // A hub that runs for weeks drops what its restarts and recycles left behind for sessions that are gone: here
         // too, because this is the one path a page reaches on every open (a `dryRun` included) — the sweep is not
@@ -5369,11 +5421,19 @@ export class SyncEngine {
         // …and a zombie row is not nothing: the session is queued, restarted, and its meter still says `running`
         // afterwards. A plan that said `{status: 'queued'}` and nothing else was byte for byte what a clean session
         // looked like, and the page had no way to tell the operator (2026-12-11 audit, I-4). The difference of the
-        // same two reads, so the two sets cannot disagree.
-        const staleJobSessionIds = new Set(
-            [...this.store.sessionJobs.getPrimaryRunningBySessionIds(sessions.map((session) => session.id)).keys()]
-                .filter((sessionId) => !runningSessionIds.has(sessionId))
-        )
+        // same two reads, so the two sets cannot disagree — and the row itself travels with the difference, because
+        // clearing one meter is an operator's decision and needs the key and the generation it belongs to
+        // (`StaleJobMeter`; the clear endpoint names exactly those three).
+        const staleJobMeters = new Map<string, StaleJobMeter>()
+        for (const [sessionId, job] of this.store.sessionJobs.getPrimaryRunningBySessionIds(sessions.map((session) => session.id))) {
+            if (runningSessionIds.has(sessionId)) continue
+            staleJobMeters.set(sessionId, {
+                jobKey: job.key,
+                ...(job.runId === undefined ? {} : { runId: job.runId }),
+                startedAt: job.startedAt,
+                heartbeatAt: job.heartbeatAt,
+            })
+        }
         // Read-only: the plan is what a page asks for before anything happens, and `dryRun` promises it starts nothing
         // (2026-12-11 audit: the resume-target answer wrote a recovered agent session id back to the row). Asked of dsh
         // sessions only: nothing else is ever queued (`not_dsh` comes before this gate in the plan's table), and asking
@@ -5399,11 +5459,11 @@ export class SyncEngine {
             installedCliMtimeMs: machine.metadata?.installedCliMtimeMs ?? null,
         }))
         const byId = new Map(sessions.map((session) => [session.id, session] as const))
-        return planRestartSessions({
+        const plan = planRestartSessions({
             sessions: sessions.map((session) => this.restartViewOf(session, runningSessionIds)),
             machines,
             runningJobs: runningSessionIds,
-            staleJobs: staleJobSessionIds,
+            staleJobs: staleJobMeters,
             resumeTargets,
             // Both halves of "a stop is under way": one asked for and not yet being carried out (`requests`), and one
             // that is (`stopping`). A plan that read only the second listed a session as queued while the action side
@@ -5427,6 +5487,7 @@ export class SyncEngine {
                 ...(opts.includeBusy === true ? { includeBusy: true } : {}),
             },
         })
+        return { plan, witness }
     }
 
     /**
@@ -5439,7 +5500,14 @@ export class SyncEngine {
     async restartSessionNow(
         sessionId: string,
         namespace: string,
-        opts: { includeBusy?: boolean; permissionMode?: PermissionMode; runId?: string; onPhase?: (phase: 'ending' | 'resuming') => void } = {}
+        opts: {
+            includeBusy?: boolean
+            permissionMode?: PermissionMode
+            runId?: string
+            onPhase?: (phase: 'ending' | 'resuming') => void
+            /** The permission index the caller already decided on (`planRestartRunOf`); this builds one if it is not given. */
+            witness?: PermissionWitnessSource
+        } = {}
     ): Promise<RestartSessionOutcome> {
         const startedAt = this.restartConfig.now()
         this.assertSessionRestartEnabled()
@@ -5470,7 +5538,13 @@ export class SyncEngine {
     private async restartSessionOnce(
         sessionId: string,
         namespace: string,
-        opts: { includeBusy?: boolean; permissionMode?: PermissionMode; runId?: string; onPhase?: (phase: 'ending' | 'resuming') => void },
+        opts: {
+            includeBusy?: boolean
+            permissionMode?: PermissionMode
+            runId?: string
+            onPhase?: (phase: 'ending' | 'resuming') => void
+            witness?: PermissionWitnessSource
+        },
         startedAt: number
     ): Promise<RestartSessionOutcome> {
         // The run this restart belongs to, on every line it writes: a session's lines outlive the run's own phase
@@ -5512,7 +5586,11 @@ export class SyncEngine {
         // (2026-12-11 audit: `includeBusy` queued those in the plan, aborted the turn anyway, and then skipped the
         // session — the work cut and nothing restarted).
         const busy: 'all' | 'turn' = opts.includeBusy === true ? 'turn' : 'all'
-        const preBlocked = this.restartBlockedBy(live, live.active === true ? { busy } : { busy: 'none', allowStopped: true })
+        // One index for both times this restart asks the gates (before the Abort and after it), and the run's own when
+        // it was handed one: a restart asks the same question twice, and each ask used to walk every session of the
+        // hub (2026-12-11 audit, R2-04). Built on the first ask, so a session the earlier gates refuse costs nothing.
+        const witness = opts.witness ?? this.permissionWitnessSource()
+        const preBlocked = this.restartBlockedBy(live, live.active === true ? { busy, witness } : { busy: 'none', allowStopped: true, witness })
         if (preBlocked !== null) {
             said(`skipped (${preBlocked})`)
             return done({ outcome: 'skipped', reason: preBlocked, ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
@@ -5529,7 +5607,7 @@ export class SyncEngine {
         // The gates again, on the row as it is now: a stop, an archive, a history action or a job may have come in
         // while the Abort was out, and a state that changed under a restart is not one it may go on with.
         const running = current.active === true
-        const blocked = this.restartBlockedBy(current, running ? { busy } : { busy: 'none', allowStopped: true })
+        const blocked = this.restartBlockedBy(current, running ? { busy, witness } : { busy: 'none', allowStopped: true, witness })
         if (blocked !== null) {
             said(`skipped (${blocked})`)
             return done({ outcome: 'skipped', reason: blocked, ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
@@ -5551,7 +5629,7 @@ export class SyncEngine {
         try {
             if (running) {
                 said(`its process is ended`)
-                const end = await this.endProcessForReopen(current, { requireIdle: false, requireOldBuild: false, markReplaced: false, backoff: false })
+                const end = await this.endProcessForReopen(current, { requireIdle: false, requireOldBuild: false, markReplaced: false, backoff: false, witness })
                 if (!end.ended) {
                     // Nothing was taken: the session keeps the process it has. The sweep's backoff is not written for a
                     // restart a person asked for — it would lock them out of the session over one transient failure.
@@ -5692,7 +5770,7 @@ export class SyncEngine {
             }
             this.restartRunByNamespace.delete(namespace)
         }
-        const plan = this.planRestartOf(namespace, opts)
+        const { plan, witness } = this.planRestartRunOf(namespace, opts)
         const runId = `restart-${randomUUID()}`
         if (opts.dryRun === true) {
             // A dry run is not a run: no id (a later GET of it would 404), and the word says so (2026-12-11 audit, D14).
@@ -5719,9 +5797,34 @@ export class SyncEngine {
         this.restartRuns.set(runId, run)
         this.restartRunActive.set(runId, 0)
         // What a page asks for is the run of the moment and the last few: the rest is kept only as long as it is asked
-        // about. A run is dropped for its age and not for its place in the queue alone, so the one a page is polling
-        // right now is not the one that goes (2026-12-11 audit: the client polls a run and gets a 404).
-        const now = this.restartConfig.now()
+        // about (see `pruneRestartRuns`, which the inactivity tick runs as well — a hub can go days between two runs).
+        this.pruneRestartRuns(this.restartConfig.now())
+        this.restartRunByNamespace.set(namespace, runId)
+        console.info(`[restart-all] run=${runId} phase=start total=${run.total} queued=${plan.candidates.length} skipped=${plan.counts.skipped}`)
+        // Nothing waits on this promise: a throw out of it would be an unhandled rejection with nothing in the log but
+        // a run that stopped (`executeRestartRun` settles its own rows in a `finally`, so the run is not lost — what is
+        // lost is the reason). Said here, and the hub goes on (2026-12-11 audit, R-18).
+        // The plan's own permission index goes with the run: every session it restarts is decided on that one read of
+        // the sessions, not on a fresh one per session (2026-12-11 audit, R2-04).
+        void this.executeRestartRun(run, plan.candidates, opts.includeBusy === true, witness).catch((error: unknown) => {
+            console.warn(`[restart-all] run=${runId} phase=done the run threw (${error instanceof Error ? error.message : String(error)})`)
+        })
+        return { runId, plan, status: 'running' }
+    }
+
+    /**
+     * The runs a page no longer asks about: the ones past their age and count,
+     * and the tombstones that answer a page still polling a dropped one.
+     *
+     * Run when a run starts, and on the inactivity tick. The second is what the
+     * first cannot do: a hub that runs for a day between two presses of the
+     * button kept every run it made in between, and a page polling a run it had
+     * dropped was answered 404 for as long as the hub lived — the client then
+     * retried a run that was over (2026-12-11 audit, R2-05).
+     */
+    private pruneRestartRuns(now: number): void {
+        // An engine built without its constructor (a test that seeds what the tick reaches for) has none of these.
+        if (this.restartRuns === undefined || this.restartTombstones === undefined) return
         while (this.restartRuns.size > RESTART_RUNS_KEPT) {
             const oldest = [...this.restartRuns.values()]
                 .filter((kept) => kept.state !== 'running' && now - (kept.finishedAt ?? kept.startedAt) > RESTART_RUN_KEEP_MS)
@@ -5740,18 +5843,14 @@ export class SyncEngine {
             if (!oldest) break
             this.restartTombstones.delete(oldest[0])
         }
-        this.restartRunByNamespace.set(namespace, runId)
-        console.info(`[restart-all] run=${runId} phase=start total=${run.total} queued=${plan.candidates.length} skipped=${plan.counts.skipped}`)
-        // Nothing waits on this promise: a throw out of it would be an unhandled rejection with nothing in the log but
-        // a run that stopped (`executeRestartRun` settles its own rows in a `finally`, so the run is not lost — what is
-        // lost is the reason). Said here, and the hub goes on (2026-12-11 audit, R-18).
-        void this.executeRestartRun(run, plan.candidates, opts.includeBusy === true).catch((error: unknown) => {
-            console.warn(`[restart-all] run=${runId} phase=done the run threw (${error instanceof Error ? error.message : String(error)})`)
-        })
-        return { runId, plan, status: 'running' }
     }
 
-    private async executeRestartRun(run: RestartRun, candidates: RestartCandidate[], includeBusy: boolean): Promise<void> {
+    private async executeRestartRun(
+        run: RestartRun,
+        candidates: RestartCandidate[],
+        includeBusy: boolean,
+        witness: PermissionWitnessIndex
+    ): Promise<void> {
         const timeoutMs = Math.ceil(candidates.length / this.restartConfig.perMachine) * this.restartConfig.perSessionBudgetMs + this.restartConfig.runHeadroomMs
         const waiting = [...candidates]
         const onMachine = new Map<string, number>()
@@ -5813,6 +5912,9 @@ export class SyncEngine {
                         void this.restartSessionNow(candidate.sessionId, run.namespace, {
                             includeBusy,
                             runId: run.runId,
+                            // The plan's index, built once for the run: the action side asks the same question of the
+                            // same sessions (see `planRestartRunOf`).
+                            witness: () => witness,
                             onPhase: (phase: 'ending' | 'resuming') => { if (result) result.status = phase },
                         })
                             .then(
@@ -6098,17 +6200,21 @@ export class SyncEngine {
                 return true
             })
             .sort((a, b) => this.lastDshWorkAt(a, now) - this.lastDshWorkAt(b, now))
+        // One permission index for the round, built when the first candidate asks it: `earlierDshProcess` weighs the
+        // same question for every session it is asked about, and a fresh read per session made a round of the sweep
+        // O(candidates × sessions) — the same walk the plan had, on the tick (2026-12-11 audit, R2-04).
+        const witness = this.permissionWitnessSource()
         for (const session of candidates) {
             // Asking is what costs: the catalog is read, the machine's runner asked, the permission gate weighed. A session
             // whose answer cannot have changed — same build installed, same key for it — is not asked again for a minute.
             const look = this.dshRecycleLookKey(session)
             const looked = this.dshRecycleLookedAt.get(session.id)
             if (looked && looked.key === look && now - looked.at < IDLE_DSH_RECYCLE_LOOK_MS) continue
-            const eligible = await this.earlierDshProcess(session.id)
+            const eligible = await this.earlierDshProcess(session.id, witness())
             this.dshRecycleLookedAt.set(session.id, { key: look, at: now })
             if (!eligible) continue
             this.lastIdleDshRecycleAt = this.idleDshRecycleConfig.now()
-            const again = this.reopenEarlierDshProcess(session)
+            const again = this.reopenEarlierDshProcess(session, undefined, witness)
             return await this.withinDeadline(
                 again,
                 this.idleDshRecycleConfig.sweepTimeoutMs,
@@ -6142,11 +6248,18 @@ export class SyncEngine {
      * caller it had was inside the sweep, so a hub started with
      * `HAPI_DSH_IDLE_RECYCLE=off` — or one whose sweep stood back for a run for
      * long enough — never dropped anything (2026-12-11 audit, R-14).
+     *
+     * The runs a page no longer asks about are pruned here too
+     * (`pruneRestartRuns`), for the same reason and on the same five-second
+     * tick: a hub that runs for days between two presses of the button used to
+     * keep every run of the interval in the table until the next one started
+     * (2026-12-11 audit, R2-05).
      */
     private forgetRestartStateFromTick(): void {
         // An engine built without its constructor (a test that seeds what the tick reaches for) has none of this.
         if (this.lastRestartAt === undefined || this.sessionCache === undefined) return
         this.forgetRestartStateOfGoneSessions()
+        this.pruneRestartRuns(this.restartConfig?.now() ?? Date.now())
     }
 
     /**
@@ -8061,8 +8174,23 @@ export class SyncEngine {
         }
     }
 
+    /**
+     * Whether an OpenCode rewind of this session is still unresolved — the state
+     * every history action, a stop and the sweep are held back by.
+     *
+     * Read from the cache, not with a `SELECT *` of the row per session: the
+     * inactivity tick asks it of every session it holds back, the plan asks it of
+     * every candidate, and the sweep of every candidate again — a row read each
+     * time, on the hub's one thread (2026-12-11 audit, R2-03). The field is
+     * hub-owned (the CLI may not write it) and every writer refreshes the cached
+     * session right after the row: `rewindOpenCode` (reserved) and
+     * `reportOpenCodeRewind` (prepared / unknown / rejected / committed). A
+     * session the cache does not hold falls back to its row, once.
+     */
     private openCodeRewindPending(sessionId: string): boolean {
-        const phase = (this.store.sessions.getSession(sessionId)?.metadata as Session['metadata'])?.opencodeRewind?.phase
+        const cached = this.sessionCache.getSession(sessionId)?.metadata
+        const metadata = (cached ?? this.store.sessions.getSession(sessionId)?.metadata) as Session['metadata']
+        const phase = metadata?.opencodeRewind?.phase
         return phase === 'reserved' || phase === 'prepared' || phase === 'unknown'
     }
 

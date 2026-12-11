@@ -107,6 +107,32 @@ export interface RestartCandidate {
 /** What a queued session was in the middle of, for a caller that ends it itself first. */
 export type RestartBusyBy = 'thinking' | 'requests' | 'derived_tool_work' | 'session_job'
 
+/**
+ * The `session_jobs` row a session keeps after its restart: a meter written
+ * `running` by a supervisor that is gone (no heartbeat inside
+ * `ATTACHED_JOB_STALE_MS`). Carried on the decision of a queued session when the
+ * caller handed the plan the rows themselves, because clearing that one meter is
+ * the operator's decision and needs the three fields the clear endpoint names
+ * (`POST /sessions/:id/jobs/:key/clear-stale` takes `runId`, `startedAt` and
+ * `heartbeatAt`, and refuses a row that changed since they were read).
+ *
+ * 2026-12-11 audit, I-4: a page that said "N sessions keep a meter that says
+ * running" had no way to offer the one action that fixes each of them.
+ */
+export interface StaleJobMeter {
+    /** `session_jobs.key` of the row — the last segment of the clear's path. */
+    jobKey: string
+    /**
+     * The run generation the row belongs to. Optional because a row written
+     * without one has none; the clear then names none either, and a row that has
+     * one is only cleared by a caller that names it (a reused key is not a
+     * reason to delete another run's meter).
+     */
+    runId?: string
+    startedAt: number
+    heartbeatAt: number
+}
+
 export interface RestartDecision {
     sessionId: string
     machineId: string
@@ -124,6 +150,13 @@ export interface RestartDecision {
      * restart releases, and a zombie row is neither released nor in the way.
      */
     jobStale?: true
+    /**
+     * The row itself, when the caller gave the plan the rows and not only their
+     * session ids: the key and the generation an operator needs to clear this one
+     * meter (`StaleJobMeter`). Present exactly when `jobStale` is — a session with
+     * no stale row carries neither.
+     */
+    staleJob?: StaleJobMeter
 }
 
 export interface RestartPlan {
@@ -141,7 +174,8 @@ export interface RestartPlan {
          * gone (`jobStale`). Said as its own count because there is no reason
          * to file it under: the session is restarted, and the meter still says
          * `running` after it — a page that promised a clean sheet would be
-         * wrong about exactly these.
+         * wrong about exactly these. Which rows they are, and what clearing one
+         * needs, is on the decisions (`staleJob`).
          */
         staleJobs: number
     }
@@ -193,9 +227,11 @@ export interface RestartPlanInput {
      * Sessions whose `session_jobs` row says `running` while its heartbeat has
      * stopped (`getPrimaryRunningJobsBySessionIds` minus `runningJobs`): not work
      * a restart would cut, but not nothing either — the meter outlives the
-     * restart (2026-12-11 audit, I-4).
+     * restart (2026-12-11 audit, I-4). A plain set of ids says only *that* there
+     * is such a row; a map of the rows themselves says which one, so the
+     * decision can carry what clearing it takes (`StaleJobMeter`).
      */
-    staleJobs: ReadonlySet<string>
+    staleJobs: ReadonlySet<string> | ReadonlyMap<string, StaleJobMeter>
     /** Sessions a runner can open again from their transcript. */
     resumeTargets: ReadonlySet<string>
     /** Sessions a stop is under way for ("being ended", not "ended"). */
@@ -217,7 +253,7 @@ const BUSY_REASON: Record<RestartBusyBy, RestartSkipReason> = {
 interface PlanContext {
     machines: ReadonlyMap<string, MachineView>
     runningJobs: ReadonlySet<string>
-    staleJobs: ReadonlySet<string>
+    staleJobs: ReadonlySet<string> | ReadonlyMap<string, StaleJobMeter>
     resumeTargets: ReadonlySet<string>
     stopping: ReadonlySet<string>
     historyBusy: ReadonlySet<string> | HistoryBusyView
@@ -227,6 +263,23 @@ interface PlanContext {
 
 function numberOrNull(value: number | null | undefined): number | null {
     return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/**
+ * A session's stale meter, as the caller handed it in: a plain set says only that
+ * there is one, a map also says which row it is. A `Map` has `has` as well, so
+ * `isSessionSet` cannot tell the two apart — `get` can, since a `Set` has none.
+ */
+function staleJobOf(
+    staleJobs: ReadonlySet<string> | ReadonlyMap<string, StaleJobMeter>,
+    sessionId: string
+): { stale: boolean; meter?: StaleJobMeter } {
+    const meters = staleJobs as ReadonlyMap<string, StaleJobMeter>
+    if (typeof meters.get === 'function') {
+        const meter = meters.get(sessionId)
+        return meter === undefined ? { stale: false } : { stale: true, meter }
+    }
+    return { stale: (staleJobs as ReadonlySet<string>).has(sessionId) }
 }
 
 function isSessionSet(
@@ -278,7 +331,7 @@ function busyByOf(session: SessionView, runningJobs: ReadonlySet<string>): Resta
 function verdictOf(
     session: SessionView,
     ctx: PlanContext
-): { reason?: RestartSkipReason; busyBy?: RestartBusyBy; jobStale?: true } {
+): { reason?: RestartSkipReason; busyBy?: RestartBusyBy; jobStale?: true; staleJob?: StaleJobMeter } {
     if (session.active !== true) return { reason: 'not_running' }
     if (session.lifecycleState === 'archived') return { reason: 'archived' }
     if (session.flavor !== 'dsh') return { reason: 'not_dsh' }
@@ -320,8 +373,13 @@ function verdictOf(
 
     // Queued — with a meter that will still say `running` after the restart. Said
     // beside the verdict rather than as one, because nothing here would be
-    // released by taking the interruption (2026-12-11 audit, I-4).
-    const jobStale = ctx.staleJobs.has(session.id) ? { jobStale: true as const } : {}
+    // released by taking the interruption (2026-12-11 audit, I-4). The row itself
+    // rides along when the caller gave the rows and not only their ids: clearing
+    // that one meter is an operator's decision, and it needs the key and the run.
+    const stale = staleJobOf(ctx.staleJobs, session.id)
+    const jobStale = stale.stale
+        ? { jobStale: true as const, ...(stale.meter === undefined ? {} : { staleJob: stale.meter }) }
+        : {}
     return busyBy === null ? jobStale : { busyBy, ...jobStale }
 }
 
@@ -408,6 +466,7 @@ export function planRestartSessions(input: RestartPlanInput): RestartPlan {
         if (verdict.busyBy !== undefined) decision.busyBy = verdict.busyBy
         if (verdict.jobStale === true) {
             decision.jobStale = true
+            if (verdict.staleJob !== undefined) decision.staleJob = verdict.staleJob
             staleJobs += 1
         }
         decisions.push(decision)

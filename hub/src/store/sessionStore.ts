@@ -169,7 +169,8 @@ export class SessionStore {
         return clearSessionNameLocks(this.db)
     }
 
-    deleteSession(id: string, namespace: string): boolean {
-        return deleteSession(this.db, id, namespace)
+    /** `now` is when the caller judged the attached job a zombie (see `deleteSession`); the hub's clock by default. */
+    deleteSession(id: string, namespace: string, now?: number): boolean {
+        return deleteSession(this.db, id, namespace, now)
     }
 }

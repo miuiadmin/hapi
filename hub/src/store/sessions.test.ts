@@ -1957,3 +1957,42 @@ describe('updateSessionAgentState: updated_at (#1855)', () => {
         expect(update({}, 3).result).toBe('version-mismatch')
     })
 })
+
+describe('deleteSession: the attached job that holds it back (I-8)', () => {
+    const STALE = 15 * 60_000
+
+    it('deletes a session whose only job row is a zombie, and refuses one whose job is still reporting', () => {
+        // The guard read the raw `status = 'running'` of the row: a supervisor that died leaves it saying so, and the
+        // record could not be deleted for as long as that row was there (2026-12-11 audit, I-8). "Running" is a
+        // heartbeat inside `ATTACHED_JOB_STALE_MS` — the read the plan, the sweep and the UI make.
+        const store = makeStore()
+        const zombie = store.sessions.getOrCreateSession('delete-zombie', {}, null, 'default')
+        const live = store.sessions.getOrCreateSession('delete-live', {}, null, 'default')
+        const now = Date.now()
+        store.sessionJobs.upsert(zombie.id, 'stale-one', { label: 'Stale', status: 'running' }, now - STALE - 60_000)
+        store.sessionJobs.upsert(live.id, 'live-one', { label: 'Live', status: 'running' }, now - 1_000)
+
+        expect(store.sessions.deleteSession(zombie.id, 'default')).toBe(true)
+        expect(store.sessions.getSession(zombie.id)).toBeNull()
+        // CASCADE erased the zombie's meter along with the session it belonged to.
+        expect(store.sessionJobs.list(zombie.id)).toEqual([])
+
+        expect(store.sessions.deleteSession(live.id, 'default')).toBe(false)
+        expect(store.sessions.getSession(live.id)).not.toBeNull()
+        // A row that reported since the caller looked is held back as well: `now` is what the decision was made at.
+        expect(store.sessions.deleteSession(live.id, 'default', now - STALE - 60_000)).toBe(false)
+        store.close()
+    })
+
+    it('keeps a row the caller judged at the moment it was read', () => {
+        const store = makeStore()
+        const session = store.sessions.getOrCreateSession('delete-at-read', {}, null, 'default')
+        const readAt = Date.now() - 30 * 60_000
+        // Written two minutes before the caller looked: inside the window from where it stood, long stale by now.
+        store.sessionJobs.upsert(session.id, 'then-live', { label: 'Then live', status: 'running' }, readAt - 2 * 60_000)
+
+        expect(store.sessions.deleteSession(session.id, 'default', readAt)).toBe(false)
+        expect(store.sessions.deleteSession(session.id, 'default', Date.now())).toBe(true)
+        store.close()
+    })
+})
