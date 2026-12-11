@@ -894,6 +894,9 @@
     <string name="sessions_empty_browse">Browse workspace</string>
     <string name="sessions_badge_pending">pending</string>
     <string name="sessions_pending_more">+%1$d more</string>
+    <!-- Web `session.tooltip.permission.body` / `session.tooltip.input.body`: what the mark's queue asks of the operator. -->
+    <string name="sessions_pending_approve">Approve:</string>
+    <string name="sessions_pending_reply">Reply to:</string>
     <string name="sessions_action_unpin">Unpin</string>
     <string name="sessions_action_pin_project">Pin to project</string>
     <string name="sessions_action_pin_global">Pin globally</string>

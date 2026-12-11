@@ -870,6 +870,9 @@
     <string name="sessions_empty_browse">ワークスペースを参照</string>
     <string name="sessions_badge_pending">保留中</string>
     <string name="sessions_pending_more">他に %1$d 件</string>
+    <!-- Web `session.tooltip.permission.body` / `session.tooltip.input.body`: マークの待ち行列が何を求めているか。 -->
+    <string name="sessions_pending_approve">承認：</string>
+    <string name="sessions_pending_reply">返信：</string>
     <string name="sessions_action_unpin">ピン留めを解除</string>
     <string name="sessions_action_pin_project">プロジェクトにピン留め</string>
     <string name="sessions_action_pin_global">全体にピン留め</string>

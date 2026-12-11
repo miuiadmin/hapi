@@ -891,6 +891,9 @@
     <string name="sessions_empty_browse">浏览 workspace</string>
     <string name="sessions_badge_pending">待处理</string>
     <string name="sessions_pending_more">另有 %1$d 项</string>
+    <!-- Web `session.tooltip.permission.body` / `session.tooltip.input.body`：标记背后的队列在等什么。 -->
+    <string name="sessions_pending_approve">批准：</string>
+    <string name="sessions_pending_reply">回复：</string>
     <string name="sessions_action_unpin">取消置顶</string>
     <string name="sessions_action_pin_project">项目置顶</string>
     <string name="sessions_action_pin_global">全局置顶</string>

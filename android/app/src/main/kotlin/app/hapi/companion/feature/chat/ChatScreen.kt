@@ -116,6 +116,7 @@ import app.hapi.companion.feature.sessions.relativeTimeLabel
 import app.hapi.companion.feature.chat.composer.StatusColors
 import app.hapi.companion.feature.chat.composer.ComposerStatus
 import app.hapi.companion.feature.chat.composer.ComposerInputTranslation
+import app.hapi.companion.feature.chat.composer.ComposerVoiceCall
 import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
@@ -1347,6 +1348,16 @@ internal fun ChatScreen(
                                 } else {
                                     null
                                 },
+                                // The call's own face on the primary block (P7a, web
+                                // `UnifiedButton`'s `voiceStatus`): a connecting call spins,
+                                // a connected one is the Stop that ends it, and both tap into
+                                // the same toggle the header's row and the toolbar's mic run.
+                                voiceCall = when (voiceAssistantState) {
+                                    is VoiceAssistantState.Connecting -> ComposerVoiceCall.Connecting
+                                    is VoiceAssistantState.Connected -> ComposerVoiceCall.Connected
+                                    else -> null
+                                },
+                                onVoiceCallToggle = if (voiceAssistant != null) onToggleVoiceAssistant else null,
                                 onTextChange = viewModel::onComposerInputChange,
                                 currentInput = viewModel::currentComposerInput,
                                 onSend = { viewModel.sendMessage() },

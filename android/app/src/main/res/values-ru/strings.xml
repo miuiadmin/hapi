@@ -888,6 +888,9 @@
     <string name="sessions_empty_browse">Просмотр рабочего пространства</string>
     <string name="sessions_badge_pending">ожидает</string>
     <string name="sessions_pending_more">ещё %1$d</string>
+    <!-- Web `session.tooltip.permission.body` / `session.tooltip.input.body`: чего ждёт очередь за меткой. -->
+    <string name="sessions_pending_approve">Одобрить:</string>
+    <string name="sessions_pending_reply">Ответить:</string>
     <string name="sessions_action_unpin">Открепить</string>
     <string name="sessions_action_pin_project">Закрепить за проектом</string>
     <string name="sessions_action_pin_global">Закрепить глобально</string>

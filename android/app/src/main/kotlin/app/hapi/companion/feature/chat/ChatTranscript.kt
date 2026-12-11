@@ -465,11 +465,20 @@ internal fun ChatTranscript(
     var viewportTop by remember(listState) { mutableStateOf<Float?>(null) }
     // Where the highlighted word landed, in root coordinates (web `scrollIntoView`).
     var wordAnchorY by remember(state.sessionId, targetMessageId, targetVersion) { mutableStateOf<Float?>(null) }
-    // The assistant's live tail: its trailing reasoning part, while the turn is on
-    // (`reasoning.tsx` `isStreaming`). Nothing is live once the turn ends.
+    // The assistant's live tail: its trailing part, while the turn is on
+    // (`reasoning.tsx` `isStreaming`). Reasoning is what the web streams as a
+    // card of its own; prose is what a streaming fence can still be writing
+    // (P7a — the markdown pass reads the same set to hold an unclosed mermaid
+    // fence at its source). Nothing is live once the turn ends.
     val streamingBlocks = remember(state.blocks, state.header.thinking) {
-        if (!state.header.thinking) emptySet()
-        else state.blocks.lastOrNull()?.takeIf { it is AgentReasoningBlock }?.let { setOf(it.stableId) } ?: emptySet()
+        if (!state.header.thinking) {
+            emptySet()
+        } else {
+            state.blocks.lastOrNull()
+                ?.takeIf { it is AgentReasoningBlock || it is AgentTextBlock }
+                ?.let { setOf(it.stableId) }
+                .orEmpty()
+        }
     }
     val heights = remember(state.sessionId) { mutableMapOf<String, Int>() }
     // The history row's own height, as last laid out (the 1px anchor while it draws nothing).

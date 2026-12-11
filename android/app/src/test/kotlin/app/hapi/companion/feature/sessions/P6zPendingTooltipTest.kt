@@ -35,6 +35,10 @@ import org.robolectric.annotation.GraphicsMode
  * of many requests is named once and counted (`Bash`, "+3 more") — five
  * identical lines would say less than that. The tool names are the hub's tokens
  * and are never translated.
+ *
+ * P7a adds the kind: the mark stands for one kind of ask, so its body lists
+ * that kind only and names it ("Approve:" / "Reply to:"), and "+N more" is
+ * suppressed while the queue mixes kinds — the hub's total adds both together.
  */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -47,21 +51,30 @@ class P6zPendingTooltipTest {
     private fun request(tool: String, kind: String = "permission") =
         PendingRequest(id = "r-$tool-${kind}", kind = kind, tool = tool, since = 0)
 
+    /** The tooltip of a queue that is all one kind, as the row builds it. */
+    private fun tooltipOf(requests: List<PendingRequest>, kind: RequestKind = RequestKind.Permission) =
+        pendingToolTooltip(
+            requests = requests,
+            kind = kind,
+            pendingRequestKinds = requests.map { it.kind }.distinct(),
+            pendingRequestsCount = requests.size,
+        )
+
     @Test
     fun `a handful of tools is listed as they came, with nothing counted`() {
-        val tooltip = pendingToolTooltip(listOf(request("Bash"), request("Edit"), request("Read", "input")))
-        assertEquals(listOf("Bash", "Edit", "Read"), tooltip.tools)
+        val tooltip = tooltipOf(listOf(request("Bash"), request("Edit"), request("Read", "input")))
+        assertEquals(listOf("Bash", "Edit"), tooltip.tools, "the input request belongs to the other kind's mark")
         assertEquals(0, tooltip.more)
         assertTrue(!tooltip.isEmpty)
     }
 
     @Test
     fun `one tool of several requests is named once and the rest counted`() {
-        val tooltip = pendingToolTooltip(List(4) { request("Bash") })
+        val tooltip = tooltipOf(List(4) { request("Bash") })
         assertEquals(listOf("Bash"), tooltip.tools, "one type: the name does not repeat")
         assertEquals(3, tooltip.more, "and how many more of it are waiting")
 
-        val single = pendingToolTooltip(listOf(request("Bash")))
+        val single = tooltipOf(listOf(request("Bash")))
         assertEquals(listOf("Bash"), single.tools)
         assertEquals(0, single.more)
     }
@@ -69,7 +82,7 @@ class P6zPendingTooltipTest {
     @Test
     fun `more tools than the cap list five and count the rest`() {
         val tools = listOf("Bash", "Edit", "Read", "Grep", "Write", "WebFetch", "Task")
-        val tooltip = pendingToolTooltip(tools.map { request(it) })
+        val tooltip = tooltipOf(tools.map { request(it) })
         assertEquals(listOf("Bash", "Edit", "Read", "Grep", "Write"), tooltip.tools)
         assertEquals(2, tooltip.more, "the two tools past the cap are counted, not dropped")
         assertEquals(PENDING_TOOLTIP_MAX_TOOLS, tooltip.tools.size)
@@ -78,7 +91,7 @@ class P6zPendingTooltipTest {
     @Test
     fun `repeats of a shown tool are not counted as missing`() {
         // Six requests over three tools: everything is named, so nothing is "+N more".
-        val tooltip = pendingToolTooltip(
+        val tooltip = tooltipOf(
             listOf(request("Bash"), request("Edit"), request("Bash"), request("Read"), request("Edit"), request("Bash")),
         )
         assertEquals(listOf("Bash", "Edit", "Read"), tooltip.tools)
@@ -87,17 +100,17 @@ class P6zPendingTooltipTest {
 
     @Test
     fun `a summary with no tools says nothing and a blank tool names nothing`() {
-        assertTrue(pendingToolTooltip(emptyList()).isEmpty)
-        assertTrue(pendingToolTooltip(listOf(request("   "))).isEmpty)
+        assertTrue(tooltipOf(emptyList()).isEmpty)
+        assertTrue(tooltipOf(listOf(request("   "))).isEmpty)
         // A blank tool among real ones does not become a line of its own.
-        assertEquals(listOf("Bash"), pendingToolTooltip(listOf(request(" "), request("Bash"))).tools)
+        assertEquals(listOf("Bash"), tooltipOf(listOf(request(" "), request("Bash"))).tools)
     }
 
     @Test
     fun `the tooltip text renders the names untranslated and the count after them`() {
         compose.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {
-                Surface { PendingRequestsTooltip(PendingToolTooltip(listOf("Bash", "Edit"), more = 3)) }
+                Surface { PendingRequestsTooltip(PendingToolTooltip(listOf("Bash", "Edit"), more = 3), RequestKind.Permission) }
             }
         }
         compose.onNodeWithText("Bash").assertIsDisplayed()
@@ -111,7 +124,7 @@ class P6zPendingTooltipTest {
     fun `a single-type queue reads as the tool and how many more`() {
         compose.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {
-                Surface { PendingRequestsTooltip(PendingToolTooltip(listOf("Bash"), more = 4)) }
+                Surface { PendingRequestsTooltip(PendingToolTooltip(listOf("Bash"), more = 4), RequestKind.Permission) }
             }
         }
         compose.onNodeWithText("Bash").assertIsDisplayed()
@@ -168,7 +181,9 @@ class P6zPendingTooltipTest {
 
     @Test
     fun `the row's mark opens the tooltip with the queue on a long press`() {
-        val pending = listOf(request("Bash"), request("Bash"), request("Edit", "input"))
+        // One kind: the mark stands for one kind of ask (P7a), so a mixed queue
+        // would list only its own tools here.
+        val pending = listOf(request("Bash"), request("Bash"), request("Edit"))
         mountRow(pending)
         compose.onNodeWithTag("session-pending-request", useUnmergedTree = true).performTouchInput { longClick() }
         compose.waitUntil(5_000) {
@@ -180,7 +195,7 @@ class P6zPendingTooltipTest {
         )
         assertTrue(
             compose.onAllNodesWithText("Edit", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty(),
-            "every pending tool is named",
+            "every pending tool of that kind is named",
         )
         // Two tools, no cap: nothing is counted.
         assertEquals(

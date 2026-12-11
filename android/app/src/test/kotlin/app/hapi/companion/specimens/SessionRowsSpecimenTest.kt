@@ -290,7 +290,14 @@ class SessionRowsSpecimenTest {
         assertEquals(1, count("session-tasks"))
         assertEquals(1, count("session-request-permission"))
         assertEquals(1, count("session-request-input"))
-        assertEquals("需要审批", description("session-request-permission"), "the mark says what it is")
+        // P7a: the mark speaks its queue — its label, what the request asks for,
+        // and the tool waiting — so a screen reader needs no long press to reach
+        // any of it. One request, so nothing is counted after the tool.
+        assertEquals(
+            "需要审批 · 批准： Bash",
+            description("session-pending-request"),
+            "the mark says what it is and what is behind it",
+        )
         assertEquals("有待发送的定时消息", description("session-scheduled"))
         assertEquals("1 个任务", description("session-tasks"))
         capture("rows-tall-detailed", SpecimenTheme.Light)

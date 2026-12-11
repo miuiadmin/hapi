@@ -5,26 +5,39 @@ import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
 import org.commonmark.ext.gfm.tables.TablesExtension
 import org.commonmark.node.Block
 import org.commonmark.node.BlockQuote
+import org.commonmark.node.Code
 import org.commonmark.node.FencedCodeBlock
 import org.commonmark.node.Heading
 import org.commonmark.node.HtmlBlock
+import org.commonmark.node.HtmlInline
+import org.commonmark.node.Image
+import org.commonmark.node.IndentedCodeBlock
+import org.commonmark.node.Link
 import org.commonmark.node.ListBlock
 import org.commonmark.node.Node
+import org.commonmark.node.Text as MdText
 import org.commonmark.node.ThematicBreak
 import org.commonmark.parser.IncludeSourceSpans
 import org.commonmark.parser.Parser
+import org.commonmark.text.Characters
 
 /**
  * Source-level markdown transforms + parser configuration, ported from the web
  * client so both renderers agree on how agent output is interpreted:
  *
  * - [repairTables]            <- `web/src/lib/remark-repair-tables.ts`
+ * - [repairCjkEmphasis]       <- `remark-cjk-friendly` (the CJK emphasis flanking
+ *                                rule of commonmark/commonmark-spec#650)
  * - [disableIndentedCode]     <- `web/src/lib/remark-disable-indented-code.ts`
  *                                (micromark `disable: codeIndented` == commonmark-java
  *                                `enabledBlockTypes` without `IndentedCodeBlock`)
  * - [stripCjkAutolinkArtifacts] <- `web/src/lib/remark-strip-cjk-autolink.ts`
+ * - [detectNonHttpsUris] / [stripBareUriTrailing]
+ *                             <- `web/src/lib/remark-non-https-autolink.ts`
  * - [detectFilePathLinks] / [matchWholeFilePath] / [rewriteExplicitLinkTarget]
  *                             <- `web/src/lib/remark-file-path-links.ts`
+ * - [hasUnclosedTrailingFence] <- `web/src/components/assistant-ui/markdown-text.tsx`
+ *                                (`splitStreamingMarkdownBlocks`' `hasUnclosedFence`)
  * - [MarkdownMath]            <- `web/src/lib/remark-latex-bracket-math.ts` +
  *                                `remark-math {singleDollarTextMath: false}`
  *                                (`parse` extracts `$$`/`\[...\]`/`\(...\)` math nodes)
@@ -216,21 +229,268 @@ object MarkdownTransforms {
     }
 
     /**
-     * Full source pipeline: [repairTables] then parse with [newParser] config.
-     * Sources that look like they may contain math (`$$`, `\[`, `\(`) go
-     * through [MarkdownMath.parseWithMath], which extracts
-     * [MathBlockNode]/[MathInlineNode] nodes; everything else takes the plain
-     * single-parse path.
+     * Full source pipeline: [repairTables] — then [repairCjkEmphasis], which
+     * repairs the emphasis flanking rule commonmark-java cannot hook — then
+     * parse with [newParser] config. Sources that look like they may contain
+     * math (`$$`, `\[`, `\(`) go through [MarkdownMath.parseWithMath], which
+     * extracts [MathBlockNode]/[MathInlineNode] nodes; everything else takes
+     * the plain single-parse path. A source that needed the CJK repair has the
+     * sentinel the repair inserts taken back out of the document
+     * ([stripCjkEmphasisSentinels]) before it is returned.
      */
     fun parse(source: String): Node {
         val repaired = repairTables(source)
-        if (!MarkdownMath.MATH_HINT.containsMatchIn(repaired)) return sharedParser.parse(repaired)
-        return MarkdownMath.parseWithMath(
-            repaired,
-            spannedParse = spannedParser::parse,
-            plainParse = sharedParser::parse,
+        val cjkRepaired = repairCjkEmphasis(repaired)
+        val document = if (!MarkdownMath.MATH_HINT.containsMatchIn(cjkRepaired)) {
+            sharedParser.parse(cjkRepaired)
+        } else {
+            MarkdownMath.parseWithMath(
+                cjkRepaired,
+                spannedParse = spannedParser::parse,
+                plainParse = sharedParser::parse,
+            )
+        }
+        return if (cjkRepaired === repaired) document else stripCjkEmphasisSentinels(document)
+    }
+
+    // ── CJK-friendly emphasis (remark-cjk-friendly port) ────────────────────
+
+    /**
+     * The web parses markdown through `remark-cjk-friendly`
+     * (commonmark/commonmark-spec#650), which changes one rule: a delimiter run
+     * that punctuation closes and a CJK letter follows **is** a closer. So
+     * `**“示例”**的`, `**「注意」**を` and `**먼저 저장하세요.**그` render strong.
+     * CommonMark — for which `”` is punctuation and `的` is neither whitespace
+     * nor punctuation — refuses to close those runs and leaves the asterisks
+     * literal, which is the bug this repairs.
+     *
+     * commonmark-java offers no hook for the rule: the flanking decision lives
+     * in its internal delimiter scanner and runs before the public
+     * `DelimiterProcessor` API is consulted. So the repair is a source
+     * transform. An invisible HTML entity ([CJK_EMPHASIS_ENTITY], U+2063 once
+     * resolved) is inserted on the weak side of each such run, which makes the
+     * character the parser classifies next to the run the entity's own `&`/`;`
+     * — punctuation — exactly the neighbour the run was missing. [parse] then
+     * strips the sentinel out of every literal again, so what renders is the
+     * source text and nothing else.
+     *
+     * The insertion is additive and never at the start of a line (a run at a
+     * line break has whitespace on both sides and is never repaired), so fences,
+     * tables, list markers and block quotes keep their shape; an entity that
+     * lands inside a code span, an html block or a link destination is not
+     * resolved by the parser and is stripped as its own spelling instead.
+     *
+     * Every rule below is `micromark-extension-cjk-friendly` 2.x's: CJK
+     * punctuation stops being punctuation, and a CJK letter after a run counts
+     * like a space. A run that already opens or closes under CommonMark is left
+     * alone — a lone `**` of a half-streamed sentence included — which is what
+     * keeps Latin markdown (`**a**b`, `foo**bar**baz`, `snake_case_name`,
+     * `2*3*4`) byte-identical.
+     */
+    fun repairCjkEmphasis(source: String): String {
+        if (source.indexOf('*') < 0 && source.indexOf('_') < 0) return source
+        val insertions = sortedSetOf<Int>()
+        var index = 0
+        while (index < source.length) {
+            val marker = source[index]
+            if (marker != '*' && marker != '_') {
+                index++
+                continue
+            }
+            var end = index + 1
+            while (end < source.length && source[end] == marker) end++
+            val before = if (index > 0) source.codePointBefore(index) else null
+            val after = if (end < source.length) source.codePointAt(end) else null
+            val repair = cjkEmphasisRepair(marker, before, after)
+            // A closer is made right-flanking by what follows it, an opener
+            // left-flanking by what precedes it.
+            if (repair.close) insertions.add(end)
+            if (repair.open) insertions.add(index)
+            index = end
+        }
+        if (insertions.isEmpty()) return source
+
+        val out = StringBuilder(source.length + insertions.size * CJK_EMPHASIS_ENTITY.length)
+        var cursor = 0
+        for (position in insertions) {
+            out.append(source, cursor, position)
+            out.append(CJK_EMPHASIS_ENTITY)
+            cursor = position
+        }
+        out.append(source, cursor, source.length)
+        return out.toString()
+    }
+
+    /** Which side of one delimiter run [repairCjkEmphasis] has to repair. */
+    private class CjkEmphasisRepair(val open: Boolean, val close: Boolean)
+
+    /**
+     * Classify one delimiter run the way the web and the way the parser do
+     * today, and report the sides where they disagree.
+     *
+     * @param marker the run's own character, `*` or `_`: the two markers differ
+     *   in whether an intraword run may open or close at all
+     * @param before the code point before the run, null at the start of the source
+     * @param after the code point after the run, null at the end
+     */
+    private fun cjkEmphasisRepair(marker: Char, before: Int?, after: Int?): CjkEmphasisRepair {
+        // commonmark-java 0.24.0 `InlineParserImpl`: the start and the end of
+        // the input count as both whitespace and punctuation.
+        val beforePunctuation = before == null || Characters.isPunctuationCodePoint(before)
+        val beforeWhitespace = before == null || Characters.isWhitespaceCodePoint(before)
+        val afterPunctuation = after == null || Characters.isPunctuationCodePoint(after)
+        val afterWhitespace = after == null || Characters.isWhitespaceCodePoint(after)
+        val opensToday = !afterWhitespace && (!afterPunctuation || beforeWhitespace || beforePunctuation)
+        val closesToday = !beforeWhitespace && (!beforePunctuation || afterWhitespace || afterPunctuation)
+
+        // `micromark-extension-cjk-friendly`: CJK punctuation is not
+        // punctuation, and a CJK letter or ideographic variation selector after
+        // a run counts like a space.
+        val beforeNonCjkPunctuation =
+            before != null && Characters.isPunctuationCodePoint(before) && !isCjkPunctuation(before)
+        val beforeSpaceOrNonCjkPunctuation = beforeNonCjkPunctuation || before == null ||
+            Characters.isWhitespaceCodePoint(before)
+        val afterNonCjkPunctuation =
+            after != null && Characters.isPunctuationCodePoint(after) && !isCjkPunctuation(after)
+        val afterSpaceOrNonCjkPunctuation = afterNonCjkPunctuation || after == null ||
+            Characters.isWhitespaceCodePoint(after)
+        val opensOnWeb = !afterSpaceOrNonCjkPunctuation ||
+            (afterNonCjkPunctuation && (beforeSpaceOrNonCjkPunctuation || isCjkOrVariationSelector(before)))
+        val closesOnWeb = !beforeSpaceOrNonCjkPunctuation ||
+            (beforeNonCjkPunctuation && (afterSpaceOrNonCjkPunctuation || (after != null && isCjk(after))))
+
+        // `_` may not open or close inside a word, and both sides refine
+        // "inside a word" with the classification they just computed: the web
+        // asks whether the neighbour is a space or punctuation, the parser
+        // whether the run could also do the other thing.
+        val spaceOrPunctuationBefore = before == null || Characters.isWhitespaceCodePoint(before) || beforePunctuation
+        val spaceOrPunctuationAfter = after == null || Characters.isWhitespaceCodePoint(after) || afterPunctuation
+        val opensTodayHere = if (marker == '_') {
+            opensToday && (closesToday || beforePunctuation)
+        } else {
+            opensToday
+        }
+        val closesTodayHere = if (marker == '_') {
+            closesToday && (opensToday || afterPunctuation)
+        } else {
+            closesToday
+        }
+        val opensOnWebHere = if (marker == '_') {
+            opensOnWeb && (spaceOrPunctuationBefore || !closesOnWeb)
+        } else {
+            opensOnWeb
+        }
+        val closesOnWebHere = if (marker == '_') {
+            closesOnWeb && (spaceOrPunctuationAfter || !opensOnWeb)
+        } else {
+            closesOnWeb
+        }
+
+        return CjkEmphasisRepair(
+            open = opensOnWebHere && !opensTodayHere,
+            close = closesOnWebHere && !closesTodayHere,
         )
     }
+
+    /**
+     * East Asian Width fullwidth/wide/neutral-Hangul — the spec's CJK
+     * characters. Emoji (wide, but on both sides of a run they behave like
+     * letters to neither side) and the ambiguous-width Latin-1 punctuation are
+     * deliberately left out: no chat text puts them next to a delimiter run.
+     */
+    private fun isCjk(codePoint: Int): Boolean = when {
+        codePoint in 0x1100..0x11FF -> true // Hangul Jamo
+        codePoint in 0x2E80..0x303E -> true // CJK radicals, Kangxi, CJK symbols and punctuation
+        codePoint in 0x3041..0x33FF -> true // Hiragana, Katakana, Bopomofo, Hangul compatibility, CJK compatibility
+        codePoint in 0x3400..0x4DBF -> true // CJK unified ideographs extension A
+        codePoint in 0x4E00..0x9FFF -> true // CJK unified ideographs
+        codePoint in 0xA000..0xA4CF -> true // Yi syllables
+        codePoint in 0xA960..0xA97F -> true // Hangul Jamo extended-A
+        codePoint in 0xAC00..0xD7FF -> true // Hangul syllables, Jamo extended-B
+        codePoint in 0xF900..0xFAFF -> true // CJK compatibility ideographs
+        codePoint in 0xFE10..0xFE19 -> true // vertical forms
+        codePoint in 0xFE30..0xFE6F -> true // CJK compatibility forms, small form variants
+        codePoint in 0xFF01..0xFF60 -> true // fullwidth forms
+        codePoint in 0xFFE0..0xFFE6 -> true // fullwidth signs
+        codePoint in 0x1F200..0x1F2FF -> true // enclosed ideographic supplement
+        codePoint in 0x20000..0x3FFFD -> true // CJK unified ideographs extension B and beyond
+        else -> false
+    }
+
+    /** Punctuation, in the spec's CJK blocks: `、。「」“”`, fullwidth forms, vertical forms. */
+    private fun isCjkPunctuation(codePoint: Int): Boolean =
+        isCjk(codePoint) && Characters.isPunctuationCodePoint(codePoint)
+
+    /** A CJK character or an ideographic variation selector (U+E0100..U+E01EF). */
+    private fun isCjkOrVariationSelector(codePoint: Int?): Boolean =
+        codePoint != null && (isCjk(codePoint) || codePoint in 0xE0100..0xE01EF)
+
+    /**
+     * Take [CJK_EMPHASIS_SENTINEL] back out of [document] — the second half of
+     * [repairCjkEmphasis]. Invisible or not, the sentinel is not the source
+     * text: it would show up in a copy, a search and the accessibility label,
+     * so every literal the parse produced is stripped. A code span, a fenced
+     * block, an html block or a link destination never resolves the entity, so
+     * those literals carry the entity's own spelling and are stripped of it.
+     */
+    fun stripCjkEmphasisSentinels(document: Node): Node {
+        stripSentinelsFrom(document)
+        return document
+    }
+
+    private fun stripSentinelsFrom(node: Node) {
+        when (node) {
+            is MdText -> node.literal = stripCjkEmphasisSentinel(node.literal)
+            is Code -> node.literal = stripCjkEmphasisSentinel(node.literal)
+            is HtmlInline -> node.literal = stripCjkEmphasisSentinel(node.literal)
+            is HtmlBlock -> node.literal = stripCjkEmphasisSentinel(node.literal)
+            is FencedCodeBlock -> {
+                node.info = stripCjkEmphasisSentinel(node.info)
+                node.literal = stripCjkEmphasisSentinel(node.literal)
+            }
+            is IndentedCodeBlock -> node.literal = stripCjkEmphasisSentinel(node.literal)
+            is Link -> {
+                node.destination = stripCjkEmphasisSentinel(node.destination)
+                node.title = node.title?.let { stripCjkEmphasisSentinel(it) }
+            }
+            is Image -> {
+                node.destination = stripCjkEmphasisSentinel(node.destination)
+                node.title = node.title?.let { stripCjkEmphasisSentinel(it) }
+            }
+            is MathInlineNode -> replaceLiteral(node, MathInlineNode(stripCjkEmphasisSentinel(node.latex)))
+            is MathBlockNode -> replaceLiteral(node, MathBlockNode(stripCjkEmphasisSentinel(node.latex)))
+            else -> Unit
+        }
+        var child = node.firstChild
+        while (child != null) {
+            val next = child.next
+            stripSentinelsFrom(child)
+            child = next
+        }
+    }
+
+    /** Swap a literal-carrying node that has no setter for a stripped copy. */
+    private fun replaceLiteral(node: Node, stripped: Node) {
+        node.insertAfter(stripped)
+        node.unlink()
+    }
+
+    /** [value] without the repair's sentinel — as a character or as its source spelling. */
+    private fun stripCjkEmphasisSentinel(value: String): String {
+        if (!value.contains(CJK_EMPHASIS_SENTINEL) && !value.contains(CJK_EMPHASIS_ENTITY)) return value
+        return value.replace(CJK_EMPHASIS_ENTITY, "").replace(CJK_EMPHASIS_SENTINEL.toString(), "")
+    }
+
+    /**
+     * What [repairCjkEmphasis] inserts: the HTML5 entity `&InvisibleComma;`,
+     * which the parser resolves to U+2063 INVISIBLE COMMA — a format
+     * character, so it is neither whitespace nor punctuation of its own, and it
+     * draws nothing at all.
+     */
+    private const val CJK_EMPHASIS_ENTITY = "&InvisibleComma;"
+
+    /** The resolved entity: what a text node carries until [stripCjkEmphasisSentinels] runs. */
+    private const val CJK_EMPHASIS_SENTINEL = '\u2063'
 
     // ── CJK autolink artifact strip (remark-strip-cjk-autolink port) ─────────
 
@@ -255,6 +515,134 @@ object MarkdownTransforms {
         val match = TRAILING_CJK_PUNCT.find(url) ?: return AutolinkSplit(url, "")
         val punct = match.value
         return AutolinkSplit(url.dropLast(punct.length), punct)
+    }
+
+    // ── Non-http(s) URI autolink (remark-non-https-autolink port) ────────────
+
+    /**
+     * One character a URI body may run through: anything but whitespace. The
+     * class spells out the spaces JavaScript's `\s` covers (Java's stops at
+     * ASCII), so an ideographic space ends a URI here exactly as on the web.
+     */
+    private const val URI_BODY_CHAR =
+        "[^\\s\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]"
+
+    /**
+     * Web `NON_HTTPS_URI_RE`: `scheme://…` at a word boundary whose scheme is
+     * NOT `http`/`https` (GFM's own autolink domain), running to the first
+     * whitespace. No scheme allowlist on purpose — the sanitize layer
+     * ([HrefPolicy.classify]) and its confirm dialog decide what a scheme may
+     * do, so a new custom scheme works without touching this file.
+     */
+    private val NON_HTTPS_URI = Regex("""\b(?!https?://)[a-zA-Z][a-zA-Z0-9+.-]*://""" + URI_BODY_CHAR + "*")
+
+    /** The characters web `stripTrailingPunct` may take off a URI's end. */
+    private const val URI_TRAILING_PUNCT = ".,;!?:)>]'\""
+
+    /**
+     * Web `stripTrailingPunct`: strip prose punctuation from the end of a bare
+     * URI, keeping a `)`/`]` that closes an opener inside the URI body
+     * (`obsidian://open?file=Note(1)` stays whole, `(see obsidian://x).` loses
+     * both trailing marks). Returns the URI and the text to re-emit after it.
+     */
+    fun stripBareUriTrailing(uri: String): AutolinkSplit {
+        var stripped = uri
+        var trailing = ""
+        while (stripped.isNotEmpty()) {
+            val last = stripped.last()
+            if (last !in URI_TRAILING_PUNCT) break
+            if (last == ')' || last == ']') {
+                val open = if (last == ')') '(' else '['
+                val inner = stripped.dropLast(1)
+                val opens = inner.count { it == open }
+                val closes = inner.count { it == last }
+                // More openers than closers: this one balances the body, keep it.
+                if (closes < opens) break
+            }
+            trailing = last + trailing
+            stripped = stripped.dropLast(1)
+        }
+        return AutolinkSplit(stripped, trailing)
+    }
+
+    /**
+     * A bare `scheme://…` URI found in plain prose (web
+     * `remarkNonHttpsAutolink`'s output): the link target — which is also its
+     * display text, autolink style — and the punctuation that followed it.
+     *
+     * @param range indices in the input covering the whole match (URI plus any
+     *   stripped trailing punctuation)
+     * @param url the link target and text, trailing punctuation removed
+     * @param trailing the punctuation to re-emit as plain text after the link
+     */
+    data class BareUriLink(
+        val range: IntRange,
+        val url: String,
+        val trailing: String,
+    )
+
+    /**
+     * Find bare non-http(s) URIs in plain prose (`vscode://file/src/a.ts`,
+     * `obsidian://open?vault=V`), the text-node pass of the web plugin. The
+     * trailing punctuation trim is [stripBareUriTrailing]'s, then the CJK
+     * sentence-ender trim ([stripCjkAutolinkArtifacts]) the web runs over every
+     * autolinked node — `obsidian://x，` keeps the comma out of the link.
+     */
+    fun detectNonHttpsUris(text: String): List<BareUriLink> {
+        val results = mutableListOf<BareUriLink>()
+        for (match in NON_HTTPS_URI.findAll(text)) {
+            val ascii = stripBareUriTrailing(match.value)
+            val cjk = stripCjkAutolinkArtifacts(ascii.url)
+            if (cjk.url.isEmpty()) continue
+            results += BareUriLink(
+                range = match.range,
+                url = cjk.url,
+                trailing = cjk.trailing + ascii.trailing,
+            )
+        }
+        return results
+    }
+
+    // ── Streaming fence tail (splitStreamingMarkdownBlocks port) ─────────────
+
+    /**
+     * Web `splitStreamingMarkdownBlocks`'s `hasUnclosedFence`: whether the
+     * source's LAST fence is still open at the end of the text — the live tail
+     * of a message the agent is still writing.
+     *
+     * The fence rules are the parser's (GFM 4.5, the ones [repairTables] tracks
+     * while it looks for tables): an opener is up to three leading spaces then
+     * three or more backticks or tildes, its info string may not contain a
+     * backtick when the marker is backticks, and a fence closes only on the
+     * same marker character at least as long as its opener carrying nothing
+     * else (trailing spaces aside).
+     */
+    fun hasUnclosedTrailingFence(source: String): Boolean = openFenceAtEnd(source) != null
+
+    /** The marker and info of the fence left open at the end of [source], if any. */
+    private fun openFenceAtEnd(source: String): Pair<Char, String>? {
+        var fenceChar: Char? = null
+        var fenceLength = 0
+        var info = ""
+        for (line in source.split("\n")) {
+            val match = FENCE_LINE.find(line) ?: continue
+            val marker = match.groupValues[1]
+            val ch = marker[0]
+            val rest = match.groupValues[2]
+            if (fenceChar == null) {
+                // A backtick fence's info string cannot hold a backtick (GFM 4.5).
+                if (ch == '`' && '`' in rest) continue
+                fenceChar = ch
+                fenceLength = marker.length
+                info = rest
+            } else if (ch == fenceChar && marker.length >= fenceLength && rest.isBlank()) {
+                fenceChar = null
+                fenceLength = 0
+                info = ""
+            }
+        }
+        val open = fenceChar ?: return null
+        return open to info
     }
 
     // ── File path link detection (remark-file-path-links port) ───────────────

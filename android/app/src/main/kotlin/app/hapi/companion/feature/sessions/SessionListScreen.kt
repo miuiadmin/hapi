@@ -175,6 +175,7 @@ import app.hapi.protocol.wire.SessionListForkMode
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.listForkMode
 import app.hapi.protocol.wire.SessionSummaryMetadata
+import app.hapi.protocol.wire.SummaryPatching
 import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.TodoProgress
 import app.hapi.protocol.wire.formatCompactElapsed
@@ -2252,7 +2253,14 @@ private fun BucketLabel(kind: RunningBucket, count: Int) {
 }
 
 /** What asks for the operator, as the web's `requestKind` names it: a permission, or an answer. */
-internal enum class RequestKind { Permission, Input }
+internal enum class RequestKind {
+    Permission,
+    Input;
+
+    /** The hub's own token for this kind — `PendingRequest.kind` and `pendingRequestKinds`. */
+    internal val hubKind: String
+        get() = if (this == Permission) SummaryPatching.KIND_PERMISSION else SummaryPatching.KIND_INPUT
+}
 
 /** How many tools the pending mark's tooltip names before it stops listing and counts the rest. */
 internal const val PENDING_TOOLTIP_MAX_TOOLS = 5
@@ -2273,45 +2281,91 @@ internal data class PendingToolTooltip(val tools: List<String>, val more: Int) {
 }
 
 /**
- * Reads a summary's `pendingRequests` into the mark's tooltip: distinct tools in
- * the hub's order, a single tool counted rather than repeated, at most [max]
- * names and the rest counted in [PendingToolTooltip.more]. A request whose tool
- * is blank names nothing and is not counted.
+ * The pending queue behind one row's mark (P6z, P7a): the requests of [kind]
+ * **only** — the mark stands for one kind of ask, so its body lists that kind
+ * and nothing else — with their distinct tools in the hub's order, a single
+ * tool counted rather than repeated, at most [max] names and the rest counted
+ * in [PendingToolTooltip.more]. A request whose tool is blank names nothing and
+ * is not counted.
+ *
+ * The count comes from the hub's authoritative [pendingRequestsCount], so a
+ * summary capped at five requests still counts its whole queue — but only while
+ * every pending request shares this kind. A mixed queue's total adds both kinds
+ * together, so "+N more" would be a number about something else; it is
+ * suppressed rather than guessed (web `AttentionTooltipDetail`).
  */
 internal fun pendingToolTooltip(
     requests: List<PendingRequest>,
+    kind: RequestKind,
+    pendingRequestKinds: List<String>,
+    pendingRequestsCount: Int,
     max: Int = PENDING_TOOLTIP_MAX_TOOLS,
 ): PendingToolTooltip {
     val counts = LinkedHashMap<String, Int>()
     for (request in requests) {
+        if (request.kind != kind.hubKind) continue
         val tool = request.tool.trim()
         if (tool.isEmpty()) continue
         counts[tool] = (counts[tool] ?: 0) + 1
     }
     if (counts.isEmpty()) return PendingToolTooltip(emptyList(), 0)
+
+    // Only a queue of one kind can be counted at all: the summary's total
+    // otherwise adds the other kind's requests in.
+    val onlyThisKind = pendingRequestKinds.size == 1 && pendingRequestKinds[0] == kind.hubKind
+    val queue = counts.values.sum()
     // One type: the name once and how many more of it are waiting. Five
     // identical lines say less than "Bash +4 more" does.
     if (counts.size == 1) {
         val (tool, count) = counts.entries.first()
-        return PendingToolTooltip(listOf(tool), count - 1)
+        val total = if (onlyThisKind) maxOf(pendingRequestsCount, count) else count
+        return PendingToolTooltip(listOf(tool), if (onlyThisKind) total - 1 else 0)
     }
     val named = if (max < 1) emptyList() else counts.keys.take(max)
     val covered = named.sumOf { counts.getValue(it) }
-    return PendingToolTooltip(named, counts.values.sum() - covered)
+    val total = if (onlyThisKind) maxOf(pendingRequestsCount, queue) else queue
+    return PendingToolTooltip(named, if (onlyThisKind) (total - covered).coerceAtLeast(0) else 0)
 }
 
 /**
- * The pending mark's tooltip: the queue behind the mark (P6z) — its one word, the
- * tools waiting on the operator, and "+N more" for the requests no line names.
+ * The pending mark spoken (P7a): its word, the sentence that names the kind, the
+ * tools the queue waits on, and "+N more" — the same three things the tooltip
+ * shows, so a screen reader (and a keyboard, which cannot long-press at all)
+ * hears the queue with no gesture. [moreLabel] is already translated; the tool
+ * names are the hub's tokens and are never.
+ */
+internal fun pendingMarkDescription(
+    label: String,
+    body: String,
+    waiting: PendingToolTooltip,
+    moreLabel: String?,
+): String = buildString {
+    append(label)
+    if (waiting.tools.isNotEmpty()) append(" · ").append(body).append(' ').append(waiting.tools.joinToString(", "))
+    if (moreLabel != null) append(" · ").append(moreLabel)
+}
+
+/**
+ * The pending mark's tooltip: the queue behind the mark (P6z, P7a) — its one
+ * word, the sentence that names [kind] ("Approve:" / "Reply to:"), the tools
+ * waiting on the operator, and "+N more" for the requests no line names.
  * The tool names are the hub's own tokens and are never translated: `Bash` is
  * `Bash` in every language; only the count after them is the tooltip's.
  */
 @Composable
-internal fun PendingRequestsTooltip(waiting: PendingToolTooltip) {
+internal fun PendingRequestsTooltip(waiting: PendingToolTooltip, kind: RequestKind) {
     Column(Modifier.testTag("session-pending-tooltip")) {
         Text(
             text = stringResource(R.string.sessions_badge_pending),
             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+        )
+        Text(
+            text = stringResource(
+                if (kind == RequestKind.Permission) R.string.sessions_pending_approve else R.string.sessions_pending_reply,
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.padding(top = 2.dp).testTag("session-pending-body"),
         )
         for (tool in waiting.tools) {
             Text(
@@ -2914,18 +2968,40 @@ private fun SessionRowHeaderLine(
             val label = stringResource(
                 if (kind == RequestKind.Permission) R.string.sessions_item_permission else R.string.sessions_item_needs_input,
             )
-            val badgeModifier = if (onOpenPending != null) {
-                Modifier.clickable(role = Role.Button, onClick = onOpenPending)
-                    .semantics { if (marks.pendingWord) contentDescription = label }
-                    .testTag("session-pending-request")
-            } else {
-                Modifier
-            }
             // P6z: the mark carries the queue behind it — which tools are waiting,
             // spelled out on a long press (and on a hover, where there is one).
             // The tool names are the hub's tokens and stay untranslated; the count
             // after them is the tooltip's own word.
-            val waiting = remember(summary.pendingRequests) { pendingToolTooltip(summary.pendingRequests) }
+            val waiting = remember(summary.pendingRequests, summary.pendingRequestKinds, summary.pendingRequestsCount, kind) {
+                pendingToolTooltip(
+                    requests = summary.pendingRequests,
+                    kind = kind,
+                    pendingRequestKinds = summary.pendingRequestKinds,
+                    pendingRequestsCount = summary.pendingRequestsCount,
+                )
+            }
+            val body = stringResource(
+                if (kind == RequestKind.Permission) R.string.sessions_pending_approve else R.string.sessions_pending_reply,
+            )
+            val moreLabel = if (waiting.more > 0) {
+                stringResource(R.string.sessions_pending_more, waiting.more)
+            } else {
+                null
+            }
+            // P7a: the mark *says* the queue. A screen reader reaches the
+            // description with no gesture at all and a keyboard has no
+            // long press to give — the tooltip stays for the finger.
+            val description = pendingMarkDescription(label, body, waiting, moreLabel)
+            val badgeModifier = Modifier
+                .then(
+                    if (onOpenPending != null) {
+                        Modifier.clickable(role = Role.Button, onClick = onOpenPending)
+                    } else {
+                        Modifier
+                    },
+                )
+                .semantics { contentDescription = description }
+                .testTag("session-pending-request")
             val mark: @Composable () -> Unit = {
                 Row(
                     modifier = badgeModifier,
@@ -2934,7 +3010,8 @@ private fun SessionRowHeaderLine(
                 ) {
                     Icon(
                         imageVector = if (kind == RequestKind.Permission) HapiIcons.Hand else HapiIcons.Message,
-                        contentDescription = if (marks.pendingWord) null else label,
+                        // The mark's own description has the word already.
+                        contentDescription = null,
                         tint = tokens.badgeWarningText,
                         modifier = Modifier.size(14.dp).testTag("session-request-${kind.name.lowercase()}"),
                     )
@@ -2960,7 +3037,7 @@ private fun SessionRowHeaderLine(
             } else {
                 TooltipBox(
                     positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-                    tooltip = { PlainTooltip { PendingRequestsTooltip(waiting) } },
+                    tooltip = { PlainTooltip { PendingRequestsTooltip(waiting, kind) } },
                     state = rememberTooltipState(),
                 ) {
                     mark()

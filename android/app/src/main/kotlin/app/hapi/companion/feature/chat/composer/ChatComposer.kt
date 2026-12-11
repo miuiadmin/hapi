@@ -284,6 +284,17 @@ internal fun ChatComposer(
     voiceMicMuted: Boolean? = null,
     onVoiceMicToggle: (() -> Unit)? = null,
     /**
+     * The voice call's live state (web `UnifiedButton`'s `voiceStatus`), null
+     * while there is none: connecting turns the primary into the spinner the
+     * call answers with, connected into its Stop, and either one's tap ends the
+     * call — the same toggle the toolbar's mic runs. A draft still owns Send
+     * (web `handleClick`'s `hasText` branch is the order but the send keeps its
+     * key here): see [composerPrimaryFace].
+     */
+    voiceCall: ComposerVoiceCall? = null,
+    /** Where a live call's primary tap goes (web `onVoiceToggle`); null leaves the face inert. */
+    onVoiceCallToggle: (() -> Unit)? = null,
+    /**
      * The session's interactive terminal (web `TerminalButton`, the toolbar's
      * `terminal` item). null ⇒ no button: the screen only offers it on an
      * active session whose host reports the capability (web
@@ -876,8 +887,8 @@ internal fun ChatComposer(
                                             }
                                         }
                                     }
-                                    if (dictation != null) {
-                                        MicButton(state = dictation, onToggle = onDictationToggle)
+                                    if (dictation != null || voiceCall != null) {
+                                        MicButton(state = dictation, voiceCall = voiceCall, onToggle = onDictationToggle)
                                     }
                                 }
                             }
@@ -909,6 +920,8 @@ internal fun ChatComposer(
                                 state = state,
                                 gate = gate,
                                 dictation = dictation,
+                                voiceCall = voiceCall,
+                                onVoiceCallToggle = onVoiceCallToggle,
                                 onDictationToggle = onDictationToggle,
                                 onSend = { submit() },
                                 onSendSteer = { submit(steer = true) },
@@ -1837,12 +1850,27 @@ internal fun formatElapsed(totalSeconds: Long): String {
  * Press-to-toggle dictation: tint-only states (recording = error), a spinner
  * while starting/transcribing. It sits at the end of the toolbar row, where
  * the web puts its `DictationButton`, with the web's glyph (18px).
+ *
+ * With the assistant as the input mode this button is the call's toggle too
+ * ([ChatComposer]'s `onDictationToggle` routes there), so it speaks for a live
+ * call in the same words the primary block's call faces use (P7a): a spinner
+ * while it connects, Stop while it is up. Its tap is unchanged either way.
  */
 @Composable
-private fun MicButton(state: DictationState, onToggle: () -> Unit) {
+private fun MicButton(
+    state: DictationState?,
+    onToggle: () -> Unit,
+    voiceCall: ComposerVoiceCall? = null,
+) {
     val recording = state is DictationState.Recording
-    val busy = state is DictationState.Starting || state is DictationState.Transcribing
-    val busyLabel = stringResource(R.string.chat_composer_stop_recording)
+    val callConnecting = voiceCall == ComposerVoiceCall.Connecting
+    val busy = state is DictationState.Starting || state is DictationState.Transcribing || callConnecting
+    val callUp = voiceCall == ComposerVoiceCall.Connected && !busy
+    // The call's own word while it connects (what the primary's spinner says),
+    // the take's while a dictation take starts or transcribes.
+    val busyLabel = stringResource(
+        if (callConnecting) R.string.chat_composer_voice_connecting else R.string.chat_composer_stop_recording,
+    )
     if (busy) {
         // The button's own 32px slot, a 32px circle: the spinner in the glyph's color.
         Box(
@@ -1858,6 +1886,19 @@ private fun MicButton(state: DictationState, onToggle: () -> Unit) {
                 color = MaterialTheme.hapiTokens.fg.copy(alpha = 0.60f),
             )
         }
+        return
+    }
+    if (callUp) {
+        // The call is up: the same Stop glyph and wording as the primary face.
+        ComposerToolButton(
+            iconRes = 0,
+            icon = HapiIcons.Stop,
+            contentDescription = stringResource(R.string.chat_voice_assistant_stop),
+            onClick = onToggle,
+            tint = MaterialTheme.colorScheme.error,
+            touchHeight = 40.dp,
+            tag = "composer-dictate",
+        )
         return
     }
     ComposerToolButton(
@@ -1917,22 +1958,38 @@ internal enum class ComposerPrimaryFace {
     ScratchlistSend,
     /** A draft to send (text or a ready tray). */
     Send,
+    /**
+     * A voice call is connecting (web `UnifiedButton`'s `isConnecting`): the
+     * spinner it answers with, and a tap ends the call. Below [Send] on
+     * purpose — a draft keeps the send key, which is the one priority this
+     * screen does not hand to the call (web `handleClick` checks the call
+     * first because its button has no separate send of its own).
+     */
+    VoiceConnecting,
+    /** A voice call is connected (web `isConnected`): Stop, and a tap ends the call. */
+    VoiceConnected,
     /** An empty draft with dictation wired: the microphone starts a take. */
     Microphone,
     /** An empty draft without dictation: the dimmed, disabled Send. */
     Disabled,
 }
 
+/** A voice call the primary block can speak for (web `ConversationStatus`), null while there is none. */
+internal enum class ComposerVoiceCall { Connecting, Connected }
+
 internal fun composerPrimaryFace(
     state: ComposerUiState,
     gate: ComposerSendGate,
     dictation: DictationState?,
+    voiceCall: ComposerVoiceCall? = null,
 ): ComposerPrimaryFace = when {
     gate.action == ComposerPrimaryAction.Sending -> ComposerPrimaryFace.Sending
     dictation is DictationState.Starting || dictation is DictationState.Transcribing -> ComposerPrimaryFace.DictationBusy
     dictation is DictationState.Recording -> ComposerPrimaryFace.DictationRecording
     gate.action == ComposerPrimaryAction.Send && gate.canSubmit && state.routesToScratchlist -> ComposerPrimaryFace.ScratchlistSend
     gate.action == ComposerPrimaryAction.Send && gate.canSubmit -> ComposerPrimaryFace.Send
+    voiceCall == ComposerVoiceCall.Connecting -> ComposerPrimaryFace.VoiceConnecting
+    voiceCall == ComposerVoiceCall.Connected -> ComposerPrimaryFace.VoiceConnected
     dictation != null -> ComposerPrimaryFace.Microphone
     else -> ComposerPrimaryFace.Disabled
 }
@@ -1943,6 +2000,8 @@ private fun PrimaryActionButton(
     state: ComposerUiState,
     gate: ComposerSendGate,
     dictation: DictationState?,
+    voiceCall: ComposerVoiceCall?,
+    onVoiceCallToggle: (() -> Unit)?,
     onDictationToggle: () -> Unit,
     onSend: () -> Unit,
     onSendSteer: () -> Unit,
@@ -1950,7 +2009,7 @@ private fun PrimaryActionButton(
     modifier: Modifier = Modifier,
 ) {
     var steerMenuOpen by remember { mutableStateOf(false) }
-    val face = composerPrimaryFace(state, gate, dictation)
+    val face = composerPrimaryFace(state, gate, dictation, voiceCall)
     val tokens = MaterialTheme.hapiTokens
     // web `unifiedButtonSizeClass(true)`: 64px wide and the card's full height,
     // flush with the card's right edge. Off (no text, sending, or a running
@@ -1961,26 +2020,34 @@ private fun PrimaryActionButton(
         ComposerPrimaryFace.Sending, ComposerPrimaryFace.Disabled -> Color(0xFFC0C0C0).copy(alpha = 0.5f)
         ComposerPrimaryFace.ScratchlistSend -> ScratchlistAmber
         ComposerPrimaryFace.DictationBusy, ComposerPrimaryFace.DictationRecording,
-        ComposerPrimaryFace.Send, ComposerPrimaryFace.Microphone -> tokens.button
+        ComposerPrimaryFace.Send, ComposerPrimaryFace.Microphone,
+        ComposerPrimaryFace.VoiceConnecting, ComposerPrimaryFace.VoiceConnected -> tokens.button
     }
     val onFill = when (face) {
         ComposerPrimaryFace.Sending, ComposerPrimaryFace.Disabled, ComposerPrimaryFace.ScratchlistSend -> Color.White
         ComposerPrimaryFace.DictationBusy, ComposerPrimaryFace.DictationRecording,
-        ComposerPrimaryFace.Send, ComposerPrimaryFace.Microphone -> tokens.buttonText
+        ComposerPrimaryFace.Send, ComposerPrimaryFace.Microphone,
+        ComposerPrimaryFace.VoiceConnecting, ComposerPrimaryFace.VoiceConnected -> tokens.buttonText
     }
     val sendLabel = stringResource(
         if (state.routesToScratchlist) R.string.chat_composer_send_to_scratchlist else R.string.chat_composer_send,
     )
+    // The call's two faces carry the words the toolbar's mic uses for the same
+    // states ([MicButton]): one toggle, one wording, wherever it is tapped.
     val label = when (face) {
         ComposerPrimaryFace.Sending, ComposerPrimaryFace.Send, ComposerPrimaryFace.ScratchlistSend, ComposerPrimaryFace.Disabled -> sendLabel
-        ComposerPrimaryFace.DictationBusy -> stringResource(R.string.chat_composer_voice_connecting)
+        ComposerPrimaryFace.DictationBusy, ComposerPrimaryFace.VoiceConnecting -> stringResource(R.string.chat_composer_voice_connecting)
         ComposerPrimaryFace.DictationRecording -> stringResource(R.string.chat_composer_stop_recording)
+        ComposerPrimaryFace.VoiceConnected -> stringResource(R.string.chat_voice_assistant_stop)
         ComposerPrimaryFace.Microphone -> stringResource(R.string.chat_composer_mic)
     }
     // The live faces' taps (web `handleClick`: voice active → stop, text → send, voice → start).
     val onTap: (() -> Unit)? = when (face) {
         ComposerPrimaryFace.Send, ComposerPrimaryFace.ScratchlistSend -> onSend
         ComposerPrimaryFace.DictationBusy -> null
+        // Both call faces tap into the one toggle: a call that is still
+        // connecting can be given up as readily as a connected one ended.
+        ComposerPrimaryFace.VoiceConnecting, ComposerPrimaryFace.VoiceConnected -> onVoiceCallToggle
         ComposerPrimaryFace.DictationRecording, ComposerPrimaryFace.Microphone -> onDictationToggle
         ComposerPrimaryFace.Sending, ComposerPrimaryFace.Disabled -> null
     }
@@ -2013,11 +2080,14 @@ private fun PrimaryActionButton(
         ) {
             when (face) {
                 ComposerPrimaryFace.Sending -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = onFill)
-                ComposerPrimaryFace.DictationBusy -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = onFill)
+                ComposerPrimaryFace.DictationBusy, ComposerPrimaryFace.VoiceConnecting ->
+                    // web `LoadingIcon`: 16px, two arcs, spinning.
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = onFill)
                 // web `VoiceAssistantIcon`: the toolbar mic's own glyph, at its 18px.
                 ComposerPrimaryFace.Microphone -> Icon(HapiIcons.VoiceAssistant, contentDescription = null, tint = onFill, modifier = Modifier.size(18.dp))
-                // web `StopIcon`.
-                ComposerPrimaryFace.DictationRecording -> Icon(HapiIcons.Stop, contentDescription = null, tint = onFill, modifier = Modifier.size(16.dp))
+                // web `StopIcon` — the recording take's and the voice call's alike.
+                ComposerPrimaryFace.DictationRecording, ComposerPrimaryFace.VoiceConnected ->
+                    Icon(HapiIcons.Stop, contentDescription = null, tint = onFill, modifier = Modifier.size(16.dp))
                 ComposerPrimaryFace.ScratchlistSend, ComposerPrimaryFace.Send, ComposerPrimaryFace.Disabled ->
                     // web `SendIcon`: a 16px arrow, stroked at 2.5.
                     Icon(HapiIcons.Send, contentDescription = null, tint = onFill, modifier = Modifier.size(16.dp))

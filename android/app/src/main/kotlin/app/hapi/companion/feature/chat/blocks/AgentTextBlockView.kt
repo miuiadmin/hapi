@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,7 +46,10 @@ import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.LocalChatSettings
+import app.hapi.companion.ui.markdown.LocalMarkdownStreaming
 import app.hapi.companion.ui.markdown.Markdown
+import app.hapi.companion.ui.markdown.MarkdownStreaming
+import app.hapi.protocol.markdown.MarkdownTransforms
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
@@ -143,13 +147,27 @@ fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
         split?.visibleText ?: NotifySummaryParser.stripNotifySummaryFooter(block.text)
     }
     val footerSummary = if (showSummary) split?.summary else null
+    // A part the agent is still writing (P7a): the markdown pass holds a mermaid
+    // fence whose closer has not arrived at its source instead of asking mermaid
+    // to parse half a diagram (web `MermaidStreamingContext`).
+    val streaming = block.id in LocalStreamingBlocks.current
+    val unclosedFence = remember(displayMarkdown, streaming) {
+        streaming && MarkdownTransforms.hasUnclosedTrailingFence(displayMarkdown)
+    }
     Column(modifier = modifier.fillMaxWidth()) {
         if (displayMarkdown.isNotEmpty() || footerSummary == null) {
             // The assistant's prose is the reader's to select and copy in part
             // (web `markdown-text`, an ordinary selectable body): links keep
             // their own taps inside it, and nothing outside it is wrapped.
-            SelectionContainer(modifier = Modifier.testTag("agent-text-selectable")) {
-                Markdown(text = displayMarkdown, modifier = Modifier.fillMaxWidth())
+            CompositionLocalProvider(
+                LocalMarkdownStreaming provides MarkdownStreaming(
+                    isStreaming = streaming,
+                    hasUnclosedFence = unclosedFence,
+                ),
+            ) {
+                SelectionContainer(modifier = Modifier.testTag("agent-text-selectable")) {
+                    Markdown(text = displayMarkdown, modifier = Modifier.fillMaxWidth())
+                }
             }
         }
         footerSummary?.let { summary ->
@@ -362,7 +380,19 @@ fun AgentReasoningBlockView(block: AgentReasoningBlock, modifier: Modifier = Mod
                         }
                         .padding(start = 14.dp, end = 14.dp, top = 13.dp, bottom = 12.dp),
                 ) {
-                    Markdown(text = block.text, modifier = Modifier.fillMaxWidth())
+                    // The same live-tail rules as prose (P7a): a fence this card
+                    // is still writing waits at its source for its closer.
+                    val unclosedFence = remember(block.text, streaming) {
+                        streaming && MarkdownTransforms.hasUnclosedTrailingFence(block.text)
+                    }
+                    CompositionLocalProvider(
+                        LocalMarkdownStreaming provides MarkdownStreaming(
+                            isStreaming = streaming,
+                            hasUnclosedFence = unclosedFence,
+                        ),
+                    ) {
+                        Markdown(text = block.text, modifier = Modifier.fillMaxWidth())
+                    }
                 }
             }
         }

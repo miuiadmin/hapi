@@ -180,6 +180,28 @@ private object NoOpMarkdownLinkHandler : MarkdownLinkHandler {
 
 val LocalMarkdownLinkHandler = staticCompositionLocalOf<MarkdownLinkHandler> { NoOpMarkdownLinkHandler }
 
+// ── Streaming ────────────────────────────────────────────────────────────────
+
+/**
+ * How live the text being rendered is (web `MermaidStreamingContext`): whether
+ * it is a part the agent is still writing, and whether that part ends inside a
+ * fence nobody has closed yet. The transcript provides it for its live tail
+ * ([app.hapi.companion.feature.chat.blocks.LocalStreamingBlocks]); everything
+ * else renders as settled text.
+ *
+ * A settled document takes the ordinary path even when its last fence never
+ * closes — that is a real parse error and mermaid's reason is worth showing.
+ * A live tail is different: the missing closer is the next token, not a
+ * mistake, so its diagram waits for the fence to close (see
+ * [mermaidFenceSuppressed]).
+ */
+internal data class MarkdownStreaming(
+    val isStreaming: Boolean = false,
+    val hasUnclosedFence: Boolean = false,
+)
+
+internal val LocalMarkdownStreaming = staticCompositionLocalOf { MarkdownStreaming() }
+
 // ── Entry point ──────────────────────────────────────────────────────────────
 
 /**
@@ -302,6 +324,13 @@ internal class ParsedMarkdown(
     val document: Node,
     val taskMarkers: Map<Node, Boolean>,
     val imageOrdinals: Map<Node, Int> = emptyMap(),
+    /**
+     * The document's very last block when it is a `mermaid` fence — the one a
+     * streaming message can still be writing (P7a). An unclosed fence always
+     * runs to the end of the source, so this is the only fence that can be
+     * waiting on its closer; [mermaidFenceSuppressed] decides whether it must.
+     */
+    val trailingMermaidFence: Node? = null,
 )
 
 private val TASK_MARKER = Regex("""^\[([ xX])\]\s+""")
@@ -333,8 +362,28 @@ internal fun prepareDocument(text: String): ParsedMarkdown {
         }
         node = stack.removeLastOrNull()
     }
-    return ParsedMarkdown(document, markers, imageOrdinals(document))
+    return ParsedMarkdown(document, markers, imageOrdinals(document), trailingMermaidFence(document))
 }
+
+/**
+ * The document's last leaf block when that block is a `mermaid` fence.
+ *
+ * An unclosed fence swallows everything to the end of the source, so the fence
+ * a streaming tail is still writing is always the last one — and it may sit
+ * inside a list or a quote (`- item` then an indented fence), which is why the
+ * descent follows last children rather than the document's own last child.
+ */
+internal fun trailingMermaidFence(document: Node): Node? {
+    var node: Node = document
+    while (true) {
+        node = node.lastChild ?: break
+    }
+    return (node as? FencedCodeBlock)?.takeIf { isMermaidFence(fenceLanguage(node)) }
+}
+
+/** A fence's language: the first word of its info string, as the web reads it. */
+private fun fenceLanguage(node: FencedCodeBlock): String? =
+    node.info?.trim()?.takeWhile { !it.isWhitespace() }?.ifEmpty { null }
 
 /** Document-order ordinals for every [Image] node (the walker's own traversal). */
 internal fun imageOrdinals(document: Node): Map<Node, Int> {
@@ -444,12 +493,21 @@ private fun MarkdownBlock(
         is OrderedList -> MarkdownList(node, ordered = true, parsed = parsed, preserveSoftBreaks = preserveSoftBreaks)
         is FencedCodeBlock -> {
             val code = node.literal.orEmpty().trimEnd('\n')
-            val language = node.info?.trim()?.takeWhile { !it.isWhitespace() }?.ifEmpty { null }
+            val language = fenceLanguage(node)
             if (isMermaidFence(language)) {
                 // Same dispatch as the web (`MARKDOWN_COMPONENTS_BY_LANGUAGE`
                 // exact `mermaid` key): the fence renders as a diagram with
-                // the code header and raw-source fallback kept around it.
-                MermaidDiagramView(code = code)
+                // the code header and raw-source fallback kept around it. While
+                // the message is still being written and this is the fence whose
+                // closer has not arrived, the source is all there is — web
+                // `skipStreamingUnclosed` (P7a).
+                MermaidDiagramView(
+                    code = code,
+                    streamingPending = mermaidFenceSuppressed(
+                        streaming = LocalMarkdownStreaming.current,
+                        isTrailingFence = node === parsed.trailingMermaidFence,
+                    ),
+                )
             } else {
                 // Markdown's block (web `SyntaxHighlighter` + `CodeHeader`): 14/20, labelled
                 // with the language or "text", the code 16px from the right edge.
@@ -1260,40 +1318,97 @@ private fun AnnotatedString.Builder.appendMathLiteral(latex: String, ctx: Inline
 }
 
 /**
- * Plain prose: autolink workspace file citations and bare session citations
- * (web plugin order: session links before file links — both detectors are
- * disjoint by construction, session ids exclude dots while file paths require
- * a dotted allowlisted extension).
+ * One link plain prose carries, in the order the web's text-node plugins would
+ * have made it: the non-http(s) URI pass runs first, then bare session
+ * citations, then workspace file paths (`markdown-text.tsx`'s `MARKDOWN_PLUGINS`
+ * order). Each pass sees the text the earlier ones left, so a later pass never
+ * rewrites a span an earlier one already turned into a link — which is what
+ * [proseLinks] reproduces by position instead of by re-parsing.
+ */
+internal sealed interface ProseLink {
+    /** The whole match: the link's own text plus any stripped trailing punctuation. */
+    val range: IntRange
+
+    /** A bare `scheme://…` URI (web `remark-non-https-autolink`). */
+    data class Uri(
+        override val range: IntRange,
+        val url: String,
+        val trailing: String,
+    ) : ProseLink
+
+    /** A bare `/sessions/<id>` citation (web `remark-session-path-links`). */
+    data class Session(
+        override val range: IntRange,
+        val sessionId: String,
+        val display: String,
+    ) : ProseLink
+
+    /** A workspace file citation (web `remark-file-path-links`). */
+    data class File(val link: MarkdownTransforms.FilePathLink) : ProseLink {
+        override val range: IntRange get() = link.range
+    }
+}
+
+/** Two half-open ranges share a character. */
+private fun IntRange.intersects(other: IntRange): Boolean = first <= other.last && other.first <= last
+
+/**
+ * The links in one paragraph-level text run, left to right, in the web's
+ * plugin order. Every detector is run over the same literal and the later ones
+ * drop a span the earlier ones already claimed, exactly as sequential tree
+ * transforms would have: `vscode://file/src/a.ts` is one URI link (its
+ * `src/a.ts` tail is no file citation), and `/sessions/<id>` keeps its id out
+ * of the file-path pass.
+ */
+internal fun proseLinks(text: String): List<ProseLink> {
+    val uris = MarkdownTransforms.detectNonHttpsUris(text)
+    val citations = SessionPathLinks.detectBareSessionCitations(text)
+        .filter { citation -> uris.none { it.range.intersects(citation.range) } }
+    val files = MarkdownTransforms.detectFilePathLinks(text)
+        .filter { file ->
+            uris.none { it.range.intersects(file.range) } && citations.none { it.range.intersects(file.range) }
+        }
+    // Each detector answers in document order; the stable sort keeps the
+    // plugin order for the (impossible after the filters) same-start case.
+    return (uris.map { ProseLink.Uri(it.range, it.url, it.trailing) } +
+        citations.map { ProseLink.Session(it.range, it.sessionId, it.display) } +
+        files.map { ProseLink.File(it) })
+        .sortedBy { it.range.first }
+}
+
+/**
+ * Plain prose: autolink bare non-http(s) URIs, bare session citations and
+ * workspace file citations, in the web's plugin order (see [proseLinks]).
+ * A URI goes through [HrefPolicy] like any other link — `vscode://` and
+ * `obsidian://` are `ConfirmFirst` schemes, so the host asks before it hands
+ * them to the system.
  */
 private fun AnnotatedString.Builder.appendTextWithFilePaths(literal: String, ctx: InlineContext) {
-    val fileLinks = MarkdownTransforms.detectFilePathLinks(literal)
-    val citations = SessionPathLinks.detectBareSessionCitations(literal)
-    if (fileLinks.isEmpty() && citations.isEmpty()) {
+    val links = proseLinks(literal)
+    if (links.isEmpty()) {
         append(literal)
         return
     }
-    var fileIdx = 0
-    var citationIdx = 0
     var cursor = 0
-    while (fileIdx < fileLinks.size || citationIdx < citations.size) {
-        val nextFile = fileLinks.getOrNull(fileIdx)
-        val nextCitation = citations.getOrNull(citationIdx)
-        // Merge by start index; a defensive overlap keeps every character
-        // (only the in-between text is skipped).
-        val useFile = nextCitation == null || (nextFile != null && nextFile.range.first < nextCitation.range.first)
-        if (useFile && nextFile != null) {
-            fileIdx += 1
-            if (nextFile.range.first > cursor) append(literal.substring(cursor, nextFile.range.first))
-            appendFilePathLink(nextFile.display, nextFile.path, nextFile.line, ctx, monospace = false)
-            cursor = nextFile.range.last + 1
-        } else if (nextCitation != null) {
-            citationIdx += 1
-            if (nextCitation.range.first > cursor) append(literal.substring(cursor, nextCitation.range.first))
-            appendSessionLink(nextCitation.sessionId, nextCitation.display, ctx)
-            cursor = nextCitation.range.last + 1
-        } else {
-            break
+    for (link in links) {
+        if (link.range.first < cursor) continue
+        if (link.range.first > cursor) append(literal.substring(cursor, link.range.first))
+        when (link) {
+            is ProseLink.Uri -> {
+                // Autolink style: the URI is the link's text as well.
+                appendClassifiedLink(link.url, ctx) { append(link.url) }
+                if (link.trailing.isNotEmpty()) append(link.trailing)
+            }
+            is ProseLink.Session -> appendSessionLink(link.sessionId, link.display, ctx)
+            is ProseLink.File -> appendFilePathLink(
+                display = link.link.display,
+                path = link.link.path,
+                line = link.link.line,
+                ctx = ctx,
+                monospace = false,
+            )
         }
+        cursor = link.range.last + 1
     }
     if (cursor < literal.length) append(literal.substring(cursor))
 }
