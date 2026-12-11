@@ -142,4 +142,93 @@ class HrefPolicyTest {
         // (matches the web try/catch-break loop).
         assertEquals("https", HrefPolicy.normalizedScheme("https://a%ZZb"))
     }
+
+    // ------------------------------------------------------------ P6y --
+    //
+    // A deep link's search survives onto the native route: web
+    // `sessionDetailRoute`'s `validateSearch` reads `sidebar`, the message
+    // target and a pending request from the URL, and a link that dropped them
+    // landed on the conversation's tail with the rail back open.
+
+    @Test
+    fun `session deep links keep the chat search`() {
+        assertEquals(
+            HrefDecision.Navigate(
+                "chat/abc-123?messageId=m1&messageQuery=hello%20world&pendingRequestId=q1&sidebar=hidden",
+            ),
+            HrefPolicy.classify("/sessions/abc-123?messageId=m1&messageQuery=hello%20world&pendingRequestId=q1&sidebar=hidden"),
+        )
+        // A permission card alone is a target too (web `pendingRequestId`).
+        assertEquals(
+            HrefDecision.Navigate("chat/abc-123?pendingRequestId=q1"),
+            HrefPolicy.classify("/sessions/abc-123?pendingRequestId=q1"),
+        )
+        // The rail folds for the page the link names, whatever child it is.
+        assertEquals(
+            HrefDecision.Navigate("chat/abc-123/files?sidebar=hidden"),
+            HrefPolicy.classify("/sessions/abc-123/files?sidebar=hidden"),
+        )
+        assertEquals(
+            HrefDecision.Navigate("chat/abc-123/terminal?sidebar=hidden"),
+            HrefPolicy.classify("/sessions/abc-123/terminal?sidebar=hidden"),
+        )
+        // A fragment rides along in the suffix and contributes nothing: the
+        // native chat route has no fragment, and the page is the same one.
+        assertEquals(
+            HrefDecision.Navigate("chat/abc-123?messageId=m1&messageQuery=q"),
+            HrefPolicy.classify("/sessions/abc-123?messageId=m1&messageQuery=q#tail"),
+        )
+    }
+
+    @Test
+    fun `half a message target is no target`() {
+        // Web `normalizeMessageSearchTarget` needs both halves; one alone
+        // locates nothing, so it is dropped rather than navigated with.
+        assertEquals(HrefDecision.Navigate("chat/abc-123"), HrefPolicy.classify("/sessions/abc-123?messageId=m1"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123"), HrefPolicy.classify("/sessions/abc-123?messageQuery=q"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123"), HrefPolicy.classify("/sessions/abc-123?messageId=&messageQuery=q"))
+    }
+
+    @Test
+    fun `a file link opens that file with its diff side and line`() {
+        val encoded = encodeFilePath("src/a b.md")
+        assertEquals(
+            HrefDecision.Navigate("chat/abc-123/file?path=$encoded&staged=true&mode=diff&line=12"),
+            HrefPolicy.classify("/sessions/abc-123/file?path=src/a%20b.md&staged=true&mode=diff&line=12"),
+        )
+        // No path: the web route has nothing to open, so the browser stands in.
+        assertEquals(HrefDecision.Navigate("chat/abc-123/files"), HrefPolicy.classify("/sessions/abc-123/file"))
+        assertEquals(HrefDecision.Navigate("chat/abc-123/files"), HrefPolicy.classify("/sessions/abc-123/file?staged=false"))
+    }
+
+    @Test
+    fun `static pages carry no session search`() {
+        // The settings pages have a rail of their own and the session list
+        // always shows one, so nothing is invented for them.
+        assertEquals(HrefDecision.Navigate("settings/chat"), HrefPolicy.classify("/settings/chat?sidebar=hidden"))
+        assertEquals(HrefDecision.Navigate("home"), HrefPolicy.classify("/sessions?sidebar=hidden"))
+    }
+
+    @Test
+    fun `spaRoute stays the bare route`() {
+        // Callers that only need the page (`HrefPolicy.spaRoute`) keep the
+        // old spelling; the search lives on the destination.
+        assertEquals("chat/abc-123", HrefPolicy.spaRoute("/sessions/abc-123?messageId=m1&messageQuery=q&sidebar=hidden"))
+        assertEquals("chat/abc-123/files", HrefPolicy.spaRoute("/sessions/abc-123/files?sidebar=hidden"))
+        assertEquals(
+            "chat/abc-123?messageId=m1&messageQuery=q",
+            HrefPolicy.spaDestination("/sessions/abc-123?messageId=m1&messageQuery=q")?.target,
+        )
+        assertEquals(null, HrefPolicy.spaDestination("/sessions/a%2Fb"))
+    }
+
+    @Test
+    fun `query values round trip through the encoder`() {
+        // Spaces, `&`, `=` and `#` inside a message query must survive the
+        // navigation argument parser (percent-encoded, decoded on the way in).
+        val href = "/sessions/abc-123?messageId=m1&messageQuery=a%26b%3Dc%23d%20e&sidebar=hidden"
+        val destination = HrefPolicy.spaDestination(href)
+        assertEquals("a&b=c#d e", destination?.messageQuery)
+        assertEquals("chat/abc-123?messageId=m1&messageQuery=a%26b%3Dc%23d%20e&sidebar=hidden", destination?.target)
+    }
 }

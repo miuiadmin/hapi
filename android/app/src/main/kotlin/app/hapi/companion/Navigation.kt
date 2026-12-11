@@ -206,19 +206,32 @@ object Routes {
     fun share(requestId: String) = "share/$requestId"
 
     /** Read-only chat (B-M2d2). */
-    const val CHAT = "chat/{sessionId}?messageId={messageId}&messageQuery={messageQuery}&pendingRequestId={pendingRequestId}"
+    const val CHAT = "chat/{sessionId}?messageId={messageId}&messageQuery={messageQuery}&pendingRequestId={pendingRequestId}&sidebar={sidebar}"
 
-    fun chat(sessionId: String, target: ChatOpenTarget? = null): String = buildString {
-        append("chat/").append(sessionId)
-        val destination = target?.normalized() ?: return@buildString
-        destination.messageId?.let { id ->
-            append("?messageId=").append(encodeChatArgument(id))
-            append("&messageQuery=").append(encodeChatArgument(checkNotNull(destination.messageQuery)))
+    /**
+     * The chat route for [sessionId].
+     *
+     * [target] is the message / permission card the conversation opens on, and
+     * [sidebarHidden] its web `sidebar=hidden` search (`HrefPolicy`'s deep links
+     * carry both here, so a link lands where the web's would).
+     */
+    fun chat(
+        sessionId: String,
+        target: ChatOpenTarget? = null,
+        sidebarHidden: Boolean = false,
+    ): String {
+        val destination = target?.normalized()
+        val params = buildList {
+            destination?.messageId?.let { id ->
+                add("messageId=${encodeChatArgument(id)}")
+                // `normalized()` only keeps a message id together with its query.
+                add("messageQuery=${encodeChatArgument(checkNotNull(destination.messageQuery))}")
+            }
+            destination?.pendingRequestId?.let { add("pendingRequestId=${encodeChatArgument(it)}") }
+            if (sidebarHidden) add("sidebar=${app.hapi.protocol.markdown.SIDEBAR_HIDDEN}")
         }
-        destination.pendingRequestId?.let { id ->
-            append(if (destination.messageId == null) '?' else '&')
-            append("pendingRequestId=").append(encodeChatArgument(id))
-        }
+        val base = "chat/$sessionId"
+        return if (params.isEmpty()) base else "$base?${params.joinToString("&")}"
     }
 
     // StringType reserves the literal "null". Padding survives its parser and
@@ -505,9 +518,20 @@ fun HapiNavigation() {
     // Web `router.tsx`: the session list is the rail in the wide workspace and
     // every hub page under it keeps that rail. The wide settings rail is a
     // separate arrangement (branched below).
-    val showWideSidebar = activeHubGraph != null &&
+    //
+    // P6y: the conversation's own `sidebar=hidden` search folds the rail away —
+    // `shouldShowSessionSidebar` on the web, where a chat-focused URL keeps the
+    // rail hidden across reloads. The page then takes the row, with a control
+    // that puts the rail back (and writes that back into the route).
+    val wideSidebarFolded = currentEntry?.sidebarHidden() == true && currentRoute == Routes.CHAT
+    // The arrangement (rail + page + files column) and the rail inside it are two
+    // decisions: folding the rail away keeps the page in the wide workspace, so
+    // the files column can still open beside it (web hides the `<nav>` and keeps
+    // the panel `<aside>`).
+    val wideWorkspacePage = activeHubGraph != null &&
         wideHubUrl != null &&
-        app.hapi.companion.feature.home.keepsWideWorkspaceSidebar(screenWidthDp, currentRoute)
+        app.hapi.companion.feature.home.livesInWideWorkspace(screenWidthDp, currentRoute)
+    val showWideSidebar = wideWorkspacePage && !wideSidebarFolded
     val rootStoreOwner = checkNotNull(LocalViewModelStoreOwner.current)
     val openChatId by graph.openChatSessionId.collectAsState()
     var wideFilesSessionId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -580,6 +604,93 @@ fun HapiNavigation() {
         widePreview = null
         widePanelFromChat = false
     }
+
+    // ------------------------------------------------------ SPA deep links --
+    // A resolved web SPA link (`HrefPolicy.Navigate`) is the web router's job,
+    // done here: `/files` and `/file` land in the third column while the window
+    // has room for it (web renders both in the panel `<aside>`) and as their own
+    // page on a narrower one, and a chat link keeps the search it carried —
+    // `sidebar=hidden`, `messageId`/`messageQuery`, `pendingRequestId`.
+    //
+    // The column is opened as *state* (`wideFilesSessionId`), never as a route:
+    // the P6x back-press rule gives the column the only claim on a press while
+    // it is up, so opening it must not also push a destination that would take
+    // the same press away.
+    var pendingWideColumnSession by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingWideColumnPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingWideColumnStaged by rememberSaveable { mutableStateOf<String?>(null) }
+
+    fun applyPendingWideColumn() {
+        val sessionId = pendingWideColumnSession ?: return
+        wideFilesSessionId = sessionId
+        val path = pendingWideColumnPath
+        widePreview = path?.let {
+            WideFilesPanelPreview(sessionId, it, pendingWideColumnStaged?.toBooleanStrictOrNull())
+        }
+        widePanelFromChat = true
+        pendingWideColumnSession = null
+        pendingWideColumnPath = null
+        pendingWideColumnStaged = null
+    }
+
+    fun openWideFilesColumn(
+        source: HubGraph,
+        route: app.hapi.companion.feature.home.WideSessionRoute,
+    ) {
+        if (graph.hubRegistry.activeHubUrl != source.hubUrl || graph.activeHubGraph.value !== source) return
+        pendingWideColumnSession = route.sessionId
+        pendingWideColumnPath = route.encodedPath?.let(Routes::decodeFilePath)
+        pendingWideColumnStaged = route.staged?.toString()
+        if (currentRoute == Routes.CHAT && openChatId == route.sessionId) {
+            // Already on that conversation: the column opens where it stands.
+            applyPendingWideColumn()
+        } else {
+            openChatFromHub(source, route.sessionId) {
+                popUpTo(Routes.HOME)
+                launchSingleTop = true
+            }
+        }
+    }
+
+    // The column's request waits for its conversation: `openChatId` follows the
+    // chat page, which the navigation above is still opening.
+    LaunchedEffect(openChatId, currentRoute, pendingWideColumnSession) {
+        if (pendingWideColumnSession != null && currentRoute == Routes.CHAT && openChatId == pendingWideColumnSession) {
+            applyPendingWideColumn()
+        }
+    }
+
+    // Kept fresh for the movable host (which freezes its captures).
+    val navOpenSpaRoute = rememberUpdatedState(
+        newValue = { source: HubGraph, target: String ->
+            if (graph.hubRegistry.activeHubUrl == source.hubUrl && graph.activeHubGraph.value === source) {
+                when (
+                    val destination = app.hapi.companion.feature.home.wideRouteDestination(
+                        wideFilesPanel = app.hapi.companion.feature.home.isWideFilesPanelAvailable(screenWidthDp),
+                        target = target,
+                    )
+                ) {
+                    is app.hapi.companion.feature.home.WideRouteDestination.Column ->
+                        openWideFilesColumn(source, destination.route)
+                    is app.hapi.companion.feature.home.WideRouteDestination.Page -> {
+                        val parsed = app.hapi.companion.feature.home.parseWideSessionRoute(destination.route)
+                        val chatTarget = chatOpenTargetOf(destination.route)
+                        if (parsed != null && parsed.page == app.hapi.companion.feature.home.WideSessionPage.CHAT) {
+                            // A link into a conversation opens that conversation —
+                            // and, when it names a message or a permission card,
+                            // pushes an entry that opens on it (web: one URL, one
+                            // navigation; the chat's `initialTarget` consumes it).
+                            navController.navigateHubChat(source.hubUrl, parsed.sessionId, chatTarget) {
+                                launchSingleTop = true
+                            }
+                        } else {
+                            navController.navigate(destination.route) { launchSingleTop = true }
+                        }
+                    }
+                }
+            }
+        },
+    )
     // Every export entry reads its support from the local `hubGraph` in its
     // destination, never an outer value captured across a hub swap; the list,
     // sidebar and chat subtrees are keyed on the graph so an open dialog goes
@@ -1108,17 +1219,13 @@ fun HapiNavigation() {
                     onOpenSession = { targetId, target -> openChatFromHub(hubGraph, targetId, target) },
                     // Web router parity: a markdown link to another page of this app
                     // (`/settings/voice`, `/sessions/<id>/files`, `/browse`, …) is a
-                    // push of the app's own route, not an external browser. Same
-                    // hub-identity guard as the file links above: a link tapped in
-                    // the exit animation of the old hub's chat must not land in the
-                    // newly-active hub's graph.
-                    onOpenSpaRoute = { target ->
-                        if (graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
-                            graph.activeHubGraph.value === hubGraph
-                        ) {
-                            navController.navigate(target) { launchSingleTop = true }
-                        }
-                    },
+                    // push of the app's own route, not an external browser. The
+                    // opener keeps what the link carried (P6y): a session's files go
+                    // to the third column on a wide window, and a message target or a
+                    // folded rail ride the chat route. Same hub-identity guard as the
+                    // file links above: a link tapped in the exit animation of the
+                    // old hub's chat must not land in the newly-active hub's graph.
+                    onOpenSpaRoute = { target -> navOpenSpaRoute.value(hubGraph, target) },
                     onOpenTerminal = { navController.navigate(Routes.terminal(sessionId)) },
                     // First-sighting acknowledgements (web `useFue`): the composer's
                     // three badges and the rename dialog's title padlock.
@@ -1693,7 +1800,7 @@ fun HapiNavigation() {
             onBack = ::backFromWideSettings,
         ) { navHostSlot(Modifier.fillMaxSize()) }
         BackHandler(enabled = topLevel, onBack = ::backFromWideSettings)
-    } else if (showWideSidebar && wideHubGraph != null && wideHubUrl != null) {
+    } else if (wideWorkspacePage && wideHubGraph != null && wideHubUrl != null) {
         val sidebarScope = rememberCoroutineScope()
         val sidebarHolder = viewModel<SessionListViewModelHolder>(
             viewModelStoreOwner = rootStoreOwner,
@@ -1861,6 +1968,18 @@ fun HapiNavigation() {
                 }
             },
             content = navHostSlot,
+            sidebarVisible = showWideSidebar,
+            // The chat page's rail fold (web `router.tsx`'s `sidebar=hidden`):
+            // the route carries the state, so it outlives a recreation and a
+            // link back into the page finds the rail as the reader left it.
+            onToggleSidebar = if (currentRoute == Routes.CHAT && currentEntry != null) {
+                {
+                    val entry = checkNotNull(currentEntry)
+                    navController.setChatSidebarHidden(entry, hidden = !wideSidebarFolded)
+                }
+            } else {
+                null
+            },
         )
     } else {
         navHostSlot(Modifier.fillMaxSize())
@@ -2173,7 +2292,7 @@ private const val CHAT_SOURCE_HUB = "chatSourceHub"
 
 internal val chatNavArguments = listOf(
     navArgument("sessionId") { type = NavType.StringType },
-) + listOf("messageId", "messageQuery", "pendingRequestId").map { name ->
+) + listOf("messageId", "messageQuery", "pendingRequestId", "sidebar").map { name ->
     navArgument(name) {
         type = NavType.StringType
         nullable = true
@@ -2183,6 +2302,47 @@ internal val chatNavArguments = listOf(
 
 internal fun NavBackStackEntry.chatOpenTarget(): ChatOpenTarget? = arguments?.let {
     ChatOpenTarget(it.getString("messageId"), it.getString("messageQuery"), it.getString("pendingRequestId")).normalized()
+}
+
+/**
+ * The chat route's web `sidebar=hidden` search (P6y): the reader folded the
+ * session rail away, and the page keeps that state for as long as the URL does
+ * (web `router.tsx` replaces the history entry so a reload restores it too).
+ */
+internal fun NavBackStackEntry.sidebarHidden(): Boolean =
+    arguments?.getString("sidebar") == app.hapi.protocol.markdown.SIDEBAR_HIDDEN
+
+/**
+ * Fold or unfold the session rail on this chat page — web `router.tsx`'s
+ * `showSidebar` / the `sidebar=hidden` effect, done as the route's search so
+ * the state survives a process recreation and a deep link out of this page.
+ *
+ * `launchSingleTop` reuses the entry (its ViewModel, its reader, its consumed
+ * open-target), as [replaceConsumedChatTarget] does; the hub binding lives in
+ * the entry's saved state, so it stays.
+ */
+internal fun NavHostController.setChatSidebarHidden(entry: NavBackStackEntry, hidden: Boolean) {
+    if (entry.destination.route != Routes.CHAT) return
+    if (entry.sidebarHidden() == hidden) return
+    val sessionId = entry.arguments?.getString("sessionId") ?: return
+    navigate(Routes.chat(sessionId, entry.chatOpenTarget(), sidebarHidden = hidden)) {
+        launchSingleTop = true
+    }
+}
+
+/**
+ * The `ChatOpenTarget` a `chat/<id>?…` route string names, if any — the reading
+ * needed before navigating a resolved deep link, so a link that points at a
+ * message pushes an entry that opens on it instead of reusing the chat's current
+ * position (web: the same URL is one navigation there).
+ */
+internal fun chatOpenTargetOf(route: String): ChatOpenTarget? {
+    val uri = Uri.parse(route)
+    return ChatOpenTarget(
+        messageId = uri.getQueryParameter("messageId"),
+        messageQuery = uri.getQueryParameter("messageQuery"),
+        pendingRequestId = uri.getQueryParameter("pendingRequestId"),
+    ).normalized()
 }
 
 /**

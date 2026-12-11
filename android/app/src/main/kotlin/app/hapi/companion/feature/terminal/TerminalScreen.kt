@@ -64,8 +64,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -220,8 +222,22 @@ private fun TerminalTopBar(
     )
 }
 
+/**
+ * The connection dot in the top bar — web `ConnectionIndicator` of
+ * `terminal.tsx`: a 10px circle carrying `role="status"` and its label.
+ *
+ * The role is why the label is not merely painted: the state changes on its own
+ * (the socket connects, drops, is retried), so a reader who is not looking at
+ * the dot has to hear it. Compose has no status role, so the twinned pair is
+ * what the web's `role="status" aria-label=…` means here — the node's own
+ * content description plus a *polite* live region: the change is announced when
+ * the reader is between sentences, and only the label that is current is. One
+ * node, one sentence: no second copy of the state is put beside it (a state
+ * description with the same words would be read twice, and one with different
+ * words would say two things at once).
+ */
 @Composable
-private fun StatusDot(status: TerminalStatus) {
+internal fun StatusDot(status: TerminalStatus, modifier: Modifier = Modifier) {
     val (color, labelRes) = when (status) {
         TerminalStatus.Connected -> TerminalConnectedColor to R.string.terminal_status_connected
         TerminalStatus.Connecting -> TerminalConnectingColor to R.string.terminal_status_connecting
@@ -230,13 +246,20 @@ private fun StatusDot(status: TerminalStatus) {
     }
     val label = stringResource(labelRes)
     Box(
-        modifier = Modifier
+        modifier = modifier
             .padding(end = 12.dp)
             .size(10.dp)
             .background(color, CircleShape)
-            .semantics { contentDescription = label },
+            .semantics {
+                contentDescription = label
+                liveRegion = LiveRegionMode.Polite
+            }
+            .testTag(TERMINAL_STATUS_DOT_TAG),
     )
 }
+
+/** The dot's tag: a reader's test, and the one node a state change is announced from. */
+const val TERMINAL_STATUS_DOT_TAG: String = "terminal-status-dot"
 
 // ------------------------------------------------------------------ banners --
 

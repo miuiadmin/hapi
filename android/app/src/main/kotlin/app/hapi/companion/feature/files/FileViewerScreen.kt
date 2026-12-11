@@ -81,6 +81,7 @@ import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiToastWords
 import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.ui.components.Text
+import app.hapi.companion.ui.components.DiffTextSize
 import app.hapi.companion.ui.components.VirtualizedDiffList
 import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
@@ -466,7 +467,16 @@ private fun DiffContent(state: FileViewerUiState, listState: LazyListState) {
         DiffUiState.Loading -> LoadingBlock()
         DiffUiState.Empty -> HintBlock(stringResource(R.string.files_viewer_no_changes))
         is DiffUiState.Failed -> Unit // The same warning stays visible after the fallback to file mode.
-        is DiffUiState.Ready -> VirtualizedDiffList(files = diff.files, modifier = Modifier.fillMaxSize(), listState = listState)
+        // The full-pane viewer reads at the comfortable size — web
+        // `DiffView`'s `size="comfortable"` dialog face, `text-sm leading-6`
+        // (14sp/24sp). The embedded transcript diff keeps `compact` (12sp/16sp),
+        // which is what the web's inline chat surface passes.
+        is DiffUiState.Ready -> VirtualizedDiffList(
+            files = diff.files,
+            modifier = Modifier.fillMaxSize(),
+            listState = listState,
+            size = DiffTextSize.COMFORTABLE,
+        )
     }
 }
 
@@ -736,6 +746,83 @@ private fun HtmlPreviewCloseButton(onClose: () -> Unit) {
     }
 }
 
+/**
+ * The resource policy of the viewer's sandboxed HTML preview — the Android
+ * counterpart of the web client's `sandbox="allow-scripts"` iframe with no CSP
+ * (`web/src/components/HtmlFilePreview.tsx`: scripts run, the page gets an
+ * opaque origin, and it may still fetch remote sub-resources). Pure, free of
+ * Android types, and the *only* place the preview's decisions are made:
+ * [HtmlPreviewWebView]'s `WebViewClient` just asks it.
+ *
+ * The four walls that stay up regardless of what a previewed file asks for:
+ * no local-file/`content:` access (the WebView settings), no top-level
+ * navigation (a preview is a dead end), no mixed content
+ * (`MIXED_CONTENT_NEVER_ALLOW`), and no scheme outside this allowlist.
+ */
+internal object HtmlPreviewPolicy {
+
+    /**
+     * Schemes a previewed document may load sub-resources from.
+     *
+     * - `https` — remote images, CDN stylesheets, fonts: exactly what the web
+     *   iframe may reach. Plain `http` stays out (see
+     *   [WebSettings.MIXED_CONTENT_NEVER_ALLOW] in [HtmlPreviewWebView] and the
+     *   cleartext ban below).
+     * - `data:` / `blob:` — the inliner's `data:` payloads (images, fonts,
+     *   stylesheets, scripts become data URLs) and URLs scripts mint with
+     *   `URL.createObjectURL`.
+     * - `about:` — `about:blank`, the page the WebView itself starts on.
+     *
+     * `javascript:` is deliberately absent: script evaluation is not a
+     * sub-resource request, so a `javascript:` URL never reaches
+     * `shouldInterceptRequest`; as a *URL* it is refused like every other
+     * scheme not listed here.
+     */
+    val RESOURCE_SCHEMES: Set<String> = setOf("https", "data", "blob", "about")
+
+    /** True when this sub-resource request may load (https/CDN assets, data:, blob:, about:). */
+    fun allowsResource(url: String?): Boolean {
+        val scheme = schemeOf(url) ?: return false
+        return scheme in RESOURCE_SCHEMES
+    }
+
+    /**
+     * True when this top-level navigation must be intercepted — which is every
+     * one of them: link clicks, form posts, meta refreshes and redirects to any
+     * scheme, external `https` included. External links are intercepted; the
+     * preview is a dead-end by design. [url] is taken only because the caller
+     * has it to hand — the answer does not depend on it.
+     */
+    fun blocksNavigation(url: String?): Boolean = true
+
+    /**
+     * The request's lowercased scheme, or null when [url] is null, blank, or
+     * not a URL with a scheme (`RFC 3986`: `ALPHA *( ALPHA / DIGIT / "+" / "-"
+     * / "." ) ":"`). Everything unparseable is refused, so a malformed string
+     * fails closed instead of falling through to a load.
+     */
+    private fun schemeOf(url: String?): String? {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) return null
+        val scheme = trimmed.substring(0, colon)
+        if (!isAsciiLetter(scheme[0])) return null
+        for (index in 1 until scheme.length) {
+            val ch = scheme[index]
+            if (!isAsciiLetter(ch) && ch !in '0'..'9' && ch != '+' && ch != '-' && ch != '.') return null
+        }
+        return scheme.lowercase()
+    }
+
+    private fun isAsciiLetter(ch: Char): Boolean = ch in 'a'..'z' || ch in 'A'..'Z'
+}
+
+/** The refusal answer for a blocked sub-resource: an empty `text/plain` body. */
+private fun blockedResourceResponse(): WebResourceResponse =
+    WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+
+@Suppress("DEPRECATION")
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun HtmlPreviewWebView(html: String, modifier: Modifier = Modifier) {
@@ -750,26 +837,42 @@ private fun HtmlPreviewWebView(html: String, modifier: Modifier = Modifier) {
                         javaScriptEnabled = true
                         javaScriptCanOpenWindowsAutomatically = false
                         setSupportMultipleWindows(false)
+                        // No local-file / provider access, and no file-URL origin
+                        // privileges on top of that (implied by the line above,
+                        // stated anyway — the preview only ever holds a string).
                         allowFileAccess = false
                         allowContentAccess = false
-                        blockNetworkLoads = true
+                        setAllowFileAccessFromFileURLs(false)
+                        setAllowUniversalAccessFromFileURLs(false)
+                        // Remote sub-resources are part of the web's preview
+                        // contract (`<img src="https://…">`, a CDN stylesheet),
+                        // so the blanket network block is gone — the allowlist in
+                        // [HtmlPreviewPolicy] now decides request by request.
+                        blockNetworkLoads = false
+                        // https-only documents (base URL below) never upgrade a
+                        // cleartext sub-resource into the preview.
+                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         domStorageEnabled = false
                         databaseEnabled = false
-                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                         setSupportZoom(true)
                         builtInZoomControls = true
                         displayZoomControls = false
                     }
                     webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+                        /**
+                         * External links are intercepted; the preview is a dead-end
+                         * by design (see [HtmlPreviewPolicy.blocksNavigation]) — a
+                         * previewed page can never navigate the app away.
+                         */
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean =
+                            HtmlPreviewPolicy.blocksNavigation(request?.url?.toString())
 
+                        /** Every sub-resource passes the allowlist; anything else gets an empty body. */
                         override fun shouldInterceptRequest(
                             view: WebView?, request: WebResourceRequest?,
-                        ): WebResourceResponse? {
-                            val scheme = request?.url?.scheme?.lowercase()
-                            return if (scheme == "data" || scheme == "about") null
-                            else WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
-                        }
+                        ): WebResourceResponse? =
+                            if (HtmlPreviewPolicy.allowsResource(request?.url?.toString())) null
+                            else blockedResourceResponse()
                     }
                     loadDataWithBaseURL("https://hapi-preview.invalid/", html, "text/html", "utf-8", null)
                 }

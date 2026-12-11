@@ -2,6 +2,8 @@ package app.hapi.companion.feature.home
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -31,8 +33,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -111,11 +123,67 @@ enum class WidePaneSide { SIDEBAR, FILES_PANEL }
  */
 const val WIDE_PANE_RESIZE_STEP_DP = 16
 
-/** The rail's width inside its own range (web `clamp` in `useSidebarResize`). */
-fun clampWidePaneWidth(side: WidePaneSide, widthDp: Int): Int = when (side) {
-    WidePaneSide.SIDEBAR -> widthDp.coerceIn(WIDE_SIDEBAR_RESIZE_MIN_DP, WIDE_SIDEBAR_RESIZE_MAX_DP)
-    WidePaneSide.FILES_PANEL -> widthDp.coerceIn(WIDE_FILES_PANEL_RESIZE_MIN_DP, WIDE_FILES_PANEL_RESIZE_MAX_DP)
+/**
+ * Shift + arrow: the web's coarse nudge (`SIDEBAR_RESIZE_KEYBOARD_LARGE_STEP` =
+ * 64px), for crossing a wide split in a few presses rather than sixteen.
+ */
+const val WIDE_PANE_RESIZE_LARGE_STEP_DP = 64
+
+/** The narrowest the rail gets when the handle is moved all the way in (its range's first end). */
+fun widePaneMinWidth(side: WidePaneSide): Int = when (side) {
+    WidePaneSide.SIDEBAR -> WIDE_SIDEBAR_RESIZE_MIN_DP
+    WidePaneSide.FILES_PANEL -> WIDE_FILES_PANEL_RESIZE_MIN_DP
 }
+
+/** The widest it gets — Home and End land here (its range's other end). */
+fun widePaneMaxWidth(side: WidePaneSide): Int = when (side) {
+    WidePaneSide.SIDEBAR -> WIDE_SIDEBAR_RESIZE_MAX_DP
+    WidePaneSide.FILES_PANEL -> WIDE_FILES_PANEL_RESIZE_MAX_DP
+}
+
+/** The rail's width inside its own range (web `clamp` in `useSidebarResize`). */
+fun clampWidePaneWidth(side: WidePaneSide, widthDp: Int): Int =
+    widthDp.coerceIn(widePaneMinWidth(side), widePaneMaxWidth(side))
+
+/**
+ * The rail's width after a key pressed on the handle, or null when the key is
+ * not the handle's — the native twin of the web separator's `onKeyDown`:
+ * Left/Up move the handle leftwards, Right/Down rightwards, one
+ * [WIDE_PANE_RESIZE_STEP_DP] at a time ([WIDE_PANE_RESIZE_LARGE_STEP_DP] with
+ * Shift held), and Home/End put the rail at the ends of its range. The rail a
+ * handle grows is the one it moves away from (as with the drag): moving right
+ * widens the sidebar and narrows the files panel.
+ *
+ * Nothing else is answered on purpose: a press Tab, Enter or a letter lands in
+ * whatever the reader was in, and the widest/narrowest widths are already
+ * clamped, so a nudge past an end is the end.
+ */
+fun widePaneWidthForKey(
+    side: WidePaneSide,
+    widthDp: Int,
+    key: Key,
+    shiftPressed: Boolean = false,
+): Int? {
+    val step = if (shiftPressed) WIDE_PANE_RESIZE_LARGE_STEP_DP else WIDE_PANE_RESIZE_STEP_DP
+    // A step to the right, in the rail's own terms: the sidebar grows with it, the files panel shrinks.
+    val rightwards = if (side == WidePaneSide.FILES_PANEL) -step else step
+    val next = when (key) {
+        Key.DirectionLeft, Key.DirectionUp -> widthDp - rightwards
+        Key.DirectionRight, Key.DirectionDown -> widthDp + rightwards
+        Key.MoveHome -> widePaneMinWidth(side)
+        Key.MoveEnd -> widePaneMaxWidth(side)
+        else -> return null
+    }
+    return clampWidePaneWidth(side, next)
+}
+
+/**
+ * Whether the handle draws its outline: while it holds the keyboard's focus (the
+ * keyboard can move it) and while a finger is moving it (the drag is live). The
+ * two are one state to the eye — "this rail is being resized right now" — so the
+ * hairline thickens into the accent once, whichever way it is being moved.
+ */
+fun widePaneResizerOutlined(focused: Boolean, dragging: Boolean): Boolean = focused || dragging
 
 /** The width a rail has when nobody has dragged it: the breakpoint pair above. */
 fun defaultWidePaneWidth(side: WidePaneSide, screenWidthDp: Int): Int = when (side) {
@@ -210,9 +278,113 @@ internal val wideWorkspaceSidebarRoutes: Set<String> = setOf(
     Routes.NEW_SESSION,
 )
 
-/** True when this page is drawn beside the session sidebar (>=840dp, hub-scoped page). */
-fun keepsWideWorkspaceSidebar(screenWidthDp: Int, route: String?): Boolean =
+/**
+ * True when this page is drawn beside the session sidebar (>=840dp, hub-scoped page).
+ *
+ * [sidebarHidden] is the chat page's own `sidebar=hidden` (web
+ * `shouldShowSessionSidebar`): a deep link that asked for the rail to be folded
+ * away keeps it folded, so the page takes the whole row instead. The session
+ * list itself (`/sessions`) always shows its rail — there the list *is* the
+ * page.
+ */
+fun keepsWideWorkspaceSidebar(
+    screenWidthDp: Int,
+    route: String?,
+    sidebarHidden: Boolean = false,
+): Boolean = !sidebarHidden && livesInWideWorkspace(screenWidthDp, route)
+
+/**
+ * True when this page is drawn in the wide workspace at all (>=840dp, hub-scoped
+ * page) — the arrangement, not the rail: a chat whose URL folded the rail away
+ * still gets the three-pane layout, it just starts without its rail, so the
+ * files column can open beside it (web `router.tsx` hides the `<nav>` and keeps
+ * the panel `<aside>`).
+ */
+fun livesInWideWorkspace(screenWidthDp: Int, route: String?): Boolean =
     isWideWorkspace(screenWidthDp) && route != null && route in wideWorkspaceSidebarRoutes
+
+// ------------------------------------------------ session routes (P6y) --
+
+/** Which page of a session a native `chat/…` route names (the `Routes` spellings). */
+enum class WideSessionPage { CHAT, FILES, FILE, TERMINAL }
+
+/**
+ * A native session route taken apart: the session, the page, and the search the
+ * route carried. This is the app-side reading of the routes `Routes` builds and
+ * of the deep links [app.hapi.protocol.markdown.HrefPolicy] resolves onto them —
+ * one parse, so the wide layout can ask "is this the column's page?" without
+ * every caller knowing the route grammar.
+ */
+data class WideSessionRoute(
+    val sessionId: String,
+    val page: WideSessionPage,
+    /** `sidebar=hidden` — the reader folded the session rail away (web `sessionNavigation`). */
+    val sidebarHidden: Boolean = false,
+    /** `chat/<id>/file`'s `path`, still base64url: `Routes.decodeFilePath` reads it. */
+    val encodedPath: String? = null,
+    /** `chat/<id>/file`'s diff side; null when the link did not say. */
+    val staged: Boolean? = null,
+)
+
+/** [route] as a session page, or null when it names no session page of this app. */
+fun parseWideSessionRoute(route: String): WideSessionRoute? {
+    val withoutFragment = route.substringBefore('#')
+    val path = withoutFragment.substringBefore('?')
+    val query = withoutFragment.substringAfter('?', "")
+    val segments = path.split('/')
+    if (segments.isEmpty() || segments[0] != "chat" || segments.size > 3) return null
+    val sessionId = segments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+    val page = when (segments.getOrNull(2)) {
+        null -> WideSessionPage.CHAT
+        "files" -> WideSessionPage.FILES
+        "file" -> WideSessionPage.FILE
+        "terminal" -> WideSessionPage.TERMINAL
+        else -> return null
+    }
+    val params = query.split('&')
+        .filter { it.isNotEmpty() }
+        .associate { pair ->
+            val equals = pair.indexOf('=')
+            if (equals < 0) pair to "" else pair.substring(0, equals) to pair.substring(equals + 1)
+        }
+    return WideSessionRoute(
+        sessionId = sessionId,
+        page = page,
+        sidebarHidden = params["sidebar"] == app.hapi.protocol.markdown.SIDEBAR_HIDDEN,
+        encodedPath = params["path"]?.takeIf { it.isNotEmpty() },
+        staged = params["staged"]?.toBooleanStrictOrNull(),
+    )
+}
+
+/** Where a route goes while the wide workspace is up. */
+sealed interface WideRouteDestination {
+    /**
+     * The third column: web `SessionDetailRoute` renders `files` ⇄ `file` in the
+     * same panel `<aside>`, so a link to either keeps the chat where it is.
+     */
+    data class Column(val route: WideSessionRoute) : WideRouteDestination
+
+    /** The page itself: a phone-sized window has no columns, and other pages keep their own. */
+    data class Page(val route: String) : WideRouteDestination
+}
+
+/**
+ * Where a link to [target] goes: `/files` and `/file` land in the third column
+ * when it has room (`>=1200dp`, [isWideFilesPanelAvailable]) and as a full page
+ * on any narrower window — one rule for the phone stack and the wide workspace.
+ */
+fun wideRouteDestination(wideFilesPanel: Boolean, target: String): WideRouteDestination {
+    if (!wideFilesPanel) return WideRouteDestination.Page(target)
+    val parsed = parseWideSessionRoute(target) ?: return WideRouteDestination.Page(target)
+    return when (parsed.page) {
+        WideSessionPage.FILES, WideSessionPage.FILE -> WideRouteDestination.Column(parsed)
+        WideSessionPage.CHAT, WideSessionPage.TERMINAL -> WideRouteDestination.Page(target)
+    }
+}
+
+/** The wide workspace's sidebar show/hide controls (web: the rail's own toggle). */
+const val WIDE_SIDEBAR_HIDE_TAG = "wide-sidebar-hide"
+const val WIDE_SIDEBAR_SHOW_TAG = "wide-sidebar-show"
 
 const val WIDE_SIDEBAR_TAG = "wide-session-sidebar"
 const val WIDE_FILES_PANEL_TAG = "wide-files-panel"
@@ -358,6 +530,11 @@ fun wideChatFileOpen(wideFilesPanel: Boolean, sessionId: String, path: String): 
  * each handle moves its own rail — the sidebar's widens to the right, the files
  * panel's widens to the left — and every drawn width is re-clamped against the
  * current screen, so a stored 900dp panel never pushes the page off an 840dp row.
+ *
+ * [sidebarVisible] is the chat page's fold (P6y, web `sidebar=hidden`): the rail
+ * is absent, not merely narrow, and the page — plus the files column when it is
+ * open — takes the row. [onToggleSidebar] draws the one control that folds or
+ * unfolds it, over the page, so it never takes width from either.
  */
 @Composable
 fun WideWorkspaceScaffold(
@@ -366,10 +543,28 @@ fun WideWorkspaceScaffold(
     panel: (@Composable () -> Unit)? = null,
     content: @Composable (Modifier) -> Unit,
     widths: WidePaneWidthsState = remember { WidePaneWidthsState() },
+    /**
+     * Whether the session rail is drawn. False is the chat page's folded state
+     * (web `sidebar=hidden`): the page takes the row, and the files column — if
+     * it is open — sits beside it as the web's panel `<aside>` does.
+     */
+    sidebarVisible: Boolean = true,
+    /**
+     * The rail's fold/unfold control (web `router.tsx`'s `showSidebar` and its
+     * `sidebar=hidden` effect). Null draws no control: the session list *is* the
+     * rail, and the pages that own their rail have nothing to fold.
+     */
+    onToggleSidebar: (() -> Unit)? = null,
 ) {
     val resolved = reclampWidePaneWidths(
         screenWidthDp = screenWidthDp,
-        sidebarDp = widths.sidebarWidthDp ?: defaultWidePaneWidth(WidePaneSide.SIDEBAR, screenWidthDp),
+        sidebarDp = if (sidebarVisible) {
+            widths.sidebarWidthDp ?: defaultWidePaneWidth(WidePaneSide.SIDEBAR, screenWidthDp)
+        } else {
+            // Nothing to draw: the budget check must not shrink the panel for a
+            // rail that is folded away (the page already has that width).
+            0
+        },
         filesPanelDp = widths.filesPanelWidthDp ?: defaultWidePaneWidth(WidePaneSide.FILES_PANEL, screenWidthDp),
         panelShown = panel != null,
     )
@@ -378,22 +573,37 @@ fun WideWorkspaceScaffold(
     val sessionsPaneTitle = stringResource(R.string.sessions_section_sessions)
     val filesPaneTitle = stringResource(R.string.files_title)
     Row(Modifier.fillMaxSize()) {
-        Box(
-            Modifier
-                .width(resolved.sidebarDp.dp)
-                .fillMaxHeight()
-                .testTag(WIDE_SIDEBAR_TAG)
-                .semantics { paneTitle = sessionsPaneTitle },
-        ) {
-            sidebar()
+        if (sidebarVisible) {
+            Box(
+                Modifier
+                    .width(resolved.sidebarDp.dp)
+                    .fillMaxHeight()
+                    .testTag(WIDE_SIDEBAR_TAG)
+                    .semantics { paneTitle = sessionsPaneTitle },
+            ) {
+                sidebar()
+            }
+            WidePaneResizer(
+                side = WidePaneSide.SIDEBAR,
+                widthDp = resolved.sidebarDp,
+                widths = widths,
+                tag = WIDE_SIDEBAR_RESIZER_TAG,
+            )
         }
-        WidePaneResizer(
-            side = WidePaneSide.SIDEBAR,
-            widthDp = resolved.sidebarDp,
-            widths = widths,
-            tag = WIDE_SIDEBAR_RESIZER_TAG,
-        )
-        content(Modifier.weight(1f).fillMaxHeight())
+        // The routed page — and, while the chat is up, the rail's fold control
+        // floating over its leading edge (it takes no width from the row).
+        Box(Modifier.weight(1f).fillMaxHeight()) {
+            content(Modifier.fillMaxSize())
+            if (onToggleSidebar != null) {
+                WideSidebarToggle(
+                    show = !sidebarVisible,
+                    onClick = onToggleSidebar,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 4.dp, top = 40.dp),
+                )
+            }
+        }
         if (panel != null) {
             WidePaneResizer(
                 side = WidePaneSide.FILES_PANEL,
@@ -411,6 +621,37 @@ fun WideWorkspaceScaffold(
                 panel()
             }
         }
+    }
+}
+
+/**
+ * The session rail's fold/unfold control (web `router.tsx`: the sidebar's own
+ * visibility state, kept as the URL's `sidebar` search). [show] is the reveal
+ * — the rail is hidden for this page — and false is the fold. Both are drawn
+ * over the page, never laid out beside it, so folding the rail gives the whole
+ * row to the conversation.
+ */
+@Composable
+private fun WideSidebarToggle(show: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    val label = stringResource(if (show) R.string.wide_sidebar_show else R.string.wide_sidebar_hide)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .testTag(if (show) WIDE_SIDEBAR_SHOW_TAG else WIDE_SIDEBAR_HIDE_TAG)
+            .size(28.dp)
+            .clip(CircleShape)
+            .background(tokens.subtleBg)
+            .clickable(onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label },
+    ) {
+        Icon(
+            imageVector = HapiIcons.Chevron,
+            contentDescription = null,
+            tint = MaterialTheme.hapi.hint,
+            // The glyph points into the app; folding points back at the rail.
+            modifier = Modifier.size(16.dp).rotate(if (show) 0f else 180f),
+        )
     }
 }
 
@@ -433,6 +674,14 @@ fun WideWorkspaceScaffold(
  * drag: the widen/narrow custom actions do what the web's arrow keys do,
  * [WIDE_PANE_RESIZE_STEP_DP] at a time. The actions are semantics only — the
  * horizontal `draggable` below keeps every touch.
+ *
+ * It is also the keyboard's, as the web's `tabIndex: 0` splitter is: [focusable]
+ * puts it in the ordinary Tab order between the rail and the page (the order
+ * the row is drawn in), and [Key] presses reach it only while it *is* the
+ * focused node — the sidebar list beside it keeps every arrow key of its own,
+ * because a press goes to the focus, not to a global listener. [widePaneWidthForKey]
+ * is the whole of what a press does; the strip's outline, in the accent, says
+ * the handle is the one being moved — by finger or by key.
  */
 @Composable
 private fun WidePaneResizer(
@@ -441,14 +690,20 @@ private fun WidePaneResizer(
     widths: WidePaneWidthsState,
     tag: String,
 ) {
-    val divider = MaterialTheme.hapiTokens.divider
+    val tokens = MaterialTheme.hapiTokens
+    val divider = tokens.divider
+    val outlineColor = tokens.link
     val density = LocalDensity.current
-    val current by rememberUpdatedState(widthDp)
+    val currentWidth by rememberUpdatedState(widthDp)
     // The gesture's numbers, in the handle's own frame: the width it started
     // from and how far the finger has travelled since (web seeds `startWidthRef`
     // from the rendered width, so there is no dead zone before it responds).
     var startedDp by remember { mutableStateOf(0f) }
     var travelledPx by remember { mutableStateOf(0f) }
+    // The two ways this rail can be in hand — the keyboard's focus, the finger's drag — as one outline.
+    var focused by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(false) }
+    val outlined by rememberUpdatedState(widePaneResizerOutlined(focused, dragging))
 
     fun draggedWidth(): Int {
         val travelled = with(density) { travelledPx.toDp().value }
@@ -456,10 +711,7 @@ private fun WidePaneResizer(
         return grown.toInt()
     }
 
-    val range = when (side) {
-        WidePaneSide.SIDEBAR -> WIDE_SIDEBAR_RESIZE_MIN_DP..WIDE_SIDEBAR_RESIZE_MAX_DP
-        WidePaneSide.FILES_PANEL -> WIDE_FILES_PANEL_RESIZE_MIN_DP..WIDE_FILES_PANEL_RESIZE_MAX_DP
-    }
+    val range = widePaneMinWidth(side)..widePaneMaxWidth(side)
     val label = stringResource(
         when (side) {
             WidePaneSide.SIDEBAR -> R.string.wide_sidebar_resize_label
@@ -493,6 +745,17 @@ private fun WidePaneResizer(
                     },
                 )
             }
+            // Tab stops here, between the rail and the page, as the web's splitter does; the outline
+            // below is the only thing that says so, because the hairline is all the row has to spare.
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .onKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                val next = widePaneWidthForKey(side, currentWidth, event.key, event.isShiftPressed)
+                    ?: return@onKeyEvent false
+                widths.onDragEnd(side, next)
+                true
+            }
             .draggable(
                 state = rememberDraggableState { delta ->
                     travelledPx += delta
@@ -502,16 +765,33 @@ private fun WidePaneResizer(
                 startDragImmediately = false,
                 onDragStarted = {
                     travelledPx = 0f
-                    startedDp = current.toFloat()
+                    startedDp = currentWidth.toFloat()
+                    dragging = true
                 },
-                onDragStopped = { widths.onDragEnd(side, draggedWidth()) },
+                onDragStopped = {
+                    dragging = false
+                    widths.onDragEnd(side, draggedWidth())
+                },
             )
             .drawBehind {
+                val hairline = WIDE_PANE_DIVIDER_WIDTH.toPx()
                 drawRect(
                     color = divider,
-                    topLeft = Offset((size.width - WIDE_PANE_DIVIDER_WIDTH.toPx()) / 2f, 0f),
-                    size = Size(WIDE_PANE_DIVIDER_WIDTH.toPx(), size.height),
+                    topLeft = Offset((size.width - hairline) / 2f, 0f),
+                    size = Size(hairline, size.height),
                 )
+                // In hand: the strip is outlined in the accent, so the reader can see which rail a
+                // key press is about to move (the web's `isResizing` affordance).
+                if (outlined) {
+                    val stroke = 2.dp.toPx()
+                    drawRoundRect(
+                        color = outlineColor,
+                        topLeft = Offset(stroke / 2f, stroke / 2f),
+                        size = Size(size.width - stroke, size.height - stroke),
+                        cornerRadius = CornerRadius(stroke, stroke),
+                        style = Stroke(width = stroke),
+                    )
+                }
             },
     )
 }

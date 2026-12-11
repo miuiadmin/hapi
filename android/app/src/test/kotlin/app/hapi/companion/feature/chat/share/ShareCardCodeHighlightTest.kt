@@ -3,7 +3,6 @@ package app.hapi.companion.feature.chat.share
 import app.hapi.companion.ui.markdown.CodeColors
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
@@ -225,10 +224,16 @@ class ShareCardCodeHighlightTest {
     }
 
     @Test
-    fun aBlockPastTheHighlightersLimitStaysPlain() {
+    fun aBlockPastTheHighlightersLimitColoursItsHeadAndLeavesTheTailPlain() {
+        // P6y C: highlighting is budgeted, not all-or-nothing. A block past the
+        // per-segment line cap keeps colour up to the cut (whole lines, never a
+        // token cut in half) and the rest is plain text — the whole block no
+        // longer goes grey, and the work stays bounded.
         val body = (1..410).joinToString("\n") { "val line$it = $it" }
         val block = layoutOf(text("```kotlin\n$body\n```")).codeBlocks.single()
         assertEquals(410, block.lines.size)
-        assertFalse(block.lineSpans.any { it.isNotEmpty() }, "past the thread's own limit, nothing is coloured")
+        assertEquals(block.lines.size, block.lineSpans.size, "a span list per placed line, no more")
+        assertTrue(block.lineSpans.take(400).any { it.isNotEmpty() }, "the head of the block is coloured")
+        assertTrue(block.lineSpans.drop(400).all { it.isEmpty() }, "the tail past the budget is plain")
     }
 }

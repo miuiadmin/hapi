@@ -62,10 +62,31 @@ import dev.snipme.highlights.model.ColorHighlight
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Above this many lines highlighting is skipped and the block renders plain. */
-private const val MAX_HIGHLIGHT_LINES = 400
+/**
+ * How much of a block is coloured (P6y). Highlighting is budgeted, never
+ * all-or-nothing: the head of the block that fits both budgets is coloured and
+ * the remainder — as much of it as there is — is laid out plain in the same
+ * [AnnotatedString], so the colour stops at the cut instead of the whole block
+ * going grey.
+ *
+ * One segment, the head of the block: at most [MAX_HIGHLIGHT_LINES] complete
+ * lines (the block the web colours) **and** at most [MAX_HIGHLIGHT_CHARS]
+ * characters of source, cut on a line boundary by [highlightSliceEnd]. The
+ * character cap is what bounds a block of few but enormous lines, and the line
+ * cap a block of many short ones: a 50k-line output costs one slice of at most
+ * 64k characters, and the rest is plain text that lays out as it already did.
+ *
+ * A block still renders plain when its language has no scanner here
+ * ([CodeHighlighter.knows]), when it is blank, when the highlighter fails, and
+ * when no line boundary falls inside the character budget (one enormous line,
+ * where a cut would colour half a token — see [highlightSliceEnd]).
+ */
+internal const val MAX_HIGHLIGHT_LINES = 400
+internal const val MAX_HIGHLIGHT_CHARS = 64_000
 
-private const val HIGHLIGHT_CACHE_SIZE = 200
+/** The span cache: at most this many entries, and this many characters of source between them. */
+internal const val HIGHLIGHT_CACHE_SIZE = 200
+internal const val HIGHLIGHT_CACHE_MAX_CHARS = 2_000_000
 
 /** The web's `DEFAULT_COLLAPSE_LINE_THRESHOLD` / `DEFAULT_COLLAPSE_CHAR_THRESHOLD`. */
 private const val COLLAPSE_LINE_THRESHOLD = 18
@@ -86,22 +107,77 @@ private data class HighlightKey(
     val text: Int,
 )
 
-/** LRU (access-order) cache of computed highlight spans, shared app-wide. */
+/**
+ * LRU (access-order) cache of computed highlight spans, shared app-wide and
+ * bounded in memory, not only in entries: at most [HIGHLIGHT_CACHE_SIZE]
+ * entries **and** at most [HIGHLIGHT_CACHE_MAX_CHARS] characters of source
+ * between them, the least-recently-used evicted until both caps hold. An entry
+ * of a block is stored once — re-inserting a key replaces its entry instead of
+ * adding a second, so the character count never counts the same block twice —
+ * and the entry just added is never the one evicted (a single block larger than
+ * the whole character budget is kept alone), so the block on screen is coloured
+ * even when it is the block that overflows the budget.
+ */
 private object HighlightCache {
-    private val map = object : LinkedHashMap<HighlightKey, List<CodeHighlight>>(64, 0.75f, true) {
-        override fun removeEldestEntry(
-            eldest: MutableMap.MutableEntry<HighlightKey, List<CodeHighlight>>,
-        ): Boolean = size > HIGHLIGHT_CACHE_SIZE
-    }
+    /** Access order (the third argument): [put] evicts from the front, the least recently used. */
+    private val map = LinkedHashMap<HighlightKey, List<CodeHighlight>>(64, 0.75f, true)
+
+    /** Characters of source the entries in [map] were computed for. */
+    private var chars = 0
 
     @Synchronized
     fun get(key: HighlightKey): List<CodeHighlight>? = map[key]
 
     @Synchronized
     fun put(key: HighlightKey, value: List<CodeHighlight>) {
+        // The same block is one entry: replacing it is not a second block's worth of characters.
+        map.remove(key)?.let { chars -= key.codeLength }
         map[key] = value
+        chars += key.codeLength
+        // Access order is least-recently-used first, so dropping from the front keeps the
+        // blocks the reader is actually looking at.
+        while (map.size > 1 && (map.size > HIGHLIGHT_CACHE_SIZE || chars > HIGHLIGHT_CACHE_MAX_CHARS)) {
+            val eldest = map.entries.first()
+            map.remove(eldest.key)
+            chars -= eldest.key.codeLength
+        }
+    }
+
+    /** Entries and the characters of source they hold. */
+    @Synchronized
+    fun stats(): Pair<Int, Int> = map.size to chars
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+        chars = 0
     }
 }
+
+/**
+ * Test seam (P6y): the highlight cache's own view of itself — `(entries,
+ * characters of source)` — so a unit test can assert the character budget
+ * evicts without a composition.
+ */
+internal fun highlightCacheStats(): Pair<Int, Int> = HighlightCache.stats()
+
+/** Test seam (P6y): caches [spans] for [code] under the key [highlightedCode] would use. */
+internal fun highlightCachePut(
+    code: String,
+    language: String?,
+    dark: Boolean,
+    textColorArgb: Int,
+    spans: List<CodeHighlight> = emptyList(),
+) {
+    HighlightCache.put(HighlightKey(code.hashCode(), code.length, language?.lowercase(), dark, textColorArgb), spans)
+}
+
+/** Test seam (P6y): reads [code]'s entry (and so refreshes its place in the LRU order). */
+internal fun highlightCacheGet(code: String, language: String?, dark: Boolean, textColorArgb: Int): List<CodeHighlight>? =
+    HighlightCache.get(HighlightKey(code.hashCode(), code.length, language?.lowercase(), dark, textColorArgb))
+
+/** Test seam (P6y): empties the cache, so a budget test starts from zero whatever ran before it. */
+internal fun highlightCacheClear() = HighlightCache.clear()
 
 /** Web useCodeWrap twin: one app-wide persisted toggle; previews/tests keep the inert default. */
 class CodeWrapState(val wrap: Boolean, val onToggle: (Boolean) -> Unit)
@@ -143,10 +219,19 @@ private fun CodeHeaderButton(onClick: () -> Unit, description: String, content: 
  * A fenced-code surface: a header with the block's label and (unless
  * [showActions] is off) the wrap and copy buttons, then the code with a
  * gutter of line numbers — in the web's colours ([CodeHighlighter]),
- * computed off the main thread ([produceState] + LRU cache). Long blocks
- * ([MAX_HIGHLIGHT_LINES] lines+) and unknown languages stay plain. The body
- * wraps at container width when [LocalCodeWrap] is on, else scrolls
- * horizontally (web `Pre` twin).
+ * computed off the main thread ([produceState] + LRU cache).
+ *
+ * Highlighting is **budgeted, not all-or-nothing** (P6y): the head of the block
+ * that fits [MAX_HIGHLIGHT_LINES] lines and [MAX_HIGHLIGHT_CHARS] characters is
+ * coloured and the rest of the same block is drawn plain — the spans simply stop
+ * at the cut ([highlightSliceEnd]), which is always on a line boundary, so the
+ * string stays as long as [code] and a wrapped line's `[start, end)` slice of it
+ * stays valid. Highlighting therefore costs a bounded slice whatever the block's
+ * size; a 50k-line output is one 64k-character highlight plus text that lays out
+ * as it already did. A block stays entirely plain only for an unknown language,
+ * blank code, a highlighter failure, or a single line longer than the character
+ * budget. The body wraps at container width when [LocalCodeWrap] is on, else
+ * scrolls horizontally (web `Pre` twin).
  *
  * The defaults are the web's `CodeBlock` (tool results, terminal output):
  * `text-xs` (12/16) text whose cell ends 32px before the right edge, and a
@@ -418,30 +503,42 @@ private fun gutterWidth(style: TextStyle, digits: Int): Dp {
     }
 }
 
+/**
+ * The block's single highlighted string: its budgeted head in colour, the rest
+ * plain (P6y). The result is always as long as [code] — the wrap branch slices
+ * it per line (`WrappedCodeLine.start/end`) and the no-wrap branch draws it
+ * whole — so the cut only decides where the colour stops.
+ *
+ * The slice is [highlightSliceEnd]: a pure function of the code and the two
+ * caps, so the cache's key (which already carries the code's hash and length)
+ * describes the spans it holds.
+ */
 @Composable
 private fun highlightedCode(code: String, language: String?, textColor: Color): AnnotatedString {
+    val end = remember(code) { highlightSliceEnd(code) }
     val eligible = language != null &&
         code.isNotBlank() &&
-        countLines(code) <= MAX_HIGHLIGHT_LINES &&
+        end > 0 &&
         CodeHighlighter.knows(language)
     val text = textColor.toArgb()
     val dark = MaterialTheme.hapi.isDark
     val key = HighlightKey(code.hashCode(), code.length, language?.lowercase(), dark, text)
 
     val highlighted by produceState(
-        initialValue = HighlightCache.get(key)?.let { applyHighlights(code, it) } ?: AnnotatedString(code),
+        initialValue = HighlightCache.get(key)?.let { applyHighlights(code, end, it) } ?: AnnotatedString(code),
         key1 = key,
     ) {
         // Producer restarts on key change: reset synchronously (cache or plain)
         // so a recycled composable never shows spans from the previous code.
         val cached = HighlightCache.get(key)
-        value = cached?.let { applyHighlights(code, it) } ?: AnnotatedString(code)
+        value = cached?.let { applyHighlights(code, end, it) } ?: AnnotatedString(code)
         if (cached == null && eligible) {
+            // Only the slice is highlighted, off the main thread; the remainder is text.
             val spans = withContext(Dispatchers.Default) {
-                CodeHighlighter.highlight(code, language, CodeColors(dark, text))
+                CodeHighlighter.highlight(code.substring(0, end), language, CodeColors(dark, text))
             }
             HighlightCache.put(key, spans)
-            value = applyHighlights(code, spans)
+            value = applyHighlights(code, end, spans)
         }
     }
     return highlighted
@@ -452,6 +549,42 @@ private fun countLines(code: String): Int {
     var lines = 1
     for (ch in code) if (ch == '\n') lines += 1
     return lines
+}
+
+/**
+ * Where the coloured segment of [code] ends (P6y) — the one cut the budget is:
+ * the longest prefix that is coloured, always ending **at** a newline so whole
+ * lines are coloured and none is cut mid-token, holding at most [maxLines]
+ * complete lines and at most [maxChars] characters. [code].length when the whole
+ * block fits both budgets, and 0 when nothing can be coloured.
+ *
+ * 0 is deliberate for a block whose first line alone is longer than [maxChars]:
+ * no line boundary falls inside the budget, and a cut mid-line would colour a
+ * fragment of a token — such a block stays plain (it is one enormous line: there
+ * is no head to read). Blank code, a non-positive budget and an empty block are
+ * 0 too.
+ */
+internal fun highlightSliceEnd(
+    code: String,
+    maxLines: Int = MAX_HIGHLIGHT_LINES,
+    maxChars: Int = MAX_HIGHLIGHT_CHARS,
+): Int {
+    if (code.isEmpty() || maxLines < 1 || maxChars < 1) return 0
+    // A block that fits both budgets is coloured whole.
+    if (code.length <= maxChars && countLines(code) <= maxLines) return code.length
+    // Otherwise the cut is the newline that ends the last line that fits: the
+    // slice `[0, end)` is those lines and nothing of the next.
+    var end = 0
+    var lines = 1
+    var index = 0
+    while (index < code.length && index < maxChars && lines <= maxLines) {
+        if (code[index] == '\n') {
+            lines += 1
+            end = index
+        }
+        index += 1
+    }
+    return end
 }
 
 /**
@@ -515,10 +648,12 @@ data class CodeSpan(val start: Int, val end: Int, val argb: Int, val bold: Boole
 /**
  * [CodeBlock]'s own highlighter, exposed read-only (P6t): the shared card
  * paints a fence with the very spans the thread shows, from the very same
- * [CodeHighlighter] and under the same limits — a block past
- * [MAX_HIGHLIGHT_LINES] lines or in a language this cannot colour comes back
- * plain, exactly as it renders in the thread. Nothing here draws anything or
- * changes what [CodeBlock] does; it only reads.
+ * [CodeHighlighter] and under the same budget — the head of the block that fits
+ * [MAX_HIGHLIGHT_LINES] lines and [MAX_HIGHLIGHT_CHARS] characters
+ * ([highlightSliceEnd]) comes back coloured and the rest of the block comes back
+ * with no spans, exactly as it renders in the thread; a language this cannot
+ * colour comes back plain. Nothing here draws anything or changes what
+ * [CodeBlock] does; it only reads.
  *
  * Adjacent characters of one colour and weight are one span, in text order, and
  * only characters that differ from the plain ink are reported — so an overlay
@@ -530,29 +665,33 @@ object CodeHighlights {
 
     fun spans(code: String, language: String?, dark: Boolean, textColorArgb: Int): List<CodeSpan> {
         if (code.isEmpty() || language == null) return emptyList()
-        if (countLines(code) > MAX_HIGHLIGHT_LINES) return emptyList()
+        // The same cut as the thread (P6y): spans only inside the slice, the
+        // remainder plain — the card and the block can never disagree.
+        val end = highlightSliceEnd(code)
+        if (end <= 0) return emptyList()
         if (!CodeHighlighter.knows(language)) return emptyList()
-        val highlights = runCatching { CodeHighlighter.highlight(code, language, CodeColors(dark, textColorArgb)) }
+        val slice = code.substring(0, end)
+        val highlights = runCatching { CodeHighlighter.highlight(slice, language, CodeColors(dark, textColorArgb)) }
             .getOrNull()
             ?.takeIf { it.isNotEmpty() }
             ?: return emptyList()
         // The chat block lays colours and bold down as separate span styles that
         // merge on overlap, so they are resolved per character here and re-run
         // into the slices both layers draw.
-        val colors = IntArray(code.length)
-        val bold = BooleanArray(code.length)
+        val colors = IntArray(end)
+        val bold = BooleanArray(end)
         for (highlight in highlights) {
-            val start = highlight.location.start.coerceIn(0, code.length)
-            val end = highlight.location.end.coerceIn(0, code.length)
-            if (end <= start) continue
+            val start = highlight.location.start.coerceIn(0, end)
+            val stop = highlight.location.end.coerceIn(0, end)
+            if (stop <= start) continue
             when (highlight) {
-                is ColorHighlight -> colors.fill(0xFF000000.toInt() or highlight.rgb, start, end)
-                is BoldHighlight -> bold.fill(true, start, end)
+                is ColorHighlight -> colors.fill(0xFF000000.toInt() or highlight.rgb, start, stop)
+                is BoldHighlight -> bold.fill(true, start, stop)
             }
         }
         val out = ArrayList<CodeSpan>()
         var index = 0
-        while (index < code.length) {
+        while (index < end) {
             val color = colors[index]
             val isBold = bold[index]
             val plain = (color == 0 || color == textColorArgb) && !isBold
@@ -560,31 +699,55 @@ object CodeHighlights {
                 index++
                 continue
             }
-            var end = index + 1
-            while (end < code.length && colors[end] == color && bold[end] == isBold) end++
-            out += CodeSpan(index, end, if (color == 0) textColorArgb else color, isBold)
-            index = end
+            var stop = index + 1
+            while (stop < end && colors[stop] == color && bold[stop] == isBold) stop++
+            out += CodeSpan(index, stop, if (color == 0) textColorArgb else color, isBold)
+            index = stop
         }
         return out
     }
 }
 
-private fun applyHighlights(code: String, highlights: List<CodeHighlight>): AnnotatedString {
+/**
+ * [code] with its budgeted head coloured and the remainder plain (P6y) — the
+ * pure twin of [highlightedCode], which is the same slice through the cache and
+ * off the main thread. The result is always as long as [code], so a slice of it
+ * (a wrapped or a no-wrap line) is a slice of the block.
+ */
+internal fun highlightSlice(code: String, language: String?, dark: Boolean, textColorArgb: Int): AnnotatedString {
+    val end = highlightSliceEnd(code)
+    if (end <= 0 || language == null || !CodeHighlighter.knows(language)) return AnnotatedString(code)
+    val spans = runCatching { CodeHighlighter.highlight(code.substring(0, end), language, CodeColors(dark, textColorArgb)) }
+        .getOrNull()
+        .orEmpty()
+    return applyHighlights(code, end, spans)
+}
+
+/**
+ * [code]'s spans as styles over its first [end] characters; `[end, code.length)`
+ * is appended plain, so the string keeps the block's full length (P6y). A
+ * highlight's location is relative to the slice it was computed on, so it is
+ * clamped into it.
+ */
+private fun applyHighlights(code: String, end: Int, highlights: List<CodeHighlight>): AnnotatedString {
     if (highlights.isEmpty()) return AnnotatedString(code)
+    val stop = end.coerceIn(0, code.length)
     return buildAnnotatedString {
-        append(code)
+        append(code.substring(0, stop))
         for (highlight in highlights) {
-            val start = highlight.location.start.coerceIn(0, code.length)
-            val end = highlight.location.end.coerceIn(0, code.length)
-            if (end <= start) continue
+            val start = highlight.location.start.coerceIn(0, stop)
+            val highlightEnd = highlight.location.end.coerceIn(0, stop)
+            if (highlightEnd <= start) continue
             when (highlight) {
                 is ColorHighlight -> addStyle(
                     SpanStyle(color = Color(0xFF000000.toInt() or highlight.rgb)),
                     start,
-                    end,
+                    highlightEnd,
                 )
-                is BoldHighlight -> addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, end)
+                is BoldHighlight -> addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, highlightEnd)
             }
         }
+        // The un-highlighted remainder: plain text, exactly where it was.
+        if (stop < code.length) append(code.substring(stop))
     }
 }

@@ -422,9 +422,15 @@ class FileViewerViewModel(
         mutableHtmlDocument.value = HtmlPreviewUiState.Loading
         htmlJob = scope.launch {
             val inliner = HtmlAssetInliner(
+                // Web `MAX_ASSET_FILE_BYTES`: every inlined asset (stylesheets,
+                // scripts, images, fonts, CSS `url()` targets) is read with the
+                // 4 MiB ceiling, so one huge file cannot be pulled into the
+                // preview document. The hub enforces it (`?maxBytes=`); an
+                // oversize asset reads as a failed asset and is skipped, like
+                // the web's per-asset failure.
                 readFileBase64 = { assetPath ->
                     try {
-                        gateway.readFile(sessionId, assetPath).content
+                        gateway.readFileBounded(sessionId, assetPath, HTML_PREVIEW_MAX_ASSET_BYTES).content
                     } catch (cancellation: CancellationException) {
                         throw cancellation
                     } catch (_: Exception) {
@@ -661,6 +667,13 @@ class FileViewerViewModel(
     companion object {
         /** Binary detection samples only the leading 8 KiB — avoids allocating/scanning megabytes for binary blobs. */
         const val BINARY_SAMPLE_BYTES = 8_192
+
+        /**
+         * Per-asset read ceiling for the sandboxed HTML preview — web
+         * `HtmlFilePreview`'s `MAX_ASSET_FILE_BYTES` (`4 * 1024 * 1024`),
+         * carried to the hub as `?maxBytes=` on every inlined asset read.
+         */
+        internal const val HTML_PREVIEW_MAX_ASSET_BYTES = 4L * 1024 * 1024
 
         /** Web `IMAGE_MIME_BY_EXTENSION` (`file.tsx`). */
         private val IMAGE_MIME_BY_EXTENSION = mapOf(

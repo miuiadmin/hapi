@@ -321,22 +321,25 @@ internal fun SettingsModelsContent(
                 )
 
                 state.mutationError?.let { err ->
+                    // The page's own words where it has them (a gateway given another's name), the hub's own
+                    // sentence otherwise — and the page's generic failure only when the hub wrote none.
+                    val words = when (err) {
+                        is CatalogChangeErrorText.Words -> stringResource(err.res)
+                        is CatalogChangeErrorText.Raw -> err.text.ifEmpty { stringResource(R.string.settings_models_save_failed) }
+                    }
                     Text(
-                        text = err.ifEmpty { stringResource(R.string.settings_models_save_failed) },
+                        text = words,
                         style = MaterialTheme.typography.bodySmall,
                         color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                        modifier = Modifier.testTag("models-mutation-error"),
                     )
                 }
 
                 val q = filterText.trim().lowercase(Locale.ROOT)
-                val modelsBySource = remember(catalog.models, q) {
-                    catalog.models
-                        .filter { m ->
-                            q.isEmpty() ||
-                                m.model.lowercase(Locale.ROOT).contains(q) ||
-                                (m.name?.lowercase(Locale.ROOT)?.contains(q) == true)
-                        }
-                        .groupBy { it.sourceId }
+                // The gateways are part of the key: a model answers the filter through its gateway's name too, so a
+                // rename has to re-run the filter (a remembered grouping would keep the old name's hits).
+                val modelsBySource = remember(catalog.models, catalog.sources, q) {
+                    modelCatalogModelsBySource(catalog.models, catalog.sources, q)
                 }
                 val allBySource = remember(catalog.models) { catalog.models.groupBy { it.sourceId } }
                 // A gateway folded by the operator (web `collapsed`); a search opens every one of them, so a hit never

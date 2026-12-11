@@ -1989,10 +1989,25 @@ class HapiApi internal constructor(
         return request("GET", target.build())
     }
 
-    /** `GET /api/sessions/:id/file?path=` — `content` is base64; decode before display. */
-    suspend fun readSessionFile(sessionId: String, path: String): FileReadResponse {
+    /**
+     * `GET /api/sessions/:id/file?path=&maxBytes=` — `content` is base64; decode
+     * before display.
+     *
+     * [maxBytes] is the hub's per-read ceiling (`boundedFileReadSchema`,
+     * 1…10 MiB): the route hands it to `engine.readSessionFile(…, { maxBytes })`,
+     * so an oversize file comes back as a failed read instead of a payload.
+     * Omitted (null) keeps the unbounded read the rest of the app uses; the
+     * HTML preview's asset reads pass their own 4 MiB cap (web
+     * `MAX_ASSET_FILE_BYTES`).
+     */
+    suspend fun readSessionFile(
+        sessionId: String,
+        path: String,
+        maxBytes: Long? = null,
+    ): FileReadResponse {
         val target = url("api", "sessions", sessionId, "file")
             .addQueryParameter("path", path)
+            .apply { maxBytes?.let { addQueryParameter("maxBytes", it.toString()) } }
         return request("GET", target.build())
     }
 

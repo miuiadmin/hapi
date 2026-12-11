@@ -50,7 +50,12 @@ data class ModelCatalogScreenState(
     val status: ModelCatalogStatusResponse? = null,
     val loadError: String? = null,
     val mutationBusy: Boolean = false,
-    val mutationError: String? = null,
+    /**
+     * Why a change of the list was refused, in the page's words where it has
+     * them (a gateway given another's name) and the hub's own sentence
+     * otherwise ([catalogChangeErrorMessage]). Null when nothing was refused.
+     */
+    val mutationError: CatalogChangeErrorText? = null,
     val discoveringSourceId: String? = null,
     val machineBusy: MachineBusyAction? = null,
     val machineError: Pair<String, String>? = null,
@@ -180,7 +185,7 @@ class ModelCatalogViewModel(
                 mutableState.update { cur ->
                     cur.copy(
                         mutationBusy = false,
-                        mutationError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                        mutationError = catalogChangeErrorText(e),
                         status = cur.status?.let { status -> status.restoreShown(before) },
                     )
                 }
@@ -274,7 +279,7 @@ class ModelCatalogViewModel(
                 mutableState.update {
                     it.copy(
                         discoveringSourceId = null,
-                        mutationError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                        mutationError = catalogChangeErrorText(e),
                     )
                 }
             }
@@ -407,7 +412,7 @@ class ModelCatalogViewModel(
                 mutableState.update {
                     it.copy(
                         mutationBusy = false,
-                        mutationError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                        mutationError = catalogChangeErrorText(e),
                     )
                 }
             }

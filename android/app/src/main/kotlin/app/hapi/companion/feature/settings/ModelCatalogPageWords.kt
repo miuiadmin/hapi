@@ -8,6 +8,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import app.hapi.protocol.wire.HapiJson
 import app.hapi.protocol.wire.ModelCatalogMachineStatus
+import app.hapi.protocol.wire.ModelCatalogModel
+import app.hapi.protocol.wire.ModelCatalogSourceView
+import java.util.Locale
 
 /**
  * What the model page says of a machine and of a call that went through the hub
@@ -218,3 +221,101 @@ internal fun modelCatalogCallDuration(ms: Long): String = when {
     ms < 60_000L -> "${(ms / 100L).toDouble() / 10} s"
     else -> "${ms / 60_000L} min ${(ms % 60_000L) / 1_000L} s"
 }
+
+// ----------------------------------------------------------- the filter --
+
+/**
+ * Whether a model answers the page's filter (P6y), lower-cased once by the
+ * caller: its own id, the name the operator gave it, **the Claude model it hands
+ * to the agent** (what a reader sees in a session, not on this page), or **the
+ * name of the gateway it belongs to** — an empty filter answers everything.
+ *
+ * The last two are the paths a reader actually types: `claude-sonnet` finds the
+ * models the agent will run even where the row is titled "Sonnet (work)", and
+ * `work` finds every model of the gateway named "Work" without knowing which of
+ * its rows to look at first.
+ */
+internal fun modelCatalogModelMatches(
+    model: ModelCatalogModel,
+    source: ModelCatalogSourceView?,
+    query: String,
+): Boolean {
+    if (query.isEmpty()) return true
+    if (model.model.lowercase(Locale.ROOT).contains(query)) return true
+    if (model.name?.lowercase(Locale.ROOT)?.contains(query) == true) return true
+    if (model.claudeModel?.lowercase(Locale.ROOT)?.contains(query) == true) return true
+    return source?.name?.lowercase(Locale.ROOT)?.contains(query) == true
+}
+
+/**
+ * The models the filter keeps, grouped by the gateway they belong to (the list
+ * the page draws, `modelsBySource` on the web).
+ *
+ * [sources] is read, not just the models: a search that hits a gateway's *name*
+ * keeps that gateway's rows, so the grouping cannot be remembered on the models
+ * alone — a gateway renamed while a filter was typed would otherwise keep
+ * matching (or stop matching) on its old name.
+ */
+internal fun modelCatalogModelsBySource(
+    models: List<ModelCatalogModel>,
+    sources: List<ModelCatalogSourceView>,
+    query: String,
+): Map<String, List<ModelCatalogModel>> {
+    val byId = sources.associateBy { it.id }
+    return models
+        .filter { model -> modelCatalogModelMatches(model, byId[model.sourceId], query) }
+        .groupBy { it.sourceId }
+}
+
+// ---------------------------------------------------- refused changes --
+
+/** The hub's code of the one refusal the page has words of its own for (web `NAME_TAKEN_CODE`). */
+internal const val MODEL_CATALOG_NAME_TAKEN: String = "name-taken"
+
+/**
+ * Why the hub refused a change of the list: the page's own words, or the hub's
+ * sentence. Public because the page's state carries it out of the view model.
+ */
+sealed interface CatalogChangeErrorText {
+    /** A sentence of this app's own ([res]), resolved by the composable that shows it. */
+    data class Words(@StringRes val res: Int) : CatalogChangeErrorText
+
+    /** The hub's own sentence, or the ask's fallback when it wrote none. */
+    data class Raw(val text: String) : CatalogChangeErrorText
+}
+
+/**
+ * Why the hub refused a change of the list (web `catalogChangeErrorMessage`): a
+ * gateway given the name of another is answered in the page's own language —
+ * every language has that sentence — and everything else keeps the hub's
+ * sentence from the refusal's body (`{error: …}`), falling back to [fallback]
+ * when it carried none.
+ *
+ * [fallback] is the caller's own words for a failure with nothing to quote; the
+ * page passes none and says its generic sentence itself, which is what the
+ * screen does when the returned text is empty.
+ */
+internal fun catalogChangeErrorMessage(error: ApiError, fallback: String = ""): CatalogChangeErrorText {
+    if (error.code == MODEL_CATALOG_NAME_TAKEN) {
+        return CatalogChangeErrorText.Words(R.string.settings_models_error_name_taken)
+    }
+    // The hub's own sentence, then its code, then the caller's words — never the status line, which a reader
+    // gains nothing from (web `apiErrorMessage`: `parseErrorDisplay(body) ?? code ?? fallback`).
+    val hub = hubSentence(error.body)
+    return CatalogChangeErrorText.Raw(hub ?: error.code?.takeIf { it.isNotBlank() } ?: fallback)
+}
+
+/**
+ * The same for anything a mutation threw: the hub's refusal goes through
+ * [catalogChangeErrorMessage] (its code and its sentence), and an answer that
+ * never came — a socket that closed, a read that timed out — leaves [fallback],
+ * because only the hub's own answer is worth putting in front of an operator.
+ */
+internal fun catalogChangeErrorText(error: Throwable, fallback: String = ""): CatalogChangeErrorText =
+    if (error is ApiError) {
+        catalogChangeErrorMessage(error, fallback)
+    } else {
+        // Only the hub's answer is worth quoting. A socket that closed has a Java sentence for a reader of
+        // stack traces, not for an operator: no words reach the page, which says its own generic sentence.
+        CatalogChangeErrorText.Raw(fallback)
+    }

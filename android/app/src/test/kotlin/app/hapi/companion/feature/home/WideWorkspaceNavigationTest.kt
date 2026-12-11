@@ -379,10 +379,14 @@ class WideWorkspaceNavigationTest {
                 nav.contains("navHostSlot(Modifier.fillMaxSize())"),
             "every arrangement must host the same slot",
         )
+        // The rail follows the hub-page route set, and P6y splits the two
+        // decisions: the arrangement is `livesInWideWorkspace`, the rail inside
+        // it `showWideSidebar` (a chat's `sidebar=hidden` folds only the rail).
         assertTrue(
-            nav.contains("keepsWideWorkspaceSidebar(screenWidthDp, currentRoute)"),
+            nav.contains("livesInWideWorkspace(screenWidthDp, currentRoute)"),
             "the sidebar must follow the hub-page route set",
         )
+        assertTrue(nav.contains("sidebarVisible = showWideSidebar"))
         val sidebar = nav.substringAfter("WideWorkspaceScaffold(").substringBefore("content = navHostSlot,")
         assertTrue(
             sidebar.contains("WideFilesPanelBody(") && sidebar.contains("widePreview = WideFilesPanelPreview("),
