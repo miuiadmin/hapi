@@ -72,10 +72,17 @@ the `content-search` routes above. List badges come from
 
 ### List job verdict
 
+**Status: live, behind an opt-in.** The hub has answered this since v29.258 and the clients in
+the field read it — web (`useSessions`, `bootstrap`), iOS (`SessionListStore`). Android still
+renders list rows without it and asks `GET /api/sessions/:id/jobs` for its word
+(`primaryState`), which is the one reader keeping the old shape alive — see **When the switch
+goes away** below.
+
 The opt-in is `?jobStates=true`. `GET /api/sessions` (and `GET /api/sessions/content-search`, and
-`GET /api/bootstrap`, which seeds the same rows) answer the question three
-clients used to compute for themselves — *is this session busy with a background
-job, and can its meter be cleared?* — when the request asks for it.
+`GET /api/bootstrap`, which seeds the same rows) answer the question each list surface — iOS,
+Android, the web sidebar — used to compute for itself, with its own staleness window and its own
+clock: *is this session busy with a background job, or is its `attachedJob` a record whose
+supervisor long stopped reporting?*
 
 Two keys, added to **each row**, beside `attachedJob`:
 
@@ -108,18 +115,49 @@ Two keys, added to **each row**, beside `attachedJob`:
 
 **Compatibility.** A request that does not send `jobStates=true` receives
 byte-for-byte the JSON it received before this field existed — the switch gates
-the spread, so no row of a non-opted-in response gains a key. That is deliberate:
-the clients in the field (iOS, Android, shipped PWAs) parse sessions with their
-own strict decoders, and this is the two-phase release of a semantic field.
+the spread, so no row of a non-opted-in response gains a key.
 
-**When the switch goes away.** After every client that reads a session list
-sends `jobStates=true` and no deployed client is left parsing the list without
-it — i.e. once the web, Android and iOS clients in the field all read
-`attachedJobState`, and one release cycle has passed with the hub accepting both
-shapes. Then: make the field unconditional, delete the query parameter and the
-`wantsJobStates` gate, and keep the field in the ETag source (a verdict that
-flips with no other row change must still move the `ETag`, or a revalidating
-client is handed the old answer forever).
+Where the field could *not* have gone, and why. Not inside `attachedJob`: the web
+parses that object with a key allow-list (`parseAttachedJob`,
+`web/src/lib/protocolLite.ts`) and returns `null` for the whole projection on one
+unknown key — the row's meter then stops updating, silently — while the native
+decoders ignore what they do not know, so a key placed there would simply never
+arrive. And not at the top level of a `session-updated` patch: every client's
+patch schema is closed (`SessionPatchSchema`; the Swift `SessionPatch` mirrors
+zod `.strict()`; the Kotlin one carries an explicit key set), and a rejected patch
+costs the web the whole table refetch and the native clients a detail + list
+refetch. A **list row's** top level, by contrast, is wide in all four clients — an
+unconditional field there would have been readable. The
+switch is therefore the two-phase release of a *semantic* field, not a workaround
+for a decoder: no shipped reader's answer changes on the day the hub upgrades,
+and the field can be retired in either direction.
+
+**How it is checked.** `deploy/scripts/acceptance-restart.sh`, step
+`list-job-states`, reads the list twice on the live hub — with and without the
+switch — and asserts all of it at once: every opted-in row carries both keys,
+`attachedJobLiveUntil` is an integer on `live` rows only, every deadline is within
+one `ATTACHED_JOB_STALE_MS` of the `serverTime` in the same body, the un-opted-in
+answer contains neither key, the two answers differ by exactly those two keys per
+row, and the list's word for a named session matches that session's
+`/jobs` `primaryState` (the witness that it is one verdict, not two
+implementations). `deploy/scripts/acceptance-restart.test.sh` keeps a failing fake
+hub for each half: a missing key, a key that leaked into the un-opted-in answer, a
+deadline of the wrong type, a deadline measured on another clock, and a row the
+list and `/jobs` describe differently.
+
+**When the switch goes away.** When no reader of a session list is left without
+the field. Web (`useSessions`, `bootstrap`) and iOS (`SessionListStore`) already
+send `jobStates=true`; Android draws its list rows without it and asks
+`GET /api/sessions/:id/jobs` for the word when it needs it, so Android is the
+client that keeps the old shape alive. Once it reads `attachedJobState` off its
+list rows (or stops needing the word there), and one release cycle has passed with
+the hub accepting both shapes: make the field unconditional, delete the query
+parameter and the `wantsJobStates` gate (`hub/src/web/listJobState.ts`), and keep
+the field in the ETag source (a verdict that flips with no other row change must
+still move the `ETag`, or a revalidating client is handed the old answer forever).
+Deleting the gate also deletes `jobStateFields`' `{}` branch: the acceptance step
+above then reports the un-opted-in answer as the same one, and its own
+"no key without the switch" assertion retires with it.
 
 ### Sessions — lifecycle
 
@@ -133,7 +171,7 @@ Source: `hub/src/web/routes/sessions.ts`; request schemas in `shared/src/apiType
 | `POST /api/sessions/:id/force-stop` | `{kill?: boolean}` | `{ok: true, outcome, pausedTasks}` — for a session an abort did not stop or cannot reach; takes an offline session. `outcome`: `'already-idle'` (it was not running) · `'aborted'` (one more Abort did it; the process is still there) · `'killed'` (the Runner ended the process — only with `kill: true`, a Runner-started session, and a Runner of the session's own namespace; the transcript stays, the session is offline until its next message) · `'detached'` (the hub could not end it and only marked the session stopped; the turn is stopped again when the session reports running). `pausedTasks`: how many scheduled tasks were paused because their prompt was still waiting. 409 `opencode_rewind_pending` while an OpenCode rewind is unresolved |
 | `POST /api/sessions/:id/restart` | `{includeBusy?: boolean, permissionMode?: PermissionMode}` (`SessionRestartRequestSchema`) | `{ok, outcome: 'restarted'\|'skipped'\|'failed', reason?, code?, ms?, beforeHostPid?, afterHostPid?}`. The hub ends the session's process and opens it again in a process of the build its machine's runner starts now — the session keeps its id and its transcript. `skipped` is not a failure: `reason`/`code` name the gate that left it alone (`busy_turn`, `agent_request_pending`, `derived_tool_work`, `session_job_running`, `permission_needed`, `not_dsh`, `not_runner_started`, `pty`, `shared_process`, `no_resume_target`, `archived`, `not_running`, `no_machine`, `machine_offline`, `stop_in_flight`, `history_action_in_flight`, …). `ok` is true only for `restarted`. Status: 409 for a gate that waits on the session (or on its machine's build), 404 `session_not_found`, 429 `restart_too_soon` (one session is restarted at most every 30 s), 502 for `outcome: 'failed'` (`code`: `process_not_ended`, `process_end_refused`, `socket_left`, `mark_not_written`, `session_not_resumed`, `restart_in_flight_failed`), 503 `restart_disabled` (`HAPI_SESSION_RESTART=off`) or `machine_offline`, 400 `invalid_permission_mode`. A restart is a 90-second budget per session: clients exempt it from their own timeouts |
 | `POST /api/sessions/:id/archive` | `{}` | `{ok: true}` or `{ok: true, alreadyArchived: true}`; 409 for a plain inactive session; unconfirmed Runner cleanup returns 409 `archive-cleanup-unconfirmed` or 503 `archive-cleanup-unavailable` / `archive-cleanup-timeout` |
-| `DELETE /api/sessions/:id` | — | `{ok: true}`; 409 while active (archive first) |
+| `DELETE /api/sessions/:id` | — | `{ok: true}`. A refusal is 409 with the `code` that says which: `{code: 'session_active', error}` while the session is active (archive first), and `{code: 'attached_job_running', job, error}` while a **live** attached job holds it — a `running` row whose heartbeat stopped does not hold it and is cascaded. `job` may be absent: the same code answers the race where the job stopped between the guard's read and the delete, so read the code, not the row. Neither refusal carries `canClearStale` — the row each names is live by the read that produced it, so the flag could only ever have said `false` (2026-12-11 audit, B); *does this session have a leftover?* is `primaryState` from `GET /api/sessions/:id/jobs`. A 409 from the active race carries `{error}` alone. See [Session jobs](#session-jobs) |
 | `PATCH /api/sessions/:id` | `{name?, titleLocked?}` (at least one; name: 1–255 chars; lock: boolean) | `{ok: true}` (rename) |
 | `PATCH /api/sessions/:id/summary` | `{text, titleLocked?}` (text: 1–255 chars; lock: boolean) | `{ok: true}` |
 | `PUT /api/sessions/:id/pin` | `{mode: 'none'\|'project'\|'global'}` | `{ok: true}` |

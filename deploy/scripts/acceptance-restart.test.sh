@@ -12,6 +12,13 @@
 # repeated call keeps answering). Every call it serves is appended to a `calls` file, so a scenario can also assert
 # what was *not* sent — that a refused option never reaches the hub.
 #
+# CI: yes — `.github/workflows/test.yml`, job `core`, step "Deploy acceptance
+# script self-test (fake hub, offline)" (`timeout-minutes: 10`). It lives in that
+# job rather than a new one because it needs `bash` and `python3` only, and that
+# job already runs on every push and pull request (no `paths:` filter, it is the
+# required check), so a change here or in `acceptance-restart.sh` is covered with
+# no path entry to drift out of date.
+#
 # Run: bash deploy/scripts/acceptance-restart.test.sh        (exit 0 = every scenario held)
 set -uo pipefail
 
@@ -81,6 +88,7 @@ new_case() {
     : > "$CALLS"
     fixture_health
     fixture_page
+    fixture_list
     fixture_plan
     fixture_current_before_after '{"current":null}' '{"current":null}'
 }
@@ -145,6 +153,64 @@ fixture_restart_ok() {
     fixture GET_api_sessions_s1 200 '{"session":{"id":"s1","active":true}}'
 }
 
+# ---- the list, twice --------------------------------------------------------------------------------------------
+#
+# `GET /api/sessions` and `GET /api/sessions?jobStates=true` on the same hub one request apart: the same two rows,
+# and the opted-in answer two keys wider. Row s1 is a record whose supervisor stopped (the shape `fixture_jobs`
+# reports as `primaryState: 'stale'`), row s2 is a job that is still reporting, with its deadline 10 minutes after
+# the `serverTime` of the answer — inside the 15-minute window, so a deadline that disagrees with the clock beside
+# it is not swept up by the bound being generous.
+LIST_SERVER_TIME=1700000000000
+LIST_ROW_S1='"id":"s1","updatedAt":1,"attachedJob":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"attachedJobUpdatedAt":3'
+LIST_ROW_S2='"id":"s2","updatedAt":2,"attachedJob":{"key":"sync","label":"Sync","status":"running","heartbeatAt":1699999700000,"latestRunningHeartbeatAt":1699999700000,"startedAt":5,"updatedAt":6},"attachedJobUpdatedAt":4'
+LIST_S1_VERDICT='"attachedJobState":"stale","attachedJobLiveUntil":null'
+LIST_S2_VERDICT='"attachedJobState":"live","attachedJobLiveUntil":1700000600000'
+
+fixture_list() { # the two answers a correct hub gives
+    fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
+}
+
+# A hub that honours the opt-in on every row but forgets the deadline on the one row that needs it: `stale` and
+# `none` are dead ends, `live` is the only word that expires, and without the instant it expires at a cached row
+# reads as work for as long as the client keeps it.
+fixture_list_without_deadline() {
+    fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\"}],\"serverTime\":$LIST_SERVER_TIME}"
+}
+
+# A hub that grew the field and dropped the switch: the un-opted-in answer a shipped client reads now carries two
+# keys it has never been taught. Whether it nulls the row (web), drops the key (the native decoders) or renders
+# something nobody asked for, this is the failure the whole two-phase release exists to prevent.
+fixture_list_leaking_verdict() {
+    fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
+}
+
+# A hub whose deadline is a string: the number is right, its type is not, and every comparison a client makes
+# against it is a comparison against nothing.
+fixture_list_deadline_as_string() {
+    fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\",\"attachedJobLiveUntil\":\"1700000600000\"}],\"serverTime\":$LIST_SERVER_TIME}"
+}
+
+# A hub that measures the deadline on one clock and reports another — here the deadline is a plausible-looking
+# instant from a `now` of its own (a vendored copy, a cached start time). The row is `live`, the number is an
+# integer, and the verdict a client caches would still be wrong for the next two weeks.
+fixture_list_deadline_off_clock() {
+    fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\",\"attachedJobLiveUntil\":1700900000000}],\"serverTime\":$LIST_SERVER_TIME}"
+}
+
+# A hub whose two answers about the same session disagree: the list row says the record is stale, `…/jobs` says
+# the same row is live work. One of them is the answer the delete route will act on, and the client is holding it.
+fixture_list_contradicting_jobs() {
+    fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
+    # Same projection as the list row, so no heartbeat moved between the two reads.
+    fixture GET_api_sessions_s1_jobs 200 "{\"jobs\":[{\"key\":\"import\",\"label\":\"Import\",\"status\":\"running\",\"heartbeatAt\":1,\"startedAt\":1,\"updatedAt\":1}],\"primary\":{\"key\":\"import\",\"label\":\"Import\",\"status\":\"running\",\"heartbeatAt\":1,\"startedAt\":1,\"updatedAt\":1},\"primaryState\":\"live\",\"serverTime\":1700000000000}"
+}
+
 # ---- running ----------------------------------------------------------------------------------------------------
 
 run_script() { # extra args... -> sets OUTPUT and RC
@@ -199,11 +265,12 @@ run_script --token t --expect-version v-test-stack --session s1 --restart-sessio
 expect_rc 0
 expect_in_output "PASS  health" "health passes"
 expect_in_output "PASS  page" "the served bundle is this build"
+expect_in_output "PASS  list-job-states" "the list's verdict is gated, coherent and on the hub's clock"
 expect_in_output "PASS  plan-dry-run" "the plan adds up"
 expect_in_output "PASS  dry-run-starts" "a dry run started nothing"
 expect_in_output "PASS  session-jobs" "the meters answer"
 expect_in_output "PASS  restart-session" "one session restarted and came back"
-expect_in_output "RESULT pass=6 fail=0 skip=0" "the summary counts 6 passes"
+expect_in_output "RESULT pass=7 fail=0 skip=0" "the summary counts 7 passes"
 # The dry run is a POST; the only other write is the single restart that was asked for by name.
 if [ "$(grep -c 'POST /api/maintenance/sessions/restart-all' "$CALLS")" = "1" ] \
     && [ "$(grep -c 'POST /api/sessions/s1/restart' "$CALLS")" = "1" ]; then
@@ -283,7 +350,7 @@ expect_rc 1
 # running row is work or a leftover — which is the whole bug. Not a PASS, not a SKIP.
 expect_in_output "FAIL  session-jobs" "a missing primaryState fails the step"
 expect_in_output "no primaryState" "the reason names the missing field"
-expect_in_output "RESULT pass=3 fail=1 skip=2" "one failure, and the steps after it were not guessed"
+expect_in_output "RESULT pass=4 fail=1 skip=2" "one failure, and the steps after it were not guessed"
 
 echo "scenario: primaryState with a value no client knows"
 new_case
@@ -312,14 +379,70 @@ expect_rc 1
 # removes. Absent is a FAIL, not a SKIP (2026-12-11 audit, C).
 expect_in_output "FAIL  session-jobs" "a missing serverTime fails the step"
 expect_in_output "no serverTime" "the reason names the missing clock"
-expect_in_output "RESULT pass=3 fail=1 skip=2" "one failure, and the steps after it were not guessed"
+expect_in_output "RESULT pass=4 fail=1 skip=2" "one failure, and the steps after it were not guessed"
+
+echo "scenario: a list that always carries the verdict, switch or no switch"
+new_case
+fixture_list_leaking_verdict
+run_script --token t --no-web
+expect_rc 1
+# This is the promise the whole two-phase release stands on: a request that did not ask for the
+# verdict reads byte-for-byte what it read before the field existed, so a hub can be upgraded
+# before the clients that read it. A hub that adds it anyway changes the answer under every one
+# of them — shipped, un-upgraded, and each with its own idea of what an unexpected key means.
+expect_in_output "FAIL  list-job-states" "a list that grew the keys for everyone fails the step"
+expect_in_output "without jobStates=true still reads attachedJobState" "the reason names the key and the promise it broke"
+
+echo "scenario: an opted-in row that is live and names no deadline"
+new_case
+fixture_list_without_deadline
+run_script --token t --no-web
+expect_rc 1
+# `live` is the only word that expires, so it is the only one that needs an instant to expire at.
+# Without it a row sitting in a cached list reads as work in progress for as long as the client
+# keeps it — the never-ending meter this field was added to end.
+expect_in_output "FAIL  list-job-states" "a live row with no deadline fails the step"
+expect_in_output "no attachedJobLiveUntil" "the reason names the missing key"
+expect_in_output "never expires" "the reason says what a missing deadline costs"
+
+echo "scenario: a deadline that is a string"
+new_case
+fixture_list_deadline_as_string
+run_script --token t --no-web
+expect_rc 1
+# The number is right and the type is not: every client compares it to a clock, and a comparison
+# against a string is a comparison against nothing — `live` that never flips, or a row that flips
+# on the first read.
+expect_in_output "FAIL  list-job-states" "a deadline of the wrong type fails the step"
+expect_in_output "not integer epoch milliseconds" "the reason says what it read and what it wanted"
+
+echo "scenario: a deadline measured on a clock the answer does not report"
+new_case
+fixture_list_deadline_off_clock
+run_script --token t --no-web
+expect_rc 1
+# Same field, same type, plausible number — and two days of clock apart from the `serverTime` in
+# the same body. A deadline is only readable against the clock it was measured on; the two have to
+# be the same clock, and this asserts that they are rather than that each looks reasonable alone.
+expect_in_output "FAIL  list-job-states" "a deadline off the hub's clock fails the step"
+expect_in_output "not the same clock" "the reason names the two clocks"
+
+echo "scenario: the list and /jobs disagree about the same row"
+new_case
+fixture_list_contradicting_jobs
+run_script --token t --no-web --session s1
+expect_rc 1
+# One session, two answers. The projection is byte-identical in both, so no heartbeat moved between
+# the reads: this is not a verdict aging, it is a second implementation.
+expect_in_output "FAIL  list-job-states" "two answers about one row fail the step"
+expect_in_output "the same verdict, answered two ways" "the reason says what disagrees"
 
 echo "scenario: the build is not the one that was asked for"
 new_case
 run_script --token t --expect-version v-other
 expect_rc 1
 expect_in_output "FAIL  health" "a version mismatch fails"
-expect_in_output "RESULT pass=3 fail=1 skip=2" "one failure, and nothing after it was guessed"
+expect_in_output "RESULT pass=4 fail=1 skip=2" "one failure, and nothing after it was guessed"
 
 echo "scenario: the plan's counts do not add up"
 new_case
@@ -391,9 +514,10 @@ new_case
 run_script
 expect_rc 0
 expect_in_output "PASS  health" "health needs no token"
+expect_in_output "SKIP  list-job-states" "the list step says what it is missing"
 expect_in_output "SKIP  plan-dry-run" "the plan step says what it is missing"
 expect_in_output "SKIP  restart-session" "so does the restart"
-expect_in_output "RESULT pass=2 fail=0 skip=4" "two public steps, four skips"
+expect_in_output "RESULT pass=2 fail=0 skip=5" "two public steps, five skips"
 if grep -q '/api/' "$CALLS"; then
     fail "/api was called without a token: $(tr '\n' ';' < "$CALLS")"
 else

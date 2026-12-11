@@ -7,10 +7,19 @@
 # implementations of the same predicate: TypeScript `shared/src/sessionJobs.ts`
 # (via `bun test`, `shared/src/sessionJobs.fixtures.test.ts`) and Swift
 # `HapiProtocol.AttachedJob` (via `SessionJobLivenessFixtureTests.swift`). This
-# script is the Swift half's runnable form: `swift test` cannot run in this repo
-# (Command Line Tools ships no `swift-testing` module; `xcodebuild` is blocked on
-# an unaccepted Xcode licence), so the same verifier is compiled with `swiftc`
-# against the real `HapiProtocol` sources and executed.
+# script is the Swift half's runnable form: `swift test` cannot run on a Mac
+# whose toolchain is Command Line Tools only (no `swift-testing` module, and
+# `xcodebuild` is blocked on an unaccepted Xcode licence), so the same verifier
+# is compiled with `swiftc` against the real `HapiProtocol` sources and executed.
+#
+# CI: yes — `.github/workflows/ios.yml`, job `package-tests` (runner `xcode-27`,
+# after `swift test`, as its own serial step with `timeout-minutes: 10`). It is
+# wired there rather than left local because it needs nothing a runner lacks: a
+# `swiftc` from the installed toolchain and the package sources in the checkout,
+# no simulator, no hub, no network. The "cannot run here" note above is about a
+# Mac with Command Line Tools only, not about CI — the runner has a full
+# toolchain, and this harness fails the same way it does locally (exit 1, one
+# line per disagreement).
 #
 # Exit 0 = both ports agree on every case in the file. Exit 1 = they do not (or
 # the file is unreadable), with one line per disagreement.

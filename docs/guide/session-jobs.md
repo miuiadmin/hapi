@@ -394,10 +394,46 @@ that held it; clients read the refusal and ignore it.
 `POST …/clear-stale` is the only route that removes a stale record, and only while the row still
 matches what the operator confirmed (`409 job_changed`).
 
-The primary running job is also enriched onto `GET /api/sessions` as `attachedJob` and pushed on
-`session-updated` SSE patches. That projection carries `latestRunningHeartbeatAt` (the newest
-heartbeat across the session's running jobs), so a session with one reporting job reads as live
-even when the projected row is an old one.
+### The verdict on a list row
+
+A session **list** answers the same question without a call per session — if it asks for it. With
+`?jobStates=true`, every row of `GET /api/sessions` (and of `GET /api/sessions/content-search`, and
+of the `/api/bootstrap` seed, which carries the same rows) gets two keys beside `attachedJob`:
+
+| Key | Meaning |
+|-----|---------|
+| `attachedJobState` | `'live'` · `'stale'` · `'none'` — the word `primaryState` above uses, about **that row's own** `attachedJob` |
+| `attachedJobLiveUntil` | hub-clock epoch ms after which `live` stops being true; `null` unless `live` |
+
+Same rules as above, one level up:
+
+- Age it against the `serverTime` in the same response, never the device clock. A `live` row holds
+  until that clock passes `attachedJobLiveUntil`, and then the row *is* `stale` — no refetch, and no
+  local recomputation of the 15-minute window (a device a few minutes off used to age a live meter
+  into a zombie).
+- `stale` and `none` never come back on their own. A supervisor that returns writes its row, and the
+  patch that replaces `attachedJob` replaces this verdict with it — a held verdict describes the
+  projection it arrived with, so drop it when that projection is replaced.
+- A row that carries no verdict (a hub older than the switch, an offline cache from one, a row whose
+  job was just replaced by an SSE patch) is answered by `attachedJobPrimaryState` /
+  `isAttachedJobLive` from `@hapi/protocol` — the predicate the hub itself used. A second *caller*,
+  never a second opinion.
+
+The switch is an opt-in for one reason: a request that does not send `jobStates=true` gets
+byte-for-byte the answer it got before this field existed. The field cannot ride inside
+`attachedJob` (the web allow-lists that object's keys, and one unknown key makes the whole
+projection `null` — the meter then stops updating, silently; the native decoders would drop a key
+they do not know, so the verdict would not arrive there either) and cannot ride at the top level of
+a `session-updated` patch (every client's patch schema is closed, and a rejected patch makes the
+client refetch the table instead of applying one field). See
+[the client contract → List job verdict](../api/client-contract/rest.md#list-job-verdict) for the
+full rules, the acceptance checks that hold the hub to them, and the conditions under which the
+switch is deleted.
+
+The primary running job is also enriched onto `GET /api/sessions` as `attachedJob` (with the
+verdict beside it when the request asked for it) and pushed on `session-updated` SSE patches. That
+projection carries `latestRunningHeartbeatAt` (the newest heartbeat across the session's running
+jobs), so a session with one reporting job reads as live even when the projected row is an old one.
 
 ## Sidebar pin (Settings → Display)
 

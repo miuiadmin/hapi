@@ -10,12 +10,21 @@
 # list lost them on every full event because `upsertSessionSummary` simply did
 # not carry them (2026-12-11 audit, A); this harness pins the iOS half.
 #
-# `swift test` cannot run in this repo (Command Line Tools ships no
-# `swift-testing` module, `xcodebuild` is blocked on an unaccepted Xcode
+# `swift test` cannot run on a Mac whose toolchain is Command Line Tools only (no
+# `swift-testing` module, and `xcodebuild` is blocked on an unaccepted Xcode
 # licence), so the *real* `SessionListModel.swift` is compiled above the real
 # `HapiClient` module with `swiftc` and driven through the store's real rebuild
 # paths. Only the HTTP transport is scripted; there is no hub, no network and no
 # disk snapshot.
+#
+# CI: yes — `.github/workflows/ios.yml`, job `package-tests` (runner `xcode-27`,
+# after `swift test`, as its own serial step with `timeout-minutes: 15`). It runs
+# there because the only thing it needs is what that job has already built:
+# `swift build` fills `.build/debug` with the real `HapiProtocol`/`HapiClient`
+# objects and modules, which this harness links instead of rebuilding them, and
+# the run then takes seconds. The "cannot run here" note above is about a Mac
+# with Command Line Tools only, not about CI. It stays a separate step from the
+# fixture harness so a hang names the harness it hung in.
 #
 # Exit 0 = every assertion holds. Exit 1 = one line per disagreement (or the
 # harness did not compile / the package did not build).

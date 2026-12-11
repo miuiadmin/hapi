@@ -7,19 +7,23 @@ on:
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
-            # The session-job liveness conformance file: the Swift port
+            # The session-job liveness conformance pair: the Swift port
             # (`HapiProtocol.AttachedJob`) and its TS twin (`shared/src/sessionJobs.ts`)
-            # read the same JSON, so a change to it alone must re-run the package tests.
+            # answer to the same JSON, so a change to either side alone must re-run
+            # the package tests *and* both harnesses below.
             - 'shared/src/sessionJobs.fixtures.json'
+            - 'shared/src/sessionJobs.ts'
             - '.github/workflows/ios.yml'
     pull_request:
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
-            # The session-job liveness conformance file: the Swift port
+            # The session-job liveness conformance pair: the Swift port
             # (`HapiProtocol.AttachedJob`) and its TS twin (`shared/src/sessionJobs.ts`)
-            # read the same JSON, so a change to it alone must re-run the package tests.
+            # answer to the same JSON, so a change to either side alone must re-run
+            # the package tests *and* both harnesses below.
             - 'shared/src/sessionJobs.fixtures.json'
+            - 'shared/src/sessionJobs.ts'
             - '.github/workflows/ios.yml'
 
 concurrency:
@@ -30,6 +34,7 @@ jobs:
     # Xcode 27.1+ is required: the app uses iOS 27.1 SDK APIs (e.g. UIHingeInteraction).
     package-tests:
         runs-on: xcode-27
+        timeout-minutes: 30
         steps:
             - uses: actions/checkout@v4
             - name: Show toolchain versions
@@ -38,6 +43,21 @@ jobs:
                   swift --version
             - name: Run HapiKit package tests
               run: swift test --package-path ios/Packages/HapiKit
+            # The two session-job harnesses. They exist because `swift test` is not
+            # the only way a machine can be short of a test framework, and because
+            # each pins a rule the package tests assert only through a fixture:
+            # the fixture pair (Swift `AttachedJob` vs `shared/src/sessionJobs.ts`)
+            # and the list's `?jobStates=true` carry/age rules (real
+            # `SessionListModel`, scripted transport). Both are serial steps in this
+            # one job — nothing here starts a hub, a simulator or a service — so they
+            # run after the build they reuse and are bounded individually; a hang
+            # names itself instead of holding the job to its 30-minute cap.
+            - name: Session-job liveness conformance (Swift port vs shared fixture)
+              timeout-minutes: 10
+              run: bash ios/scripts/session-jobs-fixture.sh
+            - name: Session list job verdict (real store, scripted transport)
+              timeout-minutes: 15
+              run: bash ios/scripts/session-list-job-states.sh
 
     ios-simulator:
         runs-on: xcode-27
@@ -130,13 +150,16 @@ jobs:
             - name: Verify localization catalog was not rewritten
               run: git diff --exit-code -- ios/Hapi/Resources/Localizable.xcstrings
 
-    # Preserve the existing check name and require both platform jobs to pass.
+    # Preserve the existing check name and require every job above it to pass —
+    # the package tests (which now own the two session-job harnesses) as well as
+    # both platform builds. Without `package-tests` in `needs`, a red harness
+    # would only be visible as a separate failing check.
     app-build:
-        needs: [ios-simulator, mac-catalyst]
+        needs: [package-tests, ios-simulator, mac-catalyst]
         if: ${{ always() }}
         runs-on: ubuntu-latest
         steps:
-            - name: Require both platform jobs to succeed
+            - name: Require the package tests and both platform jobs to succeed
               env:
                   PLATFORM_JOBS: ${{ toJSON(needs) }}
               run: |

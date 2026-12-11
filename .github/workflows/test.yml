@@ -71,6 +71,18 @@ jobs:
             - run: bun run test:hub
             - run: bun run test:shared
             - run: bun run test:relay
+            # `deploy/scripts/acceptance-restart.test.sh` is the self-test for the
+            # live acceptance run: a fake `curl` on PATH plus a fixture directory, so
+            # it needs no hub, no token and no network — `python3` and `bash` only.
+            # It has to gate here rather than live on one laptop: the acceptance
+            # script is what says a deployed build is good, and a step of it that
+            # cannot fail (or a `--dry-run` that starts a run) is a green build
+            # nobody earned (2026-12-11 audit, C). This workflow has no `paths:`
+            # filter on purpose — it is the required check — so the deploy scripts
+            # and everything else they read are covered without an entry there.
+            - name: Deploy acceptance script self-test (fake hub, offline)
+              timeout-minutes: 10
+              run: bash deploy/scripts/acceptance-restart.test.sh
 
     # Keep the required check name used by auto-merge. A skipped check may
     # count as passing, so run the gate even if a dependency did not succeed.

@@ -8,6 +8,10 @@
 #
 #   health             the build answers, and it is the build you think it is
 #   page               the page served with it carries the one status column (and the toasts inside it)
+#   list-job-states    the list carries the hub's job verdict only for clients that ask for it: every row of
+#                      an opted-in answer has one, its deadline is an integer on the hub's own clock that
+#                      agrees with `primaryState`, and an answer that did not ask carries neither key — so a hub
+#                      can be upgraded before the clients that read it, and their answer does not move
 #   plan-dry-run       the batch plan is answerable, its counts add up, and it says what it would do
 #   dry-run-starts     a dry run starts nothing — the run of the moment is the one it was before
 #   session-jobs       one session's job meters answer in the shape the page reads — `jobs` a list,
@@ -290,6 +294,209 @@ step_page() {
     fail "page" "no served bundle carries both status-stack and toast-container${lastPath:+ (last read: $lastPath)} — the page is an older build"
 }
 
+# The window `attachedJobLiveUntil` is computed with lives in `shared/src/sessionJobs.ts`
+# (`ATTACHED_JOB_STALE_MS`). It is used here as a *bound*, never to recompute the verdict: a live row's deadline
+# is its newest heartbeat plus that window, and the `serverTime` in the same body sits at most one window before
+# it. A deadline outside [0, window] of the `serverTime` beside it was measured on another clock — or in another
+# unit, seconds where milliseconds were meant — which is the whole reason `serverTime` is in the answer. Keep the
+# two in step if the window ever moves.
+readonly JOB_STALE_MS=900000
+
+# The list's opt-in verdict, both halves of it, in one read of both answers:
+#
+#   1. every row of `?jobStates=true` carries `attachedJobState` (live|stale|none) and an `attachedJobLiveUntil`
+#      that only a `live` row may have — as an integer, and on the clock the same body reports as `serverTime`;
+#   2. a request that did **not** send the switch carries neither key, in any byte — so a hub can be upgraded
+#      ahead of the clients that read it, which is the whole point of gating the field;
+#   3. the two answers differ by exactly those two keys, so the switch gates the field and nothing else.
+#
+# Prints one line and exits 0, or prints the reason and exits 4 (3 for a body that is not JSON). `jobsbody` is the
+# answer of `GET /sessions/:id/jobs` for `sessionid` when this run has one, else `-`: the list's word for that row
+# and that route's `primaryState` are one verdict, and a body that says two things is what this series is about.
+check_list() { # plainbody optedbody jobsbody-or-dash sessionid -> one line, exit 0 / 3 / 4
+    python3 - "$JOB_STALE_MS" "$1" "$2" "$3" "$4" <<'PYLIST'
+import json
+import sys
+
+window = int(sys.argv[1])
+plain_path, opted_path, jobs_path, session_id = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+KEYS = ("attachedJobState", "attachedJobLiveUntil")
+VOCAB = ("live", "stale", "none")
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def load(path, what):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception as exc:  # noqa: BLE001 - the reason is the whole message
+        sys.exit(f"{what} is not JSON: {exc}")
+
+
+def projection(job):
+    """The row's identity: the same tuple in both answers means no heartbeat moved between them."""
+    if job is None:
+        return None
+    return tuple(job.get(field) for field in ("key", "startedAt", "heartbeatAt", "runId"))
+
+
+# The bytes, not the parse: "no row gained a key" is weaker than "the answer is the one it was".
+plain_text = open(plain_path, encoding="utf-8").read()
+plain = load(plain_path, "GET /sessions")
+opted = load(opted_path, "GET /sessions?jobStates=true")
+for body, what in ((plain, "GET /sessions"), (opted, "GET /sessions?jobStates=true")):
+    if not isinstance(body.get("sessions"), list):
+        sys.exit(f"{what} answers no sessions list")
+
+# (2) Nothing was asked for, so nothing new may be there — not on a row, not anywhere.
+for key in KEYS:
+    if key in plain_text:
+        sys.exit(
+            f"a request without jobStates=true still reads {key}: the switch no longer gates the field, so a "
+            "client that has not been taught it gets an answer that changed under it"
+        )
+
+plain_rows = plain["sessions"]
+opted_rows = opted["sessions"]
+
+# (1) The word on every row, and a deadline only where the word can expire.
+server_time = opted.get("serverTime")
+if not is_int(server_time):
+    sys.exit(
+        "the opted-in answer carries no serverTime (integer hub epoch ms) — the deadlines it just sent have no "
+        "clock to be read on, so every client would age them against its own"
+    )
+
+counts = {word: 0 for word in VOCAB}
+widest = None
+for index, row in enumerate(opted_rows):
+    name = row.get("id") or f"row #{index}"
+    job = row.get("attachedJob")
+    state = row.get("attachedJobState", "<missing>")
+    if state == "<missing>":
+        sys.exit(
+            f"{name} carries no attachedJobState — the opt-in was accepted and then not honoured, which is "
+            "worse than not offering it"
+        )
+    if state not in VOCAB:
+        sys.exit(f"{name} has attachedJobState={state!r}, not one of live|stale|none")
+    # The verdict is about this row's own projection; one computed off another row is not this row's answer.
+    if job is None or job.get("status") != "running":
+        if state != "none":
+            sys.exit(f"{name} has attachedJobState={state!r} with no running row in attachedJob")
+    elif state == "none":
+        sys.exit(f"{name} has attachedJobState='none' beside a running attachedJob")
+    counts[state] += 1
+    if "attachedJobLiveUntil" not in row:
+        sys.exit(
+            f"{name} carries no attachedJobLiveUntil — a `live` verdict with no deadline never expires, so a "
+            "row sitting in a client's cache reads as work forever"
+        )
+    until = row["attachedJobLiveUntil"]
+    if state != "live":
+        if until is not None:
+            sys.exit(f"{name} is {state} yet names attachedJobLiveUntil={until!r}: only a live verdict has one")
+        continue
+    if not is_int(until):
+        sys.exit(f"{name} is live with attachedJobLiveUntil={until!r}, which is not integer epoch milliseconds")
+    # (3) One clock: this deadline and this `serverTime` came out of the same instant.
+    delta = until - server_time
+    if delta < 0 or delta > window:
+        sys.exit(
+            f"{name} is live until {until} against serverTime {server_time} ({delta} ms apart, window {window}) "
+            "— the deadline and the clock it is read on are not the same clock"
+        )
+    widest = delta if widest is None else max(widest, delta)
+
+# (3, continued) The switch gates those two keys and nothing else: same rows, same fields.
+plain_by_id = {row.get("id"): row for row in plain_rows}
+opted_by_id = {row.get("id"): row for row in opted_rows}
+moved = len(set(plain_by_id) ^ set(opted_by_id))
+for key in set(plain_by_id) & set(opted_by_id):
+    gained = sorted(set(opted_by_id[key]) - set(plain_by_id[key]))
+    lost = sorted(set(plain_by_id[key]) - set(opted_by_id[key]))
+    if gained != sorted(KEYS):
+        sys.exit(f"{key} gained {gained} from jobStates=true, not exactly {list(KEYS)}")
+    if lost:
+        sys.exit(f"{key} lost {lost} when the verdict was asked for")
+
+notes = []
+if moved:
+    notes.append(f"{moved} session(s) appeared or left between the two reads, so the rows were matched by id")
+
+if session_id and jobs_path != "-":
+    jobs = load(jobs_path, f"GET /sessions/{session_id}/jobs")
+    state = jobs.get("primaryState")
+    row = opted_by_id.get(session_id)
+    if state not in VOCAB:
+        notes.append(f"/jobs answered no primaryState for {session_id}, so the two were not compared")
+    elif row is None:
+        notes.append(f"{session_id} is not in the list this hub returned")
+    elif row.get("attachedJobState") != state:
+        # A verdict is about an instant. Two instants are allowed to differ when the row moved between the two
+        # reads (a supervisor heartbeating is the row moving), or when the first read's deadline passed before
+        # the second: both are the clock doing its job, and both are visible from here.
+        if projection(row.get("attachedJob")) != projection(jobs.get("primary")):
+            notes.append(f"{session_id} was written between the two reads, so its verdict was not compared")
+        elif (
+            row.get("attachedJobState") == "live"
+            and is_int(row.get("attachedJobLiveUntil"))
+            and is_int(jobs.get("serverTime"))
+            and jobs["serverTime"] > row["attachedJobLiveUntil"]
+        ):
+            notes.append(f"{session_id} went live→stale between the two reads, as its deadline said it would")
+        else:
+            sys.exit(
+                f"{session_id} is {row.get('attachedJobState')!r} on its list row and {state!r} at "
+                "/sessions/:id/jobs — the same verdict, answered two ways"
+            )
+
+tail = f"; {counts['live']} live / {counts['stale']} stale / {counts['none']} none"
+if widest is not None:
+    tail += f"; widest until-serverTime {widest}ms of {window}"
+if notes:
+    tail += "; " + "; ".join(notes)
+print(f"{len(opted_rows)} row(s), 2 keys added to each, no key added without the switch{tail}")
+PYLIST
+}
+
+step_list_job_states() {
+    local plain="$WORK/list.json" opted="$WORK/list-optin.json" jobs="$WORK/list-jobs.json"
+    local code detail jobsPath="-" jobsSession=""
+
+    if ! needs_token; then
+        skip "list-job-states" "no --token: the list's verdict is behind /api"
+        return
+    fi
+    code="$(request GET /api/sessions "$plain")"
+    if [ "$code" != "200" ]; then
+        fail "list-job-states" "GET /sessions answered $code: $(why "$code" "$plain")"
+        return
+    fi
+    code="$(request GET '/api/sessions?jobStates=true' "$opted")"
+    if [ "$code" != "200" ]; then
+        fail "list-job-states" "GET /sessions?jobStates=true answered $code: $(why "$code" "$opted")"
+        return
+    fi
+    # The cross-check needs the per-session route for the one session this run named. Its own step owns the
+    # failure when that route does not answer; here the comparison is simply not made.
+    if [ -n "$SESSION" ]; then
+        code="$(request GET "/api/sessions/$SESSION/jobs" "$jobs")"
+        if [ "$code" = "200" ]; then
+            jobsPath="$jobs"
+            jobsSession="$SESSION"
+        fi
+    fi
+    if detail="$(check_list "$plain" "$opted" "$jobsPath" "$jobsSession")"; then
+        pass "list-job-states" "$detail"
+    else
+        fail "list-job-states" "$detail"
+    fi
+}
+
 # The run of the moment, as the page asks for it on open. Prints "<code> <runId or empty>".
 read_current() { # outfile
     local body="$1" code run
@@ -473,6 +680,7 @@ step_restart_session() {
 printf 'acceptance-restart: %s build=%s\n' "$URL" "${EXPECT_VERSION:-<whatever it says>}"
 step_health
 if [ "$CHECK_WEB" = "1" ]; then step_page; else skip "page" "--no-web"; fi
+step_list_job_states
 step_plan_dry_run
 step_session_jobs
 step_restart_session

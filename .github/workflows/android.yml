@@ -7,11 +7,19 @@ on:
         paths:
             - 'android/**'
             - 'shared/fixtures/**'
+            # The session-job liveness conformance file. `SessionJobLivenessFixtureTest`
+            # (core:protocol) reads it beside the TS module that owns it, so a change to
+            # the file — or to the TS predicate it is written against — must re-run the
+            # protocol tests that compare the Kotlin port with it.
+            - 'shared/src/sessionJobs.fixtures.json'
+            - 'shared/src/sessionJobs.ts'
             - '.github/workflows/android.yml'
     pull_request:
         paths:
             - 'android/**'
             - 'shared/fixtures/**'
+            - 'shared/src/sessionJobs.fixtures.json'
+            - 'shared/src/sessionJobs.ts'
             - '.github/workflows/android.yml'
 
 permissions:
