@@ -1,4 +1,5 @@
 import type { AgentState, AttachedJob, ExternalRef, Metadata, Session, TodoItem, WorktreeMetadata } from './schemas'
+import type { AttachedJobPrimaryState } from './sessionJobs'
 import type { SessionReadState } from './sessionReadState'
 import type { ConversationHistoryCapabilities } from './conversationHistory'
 import { isKnownFlavor } from './flavors'
@@ -142,6 +143,26 @@ export type SessionSummary = {
     attachedJob: AttachedJob | null
     /** Watermark for versioned `attachedJob` SSE patches (dual EventSource race). */
     attachedJobUpdatedAt: number
+    /**
+     * Opt-in list verdict (`?jobStates=true`): what `attachedJobPrimaryState`
+     * says about this row — the same word `GET /sessions/:id/jobs` sends as
+     * `primaryState` and the hub itself refuses a delete on.
+     *
+     * Absent unless the request asked for it, because an un-upgraded parser must
+     * see exactly the bytes it saw before. It is *not* a field of `attachedJob`:
+     * that object is parsed strictly, so a semantic key inside it would make a
+     * shipped client drop the projection (and its row's meter) silently. Kept
+     * out of the `session-updated` patch for the same reason — a list row's
+     * verdict is only ever answered by a list read.
+     */
+    attachedJobState?: AttachedJobPrimaryState
+    /**
+     * Hub-clock ms after which a `live` `attachedJobState` stops being true
+     * (`attachedJobLiveUntil`). `null` for `stale`/`none`. Lets a cached row age
+     * the hub's answer on the hub's clock instead of re-deriving liveness with
+     * its own clock.
+     */
+    attachedJobLiveUntil?: number | null
     model: string | null
     modelReasoningEffort?: string | null
     effort: string | null

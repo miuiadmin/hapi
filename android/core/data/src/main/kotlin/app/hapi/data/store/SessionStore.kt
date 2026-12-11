@@ -9,6 +9,7 @@ import app.hapi.protocol.patch.applySessionDetailPatch
 import app.hapi.protocol.wire.GithubPrExternalRef
 import app.hapi.protocol.wire.HapiJson
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.AttachedJobPrimaryState
 import app.hapi.protocol.wire.MetadataSummary
 import app.hapi.protocol.wire.ReopenSessionResponse
 import app.hapi.protocol.wire.Session
@@ -128,18 +129,20 @@ interface SessionListStore {
 
     /**
      * `DELETE /sessions/:id`, optimistic removal; 409 while active (restore +
-     * rethrow). With [clearAttachedJobs] the attached job records that have
-     * **stopped reporting** are cleared first (tiann/hapi#1404): a `running`
-     * row whose heartbeat is older than [AttachedJob.STALE_AFTER_MS] is a
-     * leftover, and its erase names the generation the client saw
-     * (`?expectedRunId=`). A meter that is still reporting is live work and is
-     * never pre-cleared — the hub answers the session's DELETE with 409
-     * `attached_job_running`, which restores the row and reaches the dialog as
-     * a refusal that names the job (web `deleteSession(sessionId)` without
-     * `clearAttachedJobs`, 2026-12-11 audit). A job that vanished between list
-     * and delete (404) already reached the goal state; any other failure of the
-     * clearing — including a row that reported again (409) — aborts before the
-     * session delete is attempted.
+     * rethrow). With [clearAttachedJobs] the attached job records the hub calls
+     * leftovers are cleared first (tiann/hapi#1404): `GET /sessions/:id/jobs`
+     * says `primaryState = stale`, so every `running` row it lists stopped
+     * reporting, and each erase names the generation the client saw
+     * (`?expectedRunId=`). The verdict is the hub's, never this client's
+     * arithmetic over a heartbeat and the phone's clock (2026-12-11 audit, C).
+     * A meter that is still reporting is live work and is never pre-cleared —
+     * the hub answers the session's DELETE with 409 `attached_job_running`,
+     * which restores the row and reaches the dialog as a refusal that names the
+     * job (web `deleteSession(sessionId)` without `clearAttachedJobs`,
+     * 2026-12-11 audit). A job that vanished between list and delete (404)
+     * already reached the goal state; any other failure of the clearing —
+     * including a row that reported again (409) — aborts before the session
+     * delete is attempted.
      */
     suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean)
 
@@ -638,26 +641,40 @@ class SessionStore(
     }
 
     /**
-     * List the session's attached jobs and delete the records that stopped
-     * reporting (web `clearStaleAttachedJobs`; tiann/hapi#1404, 2026-12-11
-     * audit). Only a `running` row past [AttachedJob.STALE_AFTER_MS] is a
-     * leftover this client may erase; a row that still reports is live work and
-     * is **never** named here — the hub's 409 says so instead, and nothing of
-     * its heartbeat, terminal PATCH or `wakeOnTerminal` is lost. Terminal jobs
-     * are left alone (the hub only blocks on running ones).
+     * List the session's attached jobs and delete the records the hub said are
+     * leftovers (web `clearStaleAttachedJobs`; tiann/hapi#1404, 2026-12-11
+     * audit).
+     *
+     * The judgement is the hub's `primaryState`, not this client's arithmetic
+     * (`SessionJobsResponse.primaryVerdict`): `stale` is the only verdict that
+     * licenses an erase, and it is a statement about the session — the
+     * projection carries the newest running heartbeat across all its running
+     * rows, so `live` means at least one still reports and **nothing** here is
+     * erased (the hub's 409 names that job instead, and nothing of its
+     * heartbeat, terminal PATCH or `wakeOnTerminal` is lost). Terminal jobs are
+     * left alone too (the hub only blocks on running ones).
+     *
+     * No age is computed here at all: the verdict is the hub's, and the clock
+     * sample its answer carries (`serverTime`) is fed to the app's `HubClock`,
+     * so every age the UI shows of these rows is the hub's too. The old reading
+     * — heartbeat against the phone's clock — erased the very meter the hub was
+     * still writing whenever the device ran 20 minutes fast.
      *
      * Each erase carries the row's `runId` when the hub gave one, so a key
-     * reused by a newer run cannot lose the newer run's record. A job that
-     * vanished between list and delete (404) already reached the goal state;
-     * any other failure — a row that started reporting again (409
-     * `attached_job_running`) included — aborts before the session delete is
-     * attempted, and the caller's dialog says what the hub refused.
+     * reused by a newer run cannot lose the newer run's record — and it is the
+     * hub that refuses (`409 attached_job_running`) when a row started
+     * reporting again after this list. A job that vanished between list and
+     * delete (404) already reached the goal state; any other failure aborts
+     * before the session delete is attempted, and the caller's dialog says what
+     * the hub refused.
      */
     private suspend fun clearStaleAttachedJobs(sessionId: String) {
-        val now = System.currentTimeMillis()
-        val jobs = api.listSessionJobs(sessionId).jobs
-        for (job in jobs) {
-            if (!job.isRunning || !job.isStale(now)) continue
+        val answer = api.listSessionJobs(sessionId)
+        // A hub that said nothing (an earlier build) licenses nothing: the session delete
+        // goes ahead and the hub's own 409 + `canClearStale` hands the clearing to the operator.
+        if (answer.primaryVerdict != AttachedJobPrimaryState.STALE) return
+        for (job in answer.jobs) {
+            if (!job.isRunning) continue
             try {
                 api.deleteSessionJob(sessionId, job.key, job.runId)
             } catch (cancellation: CancellationException) {

@@ -7,7 +7,8 @@ import {
     formatAttachedJobProgress,
     formatCompactElapsed,
     isAttachedJobLive,
-    isAttachedJobStale
+    isAttachedJobStale,
+    sessionJobState,
 } from './attachedJob'
 
 function job(overrides: Partial<AttachedJob> = {}): AttachedJob {
@@ -97,5 +98,60 @@ describe('attachedJob helpers', () => {
                 now
             )
         ).toBe('83% · 3700/4441 · 1h 15m · no heartbeat · 1h 15m')
+    })
+
+    // The list asks the hub for the verdict (`?jobStates=true`); these are the
+    // only two things the browser may do with it: read it, and age it against
+    // the hub's clock. Re-deriving it from a heartbeat is the bug the switch
+    // exists to delete (2026-12-11 audit, A).
+    describe('sessionJobState', () => {
+        const heartbeatAt = 1_000
+
+        it('prefers the hub verdict over the row it came with', () => {
+            // Raw row says "reporting one minute ago", so a local computation
+            // would call this live; the hub says the supervisor is gone.
+            const now = heartbeatAt + 60_000
+            expect(sessionJobState({
+                attachedJob: job({ heartbeatAt }),
+                attachedJobState: 'stale',
+                attachedJobLiveUntil: null
+            }, now)).toBe('stale')
+            // …and the other direction: the hub says live, so no local reading
+            // of an old heartbeat and a skewed laptop clock may override it.
+            expect(sessionJobState({
+                attachedJob: job({ heartbeatAt }),
+                attachedJobState: 'live',
+                attachedJobLiveUntil: heartbeatAt + ATTACHED_JOB_STALE_MS
+            }, now)).toBe('live')
+        })
+
+        it('ages a live verdict to stale at the deadline the hub sent', () => {
+            const liveUntil = heartbeatAt + ATTACHED_JOB_STALE_MS
+            const row = {
+                attachedJob: job({ heartbeatAt }),
+                attachedJobState: 'live' as const,
+                attachedJobLiveUntil: liveUntil
+            }
+            // Exactly at the deadline is still a report — the window is
+            // `now - heartbeatAt > 15min`, the hub's own boundary.
+            expect(sessionJobState(row, liveUntil)).toBe('live')
+            expect(sessionJobState(row, liveUntil + 1)).toBe('stale')
+        })
+
+        it('never un-flips a stale or absent verdict', () => {
+            const now = heartbeatAt + 30 * 24 * 60 * 60_000
+            expect(sessionJobState({ attachedJob: job({ heartbeatAt }), attachedJobState: 'stale', attachedJobLiveUntil: null }, now)).toBe('stale')
+            expect(sessionJobState({ attachedJob: null, attachedJobState: 'none', attachedJobLiveUntil: null }, now)).toBe('none')
+        })
+
+        it('answers from the shared predicate when the row carries no verdict', () => {
+            // Rows patched by SSE after the read, rows restored from an older
+            // hub's offline cache, and hubs older than the switch: the same
+            // predicate the hub computed with, called here instead.
+            const fresh = heartbeatAt + 60_000
+            expect(sessionJobState({ attachedJob: job({ heartbeatAt }) }, fresh)).toBe('live')
+            expect(sessionJobState({ attachedJob: job({ heartbeatAt }) }, heartbeatAt + ATTACHED_JOB_STALE_MS + 1)).toBe('stale')
+            expect(sessionJobState({ attachedJob: null }, fresh)).toBe('none')
+        })
     })
 })

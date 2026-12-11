@@ -195,6 +195,9 @@ export type SessionContentSearchResponse = {
     }>
     /** True when this query may miss content omitted by an indexing optimization. */
     hasPotentiallyIncompleteResults: boolean
+    /** Hub clock, sent only to `?jobStates=true` callers — the clock the rows'
+     *  `attachedJobLiveUntil` is measured on. */
+    serverTime?: number
 }
 export type SessionContentMatchesResponse = {
     matches: SessionContentMatch[]

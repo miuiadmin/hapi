@@ -814,6 +814,15 @@ export function useSSE(options: {
                     ...toSessionSummary(session),
                     attachedJob: existing?.attachedJob ?? null,
                     attachedJobUpdatedAt: existing?.attachedJobUpdatedAt ?? 0,
+                    // The hub's opt-in verdict rides with the projection it
+                    // describes; this row keeps that projection, so it keeps the
+                    // verdict too (absent on rows seeded before the switch).
+                    ...(existing?.attachedJobState !== undefined
+                        ? {
+                            attachedJobState: existing.attachedJobState,
+                            attachedJobLiveUntil: existing.attachedJobLiveUntil ?? null
+                        }
+                        : {}),
                     contentRevision: Math.max(existing?.contentRevision ?? 0, session.contentRevision ?? 0),
                     readState: mergeReadState(existing?.readState, session.readState),
                     lastUserMessageAt: session.lastUserMessageAt === undefined
@@ -911,6 +920,13 @@ export function useSSE(options: {
                 ) {
                     nextSummary.attachedJob = patch.attachedJob.value
                     nextSummary.attachedJobUpdatedAt = patch.attachedJob.version
+                    // The opt-in verdict described the projection this patch
+                    // just replaced. Drop it rather than answer "not busy" about
+                    // a job that just started (or name a clear-stale for one
+                    // that just came alive): the row falls back to the shared
+                    // protocol predicate until the next list read answers again.
+                    delete nextSummary.attachedJobState
+                    delete nextSummary.attachedJobLiveUntil
                 }
 
                 patched = true

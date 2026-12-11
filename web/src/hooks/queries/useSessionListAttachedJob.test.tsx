@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { AttachedJob } from '@hapi/protocol'
 import type { SessionSummary } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
-import { useSessionListAttachedJob } from './useSessionListAttachedJob'
+import { useSessionListAttachedJob, useSessionListJobRow } from './useSessionListAttachedJob'
 
 function summary(id: string, attachedJob: AttachedJob | null): SessionSummary {
     return {
@@ -132,5 +132,50 @@ describe('useSessionListAttachedJob', () => {
         act(() => { client.setQueryData(queryKeys.machines, { machines: [] }) })
 
         expect(result.current).toBe(job)
+    })
+})
+
+describe('useSessionListJobRow', () => {
+    it('reads the hub verdict that came with the row, and drops it when the row moves on', () => {
+        const { client, wrapper } = setup()
+        const job = runningJob('import')
+        const liveUntil = job.heartbeatAt + 15 * 60_000
+        client.setQueryData(queryKeys.sessions, {
+            sessions: [{
+                ...summary('session-A', job),
+                attachedJobState: 'live',
+                attachedJobLiveUntil: liveUntil,
+            }],
+        })
+        const fetchSpy = vi.spyOn(client, 'fetchQuery')
+        const { result } = renderHook(() => useSessionListJobRow('session-A'), { wrapper })
+
+        expect(result.current.attachedJob).toBe(job)
+        expect(result.current.attachedJobState).toBe('live')
+        expect(result.current.attachedJobLiveUntil).toBe(liveUntil)
+        expect(fetchSpy).not.toHaveBeenCalled()
+
+        // An SSE attached-job patch replaces the projection, and useSSE drops the
+        // verdict that described it: the row answers from the shared predicate
+        // until a list read brings a new one. Written the way useSSE writes it.
+        act(() => {
+            client.setQueryData<{ sessions: SessionSummary[] }>(queryKeys.sessions, (previous) => (
+                previous
+                    ? {
+                        sessions: previous.sessions.map((row) => {
+                            if (row.id !== 'session-A') return row
+                            const { attachedJobState: _state, attachedJobLiveUntil: _until, ...rest } = row
+                            return { ...rest, attachedJob: null }
+                        })
+                    }
+                    : previous
+            ))
+        })
+        expect(result.current.attachedJob).toBe(null)
+        expect(result.current.attachedJobState).toBeUndefined()
+
+        // No row at all is "no job", not a crash.
+        act(() => { client.setQueryData(queryKeys.sessions, { sessions: [] }) })
+        expect(result.current.attachedJob).toBe(null)
     })
 })

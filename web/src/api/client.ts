@@ -1136,8 +1136,19 @@ export class ApiClient {
      *  reads them through optional chaining / `?? default` (audited), so the
      *  response still satisfies SessionsResponse. Detail flows must NOT pass
      *  slim; they use getSession() for full metadata. */
-    async getSessions(options?: { view?: 'slim'; signal?: AbortSignal }): Promise<SessionsResponse> {
-        const query = options?.view === 'slim' ? '?view=slim' : ''
+    async getSessions(options?: {
+        view?: 'slim'
+        /** Ask the hub for its job verdict on each row (`attachedJobState` /
+         *  `attachedJobLiveUntil`). Opt-in: a request without it gets exactly
+         *  the JSON older hubs sent, which is what every other client reads. */
+        jobStates?: true
+        signal?: AbortSignal
+    }): Promise<SessionsResponse> {
+        const params = new URLSearchParams()
+        if (options?.view === 'slim') params.set('view', 'slim')
+        if (options?.jobStates) params.set('jobStates', 'true')
+        const search = params.toString()
+        const query = search ? `?${search}` : ''
         const sample = this.hubClock.beginSample()
         const response = await this.request<SessionsResponse>(`/api/sessions${query}`, { signal: options?.signal })
         if (response.serverTime !== undefined) this.hubClock.observe(response.serverTime, sample)
@@ -3179,8 +3190,25 @@ export class ApiClient {
             prChipDisplay: import('@hapi/protocol').PrChipDisplayProfile
         }
         voiceBackend: { backend: string | null; backends: string[] }
+        /** Hub clock, present when the seed asked for job verdicts. */
+        serverTime?: number
     }> {
-        return await this.request('/api/bootstrap', options)
+        const sample = this.hubClock.beginSample()
+        // `jobStates`: seed the first paint with the hub's own busy/clearable
+        // answer (same opt-in as GET /sessions) instead of leaving the list to
+        // derive it until the standalone GET lands.
+        const response = await this.request<{
+            sessions: unknown[]
+            machines: MachinesResponse['machines']
+            features: {
+                githubPrAwareness: { enabled: boolean; source: 'env' | 'file' | 'default' }
+                prChipDisplay: import('@hapi/protocol').PrChipDisplayProfile
+            }
+            voiceBackend: { backend: string | null; backends: string[] }
+            serverTime?: number
+        }>('/api/bootstrap?jobStates=true', options)
+        if (response.serverTime !== undefined) this.hubClock.observe(response.serverTime, sample)
+        return response
     }
 
     async patchFeatures(patch: { githubPrAwareness?: boolean }): Promise<{

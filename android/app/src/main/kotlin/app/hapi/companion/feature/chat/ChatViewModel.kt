@@ -1565,6 +1565,14 @@ class ChatViewModel(
     private val pipelineIntervalMs: Long = PIPELINE_INTERVAL_MS,
     private val draftSaveDebounceMs: Long = DRAFT_SAVE_DEBOUNCE_MS,
     private val now: () -> Long = System::currentTimeMillis,
+    /**
+     * The hub's clock, for ages of the rows the hub wrote (web `useHubClock`). `now` stays the
+     * device's clock because it also stamps local messages and the scheduled-send bookkeeping;
+     * an attached job's heartbeat is the hub's number and must be aged against the hub's
+     * (`docs/api/client-contract/rest.md` — a phone twenty minutes fast read a live meter as a
+     * leftover and deleted it). Defaults to [now] where there is no hub (tests, previews).
+     */
+    private val hubNow: () -> Long = now,
     /** Web `makeClientSideId('local')` twin; injectable for deterministic tests. */
     private val localIdGenerator: () -> String = { "local-${UUID.randomUUID()}" },
     /**
@@ -1689,6 +1697,14 @@ class ChatViewModel(
 
     val botLedgerTicks: StateFlow<Map<String, Long>> =
         botStore?.ledgerTicks ?: MutableStateFlow(emptyMap())
+
+    /**
+     * The instant an attached job's heartbeat may be aged against: the hub's clock (web
+     * `useHubClock`), not the device's. A dialog that asks "is this meter still reporting?"
+     * with the phone's clock disagrees with the row right beside it, which is drawn with the
+     * hub's.
+     */
+    fun hubNowMillis(): Long = hubNow()
 
     fun createBotLedgerViewModel(bot: BotSummary): BotLedgerViewModel? {
         val apiClient = botApi ?: return null

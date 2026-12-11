@@ -1970,10 +1970,11 @@ internal fun SessionActionsDialogs(
         val hasRunningAttachedJob = runningJob?.isRunning == true
         // A minute tick keeps the answer honest: a meter that stops reporting while the prompt is
         // open stops being the job the hub refuses over (and one that starts again becomes it).
-        val jobNowMs by produceState(System.currentTimeMillis()) {
+        // The hub's clock, not the phone's: the row above already says "not reporting" with it.
+        val jobNowMs by produceState(viewModel.hubNowMillis()) {
             while (true) {
                 delay(60_000)
-                value = System.currentTimeMillis()
+                value = viewModel.hubNowMillis()
             }
         }
         val hasLiveAttachedJob = runningJob?.isLiveForSection(jobNowMs) == true

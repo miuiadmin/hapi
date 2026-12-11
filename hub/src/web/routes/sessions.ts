@@ -56,6 +56,7 @@ import { PermissionModeSchema } from '@hapi/protocol/schemas'
 import type { SyncEngine, Session } from '../../sync/syncEngine'
 import { OPENCODE_REWIND_PENDING_MESSAGE, SessionRestartRefused } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
+import { jobStateFields, wantsJobStates } from '../listJobState'
 import { loadScratchlistAttachmentLimitsFromEnv } from '../../config/scratchlistAttachmentLimits'
 import { validateScratchlistAttachmentsForWrite, scratchlistSessionBytesBeforeForPut } from '../../scratchlistAttachments/validate'
 import { TitleSuggestionError } from '../../sync/titleSuggestion'
@@ -318,6 +319,8 @@ export function createSessionsRoutes(
         // fields are omitted (see SessionSummarySlim). Default stays full so
         // existing clients (and detail/prefetch flows) see zero change.
         const slim = c.req.query('view') === 'slim'
+        // Opt-in: rows also carry the hub's own verdict (see `wantsJobStates`).
+        const jobStates = wantsJobStates(c)
 
         let sessionRecords = engine.getSessionsByNamespace(namespace)
             .filter((session) => !activeOnly || session.active)
@@ -343,12 +346,20 @@ export function createSessionsRoutes(
             sessionIds.map((id) => [id, engine.allocateAttachedJobVersion(id)])
         )
         const attachedJobs = engine.getPrimaryAttachedJobsBySessionIds(sessionIds)
+        // One clock for the whole answer: an opted-in row's verdict, the deadline
+        // it expires on and `serverTime` must be measured against the same
+        // instant, or a client comparing them sees a verdict from one moment and
+        // a clock from another (v29.252 fixed exactly this in `/jobs`).
+        const now = Date.now()
         const sessions = sessionRecords.map((session) => {
+            const attachedJob = attachedJobs.get(session.id) ?? null
             const extras = {
-                attachedJob: attachedJobs.get(session.id) ?? null,
+                attachedJob,
                 // Same allocator as SSE emits — equal-ms terminal patches stay applyable.
                 attachedJobUpdatedAt: attachedJobVersions.get(session.id) ?? 0
             }
+            // Empty spread when not opted in: the row's own bytes, unchanged.
+            const verdict = jobStates ? jobStateFields(attachedJob, now) : {}
             const taskSummary = taskSummaries.get(session.id)
             if (slim) {
                 // Scheduled extras keep slim semantics: 0 / null are omitted
@@ -363,7 +374,8 @@ export function createSessionsRoutes(
                     ...(scheduledCount > 0 ? { futureScheduledMessageCount: scheduledCount } : {}),
                     ...(scheduledAt !== null ? { nextScheduledAt: scheduledAt } : {}),
                     ...(activeTaskCount > 0 ? { activeTaskCount } : {}),
-                    ...(nextTaskRunAt !== null ? { nextTaskRunAt } : {})
+                    ...(nextTaskRunAt !== null ? { nextTaskRunAt } : {}),
+                    ...verdict
                 }
             }
             const summary = toSessionSummary(session, extras)
@@ -372,7 +384,8 @@ export function createSessionsRoutes(
                 futureScheduledMessageCount: scheduledCounts.get(session.id) ?? 0,
                 nextScheduledAt: nextScheduledAt.get(session.id) ?? null,
                 activeTaskCount: taskSummary?.activeTaskCount ?? 0,
-                nextTaskRunAt: taskSummary?.nextTaskRunAt ?? null
+                nextTaskRunAt: taskSummary?.nextTaskRunAt ?? null,
+                ...verdict
             }
         })
 
@@ -385,9 +398,12 @@ export function createSessionsRoutes(
                 activeAt: _volatileActiveAt,
                 ...stable
             } = entry as Record<string, unknown>
+            // `attachedJobState` stays in: the verdict flips live→stale with no
+            // other byte of the row moving, and a 304 there would hand a polling
+            // client the old answer for as long as it keeps asking.
             return stable
         })
-        return jsonWithWeakEtag(c, { sessions, serverTime: Date.now() }, { etagSource: etagSessions })
+        return jsonWithWeakEtag(c, { sessions, serverTime: now }, { etagSource: etagSessions })
     })
 
     app.get('/sessions/scratchlist-status', (c) => {
@@ -441,12 +457,18 @@ export function createSessionsRoutes(
             matchedSessionIds.map((id) => [id, engine.allocateAttachedJobVersion(id)])
         )
         const attachedJobs = engine.getPrimaryAttachedJobsBySessionIds(matchedSessionIds)
+        // Same opt-in verdict as GET /sessions: a search result is a session row
+        // and the list renders it exactly like one, so it must not be the one
+        // projection that still leaves the client to work liveness out itself.
+        const jobStates = wantsJobStates(c)
+        const now = Date.now()
         const results = matches
             .flatMap((match) => {
                 const session = sessionsById.get(match.sessionId)
                 if (!session) return []
+                const attachedJob = attachedJobs.get(session.id) ?? null
                 const summary = toSessionSummary(session, {
-                    attachedJob: attachedJobs.get(session.id) ?? null,
+                    attachedJob,
                     attachedJobUpdatedAt: attachedJobVersions.get(session.id) ?? 0
                 })
                 const taskSummary = taskSummaries.get(session.id)
@@ -456,7 +478,8 @@ export function createSessionsRoutes(
                         futureScheduledMessageCount: scheduledCounts.get(session.id) ?? 0,
                         nextScheduledAt: nextScheduledAt.get(session.id) ?? null,
                         activeTaskCount: taskSummary?.activeTaskCount ?? 0,
-                        nextTaskRunAt: taskSummary?.nextTaskRunAt ?? null
+                        nextTaskRunAt: taskSummary?.nextTaskRunAt ?? null,
+                        ...(jobStates ? jobStateFields(attachedJob, now) : {})
                     },
                     match: {
                         messageId: match.messageId,
@@ -469,7 +492,14 @@ export function createSessionsRoutes(
                 }]
             })
 
-        return c.json({ results, hasPotentiallyIncompleteResults })
+        return c.json({
+            results,
+            hasPotentiallyIncompleteResults,
+            // The clock `attachedJobLiveUntil` is measured on. Opted-in only: a
+            // client that did not ask for verdicts has no use for it, and this
+            // response never carried one.
+            ...(jobStates ? { serverTime: now } : {})
+        })
     }
 
     app.get('/sessions/content-search', (c) => {

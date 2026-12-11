@@ -44,8 +44,8 @@ Source: `hub/src/web/routes/sessions.ts`; shapes `SessionSchema` (`shared/src/sc
 
 | Method & path | Request | Response |
 |---|---|---|
-| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt` | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt, activeTaskCount, nextTaskRunAt})[], serverTime: number}` — Hub epoch milliseconds at response time; use this clock to age job heartbeats. — The two task fields are described under [Session tasks](#session-tasks). |
-| `GET /api/sessions/content-search` | Query: `query`, `limit?` (1–100, default 50), repeated `sessionId?` to scope | `SessionContentSearchResponse` `{results: [{session: SessionSummary, match}], hasPotentiallyIncompleteResults}` — message-text search across sessions; each `session` carries the same `futureScheduledMessageCount` / `nextScheduledAt` / `activeTaskCount` / `nextTaskRunAt` as the list rows |
+| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt`, `jobStates?=true` (opt-in: each row also carries `attachedJobState` / `attachedJobLiveUntil`, see [List job verdict](#list-job-verdict)) | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt, activeTaskCount, nextTaskRunAt})[], serverTime: number}` — Hub epoch milliseconds at response time; use this clock to age job heartbeats. — The two task fields are described under [Session tasks](#session-tasks). |
+| `GET /api/sessions/content-search` | Query: `query`, `limit?` (1–100, default 50), repeated `sessionId?` to scope, `jobStates?=true` | `SessionContentSearchResponse` `{results: [{session: SessionSummary, match}], hasPotentiallyIncompleteResults, serverTime?}` — message-text search across sessions; each `session` carries the same `futureScheduledMessageCount` / `nextScheduledAt` / `activeTaskCount` / `nextTaskRunAt` as the list rows, and with `jobStates=true` the same [list job verdict](#list-job-verdict) plus the `serverTime` it was measured on |
 | `POST /api/sessions/content-search` | `{query, limit?, sessionIds?: string[]}` | Same as `GET`; use for long `sessionIds` scopes (`413` above the body limit) |
 | `GET /api/sessions/:id/content-search` | Query: `query`, `limit?` (1–1000) | `SessionContentMatchesResponse` `{matches, total, hasPotentiallyIncompleteResults}` — matches inside one session; empty `query` returns no matches |
 | `PUT /api/sessions/:id/read-state` | `{type: "read", readRevision, expectedVersion}` or `{type: "unread", expectedVersion}` | `{status, contentRevision, readState}`; see [Read state](./read-state.md) |
@@ -69,6 +69,57 @@ the `content-search` routes above. List badges come from
 `SessionSummary.pendingRequestsCount` (authoritative total) and
 `pendingRequests` (capped at 5, oldest-first) — do not derive counts from
 `pendingRequests.length`.
+
+### List job verdict
+
+The opt-in is `?jobStates=true`. `GET /api/sessions` (and `GET /api/sessions/content-search`, and
+`GET /api/bootstrap`, which seeds the same rows) answer the question three
+clients used to compute for themselves — *is this session busy with a background
+job, and can its meter be cleared?* — when the request asks for it.
+
+Two keys, added to **each row**, beside `attachedJob`:
+
+| Field | Meaning |
+|---|---|
+| `attachedJobState` | `'live'` · `'stale'` · `'none'` — exactly the word `GET /api/sessions/:id/jobs` sends as `primaryState`, for that row's own `attachedJob` (`live` = a running row is reporting, the hub answers `409 attached_job_running` to a delete; `stale` = a `running` row whose heartbeat stopped, a record removable with `clear-stale`; `none` = no running row) |
+| `attachedJobLiveUntil` | Hub-clock epoch ms after which a `live` verdict is no longer true (`attachedJobLiveUntil` in `@hapi/protocol`); `null` for `stale` and `none` |
+
+**Rules for clients**
+
+- A row read at `T` says what the hub said at `T`. `live` keeps holding until
+  the hub clock passes `attachedJobLiveUntil`; after that the same row reads
+  `stale` — the row does not need a refetch to flip, and must not be re-derived
+  locally. Compare against the hub clock (`serverTime`, corrected for transit as
+  `HubClock` does), never against the device clock: that is the same mistake
+  `serverTime` exists to prevent on `GET /sessions/:id/jobs`.
+- `stale` and `none` never change back on their own. A supervisor that returns
+  sends a patch, which replaces the row's `attachedJob` — and with it this
+  verdict (see below).
+- A row that carries no `attachedJobState` (older hub, offline cache from one,
+  or a row patched by SSE after the read) may be answered with
+  `attachedJobPrimaryState` / `isAttachedJobLive` from `@hapi/protocol` — the
+  predicate the hub computed with. That is a second caller of the one
+  implementation, never a second implementation.
+- **The verdict never arrives in `attachedJob`, and never at the top level of a
+  `session-updated` patch.** `parseAttachedJob`/`parseSessionPatch` are strict:
+  an unknown key makes a shipped client return `null` for the whole object and
+  stop updating that row's meter, silently. The verdict rides as its own keys on
+  list reads only.
+
+**Compatibility.** A request that does not send `jobStates=true` receives
+byte-for-byte the JSON it received before this field existed — the switch gates
+the spread, so no row of a non-opted-in response gains a key. That is deliberate:
+the clients in the field (iOS, Android, shipped PWAs) parse sessions with their
+own strict decoders, and this is the two-phase release of a semantic field.
+
+**When the switch goes away.** After every client that reads a session list
+sends `jobStates=true` and no deployed client is left parsing the list without
+it — i.e. once the web, Android and iOS clients in the field all read
+`attachedJobState`, and one release cycle has passed with the hub accepting both
+shapes. Then: make the field unconditional, delete the query parameter and the
+`wantsJobStates` gate, and keep the field in the ETag source (a verdict that
+flips with no other row change must still move the `ETag`, or a revalidating
+client is handed the old answer forever).
 
 ### Sessions — lifecycle
 
@@ -427,7 +478,7 @@ used by clients.
 | Work graph | `/api/work-graph/*` (`hub/src/web/routes/workGraph.ts`) | Web-only feature |
 | Web Push | `/api/push/*` (`hub/src/web/routes/push.ts`) | Browser Push API; natives use `/api/devices/register` (Android/iOS push contract) |
 | Hub settings write | `PUT /api/hub-settings` | Owner-only hub administration |
-| Session jobs | `GET /api/sessions/:id/jobs` answers `{jobs, primary, primaryState, serverTime}`. `jobs` is every row, terminal ones included. `primary` is **display only**: the earliest-started `running` row, kept byte-for-byte for clients that render it (tiann/hapi#1404), and it may be a *zombie* whose supervisor stopped reporting — `status: 'running'` alone is not a liveness verdict. `primaryState` is that verdict: `'live'` (the supervisor is still reporting, heartbeat inside `ATTACHED_JOB_STALE_MS` = 15 min), `'stale'` (a `running` row whose heartbeat stopped: a record to remove, not work in progress) or `'none'` (no running row). `serverTime` is the hub's epoch milliseconds at answer time (same field and meaning as `GET /api/sessions`): **a client computing how old a heartbeat is must measure it against `serverTime`, never against its own clock** — a laptop a few minutes off would otherwise age a live meter past `ATTACHED_JOB_STALE_MS` (or the reverse) and reach a different verdict from the `primaryState` in the same body. All three fields are additive and optional; readers that only know `jobs`/`primary` see exactly what they saw before. `PUT`/`PATCH` upsert and advance a row; `POST /api/sessions/:id/jobs/:jobKey/clear-stale` removes one stale record and requires the observed `startedAt`, `heartbeatAt` and, when present, `runId`, answering 409 `job_changed` if any of them moved or the row is still live. `DELETE /api/sessions/:id/jobs/:jobKey` asks the same liveness question the rest of the hub asks: a row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` is **kept** and answered `409 {code: 'attached_job_running', job, canClearStale: false, error}` — the body `DeleteSessionDialog` and the Android dialog already parse — unless the caller says `?confirm=live` (an explicit 'erase this live meter'); the optional `?expectedRunId=` fences a key reused by another generation and answers 409 with a plain `error` when it does not match. A zombie row (heartbeat stopped, `status` still `running`) is removed with the plain `{ok: true}`, as before. `DELETE /api/sessions/:id` answers the same `409 {code: 'attached_job_running', job, canClearStale: false, error}` while a live job holds the session (a zombie row does not hold it and is cascaded); the CLI labels this refusal `attached_job_live`, but the wire code is `attached_job_running` and is not renamed. Every removal writes one `[session-job-audit]` line (user, namespace, route, session, job key, run, `state=live\|stale`, heartbeat age), and repeated refusals of the same row are counted instead of printed. Clients must not sweep live meters before `DELETE /sessions/:id`, and must not treat `primary.status` as the busy answer: call `isAttachedJobLive`/read `primaryState`, and let the delete route answer `409 attached_job_running` | Web job meters and controls; see [Session jobs](../../guide/session-jobs.md) |
+| Session jobs | `GET /api/sessions/:id/jobs` answers `{jobs, primary, primaryState, serverTime}`. `jobs` is every row, terminal ones included. `primary` is **display only**: the earliest-started `running` row, kept byte-for-byte for clients that render it (tiann/hapi#1404), and it may be a *zombie* whose supervisor stopped reporting — `status: 'running'` alone is not a liveness verdict. `primaryState` is that verdict: `'live'` (the supervisor is still reporting, heartbeat inside `ATTACHED_JOB_STALE_MS` = 15 min), `'stale'` (a `running` row whose heartbeat stopped: a record to remove, not work in progress) or `'none'` (no running row). `serverTime` is the hub's epoch milliseconds at answer time (same field and meaning as `GET /api/sessions`): **a client computing how old a heartbeat is must measure it against `serverTime`, never against its own clock** — a laptop a few minutes off would otherwise age a live meter past `ATTACHED_JOB_STALE_MS` (or the reverse) and reach a different verdict from the `primaryState` in the same body. All three fields are additive and optional; readers that only know `jobs`/`primary` see exactly what they saw before. `PUT`/`PATCH` upsert and advance a row; `POST /api/sessions/:id/jobs/:jobKey/clear-stale` removes one stale record and requires the observed `startedAt`, `heartbeatAt` and, when present, `runId`, answering 409 `job_changed` if any of them moved or the row is still live. `DELETE /api/sessions/:id/jobs/:jobKey` asks the same liveness question the rest of the hub asks: a row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` is **kept** and answered `409 {code: 'attached_job_running', job, canClearStale: false, error}` — the body `DeleteSessionDialog` and the Android dialog already parse — unless the caller says `?confirm=live` (an explicit 'erase this live meter'); the optional `?expectedRunId=` fences a key reused by another generation and answers 409 with a plain `error` when it does not match. A zombie row (heartbeat stopped, `status` still `running`) is removed with the plain `{ok: true}`, as before. `DELETE /api/sessions/:id` answers the same `409 {code: 'attached_job_running', job, canClearStale: false, error}` while a live job holds the session (a zombie row does not hold it and is cascaded); the CLI labels this refusal `attached_job_live`, but the wire code is `attached_job_running` and is not renamed. Every removal writes one `[session-job-audit]` line (user, namespace, route, session, job key, run, `state=live\|stale`, heartbeat age), and repeated refusals of the same row are counted instead of printed. Clients must not sweep live meters before `DELETE /sessions/:id`, and must not treat `primary.status` as the busy answer: call `isAttachedJobLive`/read `primaryState`, and let the delete route answer `409 attached_job_running`. A **list** row gets the same word without a per-session call: `GET /api/sessions?jobStates=true` adds `attachedJobState` / `attachedJobLiveUntil` beside `attachedJob` ([List job verdict](#list-job-verdict)) | Web job meters and controls; see [Session jobs](../../guide/session-jobs.md) |
 | Restart all sessions | `POST /api/maintenance/sessions/restart-all` `{machineIds?, sessionIds?, includeBusy?, dryRun?}` (`hub/src/web/routes/maintenance.ts`), `GET /api/maintenance/sessions/restart-all` (the run of the moment, `{current: run\|null}`), `GET …/:runId`, `POST …/:runId/cancel` | Web-only, **owner namespace only** (403 `namespace_forbidden` otherwise). One run per namespace at a time: a second is 409 `run_in_progress` with its `runId`. `dryRun: true` answers `200 {plan, counts}` and starts nothing — `counts` is `{total, queued, skipped, byReason, staleJobs}`, and `queued` is what a run would actually restart. `staleJobs` counts the queued sessions that still carry a `running` `session_jobs` row whose supervisor stopped reporting: nothing is under way for them (that is why they are queued), but a restart does not clear the meter either. A real run answers `202 {runId, status, plan, counts}` and does the restarts in the hub's own process, at most 2 at a time per machine and 3 in the whole run; `:runId` is what a page polls (`state: 'running'\|'done'\|'cancelled'\|'timed_out'`, `{sessionId, machineId, status, reason?, code?, ms?}[]`). `cancel` stops the run from starting anything more — what is in flight is not interrupted — and answers `{cancelling: true}` (409 `run_not_running` for a run that has already ended, 404 `run_not_found`). A run is kept for a while after it ends (20 runs, 30 minutes) and then dropped; `GET …/:runId` for a dropped run answers **`410 Gone`** `{code: 'run_expired', run}` — the run, with its per-session results — and only an id the hub has never heard of is `404 run_not_found`. A page that reads the 404 as "ask again" retries a run that is over; the two are different answers on purpose. 413 `body_too_large`, 503 `restart_disabled`. A session the plan left out is reported as `skipped` with its gate, so the counts always add up to the rows |
 | Telegram | `POST /api/bind` | Telegram Mini App binding only |
 | Web voice | `/api/voice/token`, `/voices`, `/backend`, `/gemini-token`, `/qwen-token`, `/qwen-ws`, `/gemini-ws`, `/transcription/realtime-token`, `/telemetry`, credentials endpoints | Realtime assistant/dictation and provider administration. The web and the Android app use the realtime dictation credential and the assistant proxies; the iOS app records and uploads (standard transcription) and has no voice assistant |

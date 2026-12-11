@@ -130,4 +130,37 @@ class AttachedJobTest {
         assertEquals("12", formatJobQuantity(12.0))
         assertEquals("1.5", formatJobQuantity(1.5))
     }
+
+    @Test
+    fun `the jobs answer carries the hub's verdict and its own clock`() {
+        val response = HapiJson.decodeFromString(
+            SessionJobsResponse.serializer(),
+            """{"jobs":[$jobJson],"primary":$jobJson,"primaryState":"live","serverTime":1700000000000}""",
+        )
+        assertEquals("live", response.primaryState)
+        assertEquals(1_700_000_000_000L, response.serverTime)
+        assertEquals(AttachedJobPrimaryState.LIVE, response.primaryVerdict)
+        // The three words the hub answers with (web `AttachedJobPrimaryState`).
+        assertEquals(AttachedJobPrimaryState.STALE, response.copy(primaryState = "stale").primaryVerdict)
+        assertEquals(AttachedJobPrimaryState.NONE, response.copy(primaryState = "none").primaryVerdict)
+    }
+
+    @Test
+    fun `a jobs answer without a verdict or a clock still decodes, and its silence licenses nothing`() {
+        // A hub of an earlier build sends neither field: the answer must not fail the whole
+        // delete flow, and its silence must not read as "the rows stopped reporting" either.
+        val older = HapiJson.decodeFromString(
+            SessionJobsResponse.serializer(),
+            """{"jobs":[$jobJson],"primary":$jobJson}""",
+        )
+        assertNull(older.primaryState)
+        assertNull(older.serverTime)
+        assertEquals(AttachedJobPrimaryState.NONE, older.primaryVerdict)
+        assertEquals(AttachedJobPrimaryState.NONE, SessionJobsResponse().primaryVerdict)
+
+        // A word this client does not know reads the same way, never as `stale`.
+        assertEquals(AttachedJobPrimaryState.NONE, older.copy(primaryState = "paused").primaryVerdict)
+        assertEquals(AttachedJobPrimaryState.NONE, older.copy(primaryState = "LIVE").primaryVerdict)
+        assertEquals(AttachedJobPrimaryState.NONE, AttachedJobPrimaryState.fromWire(null))
+    }
 }

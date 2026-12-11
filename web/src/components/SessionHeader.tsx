@@ -16,9 +16,9 @@ import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
 import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
 import { RestartSessionDialog } from '@/components/RestartSessionDialog'
 import { useScratchlistCount } from '@/lib/use-scratchlist-count'
-import { useSessionListAttachedJob } from '@/hooks/queries/useSessionListAttachedJob'
+import { useSessionListJobRow } from '@/hooks/queries/useSessionListAttachedJob'
 import { useHubClock } from '@/lib/app-context'
-import { isAttachedJobLive } from '@/lib/attachedJob'
+import { sessionJobState } from '@/lib/attachedJob'
 import { useBotHomeChatGuard } from '@/hooks/queries/useBots'
 import { formatReasoningLabel, getReasoningEffortForFlavor } from '@/lib/codexStatusLabels'
 import { retargetSharePendingTransfer } from '@/lib/sharePendingState'
@@ -380,10 +380,13 @@ export function SessionHeader(props: {
     // live guard (409 `attached_job_running`, `?confirm=live` to override) is the only thing that may
     // end a meter (2026-12-11 audit, A).
     const hubClock = useHubClock()
-    const attachedJob = useSessionListAttachedJob(session.id)
-    // One predicate for "busy": a `running` row whose supervisor still reports.
-    // A zombie record is not work in progress and does not block the delete.
-    const hasRunningAttachedJob = isAttachedJobLive(attachedJob, hubClock?.now() ?? Date.now())
+    const jobRow = useSessionListJobRow(session.id)
+    // "Busy" is the hub's answer, aged on the hub's clock: `live` while the
+    // deadline it sent has not passed, `stale` after (a record nobody names and
+    // nothing blocks), `none` with no running row. The list asks for it
+    // (`?jobStates=true`); a row that predates the switch falls back to the same
+    // predicate the hub used.
+    const hasRunningAttachedJob = sessionJobState(jobRow, hubClock?.now() ?? Date.now()) === 'live'
     // A bot lives in its home chat: archiving or deleting that conversation archives the bot too, and both confirmations say so.
     const botHomeChat = useBotHomeChatGuard(api, session.id)
     const deleteDescription = `${scratchlistCount > 0

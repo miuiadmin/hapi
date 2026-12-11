@@ -102,7 +102,36 @@ data class SessionJobsResponse(
     val jobs: List<AttachedJob> = emptyList(),
     /** The same projection the session row renders; null when no job runs. */
     val primary: AttachedJob? = null,
-)
+    /**
+     * The hub's verdict on that projection (`live|stale|none`, web
+     * `AttachedJobPrimaryState`): the word a client should choose its wording
+     * by instead of recomputing liveness from a heartbeat and its own clock.
+     * Null on hubs of an earlier build — and absent, unknown and `none` all mean
+     * the same thing here (see [primaryVerdict]).
+     */
+    val primaryState: String? = null,
+    /**
+     * The hub's own epoch when it answered: the moment every age about these
+     * rows is measured against. Absent on hubs of an earlier build, where the
+     * caller has nothing better than its own clock.
+     */
+    val serverTime: Long? = null,
+) {
+    /**
+     * The hub's answer, never a recomputation: `LIVE` means the session is busy
+     * (a delete answers `409 attached_job_running`), `STALE` means the running
+     * rows stopped reporting and their records may be cleared, `NONE` means
+     * there is no running row.
+     *
+     * A hub that said nothing — an earlier build, or a value this client does
+     * not know — reads as [AttachedJobPrimaryState.NONE], because silence
+     * licenses no erase: the hub's own 409 still names the job it refuses over,
+     * and its `canClearStale` offers the clearing to the operator. Guessing a
+     * verdict from a heartbeat is what the 2026-12-11 audit removed.
+     */
+    val primaryVerdict: AttachedJobPrimaryState
+        get() = AttachedJobPrimaryState.fromWire(primaryState)
+}
 
 /** `GET /api/machines`. */
 @Serializable

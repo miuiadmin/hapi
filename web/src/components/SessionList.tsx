@@ -37,7 +37,7 @@ import { useFue } from '@/lib/use-fue'
 import { FueCallout, FueDot } from '@/components/Fue'
 import { safeCopyToClipboard } from '@/lib/clipboard'
 import { useHubClock } from '@/lib/app-context'
-import { isAttachedJobLive } from '@/lib/attachedJob'
+import { sessionJobState } from '@/lib/attachedJob'
 
 function PinnedSectionIcon(props: { className?: string }) {
     return (
@@ -2026,9 +2026,12 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     // `attached_job_running`, `?confirm=live` to override) is the only thing that may end a meter, and a sweep here
     // would do it behind the operator.
     const hubClock = useHubClock()
-    // One predicate for "busy": a `running` row whose supervisor still reports.
-    // A zombie record is not work in progress; the hub cascades it on delete.
-    const liveAttachedJob = isAttachedJobLive(session.attachedJob, hubClock?.now() ?? Date.now())
+    // "Busy" is the hub's answer for this row, aged on the hub's clock — the
+    // list reads it with `?jobStates=true` (`attachedJobState`), so the sentence
+    // and the 409 that follows it come from the same verdict instead of from a
+    // second computation here. A zombie record reads `stale`: not work in
+    // progress, and the hub cascades it on delete.
+    const liveAttachedJob = sessionJobState(session, hubClock?.now() ?? Date.now()) === 'live'
     const handleDelete = async () => {
         // The dialog answers a 409 `attached_job_running` by name; a plain
         // `Error` here would hide the job and its `canClearStale`.

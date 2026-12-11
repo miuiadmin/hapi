@@ -2277,6 +2277,8 @@ private class ChatViewModelHolder(
         drafts = hubGraph.chatDrafts,
         scratchlist = hubGraph.scratchlistStore,
         abortedSends = hubGraph.abortedSends,
+        // Ages of the hub's own rows (heartbeats) come from the hub's clock, never the device's.
+        hubNow = hubGraph.hubClock::now,
         sendOutbox = hubGraph.sendOutbox,
         sessionTasks = hubGraph.sessionTasks,
         lifecycleForeground = hubGraph.lifecycleForeground,

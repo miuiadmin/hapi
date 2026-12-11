@@ -1066,13 +1066,16 @@ fun SessionListScreen(
         val summaries by viewModel.sessionSummaries.collectAsState()
         val summary = summaries.firstOrNull { it.id == target.id } ?: target.summary
         // Two questions, two answers (2026-12-11 audit): the copy warns about the job the hub will
-        // refuse over (still reporting, `isLiveForSection`), while the clearing the confirm may ask for touches
-        // only the records that stopped reporting (the store filters again at the moment it clears).
+        // refuse over (still reporting, `isLiveForSection`), while the clearing the confirm may ask
+        // for is the hub's own verdict — `GET /sessions/:id/jobs`'s `primaryState` — read at the
+        // moment it clears, never a local guess about which rows stopped reporting.
         val hasRunningAttachedJob = summary.attachedJob?.isRunning == true
-        val jobNowMs by produceState(System.currentTimeMillis(), target.id) {
+        // The hub's clock, not the phone's (A): this is the answer the copy's "still reporting"
+        // reads, and a laptop 20 minutes fast would name a live meter as a leftover.
+        val jobNowMs by produceState(viewModel.nowMillis(), target.id) {
             while (true) {
                 delay(60_000)
-                value = System.currentTimeMillis()
+                value = viewModel.nowMillis()
             }
         }
         val hasLiveAttachedJob = summary.attachedJob?.isLiveForSection(jobNowMs) == true

@@ -4,6 +4,48 @@ import kotlin.math.roundToInt
 import kotlinx.serialization.Serializable
 
 /**
+ * What a job projection says about the session's work, as the hub words it
+ * (`GET /sessions/:id/jobs`'s `primaryState`, web `AttachedJobPrimaryState`),
+ * so a client can choose words rather than compute liveness itself.
+ *
+ * - [LIVE] — a running job is still reporting: the session is busy and the hub
+ *   answers `409 attached_job_running` to a delete.
+ * - [STALE] — the projection is a `running` row whose supervisor stopped
+ *   reporting: a record that can be removed (`clear-stale`), not work.
+ * - [NONE] — there is no running row at all.
+ */
+enum class AttachedJobPrimaryState(val wire: String) {
+    LIVE("live"),
+    STALE("stale"),
+    NONE("none");
+
+    companion object {
+        /**
+         * The hub's word as a verdict. A value this client does not know reads
+         * [NONE], and so does a hub that sent nothing: neither is a licence to
+         * call a row dead, and the hub's own 409 still names what it refuses.
+         */
+        fun fromWire(raw: String?): AttachedJobPrimaryState =
+            entries.firstOrNull { it.wire == raw } ?: NONE
+    }
+}
+
+/**
+ * The word the hub would send about [job] at [nowMs] (web `attachedJobPrimaryState`,
+ * `shared/src/sessionJobs.ts`): no row or a terminal row is `none`; a row whose section is
+ * still reporting is `live`; anything else still marked `running` is `stale` — a record, not
+ * work. The hub sends this on the wire and clients must not recompute it in place of the
+ * answer; this exists for the cases where there is no answer in hand (a row learned over SSE,
+ * a fixture being checked), and it is pinned to the same golden file as the other two ports
+ * (`SessionJobLivenessFixtureTest`).
+ */
+fun attachedJobPrimaryState(job: AttachedJob?, nowMs: Long): String = when {
+    job == null || !job.isRunning -> AttachedJobPrimaryState.NONE.wire
+    job.isLiveForSection(nowMs) -> AttachedJobPrimaryState.LIVE.wire
+    else -> AttachedJobPrimaryState.STALE.wire
+}
+
+/**
  * Session-attached long-running work (tiann/hapi#1404): the primary job on a
  * [SessionSummary], independent of agent `active` / `thinking` — work that
  * outlives the agent. Mirrors `AttachedJobSchema` (`shared/src/schemas.ts`);

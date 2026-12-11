@@ -1,12 +1,11 @@
 import type { SessionSummary } from '@hapi/protocol'
 
-import { isAttachedJobLive } from './attachedJob'
+import { sessionJobState } from './attachedJob'
 
 /**
  * A running *row* exists, for display: the meter chip and the list lenses keep
  * it visible even after its supervisor stopped reporting. This is not the
- * "busy" answer — that is `isAttachedJobLive`, the one predicate the hub and
- * the delete confirmations share.
+ * "busy" answer — that is `sessionJobState`, the hub's own verdict.
  */
 export function hasRunningAttachedJob(session: SessionSummary): boolean {
     return session.attachedJob?.status === 'running'
@@ -18,9 +17,21 @@ export function hasUnarchivedJob(session: SessionSummary): boolean {
     return session.metadata?.lifecycleState !== 'archived' && hasRunningAttachedJob(session)
 }
 
-/** Work in progress: a running job whose supervisor is still reporting. */
+/**
+ * Work in progress: the hub says `live` (`?jobStates=true`, aged on the hub's
+ * clock). No client-side re-derivation of the window — see `sessionJobState`.
+ */
 export function hasInProgressJobSession(session: SessionSummary, now = Date.now()): boolean {
-    return hasUnarchivedJob(session) && isAttachedJobLive(session.attachedJob, now)
+    return hasUnarchivedJob(session) && sessionJobState(session, now) === 'live'
+}
+
+/**
+ * A meter whose supervisor stopped reporting: a record, not work — the thing
+ * `clear-stale` exists for. Answered by the hub's verdict, so the row that says
+ * "not busy" is the row that says "clearable" instead of each surface choosing.
+ */
+export function hasStaleAttachedJob(session: SessionSummary, now = Date.now()): boolean {
+    return hasRunningAttachedJob(session) && sessionJobState(session, now) === 'stale'
 }
 
 /**

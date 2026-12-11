@@ -517,7 +517,25 @@ export function parseJobArgs(args: string[]): ParsedJobArgs {
     return result
 }
 
-function formatCliJobLine(job: {
+/**
+ * The moment `hapi job list` ages its heartbeats against: the hub's
+ * `serverTime` when the hub named one, else this machine's clock (a hub of an
+ * earlier build). A hub that answered is an authority on how old its own rows
+ * are; the laptop is not — 5 minutes fast turns a row that died 20 minutes ago
+ * into "heartbeat 0s ago", and a live meter into a dead one (2026-12-11 audit, C).
+ */
+export function jobListNowMs(serverTime: number | null | undefined): number {
+    return typeof serverTime === 'number' && Number.isFinite(serverTime) && serverTime > 0
+        ? serverTime
+        : Date.now()
+}
+
+/**
+ * One job row as `hapi job list` prints it, with [nowMs] the moment its ages are
+ * measured from (see [jobListNowMs] — the hub's clock, never the laptop's).
+ * A heartbeat still in the future is clamped to 0s rather than printed negative.
+ */
+export function formatCliJobLine(job: {
     key: string
     label: string
     status: string
@@ -529,8 +547,8 @@ function formatCliJobLine(job: {
     runId?: string
     heartbeatAt: number
     startedAt: number
-}): string {
-    return formatJobLine(job, { includeTiming: true })
+}, nowMs: number): string {
+    return formatJobLine(job, { includeTiming: true, nowMs })
 }
 
 export async function handleJobCommand(args: string[]): Promise<void> {
@@ -557,9 +575,12 @@ export async function handleJobCommand(args: string[]): Promise<void> {
             console.log('(no jobs)')
             return
         }
+        // The hub's clock when it answered, not this machine's: the age of a heartbeat
+        // is arithmetic over one clock, and the hub is the one that owns the rows.
+        const nowMs = jobListNowMs(result.serverTime)
         for (const job of result.jobs) {
             const mark = result.primary?.key === job.key ? '*' : ' '
-            console.log(`${mark} ${formatCliJobLine(job)}`)
+            console.log(`${mark} ${formatCliJobLine(job, nowMs)}`)
         }
         return
     }
@@ -635,7 +656,9 @@ export async function handleJobCommand(args: string[]): Promise<void> {
             }
             throw error
         })
-        console.log(`set ${formatCliJobLine(result.job)}`)
+        // The write's own answer carries no hub clock; the row was just stamped by the hub, so
+        // this line's ages are read against this machine and clamp to 0s on any skew.
+        console.log(`set ${formatCliJobLine(result.job, Date.now())}`)
         if (parsed.force === true) {
             console.error(chalk.yellow('hapi job hint:'), LIVE_WRITE_FORCED_HINT)
         }
@@ -712,7 +735,7 @@ export async function handleJobCommand(args: string[]): Promise<void> {
         }
         throw error
     }
-    console.log(`updated ${formatCliJobLine(result.job)}`)
+    console.log(`updated ${formatCliJobLine(result.job, Date.now())}`)
     if (parsed.force === true) {
         console.error(chalk.yellow('hapi job hint:'), LIVE_WRITE_FORCED_HINT)
     }

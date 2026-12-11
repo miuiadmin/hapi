@@ -1,7 +1,44 @@
-import type { AttachedJob } from '@hapi/protocol'
+import type { AttachedJob, AttachedJobPrimaryState } from '@hapi/protocol'
 
-import { isAttachedJobStale } from '@hapi/protocol'
+import { attachedJobPrimaryState, attachedJobStateHolds, isAttachedJobStale } from '@hapi/protocol'
 export { ATTACHED_JOB_STALE_MS, isAttachedJobLive, isAttachedJobStale } from '@hapi/protocol'
+export type { AttachedJobPrimaryState } from '@hapi/protocol'
+
+/** The row fields the hub's verdict rides on (`?jobStates=true`). */
+export type SessionJobVerdictFields = {
+    attachedJob?: AttachedJob | null
+    attachedJobState?: AttachedJobPrimaryState
+    attachedJobLiveUntil?: number | null
+}
+
+/**
+ * What this row's job is, as of `now` on the **hub's** clock (`serverTime`):
+ * `live` work, a `stale` record that can be cleared, or `none`.
+ *
+ * The list asks the hub for the verdict (`?jobStates=true`) so that "busy?" and
+ * "clearable?" are answered in one place instead of once per client. When the
+ * row carries one, this only ages it — `live` lasts until the deadline the hub
+ * sent, then it is a record; no window, no heartbeat arithmetic, no local clock
+ * (a laptop a few minutes off used to age a live meter into a zombie).
+ *
+ * Without a verdict the row still gets an answer: rows patched by SSE after the
+ * read, rows restored from the offline cache of an older hub, and hubs older
+ * than the switch carry the raw projection only, and `attachedJobPrimaryState`
+ * is the same predicate the hub computed with — the fallback is a second
+ * *caller*, not a second opinion.
+ */
+export function sessionJobState(
+    session: SessionJobVerdictFields,
+    now: number = Date.now()
+): AttachedJobPrimaryState {
+    if (session.attachedJobState !== undefined) {
+        return attachedJobStateHolds(
+            { state: session.attachedJobState, liveUntil: session.attachedJobLiveUntil ?? null },
+            now
+        )
+    }
+    return attachedJobPrimaryState(session.attachedJob, now)
+}
 
 /**
  * Compact lettered elapsed duration for list chrome.

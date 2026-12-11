@@ -358,9 +358,23 @@ async function withAuthedRequest<T>(
     return handle(response, resolved.sessionId)
 }
 
+export type SessionJobList = {
+    sessionId: string
+    jobs: AttachedJob[]
+    primary: AttachedJob | null
+    /**
+     * The hub's own clock when it answered (`GET /sessions/:id/jobs`'s
+     * `serverTime`), or null on a hub of an earlier build. Every age printed
+     * about these rows is measured against *this* reading, never the machine's
+     * clock: a laptop a few minutes fast turned a dead row's heartbeat into
+     * "0s ago" and a live one into "25m ago" (2026-12-11 audit, C).
+     */
+    serverTime: number | null
+}
+
 export async function listSessionJobs(
     options: SessionJobClientOptions
-): Promise<{ sessionId: string; jobs: AttachedJob[]; primary: AttachedJob | null }> {
+): Promise<SessionJobList> {
     return withAuthedRequest(
         options,
         ({ apiUrl, jwt, sessionId, http }) => http.get(`${apiUrl}/api/sessions/${sessionId}/jobs`, {
@@ -372,11 +386,22 @@ export async function listSessionJobs(
             if (response.status < 200 || response.status >= 300) {
                 throw httpStatusError('list jobs', response)
             }
-            const data = response.data as { jobs?: AttachedJob[]; primary?: AttachedJob | null } | undefined
+            const data = response.data as {
+                jobs?: AttachedJob[]
+                primary?: AttachedJob | null
+                serverTime?: unknown
+            } | undefined
             return {
                 sessionId,
                 jobs: Array.isArray(data?.jobs) ? data.jobs : [],
-                primary: data?.primary ?? null
+                primary: data?.primary ?? null,
+                // An epoch is a positive finite instant; anything else is a hub
+                // that named no clock, and the caller falls back for itself.
+                serverTime: typeof data?.serverTime === 'number'
+                    && Number.isFinite(data.serverTime)
+                    && data.serverTime > 0
+                    ? data.serverTime
+                    : null
             }
         }
     )

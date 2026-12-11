@@ -3218,6 +3218,195 @@ describe('sessions routes', () => {
 
 })
 
+/**
+ * `?jobStates=true` — the list's own verdict (2026-12-11 audit, A).
+ *
+ * Three clients derived "busy" from the raw projection, each with its own
+ * window and its own clock; the fix is that the *list* asks the hub, exactly
+ * like `GET /sessions/:id/jobs` already answered. The switch is the two-phase
+ * release: a request that does not pass it must receive the bytes it always
+ * received, because `attachedJob` is parsed strictly downstream and a new key
+ * in the wrong place makes a shipped client drop the row's meter silently.
+ */
+describe('list job verdict opt-in', () => {
+    const STALE_AFTER = 15 * 60 * 1000
+
+    type TestJob = {
+        key: string
+        label: string
+        status: 'running'
+        heartbeatAt: number
+        startedAt: number
+        updatedAt: number
+    }
+
+    function build() {
+        const now = Date.now()
+        const sessions = [
+            createSession({ id: 'live', createdAt: 3 }),
+            createSession({ id: 'zombie', createdAt: 2 }),
+            createSession({ id: 'idle', createdAt: 1 }),
+        ]
+        const jobs = new Map<string, TestJob>([
+            ['live', { key: 'beets', label: 'beets import', status: 'running', heartbeatAt: now - 60_000, startedAt: now - 3 * 60 * 60_000, updatedAt: now - 60_000 }],
+            ['zombie', { key: 'rip', label: 'rip', status: 'running', heartbeatAt: now - 16 * 60_000, startedAt: now - 3 * 60 * 60_000, updatedAt: now - 16 * 60_000 }],
+        ])
+        // Everything the list is allowed to touch, counted: the verdict must ride
+        // the projection the row already carries, not add a lookup per session.
+        const calls = { batch: 0, single: 0, live: 0, list: 0 }
+        const engine = {
+            getSessionsByNamespace: () => sessions,
+            getFutureScheduledMessageCounts: (ids: string[]) => new Map(ids.map((id) => [id, 0])),
+            getNextScheduledAtBySessionIds: () => new Map<string, number>(),
+            getSessionTaskSummaries: () => new Map(),
+            allocateAttachedJobVersion: () => 7,
+            getPrimaryAttachedJobsBySessionIds: (ids: string[]) => {
+                calls.batch += 1
+                return new Map(ids.flatMap((id) => {
+                    const job = jobs.get(id)
+                    return job ? [[id, job] as const] : []
+                }))
+            },
+            resolveAttachedJobSessionId: (id: string) => id,
+            getPrimaryAttachedJob: (id: string) => {
+                calls.single += 1
+                return jobs.get(id) ?? null
+            },
+            getPrimaryLiveAttachedJob: () => {
+                calls.live += 1
+                return null
+            },
+            listSessionJobs: () => {
+                calls.list += 1
+                return []
+            },
+            searchSessionContent: () => [{
+                sessionId: 'live',
+                messageId: 'message-1',
+                role: 'user' as const,
+                seq: 3,
+                createdAt: 123,
+                snippet: 'needle',
+                truncated: false
+            }],
+            hasPotentiallyIncompleteSessionContent: () => false,
+            resolveSessionAccess: (sessionId: string) => {
+                const session = sessions.find((candidate) => candidate.id === sessionId)
+                return session
+                    ? { ok: true as const, sessionId, session }
+                    : { ok: false as const, reason: 'not-found' as const }
+            }
+        } as unknown as Partial<SyncEngine>
+
+        const app = new Hono<WebAppEnv>()
+        app.use('*', async (c, next) => {
+            c.set('namespace', 'default')
+            await next()
+        })
+        app.route('/api', createSessionsRoutes(() => engine as SyncEngine))
+        return { app, calls, jobs, now }
+    }
+
+    type Row = {
+        id: string
+        attachedJob?: unknown
+        attachedJobState?: string
+        attachedJobLiveUntil?: number | null
+    }
+
+    async function listRows(app: Hono<WebAppEnv>, query: string): Promise<{ rows: Row[]; serverTime?: number }> {
+        const response = await app.request(`/api/sessions${query}`)
+        expect(response.status).toBe(200)
+        const body = await response.json() as { sessions: Row[]; serverTime?: number }
+        return { rows: body.sessions, serverTime: body.serverTime }
+    }
+
+    it('adds nothing at all to a request that did not ask, for both projections', async () => {
+        const { app } = build()
+
+        for (const query of ['', '?view=slim']) {
+            const { rows } = await listRows(app, query)
+            expect(rows).toHaveLength(3)
+            for (const row of rows) {
+                expect('attachedJobState' in row).toBe(false)
+                expect('attachedJobLiveUntil' in row).toBe(false)
+            }
+        }
+
+        // The opted-in rows differ from the plain ones by exactly those two
+        // keys: nothing else about the projection moved for anyone.
+        const plain = await listRows(app, '?view=slim')
+        const opted = await listRows(app, '?view=slim&jobStates=true')
+        const stripped = opted.rows.map((row) => {
+            const { attachedJobState: _state, attachedJobLiveUntil: _until, ...rest } = row
+            return rest
+        })
+        expect(stripped).toEqual(plain.rows)
+    })
+
+    it('sends the same word /sessions/:id/jobs sends as primaryState', async () => {
+        const { app } = build()
+        const { rows } = await listRows(app, '?jobStates=true')
+
+        for (const id of ['live', 'zombie', 'idle']) {
+            const jobsResponse = await app.request(`/api/sessions/${id}/jobs`)
+            expect(jobsResponse.status).toBe(200)
+            const jobsBody = await jobsResponse.json() as { primaryState: string }
+            expect(rows.find((row) => row.id === id)?.attachedJobState).toBe(jobsBody.primaryState)
+        }
+        expect(rows.find((row) => row.id === 'live')?.attachedJobState).toBe('live')
+        expect(rows.find((row) => row.id === 'zombie')?.attachedJobState).toBe('stale')
+        expect(rows.find((row) => row.id === 'idle')?.attachedJobState).toBe('none')
+    })
+
+    it('sends the instant a live verdict stops holding, on the response clock', async () => {
+        const { app, jobs } = build()
+        const { rows, serverTime } = await listRows(app, '?jobStates=true')
+        expect(typeof serverTime).toBe('number')
+
+        const live = rows.find((row) => row.id === 'live')
+        expect(live?.attachedJobLiveUntil).toBe((jobs.get('live')!.heartbeatAt) + STALE_AFTER)
+        expect(live?.attachedJobLiveUntil).toBeGreaterThan(serverTime!)
+        // A record and an idle row have nothing to age.
+        expect(rows.find((row) => row.id === 'zombie')?.attachedJobLiveUntil).toBeNull()
+        expect(rows.find((row) => row.id === 'idle')?.attachedJobLiveUntil).toBeNull()
+    })
+
+    it('reads the jobs of a list once per request, never once per session', async () => {
+        const { app, calls } = build()
+        await listRows(app, '?jobStates=true')
+        expect(calls.batch).toBe(1)
+        expect(calls.single).toBe(0)
+        expect(calls.live).toBe(0)
+        expect(calls.list).toBe(0)
+    })
+
+    it('carries the verdict on content-search rows too, only when asked', async () => {
+        const { app, calls } = build()
+
+        const plain = await app.request('/api/sessions/content-search?query=needle')
+        expect(plain.status).toBe(200)
+        const plainBody = await plain.json() as { results: Array<{ session: Row }>; serverTime?: number }
+        expect(plainBody.results).toHaveLength(1)
+        expect('attachedJobState' in plainBody.results[0]!.session).toBe(false)
+        expect('serverTime' in plainBody).toBe(false)
+
+        const opted = await app.request('/api/sessions/content-search?query=needle&jobStates=true')
+        expect(opted.status).toBe(200)
+        const optedBody = await opted.json() as {
+            results: Array<{ session: Row }>
+            serverTime?: number
+        }
+        expect(optedBody.results[0]!.session.attachedJobState).toBe('live')
+        expect(typeof optedBody.serverTime).toBe('number')
+        // Same cost gate as the list: one batched job read per search, no
+        // per-session lookup for the verdict.
+        expect(calls.batch).toBe(2)
+        expect(calls.single).toBe(0)
+        expect(calls.list).toBe(0)
+    })
+})
+
 // Aborting a session whose engine socket is gone or wedged used to escape as a
 // bare 500 (RpcTargetMissingError / the socket.io ack deadline were never
 // mapped). It must fail fast with typed delivery semantics instead.

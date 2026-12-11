@@ -4,6 +4,7 @@ import {
     hasAgentForegroundWork,
     hasInProgressJobSession,
     hasRunningAttachedJob,
+    hasStaleAttachedJob,
     isAgentForegroundThinking,
 } from './sessionInProgress'
 
@@ -89,5 +90,62 @@ describe('sessionInProgress', () => {
             backgroundTaskCount: 2,
             attachedJob: runningJob,
         }))).toBe(true)
+    })
+
+    // "Busy" and "clearable" are the hub's answers (`?jobStates=true`), aged on
+    // the hub's clock. A row carrying them is not re-derived here, in any
+    // direction — that split is what made three clients disagree about one
+    // heartbeat (2026-12-11 audit, A).
+    describe('hub verdict', () => {
+        const now = 10 * 60 * 60 * 1000
+
+        it('takes the verdict that contradicts the local reading', () => {
+            // A heartbeat a minute old would be live by local arithmetic; the
+            // hub knows the supervisor is gone.
+            expect(hasInProgressJobSession(makeSession({
+                attachedJob: { ...runningJob, heartbeatAt: now - 60_000 },
+                attachedJobState: 'stale',
+                attachedJobLiveUntil: null,
+            }), now)).toBe(false)
+            expect(hasStaleAttachedJob(makeSession({
+                attachedJob: { ...runningJob, heartbeatAt: now - 60_000 },
+                attachedJobState: 'stale',
+                attachedJobLiveUntil: null,
+            }), now)).toBe(true)
+        })
+
+        it('keeps a row the hub calls live even when its row heartbeat looks old', () => {
+            const session = makeSession({
+                attachedJob: { ...runningJob, heartbeatAt: 1 },
+                attachedJobState: 'live',
+                attachedJobLiveUntil: now + 60_000,
+            })
+            expect(hasInProgressJobSession(session, now)).toBe(true)
+            expect(hasStaleAttachedJob(session, now)).toBe(false)
+        })
+
+        it('ages the verdict by the deadline, not by the heartbeat', () => {
+            const liveUntil = now + 60_000
+            const stale = makeSession({
+                attachedJob: { ...runningJob, heartbeatAt: now },
+                attachedJobState: 'live',
+                attachedJobLiveUntil: liveUntil,
+            })
+            expect(hasInProgressJobSession(stale, liveUntil)).toBe(true)
+            expect(hasInProgressJobSession(stale, liveUntil + 1)).toBe(false)
+            expect(hasStaleAttachedJob(stale, liveUntil + 1)).toBe(true)
+        })
+
+        it('counts nothing as clearable that is not a running row', () => {
+            expect(hasStaleAttachedJob(makeSession({ attachedJobState: 'none', attachedJobLiveUntil: null }), now)).toBe(false)
+            expect(hasStaleAttachedJob(makeSession({ attachedJob: { ...runningJob, status: 'completed' } }), now)).toBe(false)
+            // An archived row keeps its meter but is not work in progress.
+            expect(hasInProgressJobSession(makeSession({
+                attachedJob: { ...runningJob, heartbeatAt: now - 60_000 },
+                attachedJobState: 'live',
+                attachedJobLiveUntil: now + 60_000,
+                metadata: { path: '/p', lifecycleState: 'archived' },
+            }), now)).toBe(false)
+        })
     })
 })

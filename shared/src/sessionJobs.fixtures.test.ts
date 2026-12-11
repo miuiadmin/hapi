@@ -75,7 +75,7 @@ describe('session-job liveness fixture (shared/src/sessionJobs.fixtures.json)', 
 
     it('covers the cases that separate the two readings', () => {
         // Named so the file cannot silently lose the boundary cases that made
-        // the two implementations disagree in the first place.
+        // the implementations disagree in the first place.
         const names = new Set(fixture.cases.map((c) => c.name))
         for (const required of [
             'exactly-fifteen-minutes-is-still-a-report',

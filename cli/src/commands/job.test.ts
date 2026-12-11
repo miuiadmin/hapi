@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { formatJobLine, jobCommand, parseJobArgs } from '@/commands/job'
+import { formatCliJobLine, formatJobLine, jobCommand, jobListNowMs, parseJobArgs } from '@/commands/job'
 import {
     SessionJobError,
     SESSION_JOB_GATE,
@@ -479,5 +479,71 @@ describe('formatJobLine terminal sanitization', () => {
         expect(line).toContain('runId run-id')
         expect(line).not.toMatch(/http:\/\/evil/)
         expect(line).not.toMatch(/QUFB/)
+    })
+})
+
+describe('hapi job list clock (2026-12-11 audit, C)', () => {
+    const hubNow = 1_700_000_000_000
+    /** A row whose last heartbeat was [agoMs] before the hub's answer. */
+    const job = (agoMs: number) => ({
+        key: 'beets',
+        label: 'beets import',
+        status: 'running',
+        heartbeatAt: hubNow - agoMs,
+        startedAt: hubNow - agoMs - 60_000
+    })
+
+    it('ages a heartbeat on the hub clock, not on a laptop that runs fast', () => {
+        // The laptop is 5 minutes ahead of the hub: measured against its own clock, a row that
+        // died 20 minutes ago would print "heartbeat 0s ago" (clamped out of the future).
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(hubNow + 5 * 60_000)
+        try {
+            const line = formatCliJobLine(job(20 * 60_000), jobListNowMs(hubNow))
+            expect(line).toContain('heartbeat 1200s ago')
+            expect(line).not.toContain('heartbeat 0s ago')
+        } finally {
+            clock.mockRestore()
+        }
+    })
+
+    it('does the same for a laptop that runs slow: a dead row never reads as fresh', () => {
+        // 20 minutes behind: measured against its own clock a heartbeat 16 minutes old (outside
+        // the window) sits in the future and prints "0s ago" — the row looks alive forever.
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(hubNow - 20 * 60_000)
+        try {
+            const line = formatCliJobLine(job(16 * 60_000), jobListNowMs(hubNow))
+            expect(line).toContain('heartbeat 960s ago')
+            expect(line).not.toContain('heartbeat 0s ago')
+        } finally {
+            clock.mockRestore()
+        }
+    })
+
+    it('falls back to this machine when the hub named no clock', () => {
+        const deviceNow = hubNow
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(deviceNow)
+        try {
+            // A hub of an earlier build sends no `serverTime`: there is nothing to prefer.
+            expect(jobListNowMs(null)).toBe(deviceNow)
+            expect(jobListNowMs(undefined)).toBe(deviceNow)
+            expect(formatCliJobLine(job(60_000), jobListNowMs(null))).toContain('heartbeat 60s ago')
+        } finally {
+            clock.mockRestore()
+        }
+    })
+
+    it('refuses a `serverTime` that is not an instant', () => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(hubNow)
+        try {
+            expect(jobListNowMs(0)).toBe(hubNow)
+            expect(jobListNowMs(Number.NaN)).toBe(hubNow)
+            expect(jobListNowMs(Number.POSITIVE_INFINITY)).toBe(hubNow)
+        } finally {
+            clock.mockRestore()
+        }
+    })
+
+    it('keeps a heartbeat in the future at 0s rather than printing a negative age', () => {
+        expect(formatCliJobLine(job(-30_000), hubNow)).toContain('heartbeat 0s ago')
     })
 })

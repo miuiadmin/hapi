@@ -1084,9 +1084,24 @@ class HapiApi internal constructor(
      * unless the caller names the record it is erasing.
      */
 
-    /** `GET /api/sessions/:id/jobs` — every job of the session plus the row's primary. */
-    suspend fun listSessionJobs(sessionId: String): SessionJobsResponse =
-        request("GET", url("api", "sessions", sessionId, "jobs").build())
+    /**
+     * `GET /api/sessions/:id/jobs` — every job of the session plus the row's primary.
+     *
+     * The answer carries the hub's `primaryState` (the liveness verdict this client
+     * must not recompute) and its `serverTime`, which is a clock sample exactly as
+     * `GET /api/sessions`' is (web `ApiClient.listSessionJobs`'s `primaryState`): the
+     * reservation is taken before the request so an answer that took a while is still
+     * placed correctly, and a phone whose wall clock is off ages these rows against the
+     * hub's clock, not its own.
+     */
+    suspend fun listSessionJobs(sessionId: String): SessionJobsResponse {
+        val reservation = hubClock?.beginSample()
+        val response: SessionJobsResponse =
+            request("GET", url("api", "sessions", sessionId, "jobs").build())
+        val serverTime = response.serverTime
+        if (serverTime != null && reservation != null) hubClock.observe(serverTime, reservation)
+        return response
+    }
 
     /**
      * `DELETE /api/sessions/:id/jobs/:jobKey` — `{ok:true}`; 404 when the job

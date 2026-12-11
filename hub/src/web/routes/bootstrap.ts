@@ -7,6 +7,7 @@ import { loadPrChipDisplayProfile } from '../../config/prChipDisplay'
 import { readTelemetryLevelState } from '../../config/telemetryLevel'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
+import { jobStateFields, wantsJobStates } from '../listJobState'
 import { requireSyncEngine } from './guards'
 
 /**
@@ -24,6 +25,10 @@ import { requireSyncEngine } from './guards'
  * The session list is the slim projection (same as
  * GET /api/sessions?view=slim) — the list surface never reads the omitted
  * detail fields, and detail/prefetch flows keep using the full endpoint.
+ *
+ * It takes the same `?jobStates=true` switch as the standalone list, for the
+ * same reason and with the same bytes: a client that seeds its first paint here
+ * must not be the one surface still deriving job liveness itself.
  */
 export function createBootstrapRoutes(getSyncEngine: () => SyncEngine | null): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
@@ -52,9 +57,15 @@ export function createBootstrapRoutes(getSyncEngine: () => SyncEngine | null): H
         const taskSummaries = engine.getSessionTaskSummaries(sessionIds)
         const attachedJobVersions = new Map(sessionIds.map((id) => [id, engine.allocateAttachedJobVersion(id)]))
         const attachedJobs = engine.getPrimaryAttachedJobsBySessionIds(sessionIds)
+        // Same opt-in verdict as the standalone list it seeds: a cold start that
+        // seeded rows without it would leave the first paint re-deriving
+        // liveness until the GET lands — the very split this switch removes.
+        const jobStates = wantsJobStates(c)
+        const now = Date.now()
         const sessions = sessionRecords.map((session) => {
+            const attachedJob = attachedJobs.get(session.id) ?? null
             const extras = {
-                attachedJob: attachedJobs.get(session.id) ?? null,
+                attachedJob,
                 attachedJobUpdatedAt: attachedJobVersions.get(session.id) ?? 0
             }
             const scheduledCount = scheduledCounts.get(session.id) ?? 0
@@ -66,7 +77,8 @@ export function createBootstrapRoutes(getSyncEngine: () => SyncEngine | null): H
                 ...(scheduledCount > 0 ? { futureScheduledMessageCount: scheduledCount } : {}),
                 ...(scheduledAt !== null ? { nextScheduledAt: scheduledAt } : {}),
                 ...(activeTaskCount > 0 ? { activeTaskCount } : {}),
-                ...(nextTaskRunAt !== null ? { nextTaskRunAt } : {})
+                ...(nextTaskRunAt !== null ? { nextTaskRunAt } : {}),
+                ...(jobStates ? jobStateFields(attachedJob, now) : {})
             }
         })
 
@@ -123,7 +135,16 @@ export function createBootstrapRoutes(getSyncEngine: () => SyncEngine | null): H
             backends: listConfiguredVoiceBackends(voiceEnv)
         }
 
-        return c.json({ sessions, machines, features, voiceBackend })
+        return c.json({
+            sessions,
+            machines,
+            features,
+            voiceBackend,
+            // The clock the seeded rows' `attachedJobLiveUntil` is measured on,
+            // sent only to callers that asked for verdicts. Without it the first
+            // paint has no hub clock to age a `live` row with.
+            ...(jobStates ? { serverTime: now } : {})
+        })
     })
 
     return app

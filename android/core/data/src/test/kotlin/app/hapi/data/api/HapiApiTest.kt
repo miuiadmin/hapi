@@ -1,10 +1,12 @@
 package app.hapi.data.api
 
 import app.hapi.data.HubSession
+import app.hapi.data.clock.HubClock
 import app.hapi.data.auth.HubCredentials
 import app.hapi.data.auth.InMemoryCredentialStore
 import app.hapi.data.fakeJwt
 import app.hapi.protocol.wire.ApprovePermissionRequest
+import app.hapi.protocol.wire.AttachedJobPrimaryState
 import app.hapi.protocol.wire.GithubPrAwarenessFeature
 import app.hapi.protocol.wire.UpdateFeaturesRequest
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
@@ -314,6 +316,43 @@ class HapiApiTest {
         val request = server.takeRequest()
         assertEquals("GET", request.method)
         assertEquals("/api/sessions/s1/jobs", request.path)
+    }
+
+    @Test
+    fun `the jobs answer feeds the hub clock, so a phone 20 minutes fast still ages rows on hub time`() = runBlocking {
+        val hubNow = 1_700_000_000_000L
+        // The phone's wall clock runs 20 minutes AHEAD of the hub's: every age read off it is
+        // wrong, and a heartbeat 5 minutes old would look 25 minutes old (2026-12-11 audit, C).
+        val wall = hubNow + 20 * 60_000L
+        val clock = HubClock(wallMs = { wall }, monotonicMs = { 0L })
+        val api = HapiApi(baseUrl = server.url("/"), client = OkHttpClient(), hubClock = clock)
+        val job = """{"key":"import","label":"Import","status":"running","heartbeatAt":${hubNow - 5 * 60_000L},"startedAt":${hubNow - 60 * 60_000L},"updatedAt":${hubNow - 5 * 60_000L}}"""
+        server.enqueue(ok("""{"jobs":[$job],"primary":$job,"primaryState":"live","serverTime":$hubNow}"""))
+
+        val response = api.listSessionJobs("s1")
+
+        assertEquals(AttachedJobPrimaryState.LIVE, response.primaryVerdict)
+        assertEquals(hubNow, response.serverTime)
+        assertTrue(clock.hasSample, "the answer's serverTime is a clock sample, as GET /sessions' is")
+        assertEquals(hubNow, clock.now(), "the hub's own epoch — not the phone's 20 minutes later")
+        assertEquals("/api/sessions/s1/jobs", server.takeRequest().path)
+    }
+
+    @Test
+    fun `a jobs answer without serverTime leaves the clock on its fallback`() = runBlocking {
+        val hubNow = 1_700_000_000_000L
+        val wall = hubNow + 20 * 60_000L
+        val clock = HubClock(wallMs = { wall }, monotonicMs = { 0L })
+        val api = HapiApi(baseUrl = server.url("/"), client = OkHttpClient(), hubClock = clock)
+        // An earlier hub names no clock at all: nothing is observed, nothing is invented.
+        server.enqueue(ok("""{"jobs":[],"primary":null}"""))
+
+        val response = api.listSessionJobs("s1")
+
+        assertNull(response.serverTime)
+        assertEquals(AttachedJobPrimaryState.NONE, response.primaryVerdict)
+        assertFalse(clock.hasSample)
+        assertEquals(wall, clock.now(), "no sample: the monotonic wall fallback, announced as such")
     }
 
     @Test
