@@ -3231,6 +3231,16 @@ describe('sessions routes', () => {
 describe('list job verdict opt-in', () => {
     const STALE_AFTER = 15 * 60 * 1000
 
+    /**
+     * A JSON body with the two gated keys removed, re-serialized through the
+     * same parse/stringify on both sides so the comparison is about keys,
+     * their order and their values — not about formatting.
+     */
+    function stripVerdictKeys(body: string): string {
+        return JSON.stringify(JSON.parse(body), (key, value) =>
+            key === 'attachedJobState' || key === 'attachedJobLiveUntil' ? undefined : value)
+    }
+
     type TestJob = {
         key: string
         label: string
@@ -3322,26 +3332,46 @@ describe('list job verdict opt-in', () => {
     }
 
     it('adds nothing at all to a request that did not ask, for both projections', async () => {
-        const { app } = build()
+        // Freeze the hub clock: the claim is not "deep-equal" but "the same
+        // document plus two keys", so `serverTime` must not move between the
+        // two reads either.
+        const realNow = Date.now
+        Date.now = () => 1_700_000_000_000
+        try {
+            const { app } = build()
 
-        for (const query of ['', '?view=slim']) {
-            const { rows } = await listRows(app, query)
-            expect(rows).toHaveLength(3)
-            for (const row of rows) {
-                expect('attachedJobState' in row).toBe(false)
-                expect('attachedJobLiveUntil' in row).toBe(false)
+            for (const query of ['', '?view=slim']) {
+                const { rows } = await listRows(app, query)
+                expect(rows).toHaveLength(3)
+                for (const row of rows) {
+                    expect('attachedJobState' in row).toBe(false)
+                    expect('attachedJobLiveUntil' in row).toBe(false)
+                }
             }
-        }
 
-        // The opted-in rows differ from the plain ones by exactly those two
-        // keys: nothing else about the projection moved for anyone.
-        const plain = await listRows(app, '?view=slim')
-        const opted = await listRows(app, '?view=slim&jobStates=true')
-        const stripped = opted.rows.map((row) => {
-            const { attachedJobState: _state, attachedJobLiveUntil: _until, ...rest } = row
-            return rest
-        })
-        expect(stripped).toEqual(plain.rows)
+            // The opted-in answer and the plain one are the same bytes with
+            // those two keys removed from each row — same keys, same order,
+            // same values. That is what "a request that did not ask gets what it
+            // got before" has to mean for a client that diffs or hashes a body,
+            // and a deep-equal comparison would not catch a reordered key.
+            const plainText = await (await app.request('/api/sessions')).text()
+            const optedText = await (await app.request('/api/sessions?jobStates=true')).text()
+            expect(plainText).not.toContain('attachedJobState')
+            expect(plainText).not.toContain('attachedJobLiveUntil')
+            expect(stripVerdictKeys(optedText)).toBe(stripVerdictKeys(plainText))
+
+            // The opted-in rows differ from the plain ones by exactly those two
+            // keys: nothing else about the projection moved for anyone.
+            const plain = await listRows(app, '?view=slim')
+            const opted = await listRows(app, '?view=slim&jobStates=true')
+            const stripped = opted.rows.map((row) => {
+                const { attachedJobState: _state, attachedJobLiveUntil: _until, ...rest } = row
+                return rest
+            })
+            expect(stripped).toEqual(plain.rows)
+        } finally {
+            Date.now = realNow
+        }
     })
 
     it('sends the same word /sessions/:id/jobs sends as primaryState', async () => {
@@ -3381,28 +3411,34 @@ describe('list job verdict opt-in', () => {
         expect(calls.list).toBe(0)
     })
 
-    it('carries the verdict on content-search rows too, only when asked', async () => {
+    it('leaves content-search alone: no verdict, no clock, and the old switch changes nothing', async () => {
         const { app, calls } = build()
 
+        // The switch never had a reader on this route (web's content-search
+        // calls carry query/limit/sessionIds only, iOS has no content search,
+        // Android asks `GET /sessions/:id/jobs`), so it was removed rather than
+        // kept warm — and a request that still sends it is answered with the
+        // route's one answer. Pinned here so a later "let's add it back" has to
+        // delete this assertion first.
         const plain = await app.request('/api/sessions/content-search?query=needle')
         expect(plain.status).toBe(200)
-        const plainBody = await plain.json() as { results: Array<{ session: Row }>; serverTime?: number }
+        // Read the bytes once: the comparison below is between two bodies.
+        const plainText = await plain.text()
+        const plainBody = JSON.parse(plainText) as { results: Array<{ session: Row }>; serverTime?: number }
         expect(plainBody.results).toHaveLength(1)
         expect('attachedJobState' in plainBody.results[0]!.session).toBe(false)
+        expect('attachedJobLiveUntil' in plainBody.results[0]!.session).toBe(false)
         expect('serverTime' in plainBody).toBe(false)
 
-        const opted = await app.request('/api/sessions/content-search?query=needle&jobStates=true')
-        expect(opted.status).toBe(200)
-        const optedBody = await opted.json() as {
-            results: Array<{ session: Row }>
-            serverTime?: number
-        }
-        expect(optedBody.results[0]!.session.attachedJobState).toBe('live')
-        expect(typeof optedBody.serverTime).toBe('number')
-        // Same cost gate as the list: one batched job read per search, no
-        // per-session lookup for the verdict.
+        const ignored = await app.request('/api/sessions/content-search?query=needle&jobStates=true')
+        expect(ignored.status).toBe(200)
+        expect(await ignored.text()).toBe(plainText)
+
+        // Still one batched job read per search: the row's projection is what a
+        // client derives its word from, never a per-session lookup.
         expect(calls.batch).toBe(2)
         expect(calls.single).toBe(0)
+        expect(calls.live).toBe(0)
         expect(calls.list).toBe(0)
     })
 })

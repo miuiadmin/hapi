@@ -18,6 +18,15 @@ import Foundation
 /// Without a sample the device's wall clock is the only answer available, and
 /// every caller falls back to it (documented at each call site) — that is the
 /// pre-v29.256 behaviour, kept only for hubs that never send `serverTime`.
+///
+/// **A sample only ages on the boot it was taken on.** `uptimeMs` is time since
+/// the device was restarted, so it starts over at zero: a sample taken before a
+/// restart has an uptime the device can never reach again, and the subtraction
+/// that ages it turns negative — a `now()` *before* the heartbeats already read,
+/// which keeps a dead meter pulsing and can never let a `live` verdict expire.
+/// Such a sample is therefore dropped rather than aged (see
+/// `Sample.isOnCurrentBoot`), and the wall clock answers until the next
+/// `serverTime` arrives.
 public struct HubClock: Equatable, Sendable {
     public struct Sample: Equatable, Sendable {
         /// The hub's `serverTime` (epoch ms) at the moment the response was read.
@@ -32,6 +41,21 @@ public struct HubClock: Equatable, Sendable {
             self.hubMs = hubMs
             self.deviceUptimeMs = deviceUptimeMs
             self.order = order
+        }
+
+        /// Whether this sample can still be placed on the device's *current*
+        /// monotonic timeline.
+        ///
+        /// `deviceUptimeMs` counts from the last restart, so it only ever moves
+        /// forward within one boot. An uptime below the sample's means the
+        /// device restarted and this sample belongs to a boot that is gone:
+        /// ageing it would subtract a larger uptime from a smaller one and hand
+        /// every caller a `now()` in the past (a live meter that never expires,
+        /// a heartbeat that reads as younger than it is). The sample is not
+        /// "the newest instant wins" data — it is only meaningful on the
+        /// timeline it was measured on.
+        public func isOnCurrentBoot(atUptimeMs uptime: Int) -> Bool {
+            uptime >= deviceUptimeMs
         }
     }
 
@@ -55,7 +79,12 @@ public struct HubClock: Equatable, Sendable {
     /// Reserve the order of a request that is about to be sent. Take it *before*
     /// the request starts, so two overlapping reads are ordered by start, not by
     /// arrival.
-    public mutating func beginSample() -> Int {
+    ///
+    /// Also the point where a sample from a previous boot is thrown away: the
+    /// clock is asked to answer again, and a sample the device's uptime can no
+    /// longer reach must not be the thing it answers from.
+    public mutating func beginSample(deviceUptimeMs: Int = HubClock.uptimeMs) -> Int {
+        dropSampleIfTheDeviceRestarted(deviceUptimeMs: deviceUptimeMs)
         samplesTaken += 1
         return samplesTaken
     }
@@ -65,14 +94,28 @@ public struct HubClock: Equatable, Sendable {
     /// clock the hub has since moved past — including backwards, which is why
     /// the sample is not simply "the newest instant wins".
     public mutating func observe(hubMs: Int, order: Int, deviceUptimeMs: Int = HubClock.uptimeMs) {
+        // An order number from before a restart says nothing about this boot's
+        // observations: the standing sample it would be compared against is
+        // about to be discarded anyway.
+        dropSampleIfTheDeviceRestarted(deviceUptimeMs: deviceUptimeMs)
         if let sample, order < sample.order { return }
         sample = Sample(hubMs: hubMs, deviceUptimeMs: deviceUptimeMs, order: order)
     }
 
     /// The hub's clock now: the sample advanced by the elapsed monotonic time.
-    /// The device's wall clock until a sample exists.
+    /// The device's wall clock until a sample exists, and again once the sample
+    /// belongs to a boot the device has left behind (`Sample.isOnCurrentBoot`).
     public func now(deviceUptimeMs: Int = HubClock.uptimeMs) -> Int {
-        guard let sample else { return Self.wallClockMs }
+        guard let sample, sample.isOnCurrentBoot(atUptimeMs: deviceUptimeMs) else {
+            return Self.wallClockMs
+        }
         return sample.hubMs + (deviceUptimeMs - sample.deviceUptimeMs)
+    }
+
+    /// Forget a sample whose uptime the device can no longer produce — the
+    /// device restarted and the timeline it was measured on ended.
+    private mutating func dropSampleIfTheDeviceRestarted(deviceUptimeMs: Int) {
+        guard let sample, !sample.isOnCurrentBoot(atUptimeMs: deviceUptimeMs) else { return }
+        self.sample = nil
     }
 }

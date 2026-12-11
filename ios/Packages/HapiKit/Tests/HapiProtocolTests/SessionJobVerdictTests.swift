@@ -282,4 +282,50 @@ struct SessionJobVerdictTests {
         let now = clock.now()
         #expect(abs(now - before) < 5_000)
     }
+
+    /// The restart counterexample: `uptimeMs` counts from the last boot, so a
+    /// sample taken before the device restarted names an uptime it can never
+    /// reach again. Ageing it subtracts a large uptime from a small one and
+    /// answers a `now()` *behind* the heartbeats already read — a `live` meter
+    /// that never expires, and a heartbeat that reads as younger than it is.
+    /// A sample from a boot the device has left is dropped; the wall clock
+    /// answers until the next `serverTime`.
+    @Test func aRestartedDeviceDropsTheOldSampleInsteadOfAgeingIt() {
+        var clock = HubClock()
+        // The hub and the device agree, one second ago: this is the only
+        // arrangement in which an age can be asserted without a clock skew.
+        let heartbeat = HubClock.wallClockMs - 1_000
+        clock.observe(hubMs: heartbeat, order: 1, deviceUptimeMs: 5_000_000)
+        #expect(clock.now(deviceUptimeMs: 5_000_000) == heartbeat)
+        #expect(clock.now(deviceUptimeMs: 5_000_000 + 60_000) == heartbeat + 60_000,
+                "one boot: the sample still ages on measured time")
+
+        // The device restarts. Uptime is back at the bottom of a new boot.
+        let now = clock.now(deviceUptimeMs: 1_000)
+        #expect(now - heartbeat >= 0, "a restart must not put the hub clock behind the sample")
+        #expect(now - heartbeat < 60_000, "the wall clock answers, not an eon of drift: \(now - heartbeat)ms")
+        #expect(abs(now - HubClock.wallClockMs) < 5_000)
+
+        // Any uptime below the sample's is the same evidence — the timeline
+        // moved backwards, and it only moves backwards when the boot changed.
+        #expect(clock.now(deviceUptimeMs: 4_999_999) - heartbeat >= 0)
+    }
+
+    /// A restart is forgotten, not merely ignored: the sample is gone, so the
+    /// next response is the standing observation instead of a newer-order
+    /// sample sitting beside a dead one.
+    @Test func aRestartedDeviceForgetsTheSample() {
+        var clock = HubClock()
+        clock.observe(hubMs: 1_700_000_000_000, order: 1, deviceUptimeMs: 5_000_000)
+        #expect(clock.sample != nil)
+
+        let order = clock.beginSample(deviceUptimeMs: 1_000)
+        #expect(clock.sample == nil, "the sample belongs to a boot that is gone")
+        #expect(order == 1, "the order counts requests, not observations")
+
+        // A response from this boot is adopted and ages from its own arrival —
+        // there is no dead sample left to compare its order against.
+        clock.observe(hubMs: 1_700_000_005_000, order: order, deviceUptimeMs: 1_400)
+        #expect(clock.now(deviceUptimeMs: 2_400) == 1_700_000_006_000)
+    }
 }

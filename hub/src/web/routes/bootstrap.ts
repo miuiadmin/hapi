@@ -7,7 +7,13 @@ import { loadPrChipDisplayProfile } from '../../config/prChipDisplay'
 import { readTelemetryLevelState } from '../../config/telemetryLevel'
 import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
-import { jobStateFields, wantsJobStates } from '../listJobState'
+import {
+    hubClockHeaders,
+    jobStateFields,
+    sessionListEtagSource,
+    wantsJobStates
+} from '../listJobState'
+import { jsonWithWeakEtag } from '../weakEtag'
 import { requireSyncEngine } from './guards'
 
 /**
@@ -135,7 +141,7 @@ export function createBootstrapRoutes(getSyncEngine: () => SyncEngine | null): H
             backends: listConfiguredVoiceBackends(voiceEnv)
         }
 
-        return c.json({
+        const payload = {
             sessions,
             machines,
             features,
@@ -144,6 +150,16 @@ export function createBootstrapRoutes(getSyncEngine: () => SyncEngine | null): H
             // sent only to callers that asked for verdicts. Without it the first
             // paint has no hub clock to age a `live` row with.
             ...(jobStates ? { serverTime: now } : {})
+        }
+
+        // The same validator rule as the standalone list this seeds
+        // (`sessionListEtagSource`): the rows here carry the same
+        // `attachedJobState` / `attachedJobLiveUntil`, so a `304` must not be
+        // able to hide a moved deadline — and when it is a `304` the clock comes
+        // from the header, since the body (with its `serverTime`) is gone.
+        return jsonWithWeakEtag(c, payload, {
+            etagSource: sessionListEtagSource(payload),
+            headers: hubClockHeaders(now)
         })
     })
 

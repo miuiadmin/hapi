@@ -49,6 +49,22 @@ function createApp(engine: SyncEngine | null, namespace = 'default') {
     return app
 }
 
+/**
+ * A body with the two gated keys removed, re-serialized through the same
+ * parse/stringify on both sides: the comparison is about keys, their order and
+ * their values, not about formatting.
+ *
+ * `serverTime` goes with them: it is the clock the opted-in answer adds beside
+ * the rows (the key this test asserts separately), not a row field, so leaving
+ * it in would compare the switch's presence rather than the rows' parity.
+ */
+function stripVerdictKeys(body: string): string {
+    return JSON.stringify(JSON.parse(body), (key, value) =>
+        key === 'attachedJobState' || key === 'attachedJobLiveUntil' || key === 'serverTime'
+            ? undefined
+            : value)
+}
+
 describe('bootstrap routes', () => {
     it('returns slim sessions + machines + features in one payload', async () => {
         const app = createApp(makeEngine())
@@ -106,5 +122,53 @@ describe('bootstrap routes', () => {
         const app = createApp(null)
         const response = await app.request('/api/bootstrap')
         expect(response.status).toBe(503)
+    })
+
+    /**
+     * The cold-start seed takes the same `?jobStates=true` switch as the list it
+     * seeds (web `App.tsx` → `api.getBootstrap()` sends it), so the two answers
+     * must differ by exactly the two gated keys and the clock they are measured
+     * on — and by nothing else. A key that leaked into the plain answer would
+     * reach an un-upgraded decoder; a *missing* key in the opted-in one would
+     * leave the first paint deriving liveness after all.
+     */
+    it('adds the list verdict only when asked, and not one other byte', async () => {
+        const heartbeat = 1_700_000_000_000
+        const job = {
+            key: 'build',
+            label: 'build the docs',
+            status: 'running',
+            heartbeatAt: heartbeat + 60_000,
+            startedAt: heartbeat,
+            updatedAt: heartbeat
+        }
+        const app = createApp(makeEngine({
+            getPrimaryAttachedJobsBySessionIds: () => new Map([['sess-1', job as never]])
+        }))
+
+        // The claim is "the same document plus two keys", so the hub clock must
+        // not move between the two reads either.
+        const realNow = Date.now
+        Date.now = () => heartbeat + 120_000
+        try {
+            const plainText = await (await app.request('/api/bootstrap')).text()
+            const optedText = await (await app.request('/api/bootstrap?jobStates=true')).text()
+
+            expect(plainText).not.toContain('attachedJobState')
+            expect(plainText).not.toContain('attachedJobLiveUntil')
+            expect(plainText).not.toContain('"serverTime"')
+            expect(optedText).toContain('"serverTime"')
+            expect(stripVerdictKeys(optedText)).toBe(stripVerdictKeys(plainText))
+
+            const opted = JSON.parse(optedText) as {
+                sessions: Array<{ attachedJobState?: string; attachedJobLiveUntil?: number | null }>
+                serverTime?: number
+            }
+            expect(opted.sessions[0]!.attachedJobState).toBe('live')
+            expect(opted.sessions[0]!.attachedJobLiveUntil).toBe(heartbeat + 60_000 + 15 * 60_000)
+            expect(opted.serverTime).toBe(heartbeat + 120_000)
+        } finally {
+            Date.now = realNow
+        }
     })
 })

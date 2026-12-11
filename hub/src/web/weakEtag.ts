@@ -41,6 +41,16 @@ export type WeakEtagJsonOptions = {
     etag?: string
     /** Defaults to `no-cache` so clients always revalidate with `If-None-Match`. */
     cacheControl?: string
+    /**
+     * Extra response headers, emitted on the `200` **and** on the `304`.
+     *
+     * A `304` has no body, so anything the caller needs from the payload
+     * *besides* the payload itself — above all the instant the payload was
+     * measured on — has to ride a header or it is lost on exactly the answers
+     * that repeat most. Emitting from one list keeps the two responses from
+     * disagreeing about it.
+     */
+    headers?: Record<string, string>
 }
 
 /**
@@ -51,6 +61,11 @@ export type WeakEtagJsonOptions = {
  * Computes the ETag from `options.etag` or `options.etagSource ?? body` FIRST
  * and checks `If-None-Match` before serializing `body`, so conditional 304
  * hits perform zero `body` serialization.
+ *
+ * `304` is answered for safe methods only (`GET`/`HEAD`): RFC 9110 §15.4.5
+ * lets a conditional request of any method meet the precondition, but a `304`
+ * on a `POST` tells a caller "the effect you asked for already stands", which
+ * none of the read-shaped endpoints here can promise.
  */
 export function jsonWithWeakEtag(
     c: Context,
@@ -58,6 +73,9 @@ export function jsonWithWeakEtag(
     options?: WeakEtagJsonOptions
 ): Response {
     const cacheControl = options?.cacheControl ?? 'no-cache'
+    const extraHeaders = options?.headers
+    const method = c.req.method
+    const conditional = method === 'GET' || method === 'HEAD'
     let etag: string
     let serializedBody: string | undefined
 
@@ -74,8 +92,9 @@ export function jsonWithWeakEtag(
         etag = computeWeakEtag(serializedBody)
     }
 
-    if (ifNoneMatchMatches(c.req.header('If-None-Match'), etag)) {
+    if (conditional && ifNoneMatchMatches(c.req.header('If-None-Match'), etag)) {
         return c.body(null, 304, {
+            ...extraHeaders,
             ETag: etag,
             'Cache-Control': cacheControl
         })
@@ -87,6 +106,7 @@ export function jsonWithWeakEtag(
     }
 
     return c.body(serializedBody, 200, {
+        ...extraHeaders,
         'Content-Type': 'application/json; charset=UTF-8',
         ETag: etag,
         'Cache-Control': cacheControl

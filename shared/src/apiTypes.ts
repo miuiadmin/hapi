@@ -195,9 +195,9 @@ export type SessionContentSearchResponse = {
     }>
     /** True when this query may miss content omitted by an indexing optimization. */
     hasPotentiallyIncompleteResults: boolean
-    /** Hub clock, sent only to `?jobStates=true` callers — the clock the rows'
-     *  `attachedJobLiveUntil` is measured on. */
-    serverTime?: number
+    /** No `serverTime`: this route never carried a job verdict to age, so it
+     *  carried no clock either (2026-12-12 — the `?jobStates=true` opt-in here
+     *  had no reader and was removed). */
 }
 export type SessionContentMatchesResponse = {
     matches: SessionContentMatch[]

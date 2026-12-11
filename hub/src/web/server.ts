@@ -14,6 +14,7 @@ import { readTitleProviderConfig } from '../sync/titleSuggestion'
 import { createQwenProxyWebSocketHandler } from './qwenProxyHandler'
 import { decodeVoiceSystemPromptParam } from '../voiceSystemPromptParam'
 import type { SyncEngine } from '../sync/syncEngine'
+import { HUB_CLOCK_HEADER } from './listJobState'
 import { createAuthMiddleware, type WebAppEnv } from './middleware/auth'
 import { createAuthRoutes } from './routes/auth'
 import { createBindRoutes } from './routes/bind'
@@ -496,7 +497,11 @@ export function createWebApp(options: {
             TELEMETRY_SELF_HEADER,
             TELEMETRY_TRACE_HEADER
         ],
-        exposeHeaders: ['ETag'],
+        // ETag: weak validators on the read-shaped GETs. x-hapi-server-time:
+        // the hub clock of the answer, which is the only place a `304` can
+        // carry it (no body) and the only clock a client may age
+        // `attachedJobLiveUntil` against (see `HUB_CLOCK_HEADER`).
+        exposeHeaders: ['ETag', HUB_CLOCK_HEADER],
         // Cache preflight responses for 24h so cross-origin fallback entries
         // don't pay an extra OPTIONS RTT every 5 seconds (OPT-26).
         maxAge: 86400

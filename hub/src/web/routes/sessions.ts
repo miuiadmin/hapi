@@ -56,7 +56,12 @@ import { PermissionModeSchema } from '@hapi/protocol/schemas'
 import type { SyncEngine, Session } from '../../sync/syncEngine'
 import { OPENCODE_REWIND_PENDING_MESSAGE, SessionRestartRefused } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
-import { jobStateFields, wantsJobStates } from '../listJobState'
+import {
+    hubClockHeaders,
+    jobStateFields,
+    sessionListEtagSource,
+    wantsJobStates
+} from '../listJobState'
 import { loadScratchlistAttachmentLimitsFromEnv } from '../../config/scratchlistAttachmentLimits'
 import { validateScratchlistAttachmentsForWrite, scratchlistSessionBytesBeforeForPut } from '../../scratchlistAttachments/validate'
 import { TitleSuggestionError } from '../../sync/titleSuggestion'
@@ -389,21 +394,17 @@ export function createSessionsRoutes(
             }
         })
 
-        const etagSessions = sessions.map((entry) => {
-            if (!('attachedJobUpdatedAt' in entry) && !('activeAt' in entry)) {
-                return entry
-            }
-            const {
-                attachedJobUpdatedAt: _volatileWatermark,
-                activeAt: _volatileActiveAt,
-                ...stable
-            } = entry as Record<string, unknown>
-            // `attachedJobState` stays in: the verdict flips live→stale with no
-            // other byte of the row moving, and a 304 there would hand a polling
-            // client the old answer for as long as it keeps asking.
-            return stable
+        // One validator rule for all three surfaces that seed list rows: see
+        // `sessionListEtagSource` (it keeps `attachedJobState` and
+        // `attachedJobLiveUntil` and the `attachedJob` they derive from, drops
+        // the SSE watermark, the keep-alive stamp and the clock).
+        const payload = { sessions, serverTime: now }
+        return jsonWithWeakEtag(c, payload, {
+            etagSource: sessionListEtagSource(payload),
+            // The body's `serverTime` is outside the validator, so the clock a
+            // client ages its verdicts with must survive the 304 that follows.
+            headers: hubClockHeaders(now)
         })
-        return jsonWithWeakEtag(c, { sessions, serverTime: now }, { etagSource: etagSessions })
     })
 
     app.get('/sessions/scratchlist-status', (c) => {
@@ -457,10 +458,16 @@ export function createSessionsRoutes(
             matchedSessionIds.map((id) => [id, engine.allocateAttachedJobVersion(id)])
         )
         const attachedJobs = engine.getPrimaryAttachedJobsBySessionIds(matchedSessionIds)
-        // Same opt-in verdict as GET /sessions: a search result is a session row
-        // and the list renders it exactly like one, so it must not be the one
-        // projection that still leaves the client to work liveness out itself.
-        const jobStates = wantsJobStates(c)
+        // No job verdict here (2026-12-12, B): `?jobStates=true` was accepted on
+        // this route but no client ever sent it — web's content-search calls
+        // carry `query`/`limit`/`sessionIds` only, iOS has no content search, and
+        // Android reads its word from `GET /sessions/:id/jobs`. An opt-in nobody
+        // sends is a contract surface nobody exercises (its `serverTime` was not
+        // even read by the one client that could have), so the switch is gone
+        // rather than kept warm: a search result row is answered by the shared
+        // predicate a shipped client already applies to a row without a verdict.
+        // One clock for the answer even so: the `304` this may return carries the
+        // hub time in its header (`HUB_CLOCK_HEADER`), like the list's does.
         const now = Date.now()
         const results = matches
             .flatMap((match) => {
@@ -478,8 +485,7 @@ export function createSessionsRoutes(
                         futureScheduledMessageCount: scheduledCounts.get(session.id) ?? 0,
                         nextScheduledAt: nextScheduledAt.get(session.id) ?? null,
                         activeTaskCount: taskSummary?.activeTaskCount ?? 0,
-                        nextTaskRunAt: taskSummary?.nextTaskRunAt ?? null,
-                        ...(jobStates ? jobStateFields(attachedJob, now) : {})
+                        nextTaskRunAt: taskSummary?.nextTaskRunAt ?? null
                     },
                     match: {
                         messageId: match.messageId,
@@ -492,13 +498,17 @@ export function createSessionsRoutes(
                 }]
             })
 
-        return c.json({
+        // Same validator rule as the list (`sessionListEtagSource`): a search
+        // result row is a list row, so a `304` here has to mean the same thing
+        // it means there. `now` is still the one clock this answer is built
+        // with, and it is what the response header reports.
+        const payload = {
             results,
-            hasPotentiallyIncompleteResults,
-            // The clock `attachedJobLiveUntil` is measured on. Opted-in only: a
-            // client that did not ask for verdicts has no use for it, and this
-            // response never carried one.
-            ...(jobStates ? { serverTime: now } : {})
+            hasPotentiallyIncompleteResults
+        }
+        return jsonWithWeakEtag(c, payload, {
+            etagSource: sessionListEtagSource(payload),
+            headers: hubClockHeaders(now)
         })
     }
 

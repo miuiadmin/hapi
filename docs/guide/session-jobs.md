@@ -397,8 +397,8 @@ matches what the operator confirmed (`409 job_changed`).
 ### The verdict on a list row
 
 A session **list** answers the same question without a call per session — if it asks for it. With
-`?jobStates=true`, every row of `GET /api/sessions` (and of `GET /api/sessions/content-search`, and
-of the `/api/bootstrap` seed, which carries the same rows) gets two keys beside `attachedJob`:
+`?jobStates=true`, every row of `GET /api/sessions` (and of the `/api/bootstrap` seed, which
+carries the same rows) gets two keys beside `attachedJob`:
 
 | Key | Meaning |
 |-----|---------|
@@ -418,6 +418,12 @@ Same rules as above, one level up:
   job was just replaced by an SSE patch) is answered by `attachedJobPrimaryState` /
   `isAttachedJobLive` from `@hapi/protocol` — the predicate the hub itself used. A second *caller*,
   never a second opinion.
+
+`GET /api/sessions/content-search` is the one list-shaped answer that does **not** take the switch:
+the hub gated the same two keys there until 2026-12-12 and no client ever asked (web's content-search
+calls carry `query`/`limit`/`sessionIds` only, iOS has no content search, Android asks `/jobs`), so
+the branch and the `serverTime` that went with it were deleted. A search-result row is a
+`SessionSummary` like any other — answer it with the predicate, as above.
 
 The switch is an opt-in for one reason: a request that does not send `jobStates=true` gets
 byte-for-byte the answer it got before this field existed. The field cannot ride inside

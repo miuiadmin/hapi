@@ -44,8 +44,8 @@ Source: `hub/src/web/routes/sessions.ts`; shapes `SessionSchema` (`shared/src/sc
 
 | Method & path | Request | Response |
 |---|---|---|
-| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt`, `jobStates?=true` (opt-in: each row also carries `attachedJobState` / `attachedJobLiveUntil`, see [List job verdict](#list-job-verdict)) | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt, activeTaskCount, nextTaskRunAt})[], serverTime: number}` — Hub epoch milliseconds at response time; use this clock to age job heartbeats. — The two task fields are described under [Session tasks](#session-tasks). |
-| `GET /api/sessions/content-search` | Query: `query`, `limit?` (1–100, default 50), repeated `sessionId?` to scope, `jobStates?=true` | `SessionContentSearchResponse` `{results: [{session: SessionSummary, match}], hasPotentiallyIncompleteResults, serverTime?}` — message-text search across sessions; each `session` carries the same `futureScheduledMessageCount` / `nextScheduledAt` / `activeTaskCount` / `nextTaskRunAt` as the list rows, and with `jobStates=true` the same [list job verdict](#list-job-verdict) plus the `serverTime` it was measured on |
+| `GET /api/sessions` | Query: `limit?` (1–500), `order?=updatedAt`, `jobStates?=true` (opt-in: each row also carries `attachedJobState` / `attachedJobLiveUntil`, see [List job verdict](#list-job-verdict)) | `{sessions: (SessionSummary & {futureScheduledMessageCount, nextScheduledAt, activeTaskCount, nextTaskRunAt})[], serverTime: number}` — Hub epoch milliseconds at response time; use this clock to age job heartbeats. — The two task fields are described under [Session tasks](#session-tasks). — Conditional `GET` (`ETag` / `304`, and the clock a `304` carries in `X-Hapi-Server-Time`) is described under [Conditional requests](#conditional-requests-etag-304-and-the-hub-clock). |
+| `GET /api/sessions/content-search` | Query: `query`, `limit?` (1–100, default 50), repeated `sessionId?` to scope | `SessionContentSearchResponse` `{results: [{session: SessionSummary, match}], hasPotentiallyIncompleteResults}` — message-text search across sessions; each `session` carries the same `futureScheduledMessageCount` / `nextScheduledAt` / `activeTaskCount` / `nextTaskRunAt` as the list rows. **No job verdict here** (see [List job verdict](#list-job-verdict)): the `?jobStates=true` switch this route once accepted had no reader and was removed (2026-12-12); a client derives the word from the row's `attachedJob` with `attachedJobPrimaryState` |
 | `POST /api/sessions/content-search` | `{query, limit?, sessionIds?: string[]}` | Same as `GET`; use for long `sessionIds` scopes (`413` above the body limit) |
 | `GET /api/sessions/:id/content-search` | Query: `query`, `limit?` (1–1000) | `SessionContentMatchesResponse` `{matches, total, hasPotentiallyIncompleteResults}` — matches inside one session; empty `query` returns no matches |
 | `PUT /api/sessions/:id/read-state` | `{type: "read", readRevision, expectedVersion}` or `{type: "unread", expectedVersion}` | `{status, contentRevision, readState}`; see [Read state](./read-state.md) |
@@ -78,11 +78,20 @@ renders list rows without it and asks `GET /api/sessions/:id/jobs` for its word
 (`primaryState`), which is the one reader keeping the old shape alive — see **When the switch
 goes away** below.
 
-The opt-in is `?jobStates=true`. `GET /api/sessions` (and `GET /api/sessions/content-search`, and
-`GET /api/bootstrap`, which seeds the same rows) answer the question each list surface — iOS,
-Android, the web sidebar — used to compute for itself, with its own staleness window and its own
-clock: *is this session busy with a background job, or is its `attachedJob` a record whose
-supervisor long stopped reporting?*
+The opt-in is `?jobStates=true`. `GET /api/sessions` and `GET /api/bootstrap` (which seeds the
+same rows) answer the question each list surface — iOS, Android, the web sidebar — used to
+compute for itself, with its own staleness window and its own clock: *is this session busy with a
+background job, or is its `attachedJob` a record whose supervisor long stopped reporting?*
+
+`GET /api/sessions/content-search` **accepts no such switch** (2026-12-12): the hub used to gate
+the same two keys there, no client ever sent it (web's content-search calls carry
+`query`/`limit`/`sessionIds`; iOS has no content search; Android asks `/jobs`), so the branch, its
+`serverTime`, and the claim in this document are gone. **This is a removal, not an omission**: the
+switch exists on `GET /sessions` and `GET /bootstrap` only; `content-search` never carried the
+verdict — it had no reader, and a contract nobody reads is debt. A request that still sends
+`?jobStates=true` to it is answered exactly like one that does not. A search-result row is a
+`SessionSummary` like any other — without a verdict, derive the word with
+`attachedJobPrimaryState` (the rule below).
 
 Two keys, added to **each row**, beside `attachedJob`:
 
@@ -158,6 +167,74 @@ still move the `ETag`, or a revalidating client is handed the old answer forever
 Deleting the gate also deletes `jobStateFields`' `{}` branch: the acceptance step
 above then reports the un-opted-in answer as the same one, and its own
 "no key without the switch" assertion retires with it.
+
+### Conditional requests: `ETag`, `304`, and the hub clock
+
+Source: `hub/src/web/weakEtag.ts`, `hub/src/web/listJobState.ts`
+(`sessionListEtagSource`, `HUB_CLOCK_HEADER`); routes as below.
+
+| Endpoint | Validator |
+|---|---|
+| `GET /api/sessions` (every `view`, opted in or not) | weak `ETag`, `Cache-Control: no-cache` |
+| `GET /api/bootstrap` (opted in or not) | weak `ETag`, `Cache-Control: no-cache` |
+| `GET` and `POST /api/sessions/content-search` | weak `ETag`, `Cache-Control: no-cache` |
+
+A request whose `If-None-Match` matches (weak comparison, `*` and lists honored) is answered
+`304` with an empty body; `ETag` and `Cache-Control` are repeated on it. `304` is only answered
+to safe methods (`GET`/`HEAD`) — a `POST /api/sessions/content-search` always gets its body.
+
+**What the validator covers — one rule for all three surfaces.** The tag is computed over the
+payload *minus the hub clock*, with every row passed through `listRowEtagSource`
+(`hub/src/web/listJobState.ts`), which ignores exactly two keys:
+
+| Ignored | Why |
+|---|---|
+| `serverTime` | it is the answer's own clock and changes on every request; a validator that included it could never match, and polling would pay a full body every time |
+| per row: `attachedJobUpdatedAt` | the monotonic watermark SSE patches are ordered by — bumped by every job write, heartbeat included, while the bytes a reader renders are `attachedJob` and the verdict beside it |
+| per row: `activeAt` | runner keep-alive, not activity |
+
+Everything else **is** in the tag, and three of those are load-bearing: `attachedJobState` and
+`attachedJobLiveUntil` (the [list job verdict](#list-job-verdict)), and `attachedJob` itself —
+the heartbeats `attachedJobLiveUntil` is derived from. Consequences to rely on:
+
+- **A heartbeat that pushes a live deadline forward is never answered `304`.** The supervisor's
+  report moves `attachedJob.heartbeatAt` and the deadline with it, so the tag moves and the caller
+  gets a `200` carrying the new `attachedJobLiveUntil`. A `304` there would leave it holding a
+  deadline that has already been superseded, and the meter would read `stale` while the job is in
+  fact still running.
+- **A request that finds no changed byte is answered `304`.** Only the clock differs between two
+  such answers, and the clock is outside the tag.
+- **A verdict that expires with the clock alone is not hidden.** When the hub clock passes
+  `attachedJobLiveUntil`, the next answer says `stale` / `null` and carries a `200`.
+
+**The clock a `304` cannot carry.** `serverTime` rides the body, and a `304` has no body. Every
+answer of the three endpoints above — `200` **and** `304` — therefore carries the same instant in a
+response header:
+
+```
+X-Hapi-Server-Time: 1765584000000      # hub epoch ms, the body's `serverTime` when there is a body
+```
+
+It is exposed over CORS (`exposeHeaders` in `hub/src/web/server.ts`). Clients that age a verdict
+with the hub clock must refresh their clock sample from this header on **every** answer, `304`s
+included: a sample frozen at the last `200` under-ages the row, and a `live` verdict whose deadline
+has passed keeps reading `live` for as long as the hub keeps answering `304`. `Date` is not a
+substitute — its resolution is one second and it is not guaranteed to be the hub's clock.
+
+**Caching.** An opted-in response is **not** promised to be cacheable. It is a snapshot taken on a
+clock: the same row bytes answer `live` now and `stale` later, so no intermediary — and no client
+cache — may serve a stored opted-in body as if it were still current, and a `304` means only *"the
+representation you already have is the one I would send now, take its clock from the header"*, never
+*"the verdict in it still holds"*. The verdict still expires against `X-Hapi-Server-Time`. Treat the
+`ETag` as a revalidation aid for one poll, not as an identity for the answer: `Cache-Control:
+no-cache` is sent precisely so that a stored copy is always revalidated and never served blind.
+Requests that do not send `If-None-Match` are unaffected — they always get the body.
+
+**How it is checked.** `hub/src/web/routes/sessionListEtag.test.ts` pins both directions on all
+three surfaces: a heartbeat that moves a live deadline answers `200` with the *new*
+`attachedJobLiveUntil` (and a moving `ETag`), a request with nothing changed answers `304` with an
+empty body and an `X-Hapi-Server-Time` newer than the body of the `200` before it, and a verdict
+expired by the clock alone answers `200` with `stale` / `null`.
 
 ### Sessions — lifecycle
 
