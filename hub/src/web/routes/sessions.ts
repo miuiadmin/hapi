@@ -2585,11 +2585,19 @@ export function createSessionsRoutes(
         // record whose heartbeat stopped (it can be removed with
         // `clear-stale`), `none` is no running row at all. Additive: readers
         // that only know `jobs`/`primary` see exactly what they saw before.
+        //
+        // `serverTime` is the hub's clock at answer time. The age that decides
+        // `live`/`stale` is measured against *this* clock, never the client's:
+        // a laptop a few minutes off would otherwise age a live meter past
+        // `ATTACHED_JOB_STALE_MS` (or the reverse) and disagree with
+        // `primaryState` about the same row. Same field
+        // `GET /sessions` already sends (2026-12-11 audit, C).
         const primary = engine.getPrimaryAttachedJob(sessionResult.sessionId)
         return c.json({
             jobs: engine.listSessionJobs(sessionResult.sessionId),
             primary,
-            primaryState: attachedJobPrimaryState(primary)
+            primaryState: attachedJobPrimaryState(primary),
+            serverTime: Date.now()
         })
     })
 

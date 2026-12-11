@@ -1293,8 +1293,10 @@ public final class ChatInteractor {
     }
 
     /// `DELETE /sessions/:id` for an inactive session. Success removes the
-    /// row and fires the store's removal callback, which closes this chat;
-    /// a 409 means the session became active again.
+    /// row and fires the store's removal callback, which closes this chat.
+    /// A 409 is read by `code`: `session_active` asks to archive, while
+    /// `attached_job_running` names the job whose heartbeat is still arriving —
+    /// archiving answers the first and only repeats the second.
     public func deleteSession() {
         guard !sessionOpPending else { return }
         sessionOpPending = true
@@ -1304,9 +1306,8 @@ public final class ChatInteractor {
             do {
                 try await self.sessionStore.deleteSession(sessionId: self.sessionId)
             } catch {
-                self.emit(.notice(isActiveSessionConflict(error)
-                    ? "Active sessions can't be deleted — archive first"
-                    : "Failed to delete session"))
+                let refusal = sessionDeleteConflict(error).flatMap(sessionDeleteConflictMessage)
+                self.emit(.notice(refusal ?? "Failed to delete session"))
             }
         }
     }

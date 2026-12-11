@@ -121,17 +121,23 @@ fixture_current_body() { # one answer, for every call
 # The full answer a current hub gives: `primary` is the row to draw, `primaryState` is
 # what it means (this one's heartbeat is ancient, so the row is a record, not work).
 fixture_jobs() {
-    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"stale"}'
+    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"stale","serverTime":1700000000000}'
 }
 
 # A hub that grew `jobs` but not the state that says what `primary` means.
 fixture_jobs_without_state() {
-    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}}'
+    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"serverTime":1700000000000}'
+}
+
+# A hub that carries the verdict but not the clock it was measured on: `primaryState`
+# is an answer about an age, and the client needs the hub's `serverTime` to age the row.
+fixture_jobs_without_server_time() {
+    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"stale"}'
 }
 
 # The field, with a value no client knows: a build half-way through the vocabulary.
 fixture_jobs_with_bad_state() {
-    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"probably-fine"}'
+    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"probably-fine","serverTime":1700000000000}'
 }
 
 fixture_restart_ok() {
@@ -289,11 +295,24 @@ expect_in_output "probably-fine" "the reason prints the value it read"
 
 echo "scenario: a body whose primaryState contradicts its primary row"
 new_case
-fixture GET_api_sessions_s1_jobs 200 '{"jobs":[],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"none"}'
+fixture GET_api_sessions_s1_jobs 200 '{"jobs":[],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"none","serverTime":1700000000000}'
 run_script --token t --no-web --session s1
 expect_rc 1
 expect_in_output "FAIL  session-jobs" "a self-contradicting answer fails the step"
 expect_in_output "primaryState is 'none'" "the reason says which side it does not believe"
+
+echo "scenario: a body that carries the verdict but not the clock it was measured on"
+new_case
+fixture_jobs_without_server_time
+run_script --token t --no-web --session s1
+expect_rc 1
+# `primaryState` is a verdict about an age, and that age is the hub's to measure. Without
+# `serverTime` every client ages the same row against its own clock — a laptop minutes off
+# reaches a different verdict from the body it is reading, which is the drift this field
+# removes. Absent is a FAIL, not a SKIP (2026-12-11 audit, C).
+expect_in_output "FAIL  session-jobs" "a missing serverTime fails the step"
+expect_in_output "no serverTime" "the reason names the missing clock"
+expect_in_output "RESULT pass=3 fail=1 skip=2" "one failure, and the steps after it were not guessed"
 
 echo "scenario: the build is not the one that was asked for"
 new_case

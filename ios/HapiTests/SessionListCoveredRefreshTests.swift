@@ -26,6 +26,14 @@ final class SessionListCoveredRefreshTests: XCTestCase {
         func reopenSession(sessionId: String) async throws -> ReopenSessionResponse {
             ReopenSessionResponse(ok: true, sessionId: sessionId, resumed: true)
         }
+        func sessionJobs(sessionId: String) async throws -> SessionJobsResponse {
+            SessionJobsResponse(jobs: [])
+        }
+        func clearStaleSessionJob(
+            sessionId: String,
+            jobKey: String,
+            observation: SessionJobObservation
+        ) async throws {}
     }
 
     @MainActor @Observable

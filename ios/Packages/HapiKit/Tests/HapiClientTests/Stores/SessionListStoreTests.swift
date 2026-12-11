@@ -414,12 +414,13 @@ struct SessionListStoreTests {
         ))
         try await store.refresh()
 
-        await performer.enqueue(status: 409, json: #"{"error":"Cannot delete active session. Archive it first."}"#)
+        await performer.enqueue(status: 409, json: #"{"code":"session_active","error":"Cannot delete active session. Archive it first."}"#)
         do {
             try await store.deleteSession(sessionId: "s1")
             Issue.record("The delete should fail")
         } catch {
-            #expect(isActiveSessionConflict(error))
+            #expect(isActiveSessionConflict(error), "session_active is the refusal archiving answers")
+            #expect(sessionDeleteConflict(error) == .sessionActive)
         }
         #expect(store.sessions.map(\.id) == ["s1", "s2"], "failed delete restores the row in order")
         #expect(removals.isEmpty)

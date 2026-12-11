@@ -1,0 +1,190 @@
+{
+    "cases": [
+        {
+            "description": "A running row inside the window is work in progress: the hub is busy and refuses a delete.",
+            "expected": {
+                "isLive": true,
+                "primaryState": "live",
+                "rowIsStale": false
+            },
+            "job": {
+                "heartbeatAt": 1699999940000,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "running",
+                "updatedAt": 1699999940000
+            },
+            "name": "running-with-a-fresh-heartbeat"
+        },
+        {
+            "description": "The window is `now - heartbeatAt > 15min`, so exactly 15 minutes is still a report. Off-by-one here is the difference between 'the session is busy' and 'erase the meter'.",
+            "expected": {
+                "isLive": true,
+                "primaryState": "live",
+                "rowIsStale": false
+            },
+            "job": {
+                "heartbeatAt": 1699999100000,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "running",
+                "updatedAt": 1699999100000
+            },
+            "name": "exactly-fifteen-minutes-is-still-a-report"
+        },
+        {
+            "description": "One millisecond past the window and the row is a record, not work: `stale`, removable with `clear-stale`, no longer holding the session.",
+            "expected": {
+                "isLive": false,
+                "primaryState": "stale",
+                "rowIsStale": true
+            },
+            "job": {
+                "heartbeatAt": 1699999099999,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "running",
+                "updatedAt": 1699999099999
+            },
+            "name": "one-millisecond-past-the-window"
+        },
+        {
+            "description": "The list projection carries the newest heartbeat across the session's running jobs. The projected primary row stopped reporting (its own progress line must say so) while a sibling still does: the session is busy and must not be erased.",
+            "expected": {
+                "isLive": true,
+                "primaryState": "live",
+                "rowIsStale": true
+            },
+            "job": {
+                "heartbeatAt": 1699999099999,
+                "key": "beets",
+                "label": "beets import",
+                "latestRunningHeartbeatAt": 1699999940000,
+                "startedAt": 1699999000000,
+                "status": "running",
+                "updatedAt": 1699999940000
+            },
+            "name": "fresh-sibling-behind-an-old-primary-row"
+        },
+        {
+            "description": "Every running job stopped reporting: the projection falls back to a stopped heartbeat and the row is a leftover.",
+            "expected": {
+                "isLive": false,
+                "primaryState": "stale",
+                "rowIsStale": true
+            },
+            "job": {
+                "heartbeatAt": 1699999099999,
+                "key": "beets",
+                "label": "beets import",
+                "latestRunningHeartbeatAt": 1699999099999,
+                "startedAt": 1699999000000,
+                "status": "running",
+                "updatedAt": 1699999099999
+            },
+            "name": "sibling-also-stopped-reporting"
+        },
+        {
+            "description": "An older hub projects no `latestRunningHeartbeatAt` at all. Absent must mean 'the row is all there is', never 'a sibling stopped' — liveness falls back to `heartbeatAt`.",
+            "expected": {
+                "isLive": true,
+                "primaryState": "live",
+                "rowIsStale": false
+            },
+            "job": {
+                "heartbeatAt": 1699999940000,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "running",
+                "updatedAt": 1699999940000
+            },
+            "name": "missing-latest-running-heartbeat-falls-back-to-the-row"
+        },
+        {
+            "description": "Same missing field, stopped row: the fallback must not turn a record into work.",
+            "expected": {
+                "isLive": false,
+                "primaryState": "stale",
+                "rowIsStale": true
+            },
+            "job": {
+                "heartbeatAt": 1699999099999,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "running",
+                "updatedAt": 1699999099999
+            },
+            "name": "missing-latest-running-heartbeat-with-a-stopped-row"
+        },
+        {
+            "description": "A finished row is a record however fresh its last report: `none`, never `live`. Only `running` can be work.",
+            "expected": {
+                "isLive": false,
+                "primaryState": "none",
+                "rowIsStale": false
+            },
+            "job": {
+                "heartbeatAt": 1699999999000,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "completed",
+                "updatedAt": 1699999999000
+            },
+            "name": "completed-with-a-fresh-heartbeat"
+        },
+        {
+            "description": "As with `completed`: a failed row is not work.",
+            "expected": {
+                "isLive": false,
+                "primaryState": "none",
+                "rowIsStale": false
+            },
+            "job": {
+                "heartbeatAt": 1699999999000,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "failed",
+                "updatedAt": 1699999999000
+            },
+            "name": "failed-with-a-fresh-heartbeat"
+        },
+        {
+            "description": "Statuses are open-ended on the wire (a newer supervisor may invent one). An unknown status must read as 'not running', not crash and not read as work.",
+            "expected": {
+                "isLive": false,
+                "primaryState": "none",
+                "rowIsStale": false
+            },
+            "job": {
+                "heartbeatAt": 1699999999000,
+                "key": "beets",
+                "label": "beets import",
+                "startedAt": 1699999000000,
+                "status": "paused",
+                "updatedAt": 1699999999000
+            },
+            "name": "an-unknown-status-is-not-running"
+        },
+        {
+            "description": "No row at all: `none`, and there is no heartbeat to age (`rowIsStale` is null, not false).",
+            "expected": {
+                "isLive": false,
+                "primaryState": "none",
+                "rowIsStale": null
+            },
+            "job": null,
+            "name": "no-running-row-at-all"
+        }
+    ],
+    "description": "Conformance fixture for the session-job liveness predicate (2026-12-11 audit, B/C). One JSON file, two hand-written implementations: TypeScript `shared/src/sessionJobs.ts` (`isAttachedJobStale` / `isAttachedJobLive` / `attachedJobPrimaryState`) and Swift `ios/Packages/HapiKit/Sources/HapiProtocol/Models/AttachedJob.swift` (`isStale` / `isLiveForSection`). Both read this file and must agree, case by case, on three derived facts: `rowIsStale` (this row's own silence — what its progress line admits), `isLive` (the session-busy verdict — the predicate the hub's `DELETE /sessions/:id` refuses on) and `primaryState` (`live|stale|none`, the word `GET /sessions/:id/jobs` sends). Change one side without the other and one of the two suites goes red.",
+    "fixtureVersion": 1,
+    "now": 1700000000000,
+    "staleAfterMs": 900000
+}

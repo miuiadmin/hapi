@@ -47,6 +47,19 @@ private final class FakeSessionListStore: SessionListStoring {
         calls.append("reopen:\(sessionId)")
         return ReopenSessionResponse(ok: true, sessionId: sessionId, resumed: true)
     }
+
+    func sessionJobs(sessionId: String) async throws -> SessionJobsResponse {
+        calls.append("jobs:\(sessionId)")
+        return SessionJobsResponse(jobs: [])
+    }
+
+    func clearStaleSessionJob(
+        sessionId: String,
+        jobKey: String,
+        observation: SessionJobObservation
+    ) async throws {
+        calls.append("clearStale:\(sessionId):\(jobKey)")
+    }
 }
 
 @MainActor

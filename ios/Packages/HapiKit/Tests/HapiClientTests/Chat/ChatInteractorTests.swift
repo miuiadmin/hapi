@@ -1899,7 +1899,8 @@ struct ChatInteractorTests {
 
         await harness.performer.script(
             "DELETE", "/api/sessions/sess-1",
-            status: 409, json: #"{"error":"Cannot delete active session. Archive it first."}"#
+            status: 409,
+            json: #"{"code":"session_active","error":"Cannot delete active session. Archive it first."}"#
         )
         harness.interactor.deleteSession()
         #expect(await eventually {
@@ -1912,6 +1913,34 @@ struct ChatInteractorTests {
         await harness.performer.script("DELETE", "/api/sessions/sess-1", json: #"{"ok":true}"#)
         harness.interactor.deleteSession()
         #expect(await eventually { removals == [chatSessionID] })
+    }
+
+    /// The other 409 names the job: "archive first" would send the operator in
+    /// circles (the session is already archived; a meter is what refuses).
+    @Test func deleteConflictNamesTheStillReportingJob() async throws {
+        let harness = try await ChatInteractionHarness(detail: chatDetail(active: false))
+        var removals: [String] = []
+        harness.store.onSessionRemoved = { removals.append($0) }
+
+        await harness.performer.script(
+            "DELETE", "/api/sessions/sess-1",
+            status: 409,
+            json: #"""
+            {"code":"attached_job_running","canClearStale":false,"error":"Cannot delete an attached job that is still running. Confirm with confirm=live, or stop it first.","job":{"heartbeatAt":1700000000000,"key":"build","label":"build the docs","startedAt":1699999000000,"status":"running","updatedAt":1700000000000}}
+            """#
+        )
+        harness.interactor.deleteSession()
+        #expect(await eventually {
+            harness.events.contains(.notice(
+                String(
+                    format: String(localized: "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed."),
+                    "build the docs"
+                )
+            ))
+        })
+        // A 409 with a code this build knows is not the generic failure line.
+        #expect(!harness.events.contains(.notice("Failed to delete session")))
+        #expect(removals.isEmpty)
     }
 
     @Test func reopenWithASupersedingIdMovesTheDraftAndRenavigates() async throws {

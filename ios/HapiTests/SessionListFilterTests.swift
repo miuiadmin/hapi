@@ -334,6 +334,24 @@ final class HomeFilterTestSessions: SessionListStoring {
         if let reopenError { throw reopenError }
         return ReopenSessionResponse(ok: true, sessionId: reopenTarget ?? sessionId, resumed: true)
     }
+    /// Scripted `GET /sessions/:id/jobs` answers for the stale-meter tests.
+    var jobsResponse: SessionJobsResponse?
+    var jobsError: (any Error)?
+    /// Observations the clear path sent, in order.
+    var clearCalls: [(jobKey: String, observation: SessionJobObservation)] = []
+    var clearError: (any Error)?
+    func sessionJobs(sessionId: String) async throws -> SessionJobsResponse {
+        if let jobsError { throw jobsError }
+        return jobsResponse ?? SessionJobsResponse(jobs: [])
+    }
+    func clearStaleSessionJob(
+        sessionId: String,
+        jobKey: String,
+        observation: SessionJobObservation
+    ) async throws {
+        if let clearError { throw clearError }
+        clearCalls.append((jobKey, observation))
+    }
 }
 
 @MainActor @Observable

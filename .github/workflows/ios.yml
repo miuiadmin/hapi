@@ -7,11 +7,19 @@ on:
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
+            # The session-job liveness conformance file: the Swift port
+            # (`HapiProtocol.AttachedJob`) and its TS twin (`shared/src/sessionJobs.ts`)
+            # read the same JSON, so a change to it alone must re-run the package tests.
+            - 'shared/src/sessionJobs.fixtures.json'
             - '.github/workflows/ios.yml'
     pull_request:
         paths:
             - 'ios/**'
             - 'shared/fixtures/**'
+            # The session-job liveness conformance file: the Swift port
+            # (`HapiProtocol.AttachedJob`) and its TS twin (`shared/src/sessionJobs.ts`)
+            # read the same JSON, so a change to it alone must re-run the package tests.
+            - 'shared/src/sessionJobs.fixtures.json'
             - '.github/workflows/ios.yml'
 
 concurrency:

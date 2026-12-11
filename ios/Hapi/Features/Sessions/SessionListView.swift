@@ -114,6 +114,30 @@ struct SessionListView: View {
         } message: { row in
             Text(SessionNameRules.deleteMessage(title: row.title))
         }
+        // The one place a leftover meter can be removed: the row that says it
+        // stopped reporting. Offered only when the hub's own read (or the row
+        // itself) says the record is stale — a job that reports again is work,
+        // and `clear-stale` is refused for it.
+        .alert(
+            "Remove stale job record",
+            isPresented: Binding(
+                get: { model.staleJobClearTarget != nil },
+                set: { if !$0 { model.staleJobClearTarget = nil } }
+            ),
+            presenting: model.staleJobClearTarget
+        ) { target in
+            Button("Remove stale job record", role: .destructive) {
+                model.confirmStaleJobClear(target)
+            }
+            Button("Cancel", role: .cancel) {
+                model.staleJobClearTarget = nil
+            }
+        } message: { target in
+            Text(String(
+                format: String(localized: "“%@” has not reported for over 15 minutes. Confirm the process has ended first. Removing its meter does not stop the process or delete the session."),
+                target.job.label
+            ))
+        }
     }
 
     // MARK: - List
@@ -335,6 +359,17 @@ struct SessionListView: View {
                 model.setPinMode(sessionId: row.id, mode: .global)
             } label: {
                 Label("Pin Globally", systemImage: "pin.circle")
+            }
+        }
+        // A meter whose supervisor went quiet is a record this row shows as
+        // "no heartbeat …" and the hub will not let anything else erase: it can
+        // only be cleared here, and only when it really is stale (the hub
+        // re-checks generation, start and heartbeat before it removes it).
+        if let job = row.runningJob, job.isStale(nowMs: epochMilliseconds(Date())) {
+            Button {
+                model.requestStaleJobClear(sessionId: row.id, jobKey: job.key)
+            } label: {
+                Label("Remove stale job record", systemImage: "clock.badge.xmark")
             }
         }
         // The hub archives live sessions only (409 for an inactive one);

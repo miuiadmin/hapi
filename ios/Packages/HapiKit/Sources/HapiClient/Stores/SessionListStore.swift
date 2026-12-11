@@ -42,6 +42,20 @@ public protocol SessionListStoring: AnyObject {
     /// `POST /sessions/:id/reopen` — the returned id may differ (superseding
     /// spawn); 422 when required metadata is gone.
     func reopenSession(sessionId: String) async throws -> ReopenSessionResponse
+
+    /// `GET /sessions/:id/jobs` — every attached job of the session, the row the
+    /// list projects, and what that projection means (`live|stale|none`). The
+    /// only place a client learns whether a session's meter is work or a record.
+    func sessionJobs(sessionId: String) async throws -> SessionJobsResponse
+
+    /// `POST /sessions/:id/jobs/:key/clear-stale` — removes one **record**,
+    /// observed field by field (generation, start, heartbeat). The hub refuses
+    /// a row that reports again (`409 job_changed`) or is still live.
+    func clearStaleSessionJob(
+        sessionId: String,
+        jobKey: String,
+        observation: SessionJobObservation
+    ) async throws
 }
 
 /// Session list + detail cache for one hub, fed by the global SSE pipe
@@ -329,6 +343,22 @@ public final class SessionListStore: SessionListStoring {
             }
             throw error
         }
+    }
+
+    public func sessionJobs(sessionId: String) async throws -> SessionJobsResponse {
+        try await api.sessionJobs(id: sessionId)
+    }
+
+    public func clearStaleSessionJob(
+        sessionId: String,
+        jobKey: String,
+        observation: SessionJobObservation
+    ) async throws {
+        try await api.clearStaleSessionJob(id: sessionId, key: jobKey, observation: observation)
+        // The meter is gone from the hub's truth: reread so the row stops
+        // drawing it (the hub also emits a `session-updated` patch, but the row
+        // the operator just confirmed must not linger until it lands).
+        scheduleRefresh()
     }
 
     public func reopenSession(sessionId: String) async throws -> ReopenSessionResponse {

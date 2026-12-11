@@ -34,8 +34,103 @@ public func hubErrorMessage(_ error: any Error) -> String? {
     return message
 }
 
-/// `DELETE /sessions/:id` answers 409 while the session is active (or
-/// became active again) — the caller shows "archive first" wording.
+/// Why the hub refused `DELETE /sessions/:id` with 409.
+///
+/// The two refusals need **opposite** acts, so one sentence for both sends the
+/// operator in circles (this client used to answer every 409 with "archive
+/// first" — archiving a session blocked by a reporting job changes nothing, and
+/// the delete is refused again):
+///
+/// - ``sessionActive`` (`code: session_active`) — the session is connected
+///   again; archive it first.
+/// - ``attachedJobLive(job:canClearStale:)`` (`code: attached_job_running`) —
+///   a background job is still heartbeating, and `job` names it (the hub omits
+///   it only in the race branch that names none). `canClearStale` is the hub's
+///   own statement that the row it refused on is already a record — always
+///   false for a live row, so a client must not offer a "clear" that erases
+///   work.
+/// - ``other(code:)`` — a 409 this build cannot classify; the caller keeps its
+///   generic wording and the hub's own sentence.
+public enum SessionDeleteConflict: Equatable, Sendable {
+    case sessionActive
+    case attachedJobLive(job: AttachedJob?, canClearStale: Bool)
+    case other(code: String?)
+
+    /// The job key the hub named, when it named one.
+    public var jobKey: String? {
+        if case .attachedJobLive(let job, _) = self { return job?.key }
+        return nil
+    }
+
+    /// The job's label — what the refusal is allowed to point at.
+    public var jobLabel: String? {
+        if case .attachedJobLive(let job, _) = self { return job?.label }
+        return nil
+    }
+}
+
+/// Classifies a failed session delete. Nil when the failure is not a 409 at
+/// all (transport errors, 403/404/500 keep their own handling).
+public func sessionDeleteConflict(_ error: any Error) -> SessionDeleteConflict? {
+    guard let apiError = error as? APIError, apiError.status == 409 else { return nil }
+    switch apiError.code {
+    case "session_active":
+        return .sessionActive
+    case "attached_job_running":
+        let body = hubErrorBody(apiError)
+        return .attachedJobLive(
+            job: body?.objectValue?["job"].flatMap(attachedJob(from:)),
+            canClearStale: body?.objectValue?["canClearStale"]?.boolValue == true
+        )
+    default:
+        return .other(code: apiError.code)
+    }
+}
+
+/// True only for the refusal archiving actually answers (`session_active`).
+/// A 409 is not one thing: `attached_job_running` means a job is still
+/// reporting, and archiving will not move it.
 public func isActiveSessionConflict(_ error: any Error) -> Bool {
-    (error as? APIError)?.status == 409
+    sessionDeleteConflict(error) == .sessionActive
+}
+
+/// The sentence for a classified refusal. Nil for ``SessionDeleteConflict/other``:
+/// the caller then keeps its own "… failed: <hub sentence>" line, which is
+/// truthful about a code this build does not know.
+///
+/// The copy is resolved through the app's `Localizable.xcstrings` (the package
+/// has no resources of its own; `String(localized:)` here reads the app's
+/// catalog, as the package's other user-facing strings do).
+public func sessionDeleteConflictMessage(_ conflict: SessionDeleteConflict) -> String? {
+    switch conflict {
+    case .sessionActive:
+        return String(localized: "Active sessions can't be deleted — archive first")
+    case .attachedJobLive(let job, _):
+        guard let label = job?.label, !label.isEmpty else {
+            return String(localized: "Not deleted: a background job of this session is still reporting. Wait for it to finish, then delete the session again.")
+        }
+        return String(
+            format: String(localized: "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed."),
+            label
+        )
+    case .other:
+        return nil
+    }
+}
+
+/// The 409 body as far as it can be read; a malformed one is treated as empty.
+private func hubErrorBody(_ error: APIError) -> JSONValue? {
+    guard let body = error.body,
+          let value = try? HapiJSON.decoder.decode(JSONValue.self, from: Data(body.utf8)),
+          value.objectValue != nil else {
+        return nil
+    }
+    return value
+}
+
+/// A job row carried in a refusal body, read through the production coders. A
+/// row this build cannot parse is treated as unnamed rather than as an error.
+private func attachedJob(from value: JSONValue) -> AttachedJob? {
+    guard let data = try? HapiJSON.encoder.encode(value) else { return nil }
+    return try? HapiJSON.decoder.decode(AttachedJob.self, from: data)
 }

@@ -11,7 +11,7 @@
 #   plan-dry-run       the batch plan is answerable, its counts add up, and it says what it would do
 #   dry-run-starts     a dry run starts nothing — the run of the moment is the one it was before
 #   session-jobs       one session's job meters answer in the shape the page reads — `jobs` a list,
-#                      and `primaryState` one of live|stale|none (only with --session)
+#                      `primaryState` one of live|stale|none, and `serverTime` a number (only with --session)
 #   restart-session    one session can actually be restarted, and comes back (only with --restart-session)
 #
 # Read-only, except for the one step that was asked for: `POST /sessions/:id/restart` for the session named with
@@ -408,6 +408,14 @@ step_session_jobs() {
     if [ "$state" = "none" ] \
         && [ "$(json_eval "$body" 'd.get("primary") is None' 2>/dev/null)" != "true" ]; then
         fail "session-jobs" "primaryState is 'none' but primary names a row: $(why "$code" "$body")"
+        return
+    fi
+    # `serverTime` is the clock the age behind `primaryState` was measured on. A hub
+    # that omits it leaves every client aging heartbeats against its own clock — a
+    # laptop minutes off then reads a different verdict from the same row. Weak on
+    # purpose: a number is the whole contract here; the window is not recomputed.
+    if [ "$(json_eval "$body" 'isinstance(d.get("serverTime"), (int, float)) and not isinstance(d.get("serverTime"), bool)' 2>/dev/null)" != "true" ]; then
+        fail "session-jobs" "the answer carries no serverTime (a hub clock in ms) — clients would age heartbeats against their own clocks: $(why "$code" "$body")"
         return
     fi
     count="$(json_eval "$body" 'len(d["jobs"])' 2>/dev/null)"

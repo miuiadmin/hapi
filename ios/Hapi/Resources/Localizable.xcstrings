@@ -5849,6 +5849,29 @@
         }
       }
     },
+    "Couldn't clear the stale job record: %@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "応答のないジョブの記録を削除できませんでした：%@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалось убрать запись задачи: %@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能清除过期的任务记录：%@"
+          }
+        }
+      }
+    },
     "Create" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -6190,6 +6213,52 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "确定删除“%@”吗？此操作无法撤销。"
+          }
+        }
+      }
+    },
+    "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」はまだ進捗を送信しています。終了してからセッションを削除してください。再アーカイブは不要です。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "«%@» ещё передаёт данные. Дождитесь завершения, затем удалите сессию. Повторная архивация не нужна."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "后台任务“%@”仍有心跳。请等待任务结束后再删除会话，无需再次归档。"
+          }
+        }
+      }
+    },
+    "“%@” has not reported for over 15 minutes. Confirm the process has ended first. Removing its meter does not stop the process or delete the session." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "「%@」は15分以上応答していません。プロセスが終了したことを確認してください。進捗の記録だけを削除し、プロセスの停止やセッションの削除は行いません。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "«%@» не обновлялась более 15 минут. Убедитесь, что процесс завершён. Будет удалён только индикатор, не процесс и не сессия."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "“%@”超过 15 分钟没有心跳。请先确认进程已结束。此操作只移除进度记录，不会停止进程或删除会话。"
           }
         }
       }
@@ -10748,6 +10817,29 @@
         }
       }
     },
+    "Not deleted: a background job of this session is still reporting. Wait for it to finish, then delete the session again." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "削除できませんでした：このセッションのバックグラウンドジョブはまだ進捗を送信しています。終了してから、もう一度削除してください。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Не удалено: фоновая задача этой сессии всё ещё передаёт данные. Дождитесь её завершения и удалите сессию снова."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未删除：该会话的后台任务仍在报送心跳。等它结束后再删除会话。"
+          }
+        }
+      }
+    },
     "Not requested" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -12722,6 +12814,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "移除 %@"
+          }
+        }
+      }
+    },
+    "Remove stale job record" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "応答のないジョブの記録を削除"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Убрать запись задачи"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "移除失联的任务记录"
           }
         }
       }
@@ -15344,6 +15459,29 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "已停止"
+          }
+        }
+      }
+    },
+    "Job changed; check its current status." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ジョブが変更されました。現在の状態を確認してください。"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Задача изменилась; проверьте её текущее состояние."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任务已变化，请查看它当前的状态。"
           }
         }
       }

@@ -14,12 +14,16 @@ public struct AttachedJobStatus: RawRepresentable, Codable, Hashable, Sendable {
 
 /// Session-attached long-running work (tiann/hapi#1404): the primary job on a
 /// `SessionSummary`, independent of agent `active` / `thinking` — work that
-/// outlives the agent. Mirrors `AttachedJobSchema`; supervisor-only fields
-/// (`runId`, wake options) are not decoded.
+/// outlives the agent. Mirrors `AttachedJobSchema`; the supervisor-only wake
+/// options are not decoded.
 public struct AttachedJob: Codable, Equatable, Sendable {
     public var key: String
     public var label: String
     public var status: AttachedJobStatus
+    /// The run generation the hub minted (`AttachedJobSchema.runId`). Not a
+    /// liveness input: `clear-stale` compares it so a key reused by a newer run
+    /// cannot be cleared on the strength of an old row.
+    public var runId: String?
     public var done: Double?
     public var total: Double?
     public var remaining: Double?
@@ -39,6 +43,7 @@ public struct AttachedJob: Codable, Equatable, Sendable {
         key: String,
         label: String,
         status: AttachedJobStatus = .running,
+        runId: String? = nil,
         done: Double? = nil,
         total: Double? = nil,
         remaining: Double? = nil,
@@ -52,6 +57,7 @@ public struct AttachedJob: Codable, Equatable, Sendable {
         self.key = key
         self.label = label
         self.status = status
+        self.runId = runId
         self.done = done
         self.total = total
         self.remaining = remaining

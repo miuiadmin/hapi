@@ -47,9 +47,12 @@ final class SessionLifecycleActionTests: XCTestCase {
         XCTAssertFalse(SessionNameRules.isValid(String(repeating: "a", count: 256)))
     }
 
-    func testDeleteConflictAsksToArchiveFirst() async {
+    func testDeleteConflictAsksToArchiveFirstOnlyForSessionActive() async {
         let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
-        sessions.deleteError = APIError(status: 409, code: "Cannot delete active session. Archive it first.")
+        sessions.deleteError = APIError(
+            status: 409,
+            body: #"{"code":"session_active","error":"Cannot delete active session. Archive it first."}"#
+        )
         let model = makeModel(sessions)
 
         model.deleteSession(sessionId: "s1")
@@ -57,6 +60,159 @@ final class SessionLifecycleActionTests: XCTestCase {
         await waitUntil { model.actionError != nil }
         XCTAssertEqual(model.actionError, String(localized: "Active sessions can't be deleted — archive first"))
         XCTAssertEqual(sessions.sessions.map(\.id), ["s1"])
+    }
+
+    /// A live meter is the other 409: archiving changes nothing, so the copy has
+    /// to name the job the hub refused on.
+    func testDeleteConflictNamesTheJobThatIsStillReporting() async {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        sessions.deleteError = APIError(status: 409, body: #"""
+        {"code":"attached_job_running","canClearStale":false,"error":"Cannot delete a session while an attached job is running. Complete or clear it first.","job":{"heartbeatAt":1700000000000,"key":"build","label":"build the docs","startedAt":1699999000000,"status":"running","updatedAt":1700000000000}}
+        """#)
+        let model = makeModel(sessions)
+
+        model.deleteSession(sessionId: "s1")
+
+        await waitUntil { model.actionError != nil }
+        XCTAssertEqual(
+            model.actionError,
+            String(
+                format: String(localized: "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed."),
+                "build the docs"
+            )
+        )
+        XCTAssertNil(model.staleJobClearTarget, "a live row is never a record to clear")
+        XCTAssertEqual(sessions.sessions.map(\.id), ["s1"])
+    }
+
+    /// A 409 this build cannot classify keeps the generic line — the hub's own
+    /// sentence — instead of a confident wrong instruction.
+    func testUnknownDeleteConflictKeepsTheGenericLine() async {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        sessions.deleteError = APIError(status: 409, body: #"{"code":"something_else","error":"Hub said no"}"#)
+        let model = makeModel(sessions)
+
+        model.deleteSession(sessionId: "s1")
+
+        await waitUntil { model.actionError != nil }
+        XCTAssertEqual(model.actionError, String(format: String(localized: "Delete failed: %@"), "Hub said no"))
+    }
+
+    /// The stale-meter entry: the hub is asked first, and only a record the hub
+    /// still shows as stale becomes something to confirm.
+    func testStaleJobClearOffersTheRecordAndSendsItsObservation() async throws {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        let now = SessionListModel.currentEpochMs()
+        let stale = AttachedJob(
+            key: "build", label: "build the docs", status: .running, runId: "run-1",
+            heartbeatAt: now - 20 * 60 * 1000, startedAt: now - 60 * 60 * 1000, updatedAt: now - 20 * 60 * 1000
+        )
+        sessions.jobsResponse = SessionJobsResponse(
+            jobs: [stale], primary: stale, primaryState: .stale, serverTime: now
+        )
+        let model = makeModel(sessions)
+
+        model.requestStaleJobClear(sessionId: "s1", jobKey: "build")
+
+        await waitUntil { model.staleJobClearTarget != nil }
+        let target = try XCTUnwrap(model.staleJobClearTarget)
+        XCTAssertEqual(target.job.key, "build")
+        XCTAssertNil(model.actionError)
+
+        model.confirmStaleJobClear(target)
+
+        await waitUntil { sessions.clearCalls.count == 1 }
+        XCTAssertEqual(sessions.clearCalls.first?.jobKey, "build")
+        XCTAssertEqual(
+            sessions.clearCalls.first?.observation,
+            SessionJobObservation(runId: "run-1", startedAt: stale.startedAt, heartbeatAt: stale.heartbeatAt)
+        )
+        XCTAssertNil(model.staleJobClearTarget)
+    }
+
+    /// `serverTime` is the hub's clock: a row that only *looks* stale on a
+    /// skewed device must not be offered for removal.
+    func testStaleJobClearUsesTheHubClockWhenTheHubSendsOne() async {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        let now = SessionListModel.currentEpochMs()
+        // Fresh by the device clock, twenty minutes old by the hub's.
+        let row = AttachedJob(
+            key: "build", label: "build the docs", status: .running, runId: "run-1",
+            heartbeatAt: now, startedAt: now - 60 * 60 * 1000, updatedAt: now
+        )
+        sessions.jobsResponse = SessionJobsResponse(
+            jobs: [row], primary: row, primaryState: .stale, serverTime: now + 20 * 60 * 1000
+        )
+        let model = makeModel(sessions)
+
+        model.requestStaleJobClear(sessionId: "s1", jobKey: "build")
+
+        await waitUntil { model.staleJobClearTarget != nil }
+        XCTAssertEqual(model.staleJobClearTarget?.job.key, "build")
+    }
+
+    func testStaleJobClearNamesAJobThatReportsAgain() async {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        let now = SessionListModel.currentEpochMs()
+        let live = AttachedJob(
+            key: "build", label: "build the docs", status: .running, runId: "run-1",
+            heartbeatAt: now, startedAt: now - 60 * 60 * 1000, updatedAt: now
+        )
+        sessions.jobsResponse = SessionJobsResponse(
+            jobs: [live], primary: live, primaryState: .live, serverTime: now
+        )
+        let model = makeModel(sessions)
+
+        model.requestStaleJobClear(sessionId: "s1", jobKey: "build")
+
+        await waitUntil { model.actionError != nil }
+        XCTAssertNil(model.staleJobClearTarget)
+        XCTAssertEqual(
+            model.actionError,
+            String(
+                format: String(localized: "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed."),
+                "build the docs"
+            )
+        )
+        XCTAssertTrue(sessions.clearCalls.isEmpty)
+    }
+
+    /// The hub's own verdict on the row it answers for beats a skewed clock:
+    /// `primaryState == live` is work, even if this device computes silence.
+    func testStaleJobClearNeverOffersARowTheHubCallsLive() async {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        let now = SessionListModel.currentEpochMs()
+        let row = AttachedJob(
+            key: "build", label: "build the docs", status: .running, runId: "run-1",
+            heartbeatAt: now - 20 * 60 * 1000, startedAt: now - 60 * 60 * 1000, updatedAt: now - 20 * 60 * 1000
+        )
+        sessions.jobsResponse = SessionJobsResponse(jobs: [row], primary: row, primaryState: .live)
+        let model = makeModel(sessions)
+
+        model.requestStaleJobClear(sessionId: "s1", jobKey: "build")
+
+        await waitUntil { model.actionError != nil }
+        XCTAssertNil(model.staleJobClearTarget)
+        XCTAssertTrue(sessions.clearCalls.isEmpty)
+    }
+
+    func testStaleJobClearReportsAChangedRow() async throws {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        let now = SessionListModel.currentEpochMs()
+        let stale = AttachedJob(
+            key: "build", label: "build the docs", status: .running, runId: "run-1",
+            heartbeatAt: now - 20 * 60 * 1000, startedAt: now - 60 * 60 * 1000, updatedAt: now - 20 * 60 * 1000
+        )
+        sessions.jobsResponse = SessionJobsResponse(jobs: [stale], primary: stale, primaryState: .stale, serverTime: now)
+        sessions.clearError = APIError(status: 409, body: #"{"code":"job_changed","error":"Job changed; check its current status."}"#)
+        let model = makeModel(sessions)
+
+        model.requestStaleJobClear(sessionId: "s1", jobKey: "build")
+        await waitUntil { model.staleJobClearTarget != nil }
+        model.confirmStaleJobClear(try XCTUnwrap(model.staleJobClearTarget))
+
+        await waitUntil { model.actionError != nil }
+        XCTAssertEqual(model.actionError, String(localized: "Job changed; check its current status."))
     }
 
     func testReopenFollowsASupersedingSessionWithItsDraft() async {

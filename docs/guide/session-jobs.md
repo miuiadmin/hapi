@@ -336,7 +336,7 @@ Requires HAPI 0.34.5 or newer on both the hub and the CLI. Run `hapi --version` 
 
 | Method | Path | Notes |
 |--------|------|-------|
-| `GET` | `/api/sessions/:id/jobs` | `{jobs, primary, primaryState}` — see [Live or stale](#live-or-stale) |
+| `GET` | `/api/sessions/:id/jobs` | `{jobs, primary, primaryState, serverTime}` — see [Live or stale](#live-or-stale) |
 | `PUT` | `/api/sessions/:id/jobs/:jobKey?confirm=live` | Upsert (`AttachedJobUpsert`; optional `startedAt`, `runId`). A **terminal** `status` over a live row is kept: 409 `attached_job_running` unless the body carries that row's own `runId` or the request adds `?confirm=live` |
 | `PATCH` | `/api/sessions/:id/jobs/:jobKey?confirm=live` | Progress/heartbeat (`AttachedJobPatch`; **no** `startedAt`; optional `expectedRunId`). A **terminal** `status` over a live row is kept the same way — naming the current `expectedRunId` is the supervisor's own write and passes |
 | `POST` | `/api/sessions/:id/jobs/:jobKey/clear-stale` | Remove one stale record. Body is the row as shown: `{startedAt, heartbeatAt, runId?}`. 409 `job_changed` when the row moved, is not `running`, or is still live |
@@ -354,7 +354,7 @@ questions, and so must a client:
 | Is this session busy? | `primaryState === 'live'` (or `isAttachedJobLive(job, now)` from `@hapi/protocol`) — a `running` row whose heartbeat is inside `ATTACHED_JOB_STALE_MS` (15 min) |
 | Is there a record to clear? | `primaryState === 'stale'` — a `running` row whose heartbeat stopped. Remove it with `POST …/clear-stale`, naming the exact `startedAt`/`heartbeatAt`/`runId` you were shown |
 
-`GET /api/sessions/:id/jobs` answers `{jobs, primary, primaryState}`:
+`GET /api/sessions/:id/jobs` answers `{jobs, primary, primaryState, serverTime}`:
 
 - `jobs` — every row, terminal ones included.
 - `primary` — **display only**: the earliest-started `running` row (a live row wins over a zombie
@@ -362,6 +362,11 @@ questions, and so must a client:
   byte-for-byte for older clients. Do not read `primary.status` as "busy".
 - `primaryState` — `'live'` | `'stale'` | `'none'`. This is the criterion, and it is additive: a
   client that only knows `jobs`/`primary` is unaffected.
+- `serverTime` — the hub's epoch milliseconds at answer time (the field `GET /api/sessions` already
+  sends). **Age a heartbeat against this clock, not the device's**: `primaryState` is a verdict about
+  `serverTime - primary.heartbeatAt`, and a client whose own clock is minutes off would otherwise
+  reach a different verdict from the same row — and disagree with the hub about whether the meter is
+  work or a leftover. Absent only on hubs that predate it; fall back to the device clock there.
 
 The same question, asked by the write routes:
 

@@ -503,6 +503,7 @@ describe('GET /sessions/:id/jobs primaryState', () => {
             jobs: AttachedJob[]
             primary: AttachedJob | null
             primaryState: string
+            serverTime: number
         }
     }
 
@@ -549,6 +550,63 @@ describe('GET /sessions/:id/jobs primaryState', () => {
         }
         const { app, session } = appFor(job)
         expect((await read(app, session.id)).primaryState).toBe('live')
+    })
+
+    /**
+     * `serverTime` is the clock the client must age `primary.heartbeatAt`
+     * against: the verdict is measured on the hub, and a laptop a few minutes
+     * off would otherwise reach a different one from the same numbers
+     * (2026-12-11 audit, C).
+     *
+     * The assertion is the self-consistency, not a recomputation: a body whose
+     * `serverTime` does not place `primary.heartbeatAt` on the side of
+     * `ATTACHED_JOB_STALE_MS` that its own `primaryState` claims is a body that
+     * lies to every client that trusts the clock. Tolerance covers the round trip
+     * between the hub computing the state and reading `Date.now()`.
+     */
+    it('sends a hub clock that agrees with the primaryState it computed', async () => {
+        const TOLERANCE_MS = 60_000
+        const cases: Array<{ job: AttachedJob; expected: string }> = [
+            {
+                job: {
+                    key: 'beets', label: 'beets import', status: 'running',
+                    heartbeatAt: Date.now() - 60_000, startedAt: 1, updatedAt: 1
+                },
+                expected: 'live',
+            },
+            {
+                job: {
+                    key: 'r11s', label: 'R11s VM', status: 'running',
+                    heartbeatAt: Date.now() - ATTACHED_JOB_STALE_MS - 60_000, startedAt: 1, updatedAt: 1
+                },
+                expected: 'stale',
+            },
+        ]
+
+        for (const { job, expected } of cases) {
+            const { app, session } = appFor(job)
+            const body = await read(app, session.id)
+            expect(body.primaryState).toBe(expected)
+            expect(typeof body.serverTime).toBe('number')
+            expect(Number.isFinite(body.serverTime)).toBe(true)
+
+            const age = body.serverTime - job.heartbeatAt
+            if (expected === 'live') {
+                expect(age).toBeLessThanOrEqual(ATTACHED_JOB_STALE_MS + TOLERANCE_MS)
+            } else {
+                expect(age).toBeGreaterThan(ATTACHED_JOB_STALE_MS - TOLERANCE_MS)
+            }
+        }
+    })
+
+    it('sends a hub clock even when there is no row to age', async () => {
+        // `none` still carries the clock: a client with a cached row (or an
+        // in-flight patch) must be able to age it without inventing a time.
+        const { app, session } = appFor(null)
+        const body = await read(app, session.id)
+        expect(body.primaryState).toBe('none')
+        expect(typeof body.serverTime).toBe('number')
+        expect(Math.abs(Date.now() - body.serverTime)).toBeLessThan(60_000)
     })
 })
 

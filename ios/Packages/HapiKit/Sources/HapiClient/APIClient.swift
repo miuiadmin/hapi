@@ -42,7 +42,11 @@ public struct APIError: Error, Equatable, Sendable {
         // A JSON body supplied by hand reads like one from the wire.
         let parsed = body.map { Self.parse(Data($0.utf8)) }
         self.status = status
-        self.code = code
+        // The wire parses `code` out of the body (falling back to the `error`
+        // sentence, as legacy hubs answer); a hand-built 409 must not lose the
+        // code, or the same refusal would be classified two different ways
+        // depending on which initializer a test used.
+        self.code = code ?? parsed?.code
         self.body = body
         self.reasonCode = reasonCode ?? parsed?.reasonCode
         self.message = message ?? parsed?.message

@@ -547,18 +547,114 @@ final class SessionListModel {
     }
 
     /// `DELETE /sessions/:id` (inactive sessions only) with store-side
-    /// optimistic removal; a 409 means it became active again.
+    /// optimistic removal.
+    ///
+    /// A 409 is classified by `code`, because the two refusals want opposite
+    /// acts: `session_active` means the session is connected again (archive
+    /// first), `attached_job_running` means a background job is still
+    /// heartbeating — the copy names that job, and archiving changes nothing.
+    /// An unclassified 409 keeps the generic line, whose `%@` carries the hub's
+    /// own sentence.
     func deleteSession(sessionId: String) {
         let store = sessionStore
         Task {
             do {
                 try await store.deleteSession(sessionId: sessionId)
             } catch {
-                self.actionError = isActiveSessionConflict(error)
-                    ? String(localized: "Active sessions can't be deleted — archive first")
-                    : String(format: String(localized: "Delete failed: %@"), error.localizedDescription)
+                let conflict = sessionDeleteConflict(error)
+                // The one 409 that does leave something to clear: a hub that
+                // refused on a record it already considers stale. Live rows say
+                // `canClearStale: false` and are only ever named.
+                if case .attachedJobLive(let job, let canClearStale) = conflict,
+                   canClearStale, let job {
+                    self.staleJobClearTarget = StaleJobClearTarget(sessionId: sessionId, job: job)
+                    return
+                }
+                self.actionError = conflict.flatMap(sessionDeleteConflictMessage)
+                    ?? String(format: String(localized: "Delete failed: %@"), error.localizedDescription)
             }
         }
+    }
+
+    /// The stale record the operator may remove, once the hub has confirmed it
+    /// is still a record: `DELETE`/`POST clear-stale` compare the generation,
+    /// the start and the heartbeat, so the request carries this exact row.
+    struct StaleJobClearTarget: Identifiable, Equatable {
+        let sessionId: String
+        let job: AttachedJob
+        var id: String { "\(sessionId)/\(job.key)" }
+    }
+
+    /// What the confirm sheet would remove; nil means nothing to confirm.
+    var staleJobClearTarget: StaleJobClearTarget?
+
+    /// `GET /sessions/:id/jobs` first, then offer the record: the hub's own
+    /// `primaryState` and the row's own silence decide whether there is a
+    /// leftover at all. A job that reports again is work — it is named, never
+    /// offered for removal (the hub would answer `409 job_changed` anyway).
+    func requestStaleJobClear(sessionId: String, jobKey: String) {
+        let store = sessionStore
+        Task {
+            do {
+                let jobs = try await store.sessionJobs(sessionId: sessionId)
+                // The hub's clock when it sends one: a device a few minutes off
+                // must not age a live meter past the window (or the reverse).
+                let nowMs = jobs.serverTime ?? Self.currentEpochMs()
+                guard let job = jobs.jobs.first(where: { $0.key == jobKey }) ?? jobs.primary else {
+                    self.actionError = String(localized: "Job changed; check its current status.")
+                    return
+                }
+                // For the row the hub itself answers for, its verdict wins over
+                // our arithmetic: `live` is work, whatever our clock says.
+                let hubSaysLive = jobs.primaryState == .live && jobs.primary?.key == job.key
+                guard job.isRunning, !hubSaysLive, job.isStale(nowMs: nowMs) else {
+                    self.actionError = job.isRunning
+                        ? String(
+                            format: String(localized: "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed."),
+                            job.label
+                        )
+                        : String(localized: "Job changed; check its current status.")
+                    return
+                }
+                self.staleJobClearTarget = StaleJobClearTarget(sessionId: sessionId, job: job)
+            } catch {
+                self.actionError = String(
+                    format: String(localized: "Couldn't clear the stale job record: %@"),
+                    error.localizedDescription
+                )
+            }
+        }
+    }
+
+    /// `POST /sessions/:id/jobs/:key/clear-stale` for the confirmed record.
+    /// Only the record is erased: the process (if any) runs on, and the session
+    /// is untouched. `job_changed` means the row moved between the read and the
+    /// clear — say so instead of pretending it was removed.
+    func confirmStaleJobClear(_ target: StaleJobClearTarget) {
+        let store = sessionStore
+        staleJobClearTarget = nil
+        Task {
+            do {
+                try await store.clearStaleSessionJob(
+                    sessionId: target.sessionId,
+                    jobKey: target.job.key,
+                    observation: SessionJobObservation(job: target.job)
+                )
+            } catch {
+                if (error as? APIError)?.code == "job_changed" {
+                    self.actionError = String(localized: "Job changed; check its current status.")
+                } else {
+                    self.actionError = String(
+                        format: String(localized: "Couldn't clear the stale job record: %@"),
+                        error.localizedDescription
+                    )
+                }
+            }
+        }
+    }
+
+    static func currentEpochMs() -> Int {
+        Int(Date().timeIntervalSince1970 * 1000)
     }
 
     /// `POST /sessions/:id/reopen`, then open the (possibly superseding)
