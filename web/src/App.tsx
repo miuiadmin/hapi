@@ -42,6 +42,7 @@ import { InstallPrompt } from '@/components/InstallPrompt'
 import { OfflineBanner } from '@/components/OfflineBanner'
 import { PwaUpdateBanner } from '@/components/PwaUpdateBanner'
 import { StatusStack } from '@/components/StatusStack'
+import { useStatusStackMode } from '@/hooks/useStatusStackMode'
 import { SyncingBanner } from '@/components/SyncingBanner'
 import { ReconnectingBanner } from '@/components/ReconnectingBanner'
 import { VoiceErrorBanner } from '@/components/VoiceErrorBanner'
@@ -73,13 +74,22 @@ const CONNECTION_STATUS_DELAY_MS = 2_000
  * The signed-out screens carry the update card too, in the same top column the signed-in shell uses: same component,
  * same flow, same safe-area owner. They used to keep their own copy of the measured padding, and the card floated over
  * the login form's top-right control (2026-12-11 audit, W2).
+ *
+ * It reads the placement preference itself rather than taking it as an argument: the signed-out screens are returned
+ * from seven early exits of `AppInner`, and a shell that has to be threaded through all seven is a shell that will
+ * eventually be missed at one of them.
  */
-function withPwaBanner(content: ReactNode) {
+function PwaBannerShell({ children }: { children: ReactNode }) {
+    const { statusStackMode } = useStatusStackMode()
     return (
-        <StatusStack slots={{ 'pwa-update': <PwaUpdateBanner /> }}>
-            {content}
+        <StatusStack mode={statusStackMode} slots={{ 'pwa-update': <PwaUpdateBanner /> }}>
+            {children}
         </StatusStack>
     )
+}
+
+function withPwaBanner(content: ReactNode) {
+    return <PwaBannerShell>{content}</PwaBannerShell>
 }
 
 export function App() {
@@ -94,6 +104,7 @@ export function App() {
 
 function AppInner() {
     const { t } = useTranslation()
+    const { statusStackMode } = useStatusStackMode()
     const { serverUrl, baseUrl, activeTransportOrigin, endpointPool, setServerUrl, clearServerUrl } = useServerUrl()
     const { authSource, isLoading: isAuthSourceLoading, setAccessToken, setPasskeySession, clearAuth } = useAuthSource(baseUrl)
     const { token, api, isLoading: isAuthLoading, error: authError, needsBinding, connectionError, retryConnection, cancelRecovery, bind, handleSseClosed } = useAuth(authSource, baseUrl)
@@ -846,6 +857,7 @@ function AppInner() {
                     blocks of it, in priority order, and nothing floats over the routes any more. Each source keeps its
                     own visibility rule, so a source that is off leaves no block behind. */}
                 <StatusStack
+                    mode={statusStackMode}
                     slots={{
                         reconnecting: activeConnectionBanner !== null
                             ? (

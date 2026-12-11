@@ -45,6 +45,8 @@ export const SETTINGS_STORAGE_KEYS: readonly string[] = [
     'hapi-smooth-list-indicators',
     'hapi-pin-in-progress-sessions',
     'hapi-session-list-status-mode',
+    // Where the top status column sits: in place above the page, or floating over it.
+    'hapi-status-stack-mode',
     'hapi-session-list-status',
     'hapi-session-list-compact-rows',
     'hapi-session-list-show-presence-badge',
