@@ -998,6 +998,7 @@
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
     <string name="chat_back">Back</string>
+    <string name="chat_page_announcement">Session page</string>
     <string name="chat_open_files">Session files</string>
     <string name="chat_open_scratchlist">Scratchlist</string>
     <string name="chat_open_settings">Settings</string>
@@ -1202,7 +1203,7 @@
     <string name="chat_attachment_remove">Remove %1$s</string>
     <string name="chat_schedule_relative_tab">Relative</string>
     <string name="chat_schedule_specific_tab">Specific</string>
-    <string name="chat_schedule_specific_hint">Max 7 days. Requires the hub running; the CLI catches up the next time it connects after that time.</string>
+    <string name="chat_schedule_specific_hint">Max 7 days. Requires the hub running. If the session is not running at that time, the hub starts it; if its machine is offline, the message goes out once it is back online.</string>
     <string name="chat_schedule_error_past">Scheduled time must be in the future.</string>
     <string name="chat_schedule_error_too_far">Maximum schedule time is 7 days.</string>
     <string name="chat_schedule_error_invalid">Enter the full date and time (YYYY-MM-DD, HH:mm).</string>
@@ -1696,6 +1697,14 @@
         <item quantity="other">%1$d background tasks running</item>
     </plurals>
     <string name="chat_status_context_usage">ctx %1$s / %2$s</string>
+    <string name="chat_status_effort_default">Default</string>
+    <string name="chat_status_effort_low">Low</string>
+    <string name="chat_status_effort_medium">Medium</string>
+    <string name="chat_status_effort_high">High</string>
+    <string name="chat_status_effort_xhigh">XHigh</string>
+    <string name="chat_status_effort_max">Max</string>
+    <string name="chat_status_effort_minimal">Minimal</string>
+    <string name="chat_status_effort_off">Off</string>
     <string name="chat_config_permission_mode_label">%1$s: %2$s</string>
     <string name="chat_message_details">Message details</string>
     <string name="chat_message_details_close">Close</string>

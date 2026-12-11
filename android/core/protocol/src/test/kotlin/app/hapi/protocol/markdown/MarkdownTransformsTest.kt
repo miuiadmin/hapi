@@ -280,6 +280,65 @@ class MarkdownTransformsTest {
         )
     }
 
+    /**
+     * P7b: a run of three or more asterisks keeps its own stars. `***x***` is
+     * strong inside emphasis, and a sentinel placed *inside* the pair re-flanks
+     * the runs it holds: CommonMark then spends the opener and the closer
+     * apart and a literal `**` is left in the text. Nothing a sentinel could do
+     * inside the pair is worth that — the pair's own outer faces are still
+     * repaired, which is what keeps `***「注意」***を` closing.
+     */
+    @Test
+    fun `a three-star span keeps its own stars intact`() {
+        val cases = listOf(
+            // An emphasis run inside the strong-emphasis pair: the inner `*注*`
+            // needs no help, and a sentinel there used to break the outer pair.
+            "***「*注*」***的" to "<em><strong>「<em>注</em>」</strong></em>的",
+            "***“*注*”***を読む" to "<em><strong>“<em>注</em>”</strong></em>を読む",
+            "文字***「*注*」***，然后" to "文字<em><strong>「<em>注</em>」</strong></em>，然后",
+            // Four asterisks: two strong runs, same rule.
+            "****「*注*」****" to "<strong><strong>「<em>注</em>」</strong></strong>",
+            // A strong run inside the pair.
+            "***「**粗**」***" to "<em><strong>「<strong>粗</strong>」</strong></em>",
+        )
+        for ((source, expected) in cases) {
+            val document = MarkdownTransforms.parse(source)
+            assertEquals(expected, renderInline(document), source)
+            // No stray asterisk survived: the pair stands whole.
+            assertTrue(!textOf(document).contains('*'), "$source left a star in the text: ${textOf(document)}")
+            assertNoSentinel(source, document)
+            // Whatever the repair still does, it is outside the pair: the
+            // asterisks it inserts next to are never strictly between the
+            // opener and the closer.
+            val repaired = MarkdownTransforms.repairCjkEmphasis(source)
+            val firstStar = repaired.indexOf("***")
+            val lastStar = repaired.lastIndexOf("***")
+            val insideSpan = repaired.substring(firstStar + 3, lastStar)
+            assertTrue(
+                !insideSpan.contains("InvisibleComma"),
+                "$source: no sentinel inside the pair: $repaired",
+            )
+        }
+    }
+
+    /** The outer faces are untouched by that rule: P7a's closing still happens. */
+    @Test
+    fun `the pair's own faces are still repaired`() {
+        val cases = listOf(
+            "***「注意」***を読む" to "<em><strong>「注意」</strong></em>を読む",
+            "説明***「注意」***です" to "説明<em><strong>「注意」</strong></em>です",
+            "文字***「注意」***之后" to "文字<em><strong>「注意」</strong></em>之后",
+        )
+        for ((source, expected) in cases) {
+            val document = MarkdownTransforms.parse(source)
+            assertEquals(expected, renderInline(document), source)
+            assertNoSentinel(source, document)
+        }
+        // A half-streamed pair has no closer to protect and nothing to repair
+        // inside it yet: the growing message does not flicker.
+        assertSame("***「注", MarkdownTransforms.repairCjkEmphasis("***「注"))
+    }
+
     @Test
     fun `a source with nothing to repair is returned as the same instance`() {
         val sources = listOf(

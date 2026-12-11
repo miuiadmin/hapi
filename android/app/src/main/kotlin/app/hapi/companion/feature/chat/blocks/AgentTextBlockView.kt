@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,6 +29,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,6 +44,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
@@ -50,6 +54,15 @@ import app.hapi.companion.ui.markdown.LocalMarkdownStreaming
 import app.hapi.companion.ui.markdown.Markdown
 import app.hapi.companion.ui.markdown.MarkdownStreaming
 import app.hapi.protocol.markdown.MarkdownTransforms
+import app.hapi.protocol.markdown.MathBlockNode
+import org.commonmark.ext.gfm.tables.TableBlock
+import org.commonmark.node.BlockQuote
+import org.commonmark.node.BulletList
+import org.commonmark.node.Heading
+import org.commonmark.node.Node
+import org.commonmark.node.OrderedList
+import org.commonmark.node.Paragraph
+import org.commonmark.node.ThematicBreak
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
@@ -138,7 +151,49 @@ internal fun StreamingPulseDot(modifier: Modifier = Modifier, tint: Color) {
     Box(modifier.size(6.dp).clip(CircleShape).background(tint.copy(alpha = alpha)).testTag("reasoning-streaming"))
 }
 
-/** Assistant prose: full-width markdown (strips/renders AGENT_NOTIFY_SUMMARY per hub setting). */
+/**
+ * One piece of a message (P7b): a block the agent has finished — parsed once and
+ * left alone while tokens arrive — or, when [isTail], the text it is still
+ * writing. A piece's place in the message is its index, which is what the row's
+ * test tags and the seam spacers are keyed by.
+ */
+internal data class ProseChunk(val text: String, val isTail: Boolean)
+
+/**
+ * The pieces a message is drawn as (web `splitStreamingMarkdownBlocks` +
+ * `MarkdownText`'s `useStreamingBlocks`).
+ *
+ * A settled message is one piece: nothing is live, and a single parse owns the
+ * whole document (reference definitions resolve across it, and there is nothing
+ * to re-parse). A message the agent is still writing is cut at its blank lines
+ * (see [MarkdownTransforms.splitStreamingMarkdownBlocks]) so every finished
+ * block can be parsed once and only the tail is re-parsed per token. Two
+ * exceptions fall back to the single piece, both for correctness rather than
+ * speed: a document carrying a link reference definition (which resolves
+ * document-wide) and a document with no finished block to hoist yet.
+ */
+internal fun streamingProseChunks(text: String, streaming: Boolean): List<ProseChunk> {
+    val whole = listOf(ProseChunk(text, isTail = true))
+    if (!streaming || text.isEmpty()) return whole
+    val split = MarkdownTransforms.splitStreamingMarkdownBlocks(text)
+    if (split.completedBlocks.isEmpty() || MarkdownTransforms.hasReferenceDefinitionLine(text)) return whole
+    val chunks = split.completedBlocks.map { ProseChunk(it, isTail = false) }.toMutableList()
+    if (split.tailBlock.isNotEmpty()) chunks += ProseChunk(split.tailBlock, isTail = true)
+    return chunks
+}
+
+/**
+ * Assistant prose: full-width markdown (strips/renders AGENT_NOTIFY_SUMMARY per hub setting).
+ *
+ * While the agent is still writing this part, the prose is drawn as its finished
+ * blocks plus the live tail (P7b): a chat message that grows one token at a time
+ * would otherwise re-parse every paragraph it has already written, on every
+ * token. What must not change is what the reader sees — the thread's scroll
+ * anchor (the transcript row is still this block, one LazyColumn item, with one
+ * height), the selection (one [SelectionContainer] still wraps every chunk, so a
+ * drag across a block boundary is one selection), and the blank line between two
+ * blocks (see [streamingSeamGap], since the split takes the separator with it).
+ */
 @Composable
 fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
     val showSummary = LocalChatInteractions.current?.showSessionSummaryInChat == true
@@ -151,22 +206,49 @@ fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
     // fence whose closer has not arrived at its source instead of asking mermaid
     // to parse half a diagram (web `MermaidStreamingContext`).
     val streaming = block.id in LocalStreamingBlocks.current
-    val unclosedFence = remember(displayMarkdown, streaming) {
-        streaming && MarkdownTransforms.hasUnclosedTrailingFence(displayMarkdown)
+    val chunks = remember(displayMarkdown, streaming) { streamingProseChunks(displayMarkdown, streaming) }
+    // The tail's own fence state: a live fence waits for its closer, and a fence
+    // that is already closed (a finished block) draws as it always does.
+    val tailChunk = chunks.lastOrNull()?.takeIf { it.isTail }
+    val unclosedFence = remember(tailChunk?.text, streaming) {
+        streaming && tailChunk != null && MarkdownTransforms.hasUnclosedTrailingFence(tailChunk.text)
     }
     Column(modifier = modifier.fillMaxWidth()) {
         if (displayMarkdown.isNotEmpty() || footerSummary == null) {
             // The assistant's prose is the reader's to select and copy in part
             // (web `markdown-text`, an ordinary selectable body): links keep
             // their own taps inside it, and nothing outside it is wrapped.
-            CompositionLocalProvider(
-                LocalMarkdownStreaming provides MarkdownStreaming(
-                    isStreaming = streaming,
-                    hasUnclosedFence = unclosedFence,
-                ),
-            ) {
-                SelectionContainer(modifier = Modifier.testTag("agent-text-selectable")) {
-                    Markdown(text = displayMarkdown, modifier = Modifier.fillMaxWidth())
+            SelectionContainer(modifier = Modifier.testTag("agent-text-selectable")) {
+                Column(Modifier.fillMaxWidth()) {
+                    chunks.forEachIndexed { index, chunk ->
+                        if (index > 0) {
+                            // The split took the blank line between two blocks with
+                            // it; the seam puts the same gap back, so the message
+                            // lays out exactly as it would have unsplit.
+                            val gap = remember(chunks[index - 1].text, chunk.text) {
+                                streamingSeamGap(chunks[index - 1].text, chunk.text)
+                            }
+                            Spacer(Modifier.height(gap).fillMaxWidth().testTag("agent-text-seam-$index"))
+                        }
+                        // Only the tail is live: a finished block is settled text,
+                        // and telling the mermaid pass otherwise would make it wait
+                        // for a closer that has already arrived.
+                        CompositionLocalProvider(
+                            LocalMarkdownStreaming provides MarkdownStreaming(
+                                isStreaming = streaming && chunk.isTail,
+                                hasUnclosedFence = unclosedFence && chunk.isTail,
+                            ),
+                        ) {
+                            key(index) {
+                                Markdown(
+                                    text = chunk.text,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag(if (chunk.isTail) "agent-text-tail" else "agent-text-block-$index"),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -175,6 +257,64 @@ fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
         }
     }
 }
+
+// ── the seam the split takes out ────────────────────────────────────────────
+
+/**
+ * The vertical gap between two blocks of ONE message, as `Markdown` would lay
+ * them out if they had never been split (P7b).
+ *
+ * Splitting at blank lines gives each side its own `Markdown`, and that call
+ * hands its first block no top margin and its last paragraph no bottom margin
+ * (`last:mb-0` of the web's `.aui-md`): laid out side by side, the two blocks
+ * would touch. So the gap the reader used to see is measured here and put back
+ * by a spacer between them.
+ *
+ * The numbers mirror `Markdown.blockMargins` / `MarkdownBlockChildren`'s gap
+ * rule — the one place the app turns the web's element margins into dp. They are
+ * duplicated rather than shared because the markdown renderer keeps them private
+ * to its own walker; [streamingSeamGap] and its golden test are what pin them.
+ */
+internal fun streamingSeamGap(previous: String, next: String): Dp {
+    val above = lastBlockOf(previous) ?: return 0.dp
+    val below = firstBlockOf(next) ?: return 0.dp
+    val unsplit = if (above is Paragraph &&
+        (below is BulletList || below is OrderedList || below is BlockQuote || below is TableBlock)
+    ) {
+        // `.aui-md :where(p + ul, p + ol, p + blockquote, p + .aui-md-table-wrapper)`.
+        ParagraphListGap
+    } else {
+        maxOf(blockMargin(above, first = false, last = false).second, blockMargin(below, first = false, last = false).first)
+    }
+    // What the two separate `Markdown` calls contribute on their own.
+    val split = blockMargin(above, first = false, last = true).second + blockMargin(below, first = true, last = false).first
+    return (unsplit - split).coerceAtLeast(0.dp)
+}
+
+/** The web's `p + ul/ol/blockquote/table` margin: `ParagraphListGap`. */
+private val ParagraphListGap = 13.6.dp
+
+/**
+ * A block's own CSS margins, top and bottom — `Markdown.blockMargins`' table.
+ * A paragraph loses them as the first or last child (the web's `last:mb-0`);
+ * nothing else does.
+ */
+private fun blockMargin(node: Node, first: Boolean, last: Boolean): Pair<Dp, Dp> = when (node) {
+    is Paragraph -> (if (first) 0.dp else 10.dp) to (if (last) 0.dp else 10.dp)
+    is Heading -> (if (first) 0.dp else when (node.level) { 1, 2 -> 16.dp; 3, 4 -> 12.dp; else -> 10.dp }) to 0.dp
+    is BulletList, is OrderedList -> 10.dp to 10.dp
+    is BlockQuote, is TableBlock -> 12.dp to 12.dp
+    is ThematicBreak -> 16.dp to 16.dp
+    is MathBlockNode -> 14.4.dp to 14.4.dp
+    // Code blocks and raw HTML have no margins of their own (`aui-md-pre-wrapper`).
+    else -> 0.dp to 0.dp
+}
+
+/** The last top-level block of [source] as the markdown pipeline parses it. */
+private fun lastBlockOf(source: String): Node? = MarkdownTransforms.parse(source).lastChild
+
+/** The first top-level block of [source] as the markdown pipeline parses it. */
+private fun firstBlockOf(source: String): Node? = MarkdownTransforms.parse(source).firstChild
 
 @Composable
 internal fun NotifySummaryFooter(summary: NotifySummary, modifier: Modifier = Modifier) {

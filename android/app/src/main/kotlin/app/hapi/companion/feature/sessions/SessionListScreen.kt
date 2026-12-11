@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -59,6 +60,7 @@ import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
+import androidx.compose.material3.TooltipState
 import androidx.compose.material3.rememberTooltipState
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
@@ -86,6 +88,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
@@ -1254,19 +1257,47 @@ internal fun machineHealthInline(presentation: MachineHealthUi.Presentation, dis
  * name, its session count and the health it reports still belong on the list.
  * Not interactive — there is no other machine to choose; its metrics are inline
  * so a touch layout needs no hover.
+ *
+ * P7b: the web's `HoverTooltip` around that line (`MachineHealthTooltipBody`)
+ * has an Android counterpart now — the row is a tooltip anchor, so the full
+ * reading (the status word, the percents with their load average, the home
+ * filesystem or the uptime) is one long press or one focus away instead of
+ * being cut off by the line's own truncation.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MachineSummaryRow(summary: MachineFilterUi) {
+    val health = summary.health?.takeIf { it.hasDetail }
+    val tooltip = rememberTooltipState()
+    // The anchor is the row itself (the test tag and the focus target sit on
+    // the same node): a keyboard reaching the machine's line opens its bubble.
+    val anchor = Modifier.testTag("machine-summary").then(
+        if (health == null) Modifier else Modifier.tooltipOnFocus(tooltip),
+    )
+    if (health == null) {
+        Box(anchor) { MachineSummaryLine(summary, health) }
+    } else {
+        TooltipBox(
+            positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+            tooltip = { PlainTooltip { MachineHealthTooltip(health) } },
+            state = tooltip,
+        ) {
+            Box(anchor) { MachineSummaryLine(summary, health) }
+        }
+    }
+}
+
+/** The line itself: the machine's name, `(n)`, then what it reports. */
+@Composable
+private fun MachineSummaryLine(summary: MachineFilterUi, health: MachineHealthUi.Presentation?) {
     val tokens = MaterialTheme.hapiTokens
-    val inline = summary.health
-        ?.takeIf { it.hasDetail }
+    val inline = health
         ?.let { machineHealthInline(it, stringResource(R.string.sessions_machine_health_disk_inline)) }
         .orEmpty()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 8.dp, end = 8.dp, bottom = 8.dp)
-            .testTag("machine-summary"),
+            .padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1293,6 +1324,64 @@ internal fun MachineSummaryRow(summary: MachineFilterUi) {
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
             )
+        }
+    }
+}
+
+/**
+ * Web `MachineHealthTooltipBody` (`MachineHealthIndicator.tsx`): the status
+ * word the row cannot say in one truncated line, then the percents with the
+ * 1-minute load average against the cores, then the home filesystem's `df` —
+ * or the uptime, when the runner sent no disk read. Every part is optional and
+ * absent parts take no room, exactly as in the row.
+ */
+@Composable
+private fun MachineHealthTooltip(health: MachineHealthUi.Presentation) {
+    val tone = healthToneColor(health.tone)
+    val status = stringResource(
+        when (health.status) {
+            MachineHealthUi.Status.HEALTHY -> R.string.sessions_machine_health_status_healthy
+            MachineHealthUi.Status.ELEVATED -> R.string.sessions_machine_health_status_elevated
+            MachineHealthUi.Status.HIGH -> R.string.sessions_machine_health_status_high
+            MachineHealthUi.Status.UNKNOWN -> R.string.sessions_machine_health_status_unknown
+        },
+    )
+    Column(
+        modifier = Modifier.testTag("machine-health-tooltip"),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = status,
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+            color = tone,
+        )
+        val metrics = listOfNotNull(
+            health.label.takeIf { it.isNotEmpty() },
+            health.loadDetail?.let { stringResource(R.string.sessions_machine_health_load, it) },
+        ).joinToString(" · ")
+        if (metrics.isNotEmpty()) {
+            Text(text = metrics, style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"), color = tone)
+        }
+        val disk = health.disk
+        if (disk != null) {
+            Text(
+                text = stringResource(
+                    R.string.sessions_machine_health_disk,
+                    MachineHealthUi.formatStorageBytes(disk.usedBytes),
+                    MachineHealthUi.formatStorageBytes(disk.totalBytes),
+                    disk.percent,
+                ),
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = healthToneColor(disk.tone),
+            )
+        } else {
+            health.uptimeDetail?.let { uptime ->
+                Text(
+                    text = stringResource(R.string.sessions_machine_health_uptime, uptime),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LocalContentColor.current,
+                )
+            }
         }
     }
 }
@@ -2552,6 +2641,27 @@ private fun fireLabelOf(nowMs: Long, atMs: Long): String {
 }
 
 /**
+ * P7b — a tooltip opens on focus, not only on a long press. The anchor keeps
+ * taking a touch long press (`TooltipBox`'s own gesture), and now answers the
+ * focus a keyboard, a D-pad or a screen reader gives it: `show()` on focus,
+ * `dismiss()` when focus leaves, so the words P6z/P6q put in a bubble are
+ * reachable without the one gesture a keyboard does not have.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Modifier.tooltipOnFocus(state: TooltipState): Modifier {
+    val scope = rememberCoroutineScope()
+    return this
+        .onFocusChanged { focus ->
+            if (focus.isFocused) scope.launch { state.show() } else state.dismiss()
+        }
+        // The anchor is a focus target in its own right: a mark is 14px of
+        // glyph, and a keyboard or D-pad has to be able to land on it before
+        // any of this matters.
+        .focusable()
+}
+
+/**
  * One hint-colored mark after the title (clock, repeat): its spoken label is
  * the count and — this is the P6q addition — when the next one fires, which
  * a long press also spells out in the web's own bubble (the detailed status
@@ -2567,6 +2677,7 @@ private fun SessionMarkIcon(
     tint: Color,
     tag: String,
 ) {
+    val tooltip = rememberTooltipState()
     TooltipBox(
         positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
         tooltip = {
@@ -2577,13 +2688,15 @@ private fun SessionMarkIcon(
                 }
             }
         },
-        state = rememberTooltipState(),
+        state = tooltip,
     ) {
         Icon(
             imageVector = imageVector,
             contentDescription = description,
             tint = tint,
-            modifier = Modifier.size(14.dp).testTag(tag),
+            // P7b: focused (keyboard/D-pad/screen reader) opens the bubble the
+            // long press used to be the only way to.
+            modifier = Modifier.size(14.dp).testTag(tag).tooltipOnFocus(tooltip),
         )
     }
 }
@@ -2992,7 +3105,11 @@ private fun SessionRowHeaderLine(
             // description with no gesture at all and a keyboard has no
             // long press to give — the tooltip stays for the finger.
             val description = pendingMarkDescription(label, body, waiting, moreLabel)
+            // P7b: the bubble opens on focus too — a keyboard reaches the
+            // queue without the long press it has no way to give.
+            val pendingTooltip = rememberTooltipState()
             val badgeModifier = Modifier
+                .then(if (waiting.isEmpty) Modifier else Modifier.tooltipOnFocus(pendingTooltip))
                 .then(
                     if (onOpenPending != null) {
                         Modifier.clickable(role = Role.Button, onClick = onOpenPending)
@@ -3038,7 +3155,7 @@ private fun SessionRowHeaderLine(
                 TooltipBox(
                     positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
                     tooltip = { PlainTooltip { PendingRequestsTooltip(waiting, kind) } },
-                    state = rememberTooltipState(),
+                    state = pendingTooltip,
                 ) {
                     mark()
                 }

@@ -181,13 +181,17 @@ class SessionListP6nChromeTest {
         )
         mountStrip(800, state(filters = listOf(machine("m1", "Devbox", 4)), summary = machine("m1", "Devbox", 4, health)), onSelect = {})
 
-        compose.onNodeWithTag("machine-summary").assertIsDisplayed()
-        compose.onNodeWithText("Devbox").assertIsDisplayed()
-        compose.onNodeWithText("(4)").assertIsDisplayed()
-        compose.onNodeWithText("CPU 12% · Mem 45% · Disk 162 GB / 512 GB").assertIsDisplayed()
+        // P7b put the row under a tooltip anchor (the web's `HoverTooltip`), and
+        // Material's anchor merges what it wraps: the line's own texts, and the
+        // row's tag, live in the unmerged tree now.
+        compose.onNodeWithTag("machine-summary", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("Devbox", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("(4)", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("CPU 12% · Mem 45% · Disk 162 GB / 512 GB", useUnmergedTree = true).assertIsDisplayed()
 
-        // Nothing to choose: the row is a read-out, not a control.
-        val row = compose.onNodeWithTag("machine-summary").fetchSemanticsNode()
+        // Nothing to choose: the row is a read-out, not a control. The
+        // tooltip's long press is there — that is what B asked for — but no tap.
+        val row = compose.onNodeWithTag("machine-summary", useUnmergedTree = true).fetchSemanticsNode()
         assertFalse(row.config.contains(SemanticsActions.OnClick), "no tap target")
         assertNull(row.config.getOrNull(SemanticsProperties.Selected))
         compose.onNodeWithTag("machine-filter-bar").assertDoesNotExist()
@@ -199,9 +203,10 @@ class SessionListP6nChromeTest {
         val health = MachineHealthUi.Presentation(label = "CPU 3%", tone = MachineHealthUi.Tone.OK, status = MachineHealthUi.Status.HEALTHY)
         mountStrip(800, state(filters = emptyList(), summary = machine("m1", "Devbox", 0, health)), onSelect = {})
 
-        compose.onNodeWithText("Devbox").assertIsDisplayed()
-        compose.onNodeWithText("(0)").assertIsDisplayed()
-        compose.onNodeWithText("CPU 3%").assertIsDisplayed()
+        // Under the tooltip anchor, so unmerged (P7b).
+        compose.onNodeWithText("Devbox", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("(0)", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText("CPU 3%", useUnmergedTree = true).assertIsDisplayed()
     }
 
     // ---------------------------------------------------- active now --

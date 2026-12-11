@@ -289,7 +289,8 @@ internal val StatusWord.pulses: Boolean
 /**
  * The reasoning-effort label on the right of the line, or null where the web
  * shows none. [effort] is the session's effort value for its flavor — the
- * config sheet's `effort`.
+ * config sheet's `effort`. The value is the wire's own lowercase token
+ * (`default`, `high`); [effortStatusText] is what the line actually says.
  */
 internal fun effortStatusLabel(flavor: String?, effort: String?): String? {
     val value = effort?.trim().orEmpty()
@@ -301,6 +302,29 @@ internal fun effortStatusLabel(flavor: String?, effort: String?): String? {
     val shown = alwaysShown || (readsEffort && value.isNotEmpty())
     if (!shown) return null
     return value.ifEmpty { "default" }.lowercase(Locale.ROOT)
+}
+
+/**
+ * The level's word in the reader's language (P7b): the wire token is lowercase
+ * English (`default`, `high`), and a status line that says `high` on a Chinese
+ * screen is a leak, not a label. Every level the catalogs hand out has a word
+ * (`chat_status_effort_*`); an unknown one — a provider's own token — keeps the
+ * token, title-cased, because that is the only name it has.
+ */
+@Composable
+internal fun effortStatusText(level: String): String {
+    val token = level.trim().lowercase(Locale.ROOT)
+    return when (token) {
+        "", "default", "auto" -> stringResource(R.string.chat_status_effort_default)
+        "low" -> stringResource(R.string.chat_status_effort_low)
+        "medium" -> stringResource(R.string.chat_status_effort_medium)
+        "high" -> stringResource(R.string.chat_status_effort_high)
+        "xhigh" -> stringResource(R.string.chat_status_effort_xhigh)
+        "max" -> stringResource(R.string.chat_status_effort_max)
+        "minimal" -> stringResource(R.string.chat_status_effort_minimal)
+        "off" -> stringResource(R.string.chat_status_effort_off)
+        else -> token.replaceFirstChar { it.titlecase(Locale.ROOT) }
+    }
 }
 
 /**
@@ -555,7 +579,7 @@ internal fun ComposerStatusBar(
                     // Web `InputTranslationChip` leads the settings: the glyph and "EN",
                     // in the link colour while on, the hint at 70% while off.
                     status.inputTranslation?.let { InputTranslationChip(it) }
-                    status.effortLabel?.let { SettingsText(it, hint) }
+                    status.effortLabel?.let { SettingsText(effortStatusText(it), hint) }
                     if (status.fastMode) SettingsText("fast", StatusColors.Green)
                     status.modeLabel?.let { SettingsText(it, StatusColors.Blue500) }
                     status.permissionMode?.let { mode ->

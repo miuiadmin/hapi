@@ -1,5 +1,6 @@
 package app.hapi.companion.specimens
 
+import android.content.Context
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,6 +19,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpRect
 import androidx.compose.ui.unit.dp
@@ -31,6 +33,7 @@ import app.hapi.companion.feature.chat.LocalComposerSendError
 import app.hapi.companion.feature.chat.ResumeFailure
 import app.hapi.companion.feature.chat.SendErrorWords
 import app.hapi.companion.feature.chat.words
+import app.hapi.companion.R
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.ReadingColumn
 import kotlin.test.Test
@@ -151,7 +154,10 @@ class ComposerSendErrorSpecimenTest {
         compose.captureSpecimen("composer-send-error-strip", SpecimenTheme.Light)
 
         val line = tag("composer-send-error")
-        val effort = compose.onNodeWithText("default", useUnmergedTree = true).fetchSemanticsNode().rect()
+        // P7b: the wire's `default` is a word now, in the reader's language —
+        // this fixture runs in Chinese, so the status line's end says 默认.
+        val effortWord = ApplicationProvider.getApplicationContext<Context>().getString(R.string.chat_status_effort_default)
+        val effort = compose.onNodeWithText(effortWord, useUnmergedTree = true).fetchSemanticsNode().rect()
         // The status line's own 4 under its words (`pb-1`: the web's row is [12, 729, 388, 22] round 16px words), then the line.
         assertTrue(abs((line.top - effort.bottom).value - 4f) <= 1.5f, "the status line's 4 under its words, then the line: ${effort.bottom} → ${line.top}")
         val field = compose.onNodeWithText("wake up", useUnmergedTree = true).fetchSemanticsNode().rect()
@@ -217,7 +223,8 @@ class ComposerSendErrorSpecimenTest {
                                 onSend = {},
                                 onSendSteer = {},
                                 onAbort = {},
-                                // Something at the status line's end, as the screen's has ("default").
+                                // Something at the status line's end, as the screen's has: the
+                                // effort default, which P7b draws in the reader's language.
                                 status = ComposerStatus(effortLabel = "default"),
                                 aboveCard = { ComposerSendErrorLine(error = ComposerSendError(SendErrorWords.Own(twoLines), reopen = false)) },
                             )

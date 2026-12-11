@@ -123,14 +123,17 @@ class TerminalSelectionTest {
     }
 
     @Test
-    fun `a surrogate pair is one cell but two characters`() {
-        // "🙂x": the emoji is a single cell (one code point, two UTF-16 chars of the line's text).
+    fun `a surrogate pair is two UTF-16 characters, and a wide glyph two columns`() {
+        // "🙂x": the emoji is one code point in two UTF-16 chars — and, being an
+        // East Asian Wide pictogram, two COLUMNS of the grid it was drawn in
+        // (P7b), so "x" starts at column 2 and not at column 1.
         val lines = cells("\uD83D\uDE42x" to false)
-        assertEquals(2, terminalLineCellCount(lines[0]))
+        assertEquals(3, terminalLineCellCount(lines[0]))
         assertEquals(0, terminalLineCharOffset(lines[0], 0))
         assertEquals(2, terminalLineCharOffset(lines[0], 1))
-        assertEquals(3, terminalLineCharOffset(lines[0], 2))
-        val selection = normalizeTerminalSelection(at(0, 1), at(0, 2), lines)!!
+        assertEquals(2, terminalLineCharOffset(lines[0], 2))
+        assertEquals(3, terminalLineCharOffset(lines[0], 3))
+        val selection = normalizeTerminalSelection(at(0, 2), at(0, 3), lines)!!
         assertEquals("x", terminalSelectionText(lines, selection))
     }
 

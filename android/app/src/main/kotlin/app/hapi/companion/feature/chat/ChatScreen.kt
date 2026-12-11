@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -75,6 +76,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -204,6 +206,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -2482,6 +2486,10 @@ internal fun ChatHeader(
                     wide = wide,
                     retry = onRetry,
                 )
+                // The page's own name, spoken politely on arrival (P7b, phone).
+                // It sits in the box that already wraps the title, so naming the
+                // page cannot change how the header measures.
+                ChatPageAnnouncement(wide = wide)
             }
         },
         // web: the buttons are 8px apart; this row adds the rest of the 12px
@@ -2537,6 +2545,43 @@ internal fun HeaderAction(
     }
 }
 
+/**
+ * The session page's own name, said politely as the reader arrives (P7b, phone).
+ *
+ * The title takes focus (see [ChatTitle]), so a reader who lands on the page
+ * hears the conversation's name — but nothing in that name says which page they
+ * are on. This is that sentence: a *polite* live region, so it waits for the
+ * reader to finish whatever is being read instead of interrupting it.
+ *
+ * A live region announces what CHANGES, so the node exists from the page's first
+ * frame and its label lands one frame later; that change is the announcement.
+ * The node is a single dp in the header's title box — a box is as big as its
+ * biggest child, and the title is far bigger — so the header measures exactly as
+ * it did. A wide screen has no such node: nothing about entering the page moves
+ * there.
+ */
+@Composable
+internal fun ChatPageAnnouncement(wide: Boolean) {
+    if (wide) return
+    val pageLabel = stringResource(R.string.chat_page_announcement)
+    var announced by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        // One frame: the node has to be part of the tree before its label can be
+        // the change that carries the announcement.
+        withFrameNanos { }
+        announced = pageLabel
+    }
+    Box(
+        Modifier
+            .size(1.dp)
+            .testTag("chat-page-announcement")
+            .semantics {
+                announced?.let { contentDescription = it }
+                liveRegion = LiveRegionMode.Polite
+            },
+    )
+}
+
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 internal fun ChatTitle(
@@ -2548,18 +2593,37 @@ internal fun ChatTitle(
     wide: Boolean = false,
     retry: () -> Unit,
 ) {
+    // Entering a session (P7b, phone): the title takes the pointer a screen
+    // reader starts from, so the page opens on the conversation's name instead of
+    // wherever the framework last was. A wide screen is left exactly as it was —
+    // there the title shares the bar with the whole metadata row, and moving the
+    // reader's attention into it on arrival is a change nobody asked for.
+    val titleFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        if (wide) return@LaunchedEffect
+        // The title has to be attached before it can take focus: the request is
+        // made on the frame after the header is composed.
+        withFrameNanos { }
+        runCatching { titleFocus.requestFocus() }
+    }
     Column(Modifier.heightIn(min = 48.dp).then(if (reconnecting) Modifier.clickable(onClick = retry) else Modifier),
         verticalArrangement = Arrangement.Center) {
         // web header title: text-base font-semibold (16/24, weight 600).
         // The page's one heading: the conversation's name is what a screen
-        // reader (and TalkBack's heading navigation) reads the page as.
+        // reader (and TalkBack's heading navigation) reads the page as. On a
+        // phone it is also where the page's focus lands (see above), so the
+        // heading and the focus ring are the same node: one stop, one name.
         Text(
             header.title,
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.semantics { heading() }.testTag("chat-title-heading"),
+            modifier = Modifier
+                .focusRequester(titleFocus)
+                .focusable()
+                .semantics { heading() }
+                .testTag("chat-title-heading"),
         )
         // web (phone): one metadata line under the title —
         // `flex-nowrap items-center gap-2 text-xs text-[var(--app-hint)]` — the

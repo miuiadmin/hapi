@@ -993,6 +993,7 @@
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
     <string name="chat_back">返回</string>
+    <string name="chat_page_announcement">会话页面</string>
     <string name="chat_open_files">会话文件</string>
     <string name="chat_open_scratchlist">草稿夹</string>
     <string name="chat_open_settings">设置</string>
@@ -1196,7 +1197,7 @@
     <string name="chat_attachment_remove">移除 %1$s</string>
     <string name="chat_schedule_relative_tab">相对时间</string>
     <string name="chat_schedule_specific_tab">指定时间</string>
-    <string name="chat_schedule_specific_hint">最多 7 天。需 Hub 运行；CLI 下次连接时会接收消息。</string>
+    <string name="chat_schedule_specific_hint">最多 7 天。需 Hub 运行；到时会话没在运行的话，Hub 会自动把它拉起来；机器离线时等上线后再发。</string>
     <string name="chat_schedule_error_past">发送时间必须在未来。</string>
     <string name="chat_schedule_error_too_far">最多只能定时 7 天。</string>
     <string name="chat_schedule_error_invalid">请输入完整的日期和时间(YYYY-MM-DD、HH:mm)。</string>
@@ -1677,6 +1678,14 @@
         <item quantity="other">%1$d 个后台任务运行中</item>
     </plurals>
     <string name="chat_status_context_usage">ctx %1$s / %2$s</string>
+    <string name="chat_status_effort_default">默认</string>
+    <string name="chat_status_effort_low">低</string>
+    <string name="chat_status_effort_medium">中</string>
+    <string name="chat_status_effort_high">高</string>
+    <string name="chat_status_effort_xhigh">极高</string>
+    <string name="chat_status_effort_max">最大</string>
+    <string name="chat_status_effort_minimal">极低</string>
+    <string name="chat_status_effort_off">关闭</string>
     <string name="chat_config_permission_mode_label">%1$s：%2$s</string>
     <string name="chat_message_details">消息详情</string>
     <string name="chat_message_details_close">关闭</string>

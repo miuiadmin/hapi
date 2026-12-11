@@ -887,8 +887,14 @@ internal fun ChatComposer(
                                             }
                                         }
                                     }
-                                    if (dictation != null || voiceCall != null) {
-                                        MicButton(state = dictation, voiceCall = voiceCall, onToggle = onDictationToggle)
+                                    // P7b: one voice toggle on the screen, never two. The
+                                    // primary block owns the switch unless a draft has taken
+                                    // Send from it (web `shouldShowDraftVoiceButton`), so this
+                                    // mic appears beside a draft and nowhere else — not beside
+                                    // the empty-draft microphone, not during a take, and not
+                                    // during a call, whose one Stop is the primary's.
+                                    if (composerShowsToolbarMic(state, gate, dictation, voiceCall)) {
+                                        MicButton(onToggle = onDictationToggle)
                                     }
                                 }
                             }
@@ -1847,68 +1853,45 @@ internal fun formatElapsed(totalSeconds: Long): String {
 }
 
 /**
- * Press-to-toggle dictation: tint-only states (recording = error), a spinner
- * while starting/transcribing. It sits at the end of the toolbar row, where
- * the web puts its `DictationButton`, with the web's glyph (18px).
+ * Web `shouldShowDraftVoiceButton` (`ComposerButtons.tsx:102-116`): the
+ * compact dictation button exists to keep voice reachable *while a draft owns
+ * Send* — the primary block cannot be the switch then. So it is drawn only
+ * when all of that holds: there is something to send ([ComposerSendGate]'s
+ * `canSubmit`), voice is wired at all, no take is in flight (web
+ * `voiceStatus === 'connecting' | 'connected'`), no voice call is live (its
+ * one toggle is the primary's spinner or Stop), and the scratchlist routing is
+ * not holding Send for the park button.
  *
- * With the assistant as the input mode this button is the call's toggle too
- * ([ChatComposer]'s `onDictationToggle` routes there), so it speaks for a live
- * call in the same words the primary block's call faces use (P7a): a spinner
- * while it connects, Stop while it is up. Its tap is unchanged either way.
+ * Everything else — an empty draft, a take that records or transcribes, a call
+ * that connects or is up — leaves exactly one voice affordance on the screen,
+ * which is the primary block's ([composerPrimaryFace]).
+ */
+internal fun composerShowsToolbarMic(
+    state: ComposerUiState,
+    gate: ComposerSendGate,
+    dictation: DictationState?,
+    voiceCall: ComposerVoiceCall?,
+): Boolean {
+    val voiceWired = dictation != null || voiceCall != null
+    val takeIdle = dictation == null || dictation is DictationState.Idle
+    return gate.canSubmit && voiceWired && takeIdle && !state.routesToScratchlist && voiceCall == null
+}
+
+/**
+ * The compact dictation entry (web `DictationButton`, toolbar variant): a
+ * 32px slot at the row's end, the web's glyph at 18px, the same toggle
+ * ([ChatComposer]'s `onDictationToggle` routes to the call when a call is what
+ * voice means for this session). [composerShowsToolbarMic] is the only reason
+ * it exists: with a draft on screen the primary block is Send, so this is where
+ * dictation starts; every other state has that switch already.
  */
 @Composable
-private fun MicButton(
-    state: DictationState?,
-    onToggle: () -> Unit,
-    voiceCall: ComposerVoiceCall? = null,
-) {
-    val recording = state is DictationState.Recording
-    val callConnecting = voiceCall == ComposerVoiceCall.Connecting
-    val busy = state is DictationState.Starting || state is DictationState.Transcribing || callConnecting
-    val callUp = voiceCall == ComposerVoiceCall.Connected && !busy
-    // The call's own word while it connects (what the primary's spinner says),
-    // the take's while a dictation take starts or transcribes.
-    val busyLabel = stringResource(
-        if (callConnecting) R.string.chat_composer_voice_connecting else R.string.chat_composer_stop_recording,
-    )
-    if (busy) {
-        // The button's own 32px slot, a 32px circle: the spinner in the glyph's color.
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(32.dp)
-                .testTag("composer-dictate")
-                .semantics(mergeDescendants = true) { contentDescription = busyLabel },
-        ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(18.dp),
-                strokeWidth = 2.dp,
-                color = MaterialTheme.hapiTokens.fg.copy(alpha = 0.60f),
-            )
-        }
-        return
-    }
-    if (callUp) {
-        // The call is up: the same Stop glyph and wording as the primary face.
-        ComposerToolButton(
-            iconRes = 0,
-            icon = HapiIcons.Stop,
-            contentDescription = stringResource(R.string.chat_voice_assistant_stop),
-            onClick = onToggle,
-            tint = MaterialTheme.colorScheme.error,
-            touchHeight = 40.dp,
-            tag = "composer-dictate",
-        )
-        return
-    }
+private fun MicButton(onToggle: () -> Unit) {
     ComposerToolButton(
         iconRes = 0,
         icon = HapiIcons.VoiceAssistant,
-        contentDescription = stringResource(
-            if (recording) R.string.chat_composer_stop_recording else R.string.chat_composer_mic,
-        ),
+        contentDescription = stringResource(R.string.chat_composer_mic),
         onClick = onToggle,
-        tint = if (recording) MaterialTheme.colorScheme.error else null,
         touchHeight = 40.dp,
         tag = "composer-dictate",
     )

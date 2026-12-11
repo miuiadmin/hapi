@@ -8,6 +8,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import app.hapi.companion.feature.chat.ComposerUiState
@@ -56,8 +58,11 @@ class ComposerSpecimenTest {
     @Test fun toolbarButtonsSitWhereTheWebPutsThem() {
         compose.setContent {
             Specimen(SpecimenTheme.Light) {
+                // A draft, because P7b draws the compact dictation button only
+                // beside one (web `shouldShowDraftVoiceButton`): with an empty
+                // draft the primary block is the microphone itself.
                 Composer(
-                    ComposerUiState(text = "", isSending = false, canSteer = false),
+                    ComposerUiState(text = "Wrap up the release notes", isSending = false, canSteer = false),
                     scratchlistCount = 3,
                     onToggleScratchlist = {},
                 )
@@ -97,6 +102,19 @@ class ComposerSpecimenTest {
         // At rest the abort button is there and dimmed, as on the web.
         compose.onNodeWithContentDescription("Abort").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Attach file").assertIsEnabled()
+    }
+
+    /** P7b: the empty draft's one voice switch is the primary block, never a second one in the row. */
+    @Test fun anEmptyDraftDrawsNoToolbarMic() {
+        compose.setContent {
+            Specimen(SpecimenTheme.Light) {
+                Composer(ComposerUiState(text = "", isSending = false, canSteer = false))
+            }
+        }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("composer-dictate", useUnmergedTree = true).assertCountEquals(0)
+        compose.onNodeWithTag("composer-primary", useUnmergedTree = true).assertIsEnabled()
+        compose.onNodeWithContentDescription("Start dictation").assertExists()
     }
 
     private companion object {

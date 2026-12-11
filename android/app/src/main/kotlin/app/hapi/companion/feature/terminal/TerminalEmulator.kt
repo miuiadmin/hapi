@@ -14,16 +14,24 @@ package app.hapi.companion.feature.terminal
  *   SGR (bold/faint/italic/underline/strike/blink/inverse/invisible,
  *   8/16/256/truecolor fg+bg, defaults), DECSTBM scroll regions, DECOM,
  *   DECSC/DECRC (+ CSI s/u aliases);
- * - ESC: 7/8 save/restore, c full reset (RIS), #8 DECALN, charset/k keypad
- *   designations safely consumed;
+ * - ESC: 7/8 save/restore, c full reset (RIS), #8 DECALN, the DEC special
+ *   graphics charset (`ESC ( 0` into G0, `ESC ) 0` into G1, SO/SI selecting
+ *   between them) and the `keypad` designations safely consumed;
  * - DEC private modes: 1049/47/1047 alt screen, 25 cursor visibility,
  *   7 autowrap, 6 origin mode; mouse-reporting and bracketed-paste modes are
  *   consumed (counted) but not acted on;
  * - OSC (title/hyperlink) and DCS/SOS/PM/APC strings consumed to their terminators.
  *
- * Known non-goals vs xterm.js (declared slice deviations): no character-set
- * translation (all text passes through as-is), every code point occupies one
- * cell (no double-width CJK grid accounting), no sixel, no mouse reporting.
+ * The grid is a matrix of COLUMNS, not characters ([TerminalCharWidth]): an
+ * East Asian Wide/Fullwidth glyph (CJK, kana, Hangul, fullwidth forms, emoji)
+ * takes two columns — the glyph plus its continuation cell — and a combining
+ * mark takes none, riding the glyph before it. Everything that edits the grid
+ * (print, autowrap, reflow, ECH/DCH/ICH/EL/ED) keeps glyphs whole: half a
+ * box-drawing corner is garbage, so an edit that would cut one erases it.
+ *
+ * Known non-goals vs xterm.js (declared slice deviations): no sixel, no mouse
+ * reporting, and the DEC line-drawing charset covers the graphics set only —
+ * the national replacement sets (`ESC ( 5`, …) stay ASCII.
  *
  * Differences from the web client's xterm options, both deliberate:
  * - `convertEol: true` is baked in: bare LF also returns the cursor to column 0
@@ -79,6 +87,11 @@ class TerminalEmulator(
     /** DECSC/DECRC slots, one per screen (xterm saves per buffer). */
     private var savedMain = SavedState()
     private var savedAlt = SavedState()
+
+    /** Which graphics set G0 and G1 hold (DEC charset designation), and whether SO selected G1. */
+    private var g0Charset = TerminalCharset.Ascii
+    private var g1Charset = TerminalCharset.Ascii
+    private var shiftedOut = false
 
     // Tab stops: uniform every 8 columns is the xterm default; per-column
     // TBC/HTS sets are rare behind shells — counted as unknown if requested.
@@ -228,31 +241,69 @@ class TerminalEmulator(
                 cursorX = 0
                 wrapPending = false
             }
+            14 -> shiftedOut = true // SO: print from G1
+            15 -> shiftedOut = false // SI: print from G0
             24, 26 -> parserState = ParserState.GROUND // CAN/SUB abort
             else -> Unit // NUL etc.: ignored
         }
     }
 
     private fun printCodePoint(codePoint: Int) {
+        val glyph = translateCharset(codePoint)
+        val width = TerminalCharWidth.of(glyph)
+        if (width == 0) {
+            attachMarkLocked(glyph)
+            return
+        }
         if (wrapPending) {
             wrapPending = false
             cursorX = 0
             advanceLineLocked(wrap = true)
         }
-        if (cursorX >= cols) {
+        if (cursorX + width > cols) {
             if (autowrap) {
+                // A double-width glyph never straddles the last column: the row
+                // ends one cell short and the glyph starts the next one (xterm's
+                // wrap rule for wide characters), so the left half is never
+                // separated from the right.
                 cursorX = 0
                 advanceLineLocked(wrap = true)
             } else {
-                cursorX = cols - 1
+                cursorX = (cols - width).coerceAtLeast(0)
             }
         }
-        activeBuffer.lineAt(cursorY).setCell(cursorX, TerminalCell(codePoint, currentStyle))
-        cursorX++
+        writeGlyphLocked(glyph, width)
+        cursorX += width
         if (cursorX >= cols && autowrap) {
             wrapPending = true
             cursorX = cols - 1 // xterm leaves the cursor visually at the last column until the wrap fires
         }
+    }
+
+    /** Print [glyph] at the cursor, owning [width] columns (1, or 2 with its continuation). */
+    private fun writeGlyphLocked(glyph: Int, width: Int) {
+        val line = activeBuffer.lineAt(cursorY)
+        // Whatever glyph the cursor lands on is replaced whole: overwriting the
+        // right half of `│` must not leave the left half of a box.
+        blankGlyphsLocked(line, cursorX, cursorX + width)
+        line.setCell(cursorX, TerminalCell(glyph, currentStyle))
+        if (width > 1) line.setCell(cursorX + 1, TerminalCell.CONTINUATION.copy(style = currentStyle))
+    }
+
+    /**
+     * A zero-width code point (combining mark, joiner, variation selector) rides
+     * the glyph the cursor has just passed: it claims no column, never wraps and
+     * never moves the cursor. Printed with nothing before it — the start of an
+     * empty line — there is no glyph to mark, so it is dropped.
+     */
+    private fun attachMarkLocked(codePoint: Int) {
+        val line = activeBuffer.lineAt(cursorY)
+        var column = cursorX - 1
+        if (column < 0) return
+        if (line.cellAt(column)?.codePoint == CONTINUATION_CODE_POINT) column--
+        val base = line.cellAt(column) ?: return
+        if (base.codePoint == CONTINUATION_CODE_POINT) return
+        line.setCell(column, base.copy(marks = base.marks + String(Character.toChars(codePoint))))
     }
 
     /** Line feed with scroll-region handling (LF also homes the column — convertEol). */
@@ -301,6 +352,77 @@ class TerminalEmulator(
         }
     }
 
+    // ------------------------------------------------------- double width --
+
+    private fun isContinuation(cell: TerminalCell?): Boolean =
+        cell != null && cell.codePoint == CONTINUATION_CODE_POINT
+
+    /**
+     * Blanks whole glyphs: every glyph that shares a column with
+     * `[from, toExclusive)` loses BOTH its halves. Erasing must never leave
+     * half a wide character behind — a lone `│` half reads as garbage, and a
+     * continuation whose glyph was erased has no code point to draw at all.
+     */
+    private fun blankGlyphsLocked(line: TerminalLine, from: Int, toExclusive: Int) {
+        val cellCount = line.cellCount
+        if (cellCount == 0) return
+        var start = from.coerceAtLeast(0)
+        var end = toExclusive.coerceAtMost(cellCount)
+        if (start >= end) return
+        // A range that starts on a right half owns the glyph it belongs to.
+        if (start > 0 && isContinuation(line.cellAt(start))) start--
+        var index = start
+        while (index < end) {
+            val cell = line.cellAt(index)
+            if (cell != null && TerminalCharWidth.of(cell.codePoint) > 1) {
+                // A left half always drags its continuation in: a glyph cut by
+                // the end of the range is erased whole, not trimmed.
+                end = maxOf(end, index + 2)
+                index += 2
+            } else {
+                index++
+            }
+        }
+        for (column in start until end.coerceAtMost(cellCount)) line.setCell(column, TerminalCell.BLANK)
+    }
+
+    /**
+     * After a shift (DCH/ICH) the cells between a wide glyph's halves may have
+     * moved away from each other. A half with no partner is blanked: the glyph
+     * is gone, and both of its columns become real blank cells, so a line never
+     * holds a code-point-less column that the renderer would silently skip.
+     */
+    private fun repairGlyphsLocked(line: TerminalLine) {
+        val cells = line.cells
+        for (index in cells.indices) {
+            val cell = cells[index]
+            if (cell.codePoint == CONTINUATION_CODE_POINT) {
+                val lead = if (index > 0) cells[index - 1] else null
+                if (lead == null || TerminalCharWidth.of(lead.codePoint) < 2) cells[index] = TerminalCell.BLANK
+            } else if (TerminalCharWidth.of(cell.codePoint) > 1) {
+                val half = if (index + 1 < cells.size) cells[index + 1] else null
+                if (half == null || half.codePoint != CONTINUATION_CODE_POINT) cells[index] = TerminalCell.BLANK
+            }
+        }
+    }
+
+    /**
+     * Where the row that starts at [offset] ends when it may hold [width]
+     * columns: a fold never lands between a wide glyph's two halves, so the row
+     * ends a column short and the glyph starts the next one.
+     */
+    private fun foldRowEnd(cells: List<TerminalCell>, offset: Int, width: Int): Int {
+        var end = (offset + width).coerceAtMost(cells.size)
+        if (end < cells.size && cells[end].codePoint == CONTINUATION_CODE_POINT) end--
+        return if (end <= offset) (offset + 1).coerceAtMost(cells.size) else end
+    }
+
+    /** Erase from the cursor to the end of its line, cutting a glyph only as a whole. */
+    private fun truncateLineAtCursorLocked(line: TerminalLine) {
+        val cut = if (cursorX > 0 && isContinuation(line.cellAt(cursorX))) cursorX - 1 else cursorX
+        line.truncateFrom(cut)
+    }
+
     // ------------------------------------------------------------ escape --
 
     private fun feedEscape(codePoint: Int) {
@@ -338,8 +460,36 @@ class TerminalEmulator(
         when {
             codePoint == '8'.code && csiIntermediate == '#' -> decalnLocked()
             codePoint == ESC -> parserState = ParserState.ESCAPE
-            else -> Unit // charset designations etc.: safely consumed
+            // DEC designate: `ESC ( <final>` names G0, `ESC ) <final>` names G1.
+            // Only the special graphics set ('0') changes anything; every other
+            // designation (US 'B', the national replacement sets) leaves ASCII,
+            // so a stream that names a set this emulator does not carry still
+            // prints plain text instead of inventing glyphs.
+            csiIntermediate == '(' -> designateCharset(g0 = true, designator = codePoint)
+            csiIntermediate == ')' -> designateCharset(g0 = false, designator = codePoint)
+            else -> Unit // '*', '+' (G2/G3) and other intermediates: safely consumed
         }
+    }
+
+    private fun designateCharset(g0: Boolean, designator: Int) {
+        val charset = if (designator == '0'.code) TerminalCharset.DecSpecialGraphics else TerminalCharset.Ascii
+        if (g0) g0Charset = charset else g1Charset = charset
+    }
+
+    /**
+     * The DEC special graphics set (the one `ESC ( 0` selects, and the set every
+     * box-drawing TUI draws its frames with): the printing characters 0x5F–0x7E
+     * are re-routed to line art and symbols. The translation is deliberately
+     * narrow — only that block, only while the designated slot is the graphics
+     * set — so ordinary text is never rewritten, and the mapped glyphs are all
+     * one column wide (they are East Asian Ambiguous, which this grid keeps
+     * narrow like xterm without `unicode11`).
+     */
+    private fun translateCharset(codePoint: Int): Int {
+        val charset = if (shiftedOut) g1Charset else g0Charset
+        if (charset != TerminalCharset.DecSpecialGraphics) return codePoint
+        if (codePoint < 0x5F || codePoint > 0x7E) return codePoint
+        return DEC_SPECIAL_GRAPHICS[codePoint - 0x5F]
     }
 
     private fun reverseLineFeedLocked() {
@@ -438,10 +588,9 @@ class TerminalEmulator(
             }
             'J' -> eraseDisplay(rawParam(0))
             'K' -> eraseLine(rawParam(0))
-            'X' -> { // ECH
-                val count = param(0, 1)
-                activeBuffer.lineAt(cursorY).clearRange(cursorX, cursorX + count)
-            }
+            'X' -> // ECH: blank cells in place, whole glyphs (a wide glyph is
+                // erased on both of its columns, never cut in half).
+                blankGlyphsLocked(activeBuffer.lineAt(cursorY), cursorX, cursorX + param(0, 1))
             'P' -> { // DCH: delete cells, shifting the tail left
                 val line = activeBuffer.lineAt(cursorY)
                 val count = param(0, 1)
@@ -449,6 +598,9 @@ class TerminalEmulator(
                 val cells = line.cells
                 val end = (from + count).coerceAtMost(cells.size)
                 repeat(end - from) { cells.removeAt(from) }
+                // A shift can separate a wide glyph from its right half: the
+                // orphaned half becomes a blank column of its own.
+                repairGlyphsLocked(line)
             }
             '@' -> { // ICH: insert blanks at cursor
                 val line = activeBuffer.lineAt(cursorY)
@@ -458,6 +610,8 @@ class TerminalEmulator(
                 // a narrow line would materialise ~65k blank cells.
                 val blanks = count.coerceAtMost(cols - from).coerceAtLeast(0)
                 repeat(blanks) { line.cells.add(from, TerminalCell.BLANK) }
+                // Inserting between a wide glyph's halves removes the glyph.
+                repairGlyphsLocked(line)
             }
             'L' -> insertLines(param(0, 1))
             'M' -> deleteLines(param(0, 1))
@@ -498,12 +652,12 @@ class TerminalEmulator(
     private fun eraseDisplay(mode: Int) {
         when (mode) {
             0 -> {
-                activeBuffer.lineAt(cursorY).truncateFrom(cursorX)
+                truncateLineAtCursorLocked(activeBuffer.lineAt(cursorY))
                 for (row in cursorY + 1 until rows) activeBuffer.lineAt(row).clear()
             }
             1 -> {
                 for (row in 0 until cursorY) activeBuffer.lineAt(row).clear()
-                activeBuffer.lineAt(cursorY).clearRange(0, cursorX + 1)
+                blankGlyphsLocked(activeBuffer.lineAt(cursorY), 0, cursorX + 1)
             }
             2 -> for (row in 0 until rows) activeBuffer.lineAt(row).clear()
             3 -> activeBuffer.scrollback.clear() // xterm SCROLLBACK erase
@@ -514,8 +668,8 @@ class TerminalEmulator(
     private fun eraseLine(mode: Int) {
         val line = activeBuffer.lineAt(cursorY)
         when (mode) {
-            0 -> line.truncateFrom(cursorX)
-            1 -> line.clearRange(0, cursorX + 1)
+            0 -> truncateLineAtCursorLocked(line)
+            1 -> blankGlyphsLocked(line, 0, cursorX + 1)
             2 -> line.clear()
             else -> unknownSequenceCountField++
         }
@@ -689,9 +843,15 @@ class TerminalEmulator(
         val cursorY: Int = 0,
         val style: TerminalStyle = TerminalStyle(),
         val originMode: Boolean = false,
+        // xterm's DECSC carries the charset designations and the shift state
+        // too: a TUI that saves the cursor inside a frame and restores it after
+        // redrawing must come back to the same glyph set.
+        val g0: TerminalCharset = TerminalCharset.Ascii,
+        val g1: TerminalCharset = TerminalCharset.Ascii,
+        val shiftedOut: Boolean = false,
     )
 
-    private fun captureStateLocked() = SavedState(cursorX, cursorY, currentStyle, originMode)
+    private fun captureStateLocked() = SavedState(cursorX, cursorY, currentStyle, originMode, g0Charset, g1Charset, shiftedOut)
 
     private fun saveCursorLocked() {
         if (altScreenActive) savedAlt = captureStateLocked() else savedMain = captureStateLocked()
@@ -706,6 +866,9 @@ class TerminalEmulator(
         cursorY = state.cursorY.coerceIn(topMargin, bottomMargin)
         currentStyle = state.style
         originMode = state.originMode
+        g0Charset = state.g0
+        g1Charset = state.g1
+        shiftedOut = state.shiftedOut
         wrapPending = false
     }
 
@@ -727,6 +890,9 @@ class TerminalEmulator(
         originMode = false
         autowrap = true
         cursorVisible = true
+        g0Charset = TerminalCharset.Ascii
+        g1Charset = TerminalCharset.Ascii
+        shiftedOut = false
         parserState = ParserState.GROUND
     }
 
@@ -785,7 +951,10 @@ class TerminalEmulator(
             }
             var offset = 0
             while (offset < logical.cells.size) {
-                val end = (offset + newCols).coerceAtMost(logical.cells.size)
+                // A fold never lands between a double-width glyph's halves: the
+                // row ends a column short and the glyph starts the next one, so
+                // the continuation cell always travels with its glyph.
+                val end = foldRowEnd(logical.cells, offset, newCols)
                 val line = TerminalLine(ArrayList(logical.cells.subList(offset, end)))
                 // Continuation chunks keep the wrap flag so a later resize can
                 // un-join them again; the first chunk is a line start.
@@ -826,9 +995,16 @@ class TerminalEmulator(
         cursorX = cursorX.coerceIn(0, newCols - 1)
     }
 
-    /** How many visual rows a logical line occupies at [width] (>= 1). */
-    private fun visualSpan(logical: ArrayList<TerminalCell>, width: Int): Int =
-        (logical.size + width - 1).coerceAtLeast(1) / width
+    /** How many visual rows a logical line occupies at [width] (>= 1), with the same folds [foldRowEnd] makes. */
+    private fun visualSpan(logical: ArrayList<TerminalCell>, width: Int): Int {
+        var rows = 0
+        var offset = 0
+        while (offset < logical.size) {
+            offset = foldRowEnd(logical, offset, width)
+            rows++
+        }
+        return rows.coerceAtLeast(1)
+    }
 
     // ----------------------------------------------------------- snapshot --
 
@@ -877,11 +1053,26 @@ class TerminalEmulator(
             text.setLength(0)
         }
 
+        // A double-width glyph is one glyph in two columns, so the runs carry it
+        // once (from the cell that owns the code point) and skip its
+        // continuation cell. A cursor parked on the right half belongs to the
+        // glyph it is half of, and marks that glyph's cell.
+        val cursorCell = if (!markCursor) {
+            -1
+        } else if (cursorX > 0 && line.cellAt(cursorX)?.codePoint == CONTINUATION_CODE_POINT) {
+            cursorX - 1
+        } else {
+            cursorX
+        }
+
         line.cells.forEachIndexed { index, cell ->
-            if (markCursor && index == cursorX) {
+            if (cell.codePoint == CONTINUATION_CODE_POINT) return@forEachIndexed
+            // Character.toChars handles supplementary code points (surrogate pair);
+            // the marks ride the glyph and take no column.
+            val glyph = String(Character.toChars(cell.codePoint)) + cell.marks
+            if (index == cursorCell) {
                 flush()
-                // Character.toChars handles supplementary code points (surrogate pair).
-                runs.add(TerminalRun(String(Character.toChars(cell.codePoint)), cell.style, isCursor = true))
+                runs.add(TerminalRun(glyph, cell.style, isCursor = true))
                 // Continue the run after the cursor with the cursor cell's style
                 // so same-styled neighbors merge without an extra flush.
                 style = cell.style
@@ -893,7 +1084,7 @@ class TerminalEmulator(
                 flush()
                 style = cell.style
             }
-            text.appendCodePoint(cell.codePoint)
+            text.append(glyph)
         }
         flush()
         if (markCursor && cursorX >= line.cellCount) {
@@ -911,11 +1102,162 @@ class TerminalEmulator(
         const val MAX_COLS = 500
         const val MIN_ROWS = 2
         const val MAX_ROWS = 200
+        /** A cell whose code point is NUL is a wide glyph's right half (see [TerminalCell.CONTINUATION]). */
+        const val CONTINUATION_CODE_POINT = 0
         private const val ESC = 27
         private const val MAX_OSC_LENGTH = 8192
         private const val MAX_CSI_PARAMS = 32
         private const val MAX_PARAM_VALUE = 65535
+
+        /**
+         * DEC special graphics (VT100 `ESC ( 0`), indexed from 0x5F. Every other
+         * printing character keeps its ASCII meaning while the set is selected.
+         */
+        private val DEC_SPECIAL_GRAPHICS = intArrayOf(
+            ' '.code, // 0x5F '_' blank
+            0x25C6, // 0x60 `  diamond
+            0x2592, // a  checker board
+            0x2409, // b  HT symbol
+            0x240C, // c  FF symbol
+            0x240D, // d  CR symbol
+            0x240A, // e  LF symbol
+            0x00B0, // f  degree
+            0x00B1, // g  plus/minus
+            0x2424, // h  NL symbol
+            0x240B, // i  VT symbol
+            0x2518, // j  lower right corner
+            0x2510, // k  upper right corner
+            0x250C, // l  upper left corner
+            0x2514, // m  lower left corner
+            0x253C, // n  crossing lines
+            0x23BA, // o  horizontal line 1
+            0x23BB, // p  horizontal line 3
+            0x2500, // q  horizontal line 5
+            0x23BC, // r  horizontal line 7
+            0x23BD, // s  horizontal line 9
+            0x251C, // t  left tee
+            0x2524, // u  right tee
+            0x2534, // v  bottom tee
+            0x252C, // w  top tee
+            0x2502, // x  vertical line
+            0x2264, // y  less than or equal
+            0x2265, // z  greater than or equal
+            0x03C0, // {  pi
+            0x2260, // |  not equal
+            0x00A3, // }  pound sign
+            0x00B7, // ~  centered dot
+        )
     }
+}
+
+/** The two graphics sets this grid carries (DEC charset designation). */
+internal enum class TerminalCharset { Ascii, DecSpecialGraphics }
+
+/**
+ * Columns a code point claims on the grid — the terminal's own `wcwidth`.
+ *
+ * - **2** for East Asian Wide and Fullwidth characters: CJK ideographs, kana,
+ *   Hangul syllables, the fullwidth forms block, and the emoji pictograms. A
+ *   font draws these twice as wide as a Latin cell, so the grid gives them two.
+ * - **0** for combining marks, joiners and selectors (`U+0301`, ZWJ, the
+ *   variation selectors, the emoji skin-tone modifiers): they ride the glyph
+ *   before them and move nothing.
+ * - **1** for everything else, ambiguous-width characters included — `─│┌` box
+ *   art and `°±π` from the DEC graphics set stay one column, as they do in
+ *   xterm without the `unicode11` addon, so line art keeps lining up with the
+ *   ASCII around it.
+ */
+internal object TerminalCharWidth {
+
+    fun of(codePoint: Int): Int = when {
+        // NUL is the continuation marker and controls never print; neither may
+        // claim a column if one ever reaches the printer.
+        codePoint < 0x20 -> 0
+        isZeroWidth(codePoint) -> 0
+        isWide(codePoint) -> 2
+        else -> 1
+    }
+
+    private fun isZeroWidth(codePoint: Int): Boolean = when (Character.getType(codePoint).toByte()) {
+        Character.NON_SPACING_MARK, Character.ENCLOSING_MARK, Character.FORMAT -> true
+        else -> codePoint in 0x1160..0x11FF || // Hangul Jamo medial/final: drawn inside the syllable
+            codePoint in 0x1F3FB..0x1F3FF // emoji skin-tone modifiers: recolor the glyph before them
+    }
+
+    private fun isWide(codePoint: Int): Boolean {
+        var low = 0
+        var high = WIDE_RANGES.size / 2 - 1
+        while (low <= high) {
+            val mid = (low + high) / 2
+            when {
+                codePoint < WIDE_RANGES[mid * 2] -> high = mid - 1
+                codePoint > WIDE_RANGES[mid * 2 + 1] -> low = mid + 1
+                else -> return true
+            }
+        }
+        return false
+    }
+
+    /** East Asian Width `W`/`F` ranges, as `[start, end]` pairs in ascending order. */
+    private val WIDE_RANGES = intArrayOf(
+        0x1100, 0x115F, // Hangul Jamo initial consonants
+        0x2329, 0x232A, // angle brackets
+        0x2E80, 0x303E, // CJK radicals, Kangxi, CJK symbols (0x303F is narrow)
+        0x3041, 0x33FF, // kana, Bopomofo, Hangul compat jamo, CJK compatibility
+        0x3400, 0x4DBF, // CJK extension A
+        0x4E00, 0x9FFF, // CJK unified ideographs
+        0xA000, 0xA4CF, // Yi
+        0xA960, 0xA97F, // Hangul Jamo extended-A
+        0xAC00, 0xD7A3, // Hangul syllables
+        0xF900, 0xFAFF, // CJK compatibility ideographs
+        0xFE10, 0xFE19, // vertical forms
+        0xFE30, 0xFE6F, // CJK compatibility forms
+        0xFF00, 0xFF60, // fullwidth forms
+        0xFFE0, 0xFFE6, // fullwidth signs
+        0x16FE0, 0x16FE4, // ideographic symbols
+        0x17000, 0x18AFF, // Tangut
+        0x1B000, 0x1B2FF, // kana supplement
+        0x1F004, 0x1F004, // mahjong tile
+        0x1F0CF, 0x1F0CF, // joker
+        0x1F18E, 0x1F18E, // AB button
+        0x1F191, 0x1F19A, // squared CL…VS
+        0x1F200, 0x1F320, // squared katakana, emoji faces
+        0x1F32D, 0x1F335,
+        0x1F337, 0x1F37C,
+        0x1F37E, 0x1F393,
+        0x1F3A0, 0x1F3CA,
+        0x1F3CF, 0x1F3D3,
+        0x1F3E0, 0x1F3F0,
+        0x1F3F4, 0x1F3F4,
+        0x1F3F8, 0x1F43E,
+        0x1F440, 0x1F440,
+        0x1F442, 0x1F4FC,
+        0x1F4FF, 0x1F53D,
+        0x1F54B, 0x1F54E,
+        0x1F550, 0x1F567,
+        0x1F57A, 0x1F57A,
+        0x1F595, 0x1F596,
+        0x1F5A4, 0x1F5A4,
+        0x1F5FB, 0x1F64F,
+        0x1F680, 0x1F6C5,
+        0x1F6CC, 0x1F6CC,
+        0x1F6D0, 0x1F6D2,
+        0x1F6D5, 0x1F6D7,
+        0x1F6EB, 0x1F6EC,
+        0x1F6F4, 0x1F6FC,
+        0x1F7E0, 0x1F7EB,
+        0x1F90C, 0x1F93A,
+        0x1F93C, 0x1F945,
+        0x1F947, 0x1F9FF,
+        0x1FA70, 0x1FA7C,
+        0x1FA80, 0x1FA88,
+        0x1FA90, 0x1FABD,
+        0x1FAC0, 0x1FAC5,
+        0x1FAD0, 0x1FAD9,
+        0x1FAE0, 0x1FAE8,
+        0x1FAF0, 0x1FAF8,
+        0x20000, 0x3FFFD, // CJK extensions B and beyond
+    )
 }
 
 /** One styled text run in a render snapshot. */

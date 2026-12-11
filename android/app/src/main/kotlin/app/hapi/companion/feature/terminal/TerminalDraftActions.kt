@@ -90,30 +90,61 @@ internal data class TerminalSelectionSpan(val line: Int, val from: Int, val to: 
 internal fun terminalLineText(line: TerminalSnapshotLine): String =
     buildString { line.runs.forEach { append(it.text) } }
 
-/** How many cells [line] holds (code points, so a surrogate pair is one cell). */
+/**
+ * How many **columns** [line] holds. A line is a grid, not a string: an East Asian
+ * Wide glyph covers two columns of the frame it was drawn in, and the emulator gave
+ * it two cells, so counting code points would put every selection after a CJK
+ * character one column (and, after a few, several) to the left of the glyph the
+ * reader pressed on (P7b). Zero-width marks take none.
+ */
 internal fun terminalLineCellCount(line: TerminalSnapshotLine): Int =
-    line.runs.sumOf { run -> run.text.codePointCount(0, run.text.length) }
+    line.runs.sumOf { run -> gridColumns(run.text) }
 
 /**
  * Where cell [cell] of [line] starts in [terminalLineText]'s coordinates — the same coordinates an
  * [AnnotatedString] uses, so a selection can be painted over the styled runs it covers.
+ *
+ * Columns are the grid's: a wide glyph's right half has no character of its own, so a
+ * position inside a glyph resolves to that glyph's own first character (a selection can
+ * take half of `界`'s ink, never half of its code point).
  */
 internal fun terminalLineCharOffset(line: TerminalSnapshotLine, cell: Int): Int {
     if (cell <= 0) return 0
-    var cells = 0
+    var columns = 0
     var chars = 0
     for (run in line.runs) {
         var index = 0
         while (index < run.text.length) {
-            if (cells == cell) return chars
             val codePoint = run.text.codePointAt(index)
-            val width = Character.charCount(codePoint)
-            cells++
-            chars += width
-            index += width
+            val width = TerminalCharWidth.of(codePoint)
+            val charsInCodePoint = Character.charCount(codePoint)
+            // Marks (width 0) belong to the glyph before them: they are only ever
+            // reached together with that glyph's column.
+            if (width > 0) {
+                if (columns >= cell) return chars
+                // A column inside a double-width glyph snaps outward to the
+                // glyph's far edge, so neither the painted span nor the copied
+                // text can ever carry half a character.
+                if (columns + width > cell) return chars + charsInCodePoint
+            }
+            columns += width
+            chars += charsInCodePoint
+            index += charsInCodePoint
         }
     }
     return chars
+}
+
+/** Columns the text of one run covers (see [terminalLineCellCount]). */
+private fun gridColumns(text: String): Int {
+    var columns = 0
+    var index = 0
+    while (index < text.length) {
+        val codePoint = text.codePointAt(index)
+        columns += TerminalCharWidth.of(codePoint)
+        index += Character.charCount(codePoint)
+    }
+    return columns
 }
 
 /**

@@ -1017,6 +1017,7 @@
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->
     <string name="chat_back">戻る</string>
+    <string name="chat_page_announcement">セッションページ</string>
     <string name="chat_open_files">セッションのファイル</string>
     <string name="chat_open_scratchlist">スクラッチリスト</string>
     <string name="chat_open_settings">設定</string>
@@ -1189,7 +1190,7 @@
     <string name="chat_attachment_remove">%1$s を削除</string>
     <string name="chat_schedule_relative_tab">相対</string>
     <string name="chat_schedule_specific_tab">日時指定</string>
-    <string name="chat_schedule_specific_hint">最長 7 日間。Hub が稼働している必要があります。CLI はその時刻以降の次回接続時に追いついて送信します。</string>
+    <string name="chat_schedule_specific_hint">最大 7 日先まで。Hub の起動が必要です。その時点でセッションが動いていなければ Hub が再開し、マシンがオフラインなら復帰後に送信されます。</string>
     <string name="chat_schedule_error_past">予約日時は未来にしてください。</string>
     <string name="chat_schedule_error_too_far">予約できるのは最長 7 日先までです。</string>
     <string name="chat_schedule_error_invalid">日付と時刻をすべて入力してください（YYYY-MM-DD, HH:mm）。</string>
@@ -1670,6 +1671,14 @@
         <item quantity="other">%1$d 件のバックグラウンドタスクを実行中</item>
     </plurals>
     <string name="chat_status_context_usage">ctx %1$s / %2$s</string>
+    <string name="chat_status_effort_default">デフォルト</string>
+    <string name="chat_status_effort_low">低</string>
+    <string name="chat_status_effort_medium">中</string>
+    <string name="chat_status_effort_high">高</string>
+    <string name="chat_status_effort_xhigh">超高</string>
+    <string name="chat_status_effort_max">最大</string>
+    <string name="chat_status_effort_minimal">最小</string>
+    <string name="chat_status_effort_off">オフ</string>
     <string name="chat_config_permission_mode_label">%1$s：%2$s</string>
     <string name="chat_message_details">メッセージの詳細</string>
     <string name="chat_message_details_close">閉じる</string>

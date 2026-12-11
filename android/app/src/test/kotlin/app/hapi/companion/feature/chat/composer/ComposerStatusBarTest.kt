@@ -79,6 +79,9 @@ class ComposerStatusBarTest {
 
     @Test fun aSetEffortShowsLowercased() {
         assertEquals("high", effortStatusLabel("claude", " High "))
+        // P7b: the label is still the wire token — the *line* localizes it
+        // (`effortStatusText`), so this stays comparable and loggable.
+        assertEquals("xhigh", effortStatusLabel("claude", "XHIGH"))
         assertEquals("xhigh", effortStatusLabel("codex", "xhigh"))
         assertEquals("xhigh", effortStatusLabel("dsh", "xhigh"))
         assertEquals("medium", effortStatusLabel("pi", "medium"))

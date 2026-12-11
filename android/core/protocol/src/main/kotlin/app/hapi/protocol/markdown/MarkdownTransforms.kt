@@ -286,10 +286,25 @@ object MarkdownTransforms {
      * alone — a lone `**` of a half-streamed sentence included — which is what
      * keeps Latin markdown (`**a**b`, `foo**bar**baz`, `snake_case_name`,
      * `2*3*4`) byte-identical.
+     *
+     * A run of three or more asterisks — `***x***`, strong inside emphasis —
+     * is the one place where a sentinel does more harm than good *inside* the
+     * pair: it re-flanks the runs the pair holds, CommonMark then spends the
+     * opener and the closer separately, and a literal `**` is left where `***`
+     * used to stand. `***「*注*」***的` rendered as em-em-em around `「` with a
+     * trailing `**` in the text; with the span left alone it is
+     * `<em><strong>` around `「<em>注</em>」` — the stars stay three and three.
+     * The pair's own *outer* faces are still repaired (`***「注」***を` still
+     * closes, the case P7a added), so only insertions strictly between the
+     * opener and the closer are dropped. Nothing else about a 3+-run changes.
      */
     fun repairCjkEmphasis(source: String): String {
         if (source.indexOf('*') < 0 && source.indexOf('_') < 0) return source
         val insertions = sortedSetOf<Int>()
+        // Runs in source order, for the 3+-asterisk spans below: the pair a
+        // sentinel must not be inserted inside is a property of the runs, not
+        // of one insertion.
+        val runs = ArrayList<CjkEmphasisRun>()
         var index = 0
         while (index < source.length) {
             val marker = source[index]
@@ -302,11 +317,16 @@ object MarkdownTransforms {
             val before = if (index > 0) source.codePointBefore(index) else null
             val after = if (end < source.length) source.codePointAt(end) else null
             val repair = cjkEmphasisRepair(marker, before, after)
+            runs += CjkEmphasisRun(marker, index, end, canOpen = repair.canOpen, canClose = repair.canClose)
             // A closer is made right-flanking by what follows it, an opener
             // left-flanking by what precedes it.
             if (repair.close) insertions.add(end)
             if (repair.open) insertions.add(index)
             index = end
+        }
+        // `***…***`: no sentinel strictly inside the pair (see above).
+        for (span in cjkThreeStarSpans(runs)) {
+            insertions.removeAll { it > span.first && it < span.second }
         }
         if (insertions.isEmpty()) return source
 
@@ -322,7 +342,14 @@ object MarkdownTransforms {
     }
 
     /** Which side of one delimiter run [repairCjkEmphasis] has to repair. */
-    private class CjkEmphasisRepair(val open: Boolean, val close: Boolean)
+    private class CjkEmphasisRepair(
+        val open: Boolean,
+        val close: Boolean,
+        /** The run can open after the repair (web flanking) — what the 3+-star spans pair on. */
+        val canOpen: Boolean = false,
+        /** The run can close after the repair. */
+        val canClose: Boolean = false,
+    )
 
     /**
      * Classify one delimiter run the way the web and the way the parser do
@@ -389,7 +416,50 @@ object MarkdownTransforms {
         return CjkEmphasisRepair(
             open = opensOnWebHere && !opensTodayHere,
             close = closesOnWebHere && !closesTodayHere,
+            // What the run can do once the repair has run (the web's own answer,
+            // which is also today's where the two already agree).
+            canOpen = opensOnWebHere,
+            canClose = closesOnWebHere,
         )
+    }
+
+    /** One delimiter run of the source, and what it can do after the repair. */
+    private class CjkEmphasisRun(
+        val marker: Char,
+        val start: Int,
+        val end: Int,
+        val canOpen: Boolean,
+        val canClose: Boolean,
+    )
+
+    /**
+     * The `***…***` spans of [runs], as `[after the opener, before the closer]`
+     * offsets: a run of three or more asterisks that opens, paired with the next
+     * such run that closes. A sentinel inserted inside one of these spans would
+     * re-flank the runs the pair holds and make CommonMark spend the pair's
+     * markers apart, leaving literal asterisks where `***` stands.
+     *
+     * Only asterisks count (the span the emphasis renders as strong-inside-
+     * emphasis); `_` has no such span, and a 3+-run with no closing partner — a
+     * half-streamed message — protects nothing, which keeps a growing document
+     * from flickering as the closer arrives.
+     */
+    private fun cjkThreeStarSpans(runs: List<CjkEmphasisRun>): List<Pair<Int, Int>> {
+        val spans = ArrayList<Pair<Int, Int>>()
+        var opener: CjkEmphasisRun? = null
+        for (run in runs) {
+            if (run.marker != '*' || run.end - run.start < CJK_THREE_STAR_RUN) continue
+            val open = opener
+            if (open == null) {
+                if (run.canOpen) opener = run
+                continue
+            }
+            if (run.canClose) {
+                spans += open.end to run.start
+                opener = null
+            }
+        }
+        return spans
     }
 
     /**
@@ -488,6 +558,9 @@ object MarkdownTransforms {
      * draws nothing at all.
      */
     private const val CJK_EMPHASIS_ENTITY = "&InvisibleComma;"
+
+    /** The run of asterisks that stands for strong-inside-emphasis: `***…***`, and longer. */
+    private const val CJK_THREE_STAR_RUN = 3
 
     /** The resolved entity: what a text node carries until [stripCjkEmphasisSentinels] runs. */
     private const val CJK_EMPHASIS_SENTINEL = '\u2063'
@@ -644,6 +717,133 @@ object MarkdownTransforms {
         val open = fenceChar ?: return null
         return open to info
     }
+
+    // ── Streaming block split (`splitStreamingMarkdownBlocks`) ───────────────
+
+    /**
+     * One still-streaming message, cut where its finished blocks end and its
+     * live tail begins (web `splitStreamingMarkdownBlocks`'s result).
+     *
+     * @param completedBlocks the blocks the agent has finished writing, each one
+     *   a parse-stable markdown source of its own (blank lines between them were
+     *   the separators, so they are not part of any block)
+     * @param tailBlock the text after the last separator: the only part that
+     *   changes as tokens arrive, and the only part that is rendered as live
+     * @param hasUnclosedFence whether the source ends inside a fence — the same
+     *   flag [hasUnclosedTrailingFence] reports, computed in the same pass
+     */
+    data class StreamingMarkdownBlocks(
+        val completedBlocks: List<String>,
+        val tailBlock: String,
+        val hasUnclosedFence: Boolean,
+    )
+
+    /**
+     * Web `splitStreamingMarkdownBlocks`: split a streaming message at blank
+     * lines (`\n\n` / `\r\n\r\n`) that fall **outside** an open fenced code
+     * block or an open `$$` / `\[` math block.
+     *
+     * The point is re-parse cost: a live message grows one token at a time, and
+     * a single parse of the whole text would re-parse (and re-lay-out) every
+     * finished paragraph for each token. Cut at the blank lines and the finished
+     * blocks can be parsed once and left alone, while only [tailBlock] is live
+     * (`AgentTextBlockView` on Android, `CompletedMarkdownBlock` on the web).
+     *
+     * The block boundaries are the reader's, not the parser's: a fence stays in
+     * one piece even when it contains blank lines, and so does display math, so
+     * the tail can never start in the middle of a diagram or an equation.
+     */
+    fun splitStreamingMarkdownBlocks(source: String): StreamingMarkdownBlocks {
+        if (source.isEmpty()) return StreamingMarkdownBlocks(emptyList(), "", hasUnclosedFence = false)
+        val completedBlocks = ArrayList<String>()
+        var fenceChar: Char? = null
+        var fenceLength = 0
+        var inDollarMath = false
+        var inBracketMath = false
+        var blockStart = 0
+        var pos = 0
+        val length = source.length
+        while (pos < length) {
+            val lineStart = pos
+            val newlineIndex = source.indexOf('\n', pos)
+            val lineEnd = when {
+                newlineIndex == -1 -> length
+                // A CRLF's `\r` belongs to the line break, not to the line.
+                newlineIndex > lineStart && source[newlineIndex - 1] == '\r' -> newlineIndex - 1
+                else -> newlineIndex
+            }
+            val nextPos = if (newlineIndex == -1) length else newlineIndex + 1
+            val line = source.substring(lineStart, lineEnd)
+
+            val fence = FENCE_LINE.find(line)
+            if (fence != null) {
+                val marker = fence.groupValues[1]
+                val rest = fence.groupValues[2]
+                val ch = marker[0]
+                if (fenceChar == null) {
+                    // A backtick fence's info string cannot hold a backtick (GFM 4.5).
+                    if (ch == '~' || '`' !in rest) {
+                        fenceChar = ch
+                        fenceLength = marker.length
+                    }
+                } else if (ch == fenceChar && marker.length >= fenceLength && rest.isBlank()) {
+                    fenceChar = null
+                    fenceLength = 0
+                }
+            } else if (fenceChar == null) {
+                val trimmed = line.trim()
+                when {
+                    inDollarMath -> if (trimmed.endsWith("$$")) inDollarMath = false
+                    inBracketMath -> if (trimmed.contains("\\]")) inBracketMath = false
+                    trimmed.startsWith("$$") -> if (trimmed.length == 2 || !trimmed.endsWith("$$")) inDollarMath = true
+                    trimmed.startsWith("\\[") && !trimmed.contains("\\]") -> inBracketMath = true
+                }
+            }
+
+            // A blank line closes a block only when nothing multi-line is open,
+            // and only when something follows it (the last one is the tail's).
+            if (fenceChar == null && !inDollarMath && !inBracketMath && newlineIndex != -1 && nextPos < length) {
+                val nextChar = source[nextPos]
+                val isDoubleNewline = nextChar == '\n' ||
+                    (nextChar == '\r' && nextPos + 1 < length && source[nextPos + 1] == '\n')
+                if (isDoubleNewline) {
+                    val candidate = source.substring(blockStart, lineEnd)
+                    if (candidate.isNotBlank()) completedBlocks.add(candidate)
+                    // Swallow the whole run of breaks: a block never starts with
+                    // the blank lines the previous one ended with.
+                    var afterSeparator = if (nextChar == '\r') nextPos + 2 else nextPos + 1
+                    while (afterSeparator < length) {
+                        val c = source[afterSeparator]
+                        when {
+                            c == '\n' -> afterSeparator += 1
+                            c == '\r' && afterSeparator + 1 < length && source[afterSeparator + 1] == '\n' -> afterSeparator += 2
+                            else -> break
+                        }
+                    }
+                    blockStart = afterSeparator
+                    pos = afterSeparator
+                    continue
+                }
+            }
+            pos = nextPos
+        }
+        return StreamingMarkdownBlocks(
+            completedBlocks = completedBlocks,
+            tailBlock = source.substring(blockStart),
+            hasUnclosedFence = fenceChar != null,
+        )
+    }
+
+    /**
+     * Web `REFERENCE_DEFINITION_LINE`: a link reference definition (`[label]:
+     * url`). Such a definition is resolved for the WHOLE document, so a message
+     * that carries one is never split into independently parsed blocks — the
+     * later block's `[label]` would stop resolving.
+     */
+    private val REFERENCE_DEFINITION_LINE = Regex("""(?m)^ {0,3}\[[^\]]+]:""")
+
+    /** Whether [source] carries a link reference definition (see [REFERENCE_DEFINITION_LINE]). */
+    fun hasReferenceDefinitionLine(source: String): Boolean = REFERENCE_DEFINITION_LINE.containsMatchIn(source)
 
     // ── File path link detection (remark-file-path-links port) ───────────────
 

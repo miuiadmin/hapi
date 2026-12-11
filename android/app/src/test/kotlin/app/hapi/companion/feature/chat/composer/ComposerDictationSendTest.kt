@@ -123,8 +123,9 @@ class ComposerDictationSendTest {
         assertEquals(1, toggles)
         assertEquals(0, sends)
         assertEquals(0, dictationSends)
-        // The toolbar keeps its own mic, where the web keeps its `DictationButton`.
-        compose.onAllNodesWithTag("composer-dictate", useUnmergedTree = true).assertCountEquals(1)
+        // P7b: the primary already *is* the microphone, so the toolbar draws no
+        // second one (web `shouldShowDraftVoiceButton` needs a draft to send).
+        compose.onAllNodesWithTag("composer-dictate", useUnmergedTree = true).assertCountEquals(0)
     }
 
     @Test
