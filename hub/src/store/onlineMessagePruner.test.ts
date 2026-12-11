@@ -290,7 +290,10 @@ describe('OnlineMessagePruner (R3-15)', () => {
         pruner.start()
         expect(pruner.isStarted).toBe(true)
 
-        await new Promise((resolve) => setTimeout(resolve, 40))
+        // A tolerance, not a deadline: the pass is scheduled on a timer, and a loaded machine (the full suite runs many
+        // files at once) can take much longer than the 40 ms this used to wait for.
+        const until = Date.now() + 2_000
+        while (completedPasses < 1 && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5))
         expect(completedPasses).toBeGreaterThanOrEqual(1)
         expect(store.messages.getMessages(session.id, 50)).toHaveLength(2)
 

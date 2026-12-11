@@ -5324,7 +5324,7 @@ export class SyncEngine {
                 reason: error instanceof Error ? error.message : String(error),
                 ms: this.restartConfig.now() - startedAt,
             }))
-            console.info(`[restart-all] session ${sessionId}: a restart was already on its way; its outcome is taken as this one's (${outcome.outcome})`)
+            console.info(`[restart-all] run=${opts.runId ?? 'restart-now'} session ${sessionId}: a restart was already on its way; its outcome is taken as this one's (${outcome.outcome})`)
             return outcome
         }
         const attempt = this.restartSessionOnce(sessionId, namespace, opts, startedAt)
@@ -5342,6 +5342,12 @@ export class SyncEngine {
         opts: { includeBusy?: boolean; permissionMode?: PermissionMode; runId?: string; onPhase?: (phase: 'ending' | 'resuming') => void },
         startedAt: number
     ): Promise<RestartSessionOutcome> {
+        // The run this restart belongs to, on every line it writes: a session's lines outlive the run's own phase
+        // lines, and without it a line could only be placed by its timestamp between start and done (2026-12-11
+        // audit, D3). A restart asked for by a person outside a run keeps `restart-now`, and says so.
+        const runId = opts.runId ?? 'restart-now'
+        const said = (line: string): void => console.info(`[restart-all] run=${runId} session ${sessionId}: ${line}`)
+        const warned = (line: string): void => console.warn(`[restart-all] run=${runId} session ${sessionId}: ${line}`)
         const last = this.lastRestartAt.get(sessionId)
         if (last !== undefined && startedAt - last < this.restartConfig.minIntervalMs) {
             throw new SessionRestartRefused(
@@ -5358,7 +5364,7 @@ export class SyncEngine {
         const onItsWay = this.inFlightDshRecycles.get(sessionId)
         if (onItsWay) {
             const joined = await onItsWay.catch(() => false)
-            console.info(`[restart-all] session ${sessionId}: a recycle was already on its way; it ${joined ? 'is done' : 'did not come off'} (${this.restartConfig.now() - startedAt} ms)`)
+            said(`a recycle was already on its way; it ${joined ? 'is done' : 'did not come off'} (${this.restartConfig.now() - startedAt} ms)`)
             const after = this.sessionCache.getSession(sessionId)
             return done({
                 outcome: joined ? 'restarted' : 'failed',
@@ -5377,7 +5383,7 @@ export class SyncEngine {
         const busy: 'all' | 'turn' = opts.includeBusy === true ? 'turn' : 'all'
         const preBlocked = this.restartBlockedBy(live, live.active === true ? { busy } : { busy: 'none', allowStopped: true })
         if (preBlocked !== null) {
-            console.info(`[restart-all] session ${sessionId}: skipped (${preBlocked})`)
+            said(`skipped (${preBlocked})`)
             return done({ outcome: 'skipped', reason: preBlocked, ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
         }
         // Something under way the caller takes the interruption for, and nothing else holds: the turn is ended first.
@@ -5385,7 +5391,7 @@ export class SyncEngine {
         // this one is ending a process sees it and stands back.
         this.lastRestartAt.set(sessionId, this.restartConfig.now())
         if (opts.includeBusy === true && (live.thinking || Object.keys(live.agentState?.requests ?? {}).length > 0)) {
-            console.info(`[restart-all] session ${sessionId}: something is under way in it; an Abort goes out first`)
+            said(`something is under way in it; an Abort goes out first`)
             await this.abortOnceMore(sessionId).catch(() => false)
         }
         const current = this.sessionCache.getSession(sessionId) ?? live
@@ -5394,32 +5400,31 @@ export class SyncEngine {
         const running = current.active === true
         const blocked = this.restartBlockedBy(current, running ? { busy } : { busy: 'none', allowStopped: true })
         if (blocked !== null) {
-            console.info(`[restart-all] session ${sessionId}: skipped (${blocked})`)
+            said(`skipped (${blocked})`)
             return done({ outcome: 'skipped', reason: blocked, ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
         }
         // The turn the caller asked to interrupt did not end: ending the process now would cut it in half with the
         // caller believing it was ended on purpose.
         if (opts.includeBusy === true && running && current.thinking === true) {
-            console.info(`[restart-all] session ${sessionId}: skipped (busy_turn)`)
+            said(`skipped (busy_turn)`)
             return done({ outcome: 'skipped', reason: 'busy_turn', ...(before.hostPid === undefined ? {} : { beforeHostPid: before.hostPid }) })
         }
 
         const processBefore = running ? this.processOfRecord(current) : before
-        const runId = opts.runId ?? 'restart-now'
         // A mark that could not be written is not one to end a process on: a hub that goes down between the end and
         // the reopen would leave a session with no process and nobody owing it one (see `resumeInterruptedRestarts`).
         if (!this.markRestartPending(sessionId, namespace, runId)) {
-            console.warn(`[restart-all] session ${sessionId}: the mark that it is owed a process could not be written; it is left as it is`)
+            warned(`the mark that it is owed a process could not be written; it is left as it is`)
             return done({ outcome: 'failed', code: 'mark_not_written', reason: 'the session\'s row could not be marked', ...(processBefore.hostPid === undefined ? {} : { beforeHostPid: processBefore.hostPid }) })
         }
         try {
             if (running) {
-                console.info(`[restart-all] session ${sessionId}: its process is ended`)
+                said(`its process is ended`)
                 const end = await this.endProcessForReopen(current, { requireIdle: false, requireOldBuild: false, markReplaced: false, backoff: false })
                 if (!end.ended) {
                     // Nothing was taken: the session keeps the process it has. The sweep's backoff is not written for a
                     // restart a person asked for — it would lock them out of the session over one transient failure.
-                    console.warn(`[restart-all] session ${sessionId}: its process could not be ended (${end.reason ?? 'unknown'}); it is left as it is`)
+                    warned(`its process could not be ended (${end.reason ?? 'unknown'}); it is left as it is`)
                     return done({
                         outcome: 'failed',
                         code: end.reason === 'refused' ? 'process_end_refused' : end.reason === 'socket_left' ? 'socket_left' : 'process_not_ended',
@@ -5432,7 +5437,7 @@ export class SyncEngine {
                     })
                 }
             } else {
-                console.info(`[restart-all] session ${sessionId}: it is not running; it is opened again`)
+                said(`it is not running; it is opened again`)
             }
             opts.onPhase?.('resuming')
             // A row that names no process at all (a CLI from before the field, a row the hub made) leaves nothing to
@@ -5448,7 +5453,7 @@ export class SyncEngine {
             if (!again) {
                 // Its process is gone and it did not come back. Nothing of the sweep's is written here: this was asked
                 // for by a person, and their repeat is bounded by `minIntervalMs`, not by a five-minute lockout.
-                console.warn(`[restart-all] session ${sessionId}: it did not come back`)
+                warned(`it did not come back`)
                 return done({
                     outcome: 'failed',
                     code: 'session_not_resumed',
@@ -5457,7 +5462,7 @@ export class SyncEngine {
                     ...(typeof after?.metadata?.hostPid === 'number' ? { afterHostPid: after.metadata.hostPid } : {}),
                 })
             }
-            console.info(`[restart-all] session ${sessionId}: restarted (${this.restartConfig.now() - startedAt} ms)`)
+            said(`restarted (${this.restartConfig.now() - startedAt} ms)`)
             return done({
                 outcome: 'restarted',
                 ...(processBefore.hostPid === undefined ? {} : { beforeHostPid: processBefore.hostPid }),
@@ -5819,18 +5824,18 @@ export class SyncEngine {
                 .map((session) => this.sessionCache.getSession(session.id) ?? session)
                 .filter((session) => session.metadata?.restartPendingAt !== undefined)
             for (const session of pending) {
+                const owedAt = session.metadata?.restartPendingAt?.at ?? 0
                 // A restart of this session is under way right now: it will clear the mark itself, and a second end of
                 // one process is what leaves a session with none.
                 if (this.restartInFlight.has(session.id) || this.inFlightDshRecycles.has(session.id)) {
-                    console.info(`[restart-all] session ${session.id}: a restart is on its way for it; what it was owed is that one's to settle`)
+                    console.info(`[restart-all] run=resume-${owedAt} session ${session.id}: a restart is on its way for it; what it was owed is that one's to settle`)
                     continue
                 }
                 if (this.restartRunByNamespace.has(session.namespace)) {
-                    console.info(`[restart-all] session ${session.id}: a run is restarting sessions of ${session.namespace}; what it was owed is left to it`)
+                    console.info(`[restart-all] run=resume-${owedAt} session ${session.id}: a run is restarting sessions of ${session.namespace}; what it was owed is left to it`)
                     continue
                 }
                 try {
-                    const owedAt = session.metadata?.restartPendingAt?.at ?? 0
                     const owedPid = session.metadata?.restartPendingAt?.hostPid
                     const owedBuild = session.metadata?.restartPendingAt?.startedCliMtimeMs
                     const livePid = typeof session.metadata?.hostPid === 'number' ? session.metadata.hostPid : undefined
@@ -5842,18 +5847,18 @@ export class SyncEngine {
                             || (livePid === undefined && owedPid === undefined
                                 && typeof liveBuild === 'number' && (owedBuild === undefined || liveBuild !== owedBuild)))
                     if (cameBack) {
-                        console.info(`[restart-all] session ${session.id}: it came back in a process of its own; nothing is owed`)
+                        console.info(`[restart-all] run=resume-${owedAt} session ${session.id}: it came back in a process of its own; nothing is owed`)
                         this.clearRestartPending(session.id, session.namespace)
                         continue
                     }
                     if (this.restartConfig.now() - owedAt < this.restartConfig.interruptedWindowMs) {
-                        console.info(`[restart-all] session ${session.id}: a restart was owed and did not come off; it is restarted once more`)
+                        console.info(`[restart-all] run=resume-${owedAt} session ${session.id}: a restart was owed and did not come off; it is restarted once more`)
                         await this.restartSessionNow(session.id, session.namespace, { includeBusy: true, runId: `resume-${owedAt}` })
-                            .then((outcome) => console.info(`[restart-all] session ${session.id}: owed restart ${outcome.outcome}${outcome.reason ? ` (${outcome.reason})` : ''}`))
-                            .catch((error: unknown) => console.warn(`[restart-all] session ${session.id}: owed restart not done (${error instanceof Error ? error.message : String(error)})`))
+                            .then((outcome) => console.info(`[restart-all] run=resume-${owedAt} session ${session.id}: owed restart ${outcome.outcome}${outcome.reason ? ` (${outcome.reason})` : ''}`))
+                            .catch((error: unknown) => console.warn(`[restart-all] run=resume-${owedAt} session ${session.id}: owed restart not done (${error instanceof Error ? error.message : String(error)})`))
                         continue
                     }
-                    console.info(`[restart-all] session ${session.id}: a restart owed since ${owedAt} is too old; it is left as it is`)
+                    console.info(`[restart-all] run=resume-${owedAt} session ${session.id}: a restart owed since ${owedAt} is too old; it is left as it is`)
                 } finally {
                     // Whatever came of it, the mark goes: a session left owing a restart is one every later hub start
                     // ends and opens again for no reason. `restartSessionNow` clears it too when it ran; this is the

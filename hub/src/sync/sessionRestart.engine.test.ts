@@ -213,7 +213,7 @@ describe('restarting a session in a process of the build the runner starts now',
             'its process is ended',
             'opened again on the installed build',
         ])
-        expect(said.some((line) => line.startsWith(`[restart-all] session ${session.id}: restarted`))).toBe(true)
+        expect(said.some((line) => line.startsWith(`[restart-all] run=restart-now session ${session.id}: restarted`))).toBe(true)
     })
 
     it('takes the mark of "opened again for this build" back, and owes a wait, when the process is ended and the session does not come back', async () => {
