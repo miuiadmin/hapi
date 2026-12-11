@@ -386,7 +386,7 @@ export function SessionHeader(props: {
     // nothing blocks), `none` with no running row. The list asks for it
     // (`?jobStates=true`); a row that predates the switch falls back to the same
     // predicate the hub used.
-    const hasRunningAttachedJob = sessionJobState(jobRow, hubClock?.now() ?? Date.now()) === 'live'
+    const hasRunningAttachedJob = sessionJobState(jobRow, hubClock?.nowOrNull()) === 'live'
     // A bot lives in its home chat: archiving or deleting that conversation archives the bot too, and both confirmations say so.
     const botHomeChat = useBotHomeChatGuard(api, session.id)
     const deleteDescription = `${scratchlistCount > 0

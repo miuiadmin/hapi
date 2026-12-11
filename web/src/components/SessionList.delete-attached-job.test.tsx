@@ -5,6 +5,8 @@ import { ApiError, type ApiClient } from '@/api/client'
 import type { AttachedJob } from '@hapi/protocol'
 import type { SessionSummary } from '@/types/api'
 import { I18nProvider } from '@/lib/i18n-context'
+import { HubClock } from '@/lib/hubClock'
+import { AppContextProvider } from '@/lib/app-context'
 import { ToastProvider } from '@/lib/toast-context'
 import { en } from '@/lib/locales'
 import { SessionList } from './SessionList'
@@ -39,21 +41,34 @@ function makeSession(overrides: Partial<SessionSummary> & { id: string }): Sessi
     }
 }
 
-function setup(sessions: SessionSummary[], options: { jobs?: AttachedJob[]; deleteSession?: () => Promise<void> } = {}) {
+function setup(
+    sessions: SessionSummary[],
+    options: { jobs?: AttachedJob[]; deleteSession?: () => Promise<void>; clock?: false } = {}
+) {
     const calls: string[] = []
     const jobs = options.jobs ?? []
     const listSessionJobs = vi.fn(async () => { calls.push('list'); return { jobs, primary: jobs.find((job) => job.status === 'running') ?? null } })
     const deleteSessionJob = vi.fn(async (_id: string, key: string) => { calls.push(`clear:${key}`); return { ok: true as const } })
     const deleteSession = vi.fn(async () => { calls.push('delete'); await (options.deleteSession ?? (async () => {}))() })
     const api = { listSessionJobs, deleteSessionJob, deleteSession, getMachines: vi.fn(async () => ({ machines: [] })) } as unknown as ApiClient
+
+    // The row's verdict is a *claim*, and a claim needs the hub's clock (v29.271 on iOS/Android; this client
+    // joins them here). Without one the sheet stops promising a job is still reporting, which is the correct
+    // answer — see the `a row without the hub's clock names no job` case below.
+    const withClock = options.clock !== false
+    const hubClock = new HubClock()
+    if (withClock) hubClock.observe(Date.now())
+    const appApi = { ...api, hubClock } as unknown as ApiClient
     render(
         <QueryClientProvider client={new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } })}>
-            <ToastProvider>
-                <I18nProvider>
-                    <SessionList sessions={sessions} selectedSessionId={SESSION_ID} onSelect={vi.fn()} onNewSession={vi.fn()}
-                        onRefresh={vi.fn()} isLoading={false} renderHeader={false} api={api} />
-                </I18nProvider>
-            </ToastProvider>
+            <AppContextProvider value={{ api: appApi, token: 'token', baseUrl: 'https://hub.example' }}>
+                <ToastProvider>
+                    <I18nProvider>
+                        <SessionList sessions={sessions} selectedSessionId={SESSION_ID} onSelect={vi.fn()} onNewSession={vi.fn()}
+                            onRefresh={vi.fn()} isLoading={false} renderHeader={false} api={api} />
+                    </I18nProvider>
+                </ToastProvider>
+            </AppContextProvider>
         </QueryClientProvider>
     )
     return { calls, listSessionJobs, deleteSessionJob, deleteSession }
@@ -169,8 +184,13 @@ describe('SessionList row delete with a running attached job', () => {
         const listSessionJobs = vi.fn(async () => ({ jobs: [runningJob('export')], primary: runningJob('export') }))
         const deleteSessionJob = vi.fn(async () => ({ ok: true as const }))
         const api = { deleteSession, listSessionJobs, deleteSessionJob } as unknown as ApiClient
+        // Same reason as `setup`: a claim needs the hub's clock, and these two cases render their own tree.
+        const clock = new HubClock()
+        clock.observe(Date.now())
+        const appApi = { ...api, hubClock: clock } as unknown as ApiClient
         const list = (attachedJob: AttachedJob | null) => (
             <QueryClientProvider client={client}>
+                <AppContextProvider value={{ api: appApi, token: 'token', baseUrl: 'https://hub.example' }}>
                 <ToastProvider>
                     <I18nProvider>
                         <SessionList sessions={[makeSession({ id: SESSION_ID, attachedJob, attachedJobUpdatedAt: attachedJob?.updatedAt ?? 0 })]}
@@ -178,6 +198,7 @@ describe('SessionList row delete with a running attached job', () => {
                             isLoading={false} renderHeader={false} api={api} />
                     </I18nProvider>
                 </ToastProvider>
+                </AppContextProvider>
             </QueryClientProvider>
         )
         const { rerender } = render(list(null))

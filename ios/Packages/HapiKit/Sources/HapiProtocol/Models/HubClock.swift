@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// The hub's clock, sampled from a response that carried it — the
 /// `X-Hapi-Server-Time` header (``headerName``, on a `200` and a `304` alike) or,
@@ -25,8 +30,17 @@ import Foundation
 /// (A cold start is exactly this state — the snapshot keeps the rows, the sample
 /// stays in memory — so the list comes back with no verdict to render.)
 ///
-/// **A sample only ages on the boot it was taken on.** `uptimeMs` is time since
-/// the device was restarted, so it starts over at zero: a sample taken before a
+/// **The measured time counts sleep.** ``uptimeMs`` is `mach_continuous_time`
+/// (`CLOCK_BOOTTIME` off Darwin), not `ProcessInfo.processInfo.systemUptime`:
+/// continuous time keeps running while the device is suspended, where awake time
+/// stops. That is the whole point of the sample — a phone locked overnight wakes
+/// with the hub eight hours ahead; aged on awake time the clock would come out
+/// eight hours in the past, so a meter the hub stopped touching before the user
+/// fell asleep would read `live` all morning and `· stale` would never appear.
+/// Sleep is *not* a restart: the sample survives it and ages by the whole night.
+///
+/// **A sample only ages on the boot it was taken on.** ``uptimeMs`` counts from
+/// the boot and is back at zero on the next one, so a sample taken before a
 /// restart has an uptime the device can never reach again, and the subtraction
 /// that ages it turns negative — a `now()` *before* the heartbeats already read,
 /// which keeps a dead meter pulsing and can never let a `live` verdict expire.
@@ -69,7 +83,8 @@ public struct HubClock: Equatable, Sendable {
     public struct Sample: Equatable, Sendable {
         /// The hub's `serverTime` (epoch ms) at the moment the response was read.
         public var hubMs: Int
-        /// The device's monotonic uptime (ms) at that same moment.
+        /// The device's monotonic uptime (ms) at that same moment: time since the
+        /// boot, **sleep included**, back at zero on the next boot (``HubClock/uptimeMs``).
         public var deviceUptimeMs: Int
         /// Request-start ordering (`beginSample`); a response to an older
         /// in-flight request carries a smaller order and is ignored.
@@ -84,14 +99,16 @@ public struct HubClock: Equatable, Sendable {
         /// Whether this sample can still be placed on the device's *current*
         /// monotonic timeline.
         ///
-        /// `deviceUptimeMs` counts from the last restart, so it only ever moves
-        /// forward within one boot. An uptime below the sample's means the
-        /// device restarted and this sample belongs to a boot that is gone:
-        /// ageing it would subtract a larger uptime from a smaller one and hand
-        /// every caller a `now()` in the past (a live meter that never expires,
-        /// a heartbeat that reads as younger than it is). The sample is not
-        /// "the newest instant wins" data — it is only meaningful on the
-        /// timeline it was measured on.
+        /// `deviceUptimeMs` counts from the last boot **through sleep** and is
+        /// back at zero after a restart, so it only ever moves forward within one
+        /// boot. An uptime below the sample's means the device restarted and this
+        /// sample belongs to a boot that is gone: ageing it would subtract a
+        /// larger uptime from a smaller one and hand every caller a `now()` in
+        /// the past (a live meter that never expires, a heartbeat that reads as
+        /// younger than it is). Sleep cannot produce that reading — it moves the
+        /// uptime *forward* by the whole night — so only a boot change can. The
+        /// sample is not "the newest instant wins" data — it is only meaningful
+        /// on the timeline it was measured on.
         public func isOnCurrentBoot(atUptimeMs uptime: Int) -> Bool {
             uptime >= deviceUptimeMs
         }
@@ -103,10 +120,36 @@ public struct HubClock: Equatable, Sendable {
 
     public init() {}
 
-    /// The device's monotonic clock — the one samples are taken on, so elapsed
-    /// time survives a wall-clock change (NTP step, timezone, manual edit).
+    /// The device's monotonic clock — the timeline samples are taken on, so
+    /// elapsed time survives a wall-clock change (NTP step, timezone, manual edit).
+    ///
+    /// A **boot uptime in milliseconds that includes sleep**:
+    /// `mach_continuous_time` on Darwin, `CLOCK_BOOTTIME` elsewhere (both count
+    /// suspended time, and both are back at zero after a reboot, which is what
+    /// ``Sample/isOnCurrentBoot(atUptimeMs:)`` reads a restart from).
+    ///
+    /// `ProcessInfo.processInfo.systemUptime` is *awake* time, and was the wrong
+    /// source: a phone locked overnight wakes with an uptime seconds newer than
+    /// the one it fell asleep with while the hub advanced eight hours, so every
+    /// epoch aged on it lands eight hours in the past — a dead meter still
+    /// `live`, an age too small, `· stale` never shown.
     public static var uptimeMs: Int {
-        Int(ProcessInfo.processInfo.systemUptime * 1000)
+        #if canImport(Darwin)
+        // `mach_continuous_time` ticks are not milliseconds: `mach_timebase_info`
+        // says how many ticks make a nanosecond. Ticks → nanoseconds →
+        // milliseconds, with `denom` divided out first so a long uptime cannot
+        // overflow the intermediate product.
+        let ticks = mach_continuous_time()
+        var timebase = mach_timebase_info_data_t()
+        _ = mach_timebase_info(&timebase)
+        guard timebase.denom != 0 else { return Int(ticks / 1_000_000) }
+        let nanoseconds = ticks / UInt64(timebase.denom) * UInt64(timebase.numer)
+        return Int(nanoseconds / 1_000_000)
+        #else
+        var now = timespec()
+        clock_gettime(CLOCK_BOOTTIME, &now)
+        return Int(now.tv_sec) * 1_000 + Int(now.tv_nsec) / 1_000_000
+        #endif
     }
 
     /// The device's wall clock, used only when no sample exists at all.

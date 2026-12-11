@@ -163,6 +163,13 @@ android {
     testOptions {
         // Robolectric specimens resolve fonts, drawables and strings.
         unitTests.isIncludeAndroidResources = true
+        // `MonotonicClock` (and every clock default that reads it) asks Android for
+        // the boot uptime, `SystemClock.elapsedRealtime()`. The mockable
+        // `android.jar` throws on framework calls it does not stub, so without this
+        // every JVM test that keeps the production clock default dies inside a
+        // coroutine with a `RuntimeException` out of `SystemClock`. The tests that
+        // measure elapsed time pass their own reading; the rest see a standing zero.
+        unitTests.isReturnDefaultValues = true
         unitTests.all { test ->
             // Gradle gives a test JVM 512 MB unless told otherwise. The suite
             // now draws real bitmaps for the share-card tests, and the last

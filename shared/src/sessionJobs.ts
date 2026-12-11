@@ -48,6 +48,33 @@ export function attachedJobPrimaryState(
 }
 
 /**
+ * The verdict as a **claim**, or `null` when there is no clock to make it on.
+ *
+ * `live` / `stale` / `none` are statements about *the hub's* work — "this
+ * session is busy", "this meter is a record that may be erased", "nothing is
+ * running" — and only the hub's clock can answer them: a device twenty minutes
+ * fast turns a live meter into a zombie, one twenty minutes slow keeps a dead
+ * meter pulsing. Handed no sample, the honest answer is no answer, and `null` is
+ * deliberately none of the three: `none` would say "Stopped", which is the same
+ * lie pointing the other way (2026-12-12 audit, B).
+ *
+ * This is the one statement of the rule. iOS `SessionSummary.jobClaim(now:)` and
+ * Android `SessionSummary.jobClaim(nowMs:)` are its row-level forms, and the
+ * `noSample` section of `sessionJobs.fixtures.json` is what holds all three —
+ * this one included — to the same answer. A caller that has only an age to
+ * render, not a claim to make, keeps the wall-clock fallback at its own call
+ * site (a duration off by the skew is a lesser evil than a blank one, and
+ * nothing acts on it).
+ */
+export function attachedJobClaim(
+    job: { status: string; heartbeatAt: number; latestRunningHeartbeatAt?: number } | null | undefined,
+    now: number | null | undefined
+): AttachedJobPrimaryState | null {
+    if (now === null || now === undefined) return null
+    return attachedJobPrimaryState(job, now)
+}
+
+/**
  * The hub-clock instant a `live` projection stops being work in progress: the
  * newest heartbeat plus the window `isAttachedJobStale` measures. `null` when
  * there is no running row.

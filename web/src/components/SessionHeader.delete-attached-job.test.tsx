@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionHeader } from './SessionHeader'
+import { HubClock } from '@/lib/hubClock'
+import { AppContextProvider } from '@/lib/app-context'
 import { ToastProvider } from '@/lib/toast-context'
 import { I18nProvider } from '@/lib/i18n-context'
 import { ApiError, type ApiClient } from '@/api/client'
@@ -86,9 +88,15 @@ function setup({ attachedJob, jobs = attachedJob ? [attachedJob] : [], deleteSes
         sessions: [attachedJob ? row(attachedJob) : { ...row(), attachedJob: undefined, attachedJobUpdatedAt: undefined }],
     })
     const onSessionDeleted = vi.fn()
-    const view = () => <QueryClientProvider client={client}><ToastProvider><I18nProvider>
+    // A claim needs the hub's clock (v29.271 on iOS/Android; this client joins them here). The header reads it
+    // from `AppContext`, exactly like the app shell provides it — one answer is what a real mount has by then.
+    const clock = new HubClock()
+    clock.observe(Date.now())
+    const appApi = { ...api, hubClock: clock } as unknown as ApiClient
+    const view = () => <AppContextProvider value={{ api: appApi, token: 'token', baseUrl: 'https://hub.example' }}>
+        <QueryClientProvider client={client}><ToastProvider><I18nProvider>
         <SessionHeader session={session()} api={api} onBack={vi.fn()} onSessionDeleted={onSessionDeleted} />
-    </I18nProvider></ToastProvider></QueryClientProvider>
+    </I18nProvider></ToastProvider></QueryClientProvider></AppContextProvider>
     render(view())
     return { client, calls, listSessionJobs, deleteSessionJob, deleteSpy, onSessionDeleted }
 }

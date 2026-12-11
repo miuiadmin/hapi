@@ -147,6 +147,57 @@ class SessionJobLivenessFixtureTest {
         assertTrue(job.isLiveForSection(now), "a sibling is still reporting, so the session is busy")
     }
 
+    @Test
+    fun `a verdict without a clock is not a verdict`() {
+        // The `noSample` shape (2026-12-12 audit, B): a verdict is a *claim* about the
+        // Hub's work, and a claim needs a sample of the Hub's clock. Before the file had
+        // this section the same rule was asserted three times, once per client, and a
+        // fourth reader could satisfy "no sample" by answering `none` ("Stopped") and stay
+        // green in its own suite. Read through `jobClaim`, the entry point every claiming
+        // surface uses, so this port cannot pass by agreeing with a copy of the rule.
+        val section = fixture.getValue("noSample").jsonObject
+        val cases = section.getValue("cases").jsonArray.map { it.jsonObject }
+        val names = cases.map { it.getValue("name").jsonPrimitive.content }
+        assertEquals(names.size, names.toSet().size, "`noSample` case names must be unique: $names")
+        for (required in REQUIRED_CLAIM_CASES) {
+            assertTrue(required in names, "the `noSample` section lost the case that pins this: $required")
+        }
+        assertTrue(
+            cases.any { it.getValue("now") is JsonNull },
+            "no clockless case: the rule is untested without one",
+        )
+        assertTrue(
+            cases.any { it.getValue("now") !is JsonNull },
+            "no clocked case: an implementation that never claims anything would pass",
+        )
+
+        for (case in cases) {
+            val name = case.getValue("name").jsonPrimitive.content
+            val job = case.getValue("job")
+                .takeIf { it !is JsonNull }
+                ?.let { HapiJson.decodeFromJsonElement<AttachedJob>(it) }
+            val now = case.getValue("now").let { if (it is JsonNull) null else it.jsonPrimitive.long }
+            val expected = case.getValue("claim")
+                .let { if (it is JsonNull) null else it.jsonPrimitive.content }
+            val row = SessionSummary(id = name, attachedJob = job)
+
+            assertEquals(
+                expected,
+                row.jobClaim(nowMs = now)?.wire,
+                "$name: jobClaim disagrees with the fixture",
+            )
+            // With a clock the claim is exactly the word the Hub would send: the rule
+            // withholds a verdict, it does not withhold them all.
+            if (now != null) {
+                assertEquals(
+                    attachedJobPrimaryState(job, now),
+                    row.jobClaim(nowMs = now)?.wire,
+                    "$name: with a clock, the claim is the predicate's word",
+                )
+            }
+        }
+    }
+
     private companion object {
         /** The cases whose whole point is a boundary or a fallback — losing one must be loud. */
         val REQUIRED_CASES = listOf(
@@ -158,6 +209,16 @@ class SessionJobLivenessFixtureTest {
             "missing-latest-running-heartbeat-with-a-stopped-row",
             "completed-with-a-fresh-heartbeat",
             "no-running-row-at-all",
+        )
+
+        /** The `noSample` cases: the rule, and the controls that keep "always null" red. */
+        val REQUIRED_CLAIM_CASES = listOf(
+            "no-sample-with-a-reporting-row-makes-no-claim",
+            "no-sample-does-not-count-as-none",
+            "no-sample-and-no-row-makes-no-claim",
+            "a-sample-claims-what-the-predicate-claims",
+            "a-sample-claims-stale-for-a-silent-row",
+            "a-sample-with-no-row-claims-none",
         )
     }
 }

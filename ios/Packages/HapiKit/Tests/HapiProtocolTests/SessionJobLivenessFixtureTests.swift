@@ -27,6 +27,16 @@ struct SessionJobLivenessFixtureTests {
         #expect(document.staleAfterMs == 15 * 60 * 1000)
     }
 
+    /// The `noSample` half — a verdict is a claim, and a claim needs a sample of
+    /// the hub's clock — checked through the shipping entry point
+    /// (`SessionSummary.jobClaim(now:)`), not through a copy of the rule.
+    @Test func aVerdictWithoutAClockIsNotAVerdict() throws {
+        let document = try SessionJobLivenessFixture.load(from: SessionJobLivenessFixture.url())
+        let failures = SessionJobLivenessFixture.claimFailures(in: document)
+        #expect(failures.isEmpty, "\(failures.joined(separator: "\n"))")
+        #expect(!document.noSample.cases.isEmpty, "the file must carry the shape")
+    }
+
     /// The projection's own reading of one row must line up with the two
     /// words the file stores for it: `live` ⇔ the row is running work,
     /// `none` ⇔ there is no running row to draw.

@@ -30,7 +30,7 @@ export function hasInProgressJobSession(session: SessionSummary, now = Date.now(
  * `clear-stale` exists for. Answered by the hub's verdict, so the row that says
  * "not busy" is the row that says "clearable" instead of each surface choosing.
  */
-export function hasStaleAttachedJob(session: SessionSummary, now = Date.now()): boolean {
+export function hasStaleAttachedJob(session: SessionSummary, now: number | null | undefined): boolean {
     return hasRunningAttachedJob(session) && sessionJobState(session, now) === 'stale'
 }
 

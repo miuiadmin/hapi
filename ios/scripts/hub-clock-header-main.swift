@@ -175,7 +175,7 @@ enum HubClockHeaderHarness {
             }
             exit(1)
         }
-        print("PASS  hub-clock-header  the list read samples X-Hapi-Server-Time (200 and 304), drops an older one, and never samples an absent one")
+        print("PASS  hub-clock-header  the list read samples X-Hapi-Server-Time (200 and 304), drops an older one, never samples an absent one, and the measured time counts a night of sleep")
         exit(0)
     }
 
@@ -344,6 +344,116 @@ enum HubClockHeaderHarness {
         }
         if cold.sessions.first?.jobClaim(now: nil) != nil {
             failures.append("jobClaim(now: nil) still answers without a clock")
+        }
+
+        // ── 6. The measured time is a boot uptime that counts sleep
+        // (`mach_continuous_time`), so a night on the lock screen moves `now()`
+        // by the whole night and a reboot is the only thing that can move it back.
+        failures += sleepAndBootChecks()
+
+        return failures
+    }
+
+    /// The three properties `HubClock`'s monotonic source has to have, driven with
+    /// an explicit `deviceUptimeMs:` — the reading is a parameter everywhere it is
+    /// used, which is how a night of sleep is simulated without sleeping.
+    private static func sleepAndBootChecks() -> [String] {
+        var failures: [String] = []
+        let threeDaysUp = 3 * 24 * 60 * 60 * 1_000
+        let night = 8 * 60 * 60 * 1_000
+        let hubNow = 1_700_000_000_000
+
+        // (a) One boot only moves forward: every uptime after the sample's ages it,
+        // and nothing inside a boot can make `now()` step back.
+        var clock = HubClock()
+        clock.observe(hubMs: hubNow, order: 1, deviceUptimeMs: threeDaysUp)
+        var last = clock.now(deviceUptimeMs: threeDaysUp)
+        if last != hubNow {
+            failures.append("a sample does not age from its own arrival: \(last) != \(hubNow)")
+        }
+        for second in 1...60 {
+            let uptime = threeDaysUp + second * 1_000
+            let now = clock.now(deviceUptimeMs: uptime)
+            if now != hubNow + second * 1_000 {
+                failures.append("one boot: uptime +\(second)s does not age the sample by \(second)s (\(now))")
+                break
+            }
+            if now < last {
+                failures.append("one boot: the clock ran backwards at +\(second)s")
+                break
+            }
+            last = now
+        }
+
+        // (b) Eight hours of deep sleep move the clock eight hours — the whole
+        // night, not the awake part of it — and sleep is not a restart: the sample
+        // survives and keeps answering.
+        clock = HubClock()
+        clock.observe(hubMs: hubNow, order: 1, deviceUptimeMs: threeDaysUp)
+        let morning = clock.now(deviceUptimeMs: threeDaysUp + night)
+        if morning != hubNow + night {
+            failures.append("eight hours of sleep moved the clock \(morning - hubNow)ms, not \(night)ms")
+        }
+        if clock.sample == nil {
+            failures.append("sleep dropped the sample as if it were a restart")
+        }
+        if clock.hubNowMs(deviceUptimeMs: threeDaysUp + night) != hubNow + night {
+            failures.append("the claim clock does not age through sleep: \(String(describing: clock.hubNowMs(deviceUptimeMs: threeDaysUp + night)))")
+        }
+        if let claimedNow = clock.hubNowMs(deviceUptimeMs: threeDaysUp + night) {
+            // The hub's own verdict, aged on that clock: a meter whose deadline
+            // passed while the phone slept is a record by morning, and one whose
+            // deadline is still ahead is untouched live work — the sleep moved the
+            // clock by the night, nothing more.
+            var row = SessionSummary(
+                id: "meter", active: false, thinking: false, activeAt: 0, updatedAt: 0,
+                metadataVersion: 0, agentStateVersion: 0, todosUpdatedAt: 0,
+                pendingRequestsCount: 0
+            )
+            row.attachedJob = AttachedJob(key: "import", label: "Import", heartbeatAt: hubNow - 60_000, startedAt: hubNow - 60_000, updatedAt: hubNow - 60_000)
+            row.attachedJobState = .live
+            row.attachedJobLiveUntil = hubNow + 60_000
+            if row.jobClaim(now: claimedNow) != .stale {
+                failures.append("a meter that died before the phone slept is \(String(describing: row.jobClaim(now: claimedNow))) in the morning, not stale")
+            }
+            row.attachedJobLiveUntil = hubNow + night + 60_000
+            if row.jobClaim(now: claimedNow) != .live {
+                failures.append("a meter still ahead of the hub's instant went stale over the sleep: \(String(describing: row.jobClaim(now: claimedNow)))")
+            }
+        }
+
+        // (c) A reading below the sample's is a boot change, not a night: the
+        // sample is never aged, there is no claim, the wall clock answers for ages,
+        // and the next request reservation forgets it.
+        clock = HubClock()
+        clock.observe(hubMs: hubNow, order: 1, deviceUptimeMs: threeDaysUp)
+        let afterBoot = clock.now(deviceUptimeMs: 2_000)
+        if clock.hubNowMs(deviceUptimeMs: 2_000) != nil {
+            failures.append("a claim is still made on a boot that has no sample")
+        }
+        if abs(afterBoot - HubClock.wallClockMs) >= 5_000 {
+            failures.append("after a reboot the wall clock is not the age fallback: \(afterBoot) vs \(HubClock.wallClockMs)")
+        }
+        let order = clock.beginSample(deviceUptimeMs: 2_000)
+        if clock.sample != nil {
+            failures.append("a sample from a boot the device left survived the next reservation")
+        }
+        if order != 1 {
+            failures.append("the order counts requests, not observations: \(order)")
+        }
+        clock.observe(hubMs: hubNow + 1_000, order: order, deviceUptimeMs: 2_500)
+        if clock.now(deviceUptimeMs: 3_500) != hubNow + 2_000 {
+            failures.append("a sample from this boot does not age from its own arrival: \(clock.now(deviceUptimeMs: 3_500))")
+        }
+
+        // The production source itself is a boot uptime (not awake time, not an
+        // arbitrary origin): positive, and never decreasing between reads.
+        let first = HubClock.uptimeMs
+        if first <= 0 {
+            failures.append("HubClock.uptimeMs is not a boot uptime: \(first)")
+        }
+        if HubClock.uptimeMs < first {
+            failures.append("HubClock.uptimeMs went backwards between two reads")
         }
 
         return failures

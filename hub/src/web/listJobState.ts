@@ -86,13 +86,19 @@ export const HUB_CLOCK_HEADER = 'X-Hapi-Server-Time'
 /**
  * `HUB_CLOCK_HEADER` for the instant `now` (hub epoch ms).
  *
- * Every surface that states a verdict in a body names the instant it was
- * measured on: the conditional list reads (whose `304` would otherwise lose the
- * clock), and `GET /sessions/:id/jobs` — its `primaryState` is the erasure
- * criterion, and a caller ages `primary` with the `serverTime` beside it. One
- * `now` per answer: the header and the body field are the same number, never
- * two reads that a millisecond can put on two sides of
+ * Every surface whose answer is **conditional** names the instant it was
+ * measured on, because the `304` that follows cannot carry `serverTime`: the
+ * list reads (`GET /sessions`, `GET /bootstrap`, `GET|POST /sessions/
+ * content-search`). One `now` per answer: the header and the body field are the
+ * same number, never two reads that a millisecond can put on two sides of
  * `ATTACHED_JOB_STALE_MS` (2026-12-12 audit, C).
+ *
+ * `GET /sessions/:id/jobs` is deliberately **not** on that list (2026-12-12
+ * audit, B): it answers no validator, so it has no `304` to support, and the
+ * header it used to send had no reader — the body always carries `serverTime`.
+ * A header without a `304` behind it is a second spelling of one instant that
+ * only a later change can make wrong, so the route sends `Cache-Control:
+ * no-store` and its clock in the body alone.
  */
 export function hubClockHeaders(now: number): Record<string, string> {
     return { [HUB_CLOCK_HEADER]: String(now) }

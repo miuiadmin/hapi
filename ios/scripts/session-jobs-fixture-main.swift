@@ -28,7 +28,8 @@ struct SessionJobLivenessFixtureHarness {
             }
             print(
                 "PASS  session-jobs-fixture  \(document.cases.count) case(s) agree between "
-                    + "AttachedJob and shared/src/sessionJobs.ts"
+                    + "AttachedJob and shared/src/sessionJobs.ts, and \(document.noSample.cases.count) "
+                    + "`noSample` case(s) agree between `jobClaim(now:)` and `attachedJobClaim`"
             )
             exit(0)
         } catch {

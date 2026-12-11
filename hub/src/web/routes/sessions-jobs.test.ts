@@ -653,13 +653,20 @@ describe('GET /sessions/:id/jobs primaryState', () => {
                 expect(body.primaryState).toBe(expected)
                 // Foot to foot, not within a tolerance: the clock in the body
                 // places the heartbeat on the side of the window the verdict
-                // claims, and the header is that same instant — a client that
-                // samples headers and one that reads the body cannot end up on
-                // two clocks, and one read is all this answer gets.
+                // claims, and it is the *only* clock this answer carries, so the
+                // caller that ages the row and the route that judged it cannot
+                // end up on two clocks. One read is all this answer gets.
                 expect(reads).toBe(1)
                 expect(body.serverTime).toBe(base)
                 expect(body.serverTime - job.heartbeatAt).toBe(ATTACHED_JOB_STALE_MS + offset)
-                expect(res.headers.get(HUB_CLOCK_HEADER)).toBe(String(base))
+                // No clock header here (2026-12-12, B): this route answers no
+                // validator, so there is no `304` that would need the instant in
+                // a header, and the body's `serverTime` is the one spelling of it.
+                // A second spelling nobody reads is a second thing to keep in
+                // sync — asserted absent so it cannot quietly come back.
+                expect(res.headers.get(HUB_CLOCK_HEADER)).toBeNull()
+                // What replaces the validator's "never served blind" promise.
+                expect(res.headers.get('Cache-Control')).toBe('no-store')
             } finally {
                 clock.mockRestore()
             }

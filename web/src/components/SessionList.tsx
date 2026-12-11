@@ -2031,7 +2031,9 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     // and the 409 that follows it come from the same verdict instead of from a
     // second computation here. A zombie record reads `stale`: not work in
     // progress, and the hub cascades it on delete.
-    const liveAttachedJob = sessionJobState(session, hubClock?.now() ?? Date.now()) === 'live'
+    // `hubClock.nowOrNull()`: before the first answer there is no hub clock, so there is
+    // no claim — the chip below still draws `attachedJob`, the sentence waits.
+    const liveAttachedJob = sessionJobState(session, hubClock?.nowOrNull()) === 'live'
     const handleDelete = async () => {
         // The dialog answers a 409 `attached_job_running` by name; a plain
         // `Error` here would hide the job the refusal carries.

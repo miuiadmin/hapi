@@ -371,6 +371,28 @@ questions, and so must a client:
   reach a different verdict from the same row — and disagree with the hub about whether the meter is
   work or a leftover. Absent only on hubs that predate it; fall back to the device clock there.
 
+  This route answers **no validator** on purpose: a `304` would drop `primaryState`, and that word is
+  the only erasure criterion `clear-stale` has, so the body is always there. It therefore carries
+  `Cache-Control: no-store` (with no validator, nothing else stops a cache from storing a verdict
+  about an instant that has passed) and **no `X-Hapi-Server-Time` header** — the header exists to
+  carry the clock a `304` has no body for, and this read cannot answer one. `serverTime` in the body
+  is the only place the instant appears.
+
+#### A verdict is a claim: no clock, no verdict
+
+`live` / `stale` / `none` are statements about *the hub's* work, and only the hub's clock can make
+them. A device that holds **no sample** of that clock — a cold start, where the cached rows survive
+on disk and the clock sample lives in memory — must not make one: it answers `nil` / `null`, which is
+neither `live`, nor `stale`, nor `none` (`none` would say "Stopped", the same lie pointing the other
+way). The row keeps the progress it was stored with and says nothing about now until the first answer
+that carries a clock (`serverTime`, or the header on a list read).
+
+The rule is written once, in the `noSample` section of `shared/src/sessionJobs.fixtures.json`, and
+every port reads it: `attachedJobClaim` (`@hapi/protocol`), iOS `SessionSummary.jobClaim(now:)`,
+Android `SessionSummary.jobClaim(nowMs:)`. A surface that renders an *age* ("5 minutes ago") keeps
+the device-clock fallback — a duration off by the skew is a lesser evil than a blank, and nothing
+acts on it; the claim does not.
+
 The same question, asked by the write routes:
 
 - `DELETE /api/sessions/:id` — while a **live** job holds the session: `409 {code:

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
     ATTACHED_JOB_STALE_MS,
+    attachedJobClaim,
     attachedJobPrimaryState,
     isAttachedJobLive,
     isAttachedJobStale,
@@ -55,6 +56,30 @@ interface FixtureFile {
     now: number
     staleAfterMs: number
     cases: FixtureCase[]
+    noSample: NoSampleSection
+}
+
+/**
+ * A verdict is a claim, and a claim needs a sample of the hub's clock — the
+ * shape the three clients (web's `sessionJobState`, iOS `jobClaim(now:)`,
+ * Android `jobClaim(nowMs:)`) each asserted in their own suite before it had a
+ * name here (2026-12-12 audit, B).
+ *
+ * `now: null` is the rule (no sample, no claim — and `null` is not `none`); a
+ * case with a number is the control that an implementation cannot pass by never
+ * claiming anything.
+ */
+interface NoSampleCase {
+    name: string
+    description: string
+    job: FixtureJob | null
+    now: number | null
+    claim: AttachedJobPrimaryState | null
+}
+
+interface NoSampleSection {
+    description: string
+    cases: NoSampleCase[]
 }
 
 function loadFixture(): FixtureFile {
@@ -122,6 +147,67 @@ describe('session-job liveness fixture (shared/src/sessionJobs.fixtures.json)', 
             if (testCase.job?.status !== 'running') {
                 expect(state, `${testCase.name}: only a running row can be live|stale`).toBe('none')
             }
+        }
+    })
+})
+
+/**
+ * The `noSample` shape — a verdict is a *claim*, and a claim needs a sample of
+ * the hub's clock. Before this section existed the same assertion was written
+ * three times, once per client, and a fourth reader could satisfy "no sample"
+ * by answering `none` ("Stopped") and still be green in its own suite
+ * (2026-12-12 audit, B).
+ */
+describe('no hub clock, no claim (shared/src/sessionJobs.fixtures.json `noSample`)', () => {
+    const section = fixture.noSample
+
+    it('is the section the three readers were each writing by hand', () => {
+        expect(section, 'the file must carry the `noSample` shape').toBeDefined()
+        const names = section.cases.map((c) => c.name)
+        expect(new Set(names).size).toBe(names.length)
+        for (const required of [
+            'no-sample-with-a-reporting-row-makes-no-claim',
+            'no-sample-does-not-count-as-none',
+            'no-sample-and-no-row-makes-no-claim',
+            'a-sample-claims-what-the-predicate-claims',
+            'a-sample-claims-stale-for-a-silent-row',
+            'a-sample-with-no-row-claims-none',
+        ]) {
+            expect(names, `the fixture lost the case that states the rule: ${required}`).toContain(required)
+        }
+        // Both halves have to be there: without a clockless case the rule is
+        // untested, and without a clocked one "always `null`" would pass.
+        expect(section.cases.some((c) => c.now === null)).toBe(true)
+        expect(section.cases.some((c) => c.now !== null)).toBe(true)
+        // `null` (no sample) must be stored as a value, never as a missing key:
+        // a reader that cannot tell them apart cannot check the rule.
+        for (const testCase of section.cases) {
+            expect(Object.hasOwn(testCase, 'now'), `${testCase.name}: the clock is a value, not an omission`)
+                .toBe(true)
+            expect(Object.hasOwn(testCase, 'claim'), `${testCase.name}: the claim is a value too`).toBe(true)
+        }
+    })
+
+    it('withholds the verdict when there is no sample, and makes the predicate\'s when there is', () => {
+        for (const testCase of section.cases) {
+            expect(attachedJobClaim(testCase.job, testCase.now), `${testCase.name}: attachedJobClaim`)
+                .toBe(testCase.claim)
+            // The rule withholds a verdict; it does not withhold them all. With a
+            // sample the claim is exactly the word the hub would send.
+            if (testCase.now !== null) {
+                expect(attachedJobClaim(testCase.job, testCase.now), `${testCase.name}: with a clock`)
+                    .toBe(attachedJobPrimaryState(testCase.job, testCase.now))
+            }
+        }
+    })
+
+    it('does not degrade an unknown into `none`', () => {
+        // `none` is a verdict ("Stopped"); a device with no clock may not say it.
+        for (const testCase of section.cases) {
+            if (testCase.now !== null) continue
+            const claim = attachedJobClaim(testCase.job, testCase.now)
+            expect(claim, `${testCase.name}: no sample is not \`none\``).toBeNull()
+            expect(claim, `${testCase.name}: no sample is not a word at all`).not.toBe('none')
         }
     })
 })

@@ -96,6 +96,78 @@ struct HubClockHeaderTests {
         #expect(clock.hubNowMs(deviceUptimeMs: 1_500) == 1_700_000_000_500, "with a sample, the claim clock is the hub's")
     }
 
+    // MARK: - The measured time counts sleep, and restarts with the boot
+
+    /// The reading is a boot uptime (`mach_continuous_time`), so inside one boot it
+    /// only ever moves forward: every uptime after the sample's ages it by exactly
+    /// the elapsed milliseconds.
+    @Test func oneBootOnlyMovesTheClockForward() {
+        var clock = HubClock()
+        let threeDaysUp = 259_200_000
+        clock.observe(hubMs: 1_700_000_000_000, order: 1, deviceUptimeMs: threeDaysUp)
+        var last = clock.now(deviceUptimeMs: threeDaysUp)
+        #expect(last == 1_700_000_000_000)
+        for second in 1...60 {
+            let uptime = threeDaysUp + second * 1_000
+            let now = clock.now(deviceUptimeMs: uptime)
+            #expect(now == 1_700_000_000_000 + second * 1_000)
+            #expect(now >= last, "the clock never runs backwards within a boot")
+            last = now
+        }
+    }
+
+    /// A night on the lock screen is not a restart: continuous time counts through
+    /// sleep, so the whole night lands in `now()` — where awake time would have
+    /// landed only the seconds the device was up, leaving a meter that died before
+    /// the user slept reading `live` all morning.
+    ///
+    /// It must not overshoot either: a meter whose deadline is still ahead of the
+    /// hub's instant stays `live`, which is what a sample stamped on one timeline
+    /// and aged on another (awake time vs boot uptime) would break by a whole boot.
+    @Test func aNightOfSleepMovesTheClockTheWholeNight() {
+        var clock = HubClock()
+        let threeDaysUp = 259_200_000
+        let night = 8 * 60 * 60 * 1_000
+        clock.observe(hubMs: 1_700_000_000_000, order: 1, deviceUptimeMs: threeDaysUp)
+        #expect(clock.now(deviceUptimeMs: threeDaysUp + night) == 1_700_000_000_000 + night,
+                "the whole night, not the awake part of it")
+        #expect(clock.sample != nil, "sleep is not a reboot: the sample stays")
+        #expect(clock.hubNowMs(deviceUptimeMs: threeDaysUp + night) == 1_700_000_000_000 + night)
+
+        var row = SessionSummary(
+            id: "meter", active: false, thinking: false, activeAt: 0, updatedAt: 0,
+            metadataVersion: 0, agentStateVersion: 0, todosUpdatedAt: 0,
+            pendingRequestsCount: 0
+        )
+        row.attachedJob = AttachedJob(key: "import", label: "Import", heartbeatAt: 1_700_000_000_000 - 60_000, startedAt: 1_700_000_000_000 - 60_000, updatedAt: 1_700_000_000_000 - 60_000)
+        row.attachedJobState = .live
+        row.attachedJobLiveUntil = 1_700_000_000_000 + 60_000
+        #expect(row.jobClaim(now: clock.hubNowMs(deviceUptimeMs: threeDaysUp + night)) == .stale,
+                "a meter that died before the phone slept is a record in the morning")
+        row.attachedJobLiveUntil = 1_700_000_000_000 + night + 60_000
+        #expect(row.jobClaim(now: clock.hubNowMs(deviceUptimeMs: threeDaysUp + night)) == .live,
+                "a meter still ahead of the hub's instant did not go stale over the sleep")
+    }
+
+    /// A reading below the sample's is a boot change, not a night: the sample is
+    /// never aged (that would answer a `now()` behind the heartbeats already read),
+    /// no claim is made on the boot that has no sample, and the next reservation
+    /// forgets it.
+    @Test func aReadingThatMovedBackwardsIsARebootAndForgetsTheSample() {
+        var clock = HubClock()
+        let threeDaysUp = 259_200_000
+        clock.observe(hubMs: 1_700_000_000_000, order: 1, deviceUptimeMs: threeDaysUp)
+        #expect(clock.hubNowMs(deviceUptimeMs: 2_000) == nil, "no sample on this boot, no claim")
+        #expect(abs(clock.now(deviceUptimeMs: 2_000) - HubClock.wallClockMs) < 5_000,
+                "the wall clock answers for ages")
+
+        let order = clock.beginSample(deviceUptimeMs: 2_000)
+        #expect(clock.sample == nil, "a sample from a boot the device left is dropped")
+        #expect(order == 1, "the order counts requests, not observations")
+        clock.observe(hubMs: 1_700_000_001_000, order: order, deviceUptimeMs: 2_500)
+        #expect(clock.now(deviceUptimeMs: 3_500) == 1_700_000_002_000)
+    }
+
     /// The claim clock is the age clock while there is a sample, and nothing at all
     /// without one — never the wall clock, which is the whole point (`hubNowMs`).
     @Test func theClaimClockIsTheHubOrNothing() {

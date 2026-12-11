@@ -1,6 +1,7 @@
 package app.hapi.data.store
 
 import app.hapi.data.api.ApiError
+import app.hapi.data.clock.MonotonicClock
 import app.hapi.data.api.HapiApi
 import app.hapi.protocol.wire.HubSettings
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
@@ -42,7 +43,7 @@ class UsageQuotaStore(
     private val loadQuotas: suspend (refresh: Boolean) -> UsageQuotasResponse,
     private val loadHubSettings: suspend () -> HubSettings,
     private val updateHubSettings: suspend (UpdateHubSettingsRequest) -> HubSettings,
-    nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    nowMs: () -> Long = { MonotonicClock.nowMs() },
 ) {
     constructor(api: HapiApi, scope: CoroutineScope) : this(
         scope = scope,

@@ -29,8 +29,13 @@ export type SessionJobVerdictFields = {
  */
 export function sessionJobState(
     session: SessionJobVerdictFields,
-    now: number = Date.now()
-): AttachedJobPrimaryState {
+    now: number | null | undefined
+): AttachedJobPrimaryState | null {
+    // No hub clock, no claim. Neither `live` nor `stale` nor `none` is honest before the
+    // first answer: `stale` is the licence for an irreversible delete, and `none` says
+    // "Stopped". Callers keep the meter chip (that is `attachedJob`, a fact from when the
+    // row was written) and drop the sentence that would be a guess.
+    if (now === null || now === undefined) return null
     if (session.attachedJobState !== undefined) {
         return attachedJobStateHolds(
             { state: session.attachedJobState, liveUntil: session.attachedJobLiveUntil ?? null },

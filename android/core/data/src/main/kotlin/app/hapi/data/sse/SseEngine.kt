@@ -1,5 +1,6 @@
 package app.hapi.data.sse
 
+import app.hapi.data.clock.MonotonicClock
 import app.hapi.protocol.wire.SyncEvent
 import app.hapi.protocol.wire.SyncEvents
 import kotlin.coroutines.cancellation.CancellationException
@@ -101,6 +102,13 @@ sealed interface EngineEvent {
  * `runTest` virtual time drives the whole state machine ([nowMs] must then be
  * the test scheduler's clock).
  *
+ * The activity timestamps that outlive a `delay` (the 45 s "this connection is
+ * stale" rule) are read from [nowMs], which defaults to [MonotonicClock]: a boot
+ * uptime in milliseconds that **counts through deep sleep** and restarts at zero
+ * on a reboot. A phone that slept for an hour therefore wakes to a socket whose
+ * last frame is an hour old — retried at once, which is what the socket needs —
+ * rather than one that looks idle for a minute.
+ *
  * Usage: collect [events] **before** [subscribe] — emissions with no
  * collector are dropped (zero-replay [SharedFlow]).
  */
@@ -109,7 +117,7 @@ class SseEngine(
     private val transport: SseTransport,
     private val tokenProvider: SseTokenProvider,
     private val scope: CoroutineScope,
-    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val nowMs: () -> Long = { MonotonicClock.nowMs() },
     private val random: Random = Random.Default,
     private val onConnectionClosed: (SseSubscriptionKey, String) -> Unit = { _, _ -> },
     private val onUnsubscribed: (SseSubscriptionKey) -> Unit = {},
@@ -127,7 +135,7 @@ class SseEngine(
         transport: SseTransport,
         tokenProvider: SseTokenProvider,
         scope: CoroutineScope,
-        nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+        nowMs: () -> Long = { MonotonicClock.nowMs() },
         random: Random = Random.Default,
         onConnectionClosed: (SseSubscriptionKey, String) -> Unit = { _, _ -> },
         onUnsubscribed: (SseSubscriptionKey) -> Unit = {},

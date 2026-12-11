@@ -21,6 +21,14 @@ android {
     }
 
     testOptions {
+        // `MonotonicClock` reads Android's boot uptime (`SystemClock.elapsedRealtime`)
+        // in production, and the mockable `android.jar` throws on every framework
+        // call it does not stub. Returning the framework's defaults keeps the JVM
+        // suite honest about elapsed time: the tests that measure it pass their own
+        // monotonic reading (HubClock, SseEngine, UsageQuotaStore all take one), and
+        // a test that keeps the production default sees a standing zero — monotonic,
+        // just not moving.
+        unitTests.isReturnDefaultValues = true
         unitTests.all { test ->
             // Golden fixtures live at the repo root (outside the Gradle root
             // dir); the pagination conformance suite replays them against the

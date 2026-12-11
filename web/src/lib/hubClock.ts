@@ -51,4 +51,18 @@ export class HubClock {
     now(): number {
         return this.sample ? this.sample.epoch + performance.now() - this.sample.received : Date.now()
     }
+
+    /**
+     * The hub's clock, or `undefined` when this client has not heard from it yet.
+     *
+     * `now()` above falls back to the device wall clock, which is right for *ages*
+     * ("3m ago" has to be printed even before the first answer) and wrong for every
+     * *claim*: aging `attachedJobLiveUntil` against a laptop that is minutes off is
+     * how a live meter became a zombie in one direction and a dead one kept pulsing
+     * in the other. So: ages read `now()`, claims read this and stay silent when it
+     * is `undefined` (v29.271 on iOS and Android, this is the third client).
+     */
+    nowOrNull(): number | undefined {
+        return this.sample ? this.sample.epoch + performance.now() - this.sample.received : undefined
+    }
 }

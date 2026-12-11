@@ -2652,12 +2652,23 @@ export function createSessionsRoutes(
         // for the same reason (v29.252); this is that rule on the one read whose
         // word is also an erasure criterion.
         //
-        // The header carries the same instant, spelled with the list's own
-        // constant (`HUB_CLOCK_HEADER` via `hubClockHeaders`), so the two hub
-        // surfaces a client samples clocks from cannot disagree. This read has no
-        // validator on purpose — a `304` would drop `primaryState`, which is the
-        // only erasure criterion there is — so the body (and its `serverTime`) is
-        // always present; the header is the belt to that suspender.
+        // **No clock header on this answer** (2026-12-12 audit, B). The hub's
+        // `X-Hapi-Server-Time` exists for exactly one job: hand a `304` the clock
+        // its empty body cannot carry. This read answers **no validator**, on
+        // purpose — a `304` would drop `primaryState`, the only erasure criterion
+        // `clear-stale` has — so a `304` cannot happen here, and the header's
+        // only reason does not exist. It rode along anyway for two rounds and no
+        // client ever read it: the body always carries `serverTime`, and the one
+        // client that ages this word (Android) reads that field. A header nobody
+        // reads is a second spelling of the same instant, and the next change is
+        // free to let it drift from the body it duplicates — so it is deleted
+        // rather than kept warm.
+        //
+        // `Cache-Control: no-store` is the rest of that argument. The validator
+        // is what once made "never served blind" true; without one, nothing else
+        // stops an intermediary or a client cache from storing this answer — and
+        // a stored `primaryState` is a verdict about an instant that has passed,
+        // which is precisely the word `clear-stale` acts on.
         const now = Date.now()
         const primary = engine.getPrimaryAttachedJob(sessionResult.sessionId)
         return c.json(
@@ -2668,7 +2679,7 @@ export function createSessionsRoutes(
                 serverTime: now
             },
             200,
-            hubClockHeaders(now)
+            { 'Cache-Control': 'no-store' }
         )
     })
 
