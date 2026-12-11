@@ -1,11 +1,15 @@
 package app.hapi.companion.feature.chat.share
 
+import kotlin.math.min
+import kotlin.math.roundToInt
+
 /**
  * Text roles on a shared card. User and assistant body text share metrics
  * but carry different ink; the split keeps color decisions out of the
- * layout math.
+ * layout math. [CODE] and [CODE_LABEL] are the monospace roles of a code
+ * block, [TABLE] and [TABLE_HEADER] the table's cell roles.
  */
-enum class ShareCardTextStyle { TITLE, META, USER, AGENT, FOOTER }
+enum class ShareCardTextStyle { TITLE, META, USER, AGENT, FOOTER, CODE, CODE_LABEL, TABLE, TABLE_HEADER }
 
 /**
  * Text metrics source for layout. The card layout runs against this
@@ -18,6 +22,14 @@ interface ShareTextMeasurer {
 
     /** Vertical advance of one line under [style]. */
     fun lineHeight(style: ShareCardTextStyle): Float
+
+    /**
+     * Rendered width of one inline run: the same text under the same style,
+     * with its emphasis (bold, italic, inline code, link). Defaults to
+     * [measureText], so a measurer that ignores emphasis is still a measurer.
+     */
+    fun measureRun(text: String, style: ShareCardTextStyle, inline: ShareInlineStyle): Float =
+        measureText(text, style)
 }
 
 /** Card geometry in pixels. */
@@ -33,7 +45,31 @@ data class ShareCardMetrics(
     val bubbleMaxWidthFraction: Float = 0.85f,
     val footerGap: Float = 44f,
     val footerTextGap: Float = 22f,
-)
+    /** Gap between two blocks of the same segment (paragraph after a fence…). */
+    val blockGap: Float = 24f,
+    /** Inner padding of a code block's box. */
+    val codePadding: Float = 24f,
+    val codeRadius: Float = 16f,
+    /** Band the code block's language label sits in. */
+    val codeLabelGap: Float = 10f,
+    /** Horizontal room an inline code chip adds around its glyphs. */
+    val inlineCodePadding: Float = 6f,
+    val tableRadius: Float = 12f,
+    val tableCellPaddingX: Float = 14f,
+    val tableCellPaddingY: Float = 10f,
+    val imageRadius: Float = 20f,
+    /** A picture never takes more than this fraction of the content width in height. */
+    val imageMaxHeightFraction: Float = 0.62f,
+) {
+    /** Width available to a body block. */
+    val contentWidth: Float get() = width - 2 * padding
+
+    /** Widest a picture may be drawn. */
+    val imageMaxWidth: Float get() = contentWidth
+
+    /** Tallest a picture may be drawn. */
+    val imageMaxHeight: Float get() = contentWidth * imageMaxHeightFraction
+}
 
 /** One placed text run: box top-left corner plus its role. */
 data class ShareCardLine(
@@ -41,6 +77,8 @@ data class ShareCardLine(
     val style: ShareCardTextStyle,
     val left: Float,
     val top: Float,
+    /** Inline slices drawn left to right; empty means "draw [text] plainly". */
+    val runs: List<ShareInlineRun> = emptyList(),
 )
 
 /** Rounded rectangle behind a user message. */
@@ -52,7 +90,63 @@ data class ShareCardBubble(
     val radius: Float,
 )
 
-/** Fully positioned card: draw bubbles' rounded rects, then text lines, then the footer rule. */
+/**
+ * A placed code block (B): the background box, the language label band, and
+ * the monospace lines inside it. [bodyTop] is where the first code line's box
+ * starts, so the renderer needs no geometry of its own.
+ */
+data class ShareCardCodeBlock(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val radius: Float,
+    val language: String?,
+    val labelBottom: Float,
+    val padding: Float,
+    val lineHeight: Float,
+    val lines: List<String>,
+    /** Whole body, for the preview's copy action (E). */
+    val text: String,
+)
+
+/**
+ * A placed table (C): the grid box, a header row, and one row height for
+ * every body row. Cell text is already clipped to its column.
+ */
+data class ShareCardTable(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val radius: Float,
+    val headerHeight: Float,
+    val rowHeight: Float,
+    val columnWidths: List<Float>,
+    val header: List<String>,
+    val rows: List<List<String>>,
+    val cellPaddingX: Float,
+    val cellPaddingY: Float,
+)
+
+/**
+ * A placed picture (D): the exact rectangle the bitmap fills, already
+ * scaled to the source aspect ratio inside the card's width and height
+ * budgets.
+ */
+data class ShareCardImage(
+    val key: String,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val radius: Float,
+) {
+    /** True when [x], [y] (card coordinates) land inside this picture. */
+    fun contains(x: Float, y: Float): Boolean = x >= left && x <= right && y >= top && y <= bottom
+}
+
+/** Fully positioned card: draw bubbles' rounded rects, then blocks, then text, then the footer rule. */
 data class ShareCard(
     val width: Float,
     val height: Float,
@@ -61,14 +155,42 @@ data class ShareCard(
     /** Y of the footer divider rule. */
     val dividerTop: Float,
     val truncated: Boolean,
-)
+    val codeBlocks: List<ShareCardCodeBlock> = emptyList(),
+    val tables: List<ShareCardTable> = emptyList(),
+    val images: List<ShareCardImage> = emptyList(),
+) {
+    /** Every code block's source, for the preview's copy action (E). */
+    val codeText: String get() = codeBlocks.joinToString("\n\n") { it.text }
+
+    /** True when the card carries a code block to copy or re-wrap (E). */
+    val hasCode: Boolean get() = codeBlocks.isNotEmpty()
+
+    /**
+     * Which placed picture a tap at ([x], [y]) of the preview box lands on,
+     * given the box the card bitmap was drawn into (E). The card is fitted
+     * into the box (Compose `ContentScale.Fit`), so a tap is mapped through
+     * the same scale and offset before the hit test.
+     */
+    fun imageAt(boxWidth: Float, boxHeight: Float, x: Float, y: Float): ShareCardImage? {
+        if (boxWidth <= 0f || boxHeight <= 0f || images.isEmpty()) return null
+        val scale = min(boxWidth / width, boxHeight / height)
+        if (scale <= 0f) return null
+        val dx = (boxWidth - width * scale) / 2f
+        val dy = (boxHeight - height * scale) / 2f
+        val cardX = (x - dx) / scale
+        val cardY = (y - dy) / scale
+        return images.firstOrNull { it.contains(cardX, cardY) }
+    }
+}
 
 /**
- * Layout engine for the shared card: wraps and positions every text run.
- * Greedy word wrap with character fallback keeps unspaced scripts and long
- * tokens inside the card; body segments are placed whole while the height
- * budget allows, an oversize leading segment is clipped to the lines that
- * fit, and the card stops early (marking itself truncated) once the budget
+ * Layout engine for the shared card: parses each segment into content blocks,
+ * wraps and positions every one of them (rich prose, monospace code, tables,
+ * pictures), and keeps the whole card inside a height budget.
+ *
+ * Body segments are placed while the budget allows; a block too tall to fit
+ * whole is clipped to the rows that fit when it is the first thing on the
+ * card, and the card stops early (marking itself truncated) once the budget
  * runs out, so huge turns cannot produce an unbounded bitmap.
  */
 object ShareCardLayout {
@@ -78,6 +200,9 @@ object ShareCardLayout {
 
     /** Ellipsis run appended when body content was cut off. */
     private const val ELLIPSIS = "…"
+
+    /** Characters kept before the clipped cell's own ellipsis. */
+    private const val CELL_ELLIPSIS = "…"
 
     /**
      * Wrap [text] to [maxWidth] under [style]: paragraphs split on
@@ -124,13 +249,195 @@ object ShareCardLayout {
         return out
     }
 
+    /** Rendered width of one run, inline-code chips included. */
+    fun runWidth(
+        run: ShareInlineRun,
+        style: ShareCardTextStyle,
+        measurer: ShareTextMeasurer,
+        metrics: ShareCardMetrics = ShareCardMetrics(width = 1080f),
+    ): Float {
+        val text = measurer.measureRun(run.text, style, run.inline)
+        return if (run.inline.code) text + 2 * metrics.inlineCodePadding else text
+    }
+
+    /** Rendered width of a whole line of runs. */
+    fun runsWidth(
+        runs: List<ShareInlineRun>,
+        style: ShareCardTextStyle,
+        measurer: ShareTextMeasurer,
+        metrics: ShareCardMetrics = ShareCardMetrics(width = 1080f),
+    ): Float = runs.fold(0f) { sum, run -> sum + runWidth(run, style, measurer, metrics) }
+
+    /**
+     * Wrap rich [runs] to [maxWidth]: words fill greedily, a token wider than
+     * the line breaks by character, and a source newline starts a new line.
+     * Trailing blanks never end a line.
+     */
+    fun wrapRuns(
+        runs: List<ShareInlineRun>,
+        maxWidth: Float,
+        style: ShareCardTextStyle,
+        measurer: ShareTextMeasurer,
+        metrics: ShareCardMetrics = ShareCardMetrics(width = 1080f),
+    ): List<List<ShareInlineRun>> {
+        if (maxWidth <= 0f) return listOf(runs)
+        val lines = mutableListOf<MutableList<ShareInlineRun>>()
+        var line = mutableListOf<ShareInlineRun>()
+        var width = 0f
+
+        fun flush() {
+            trimLineEnd(line)
+            lines += line
+            line = mutableListOf()
+            width = 0f
+        }
+
+        fun append(run: ShareInlineRun) {
+            if (run.text.isEmpty()) return
+            // Adjacent slices of the same style stay one run, so a word's own
+            // leading blank does not become a run of its own.
+            val last = line.lastOrNull()
+            if (last != null && last.inline == run.inline) {
+                line[line.lastIndex] = last.copy(text = last.text + run.text)
+            } else {
+                line += run
+            }
+            width += runWidth(run, style, measurer, metrics)
+        }
+
+        fun breakByChar(part: ShareInlineRun) {
+            var rest = part.text
+            while (rest.isNotEmpty()) {
+                var take = rest.length
+                while (take > 1 && runWidth(part.copy(text = rest.substring(0, take)), style, measurer, metrics) > maxWidth) {
+                    take--
+                }
+                append(part.copy(text = rest.substring(0, take)))
+                rest = rest.substring(take)
+                if (rest.isNotEmpty()) flush()
+            }
+        }
+
+        fun placeToken(raw: ShareInlineRun) {
+            // A token carries its own trailing blanks; its leading blanks belong
+            // to the previous word (or are dropped at a line start).
+            val token = if (line.isEmpty()) raw.copy(text = raw.text.trimStart()) else raw
+            if (token.text.isEmpty()) return
+            if (line.isNotEmpty() && width + runWidth(token, style, measurer, metrics) <= maxWidth) {
+                append(token)
+                return
+            }
+            if (line.isNotEmpty()) flush()
+            val fresh = token.copy(text = token.text.trimStart())
+            if (fresh.text.isEmpty()) return
+            if (runWidth(fresh, style, measurer, metrics) <= maxWidth) {
+                append(fresh)
+                return
+            }
+            // A token wider than the whole line breaks by character.
+            breakByChar(fresh)
+        }
+
+        for (run in runs) {
+            val pieces = run.text.split('\n')
+            pieces.forEachIndexed { index, piece ->
+                if (index > 0) flush()
+                var cursor = 0
+                while (cursor < piece.length) {
+                    var end = cursor
+                    while (end < piece.length && !piece[end].isWhitespace()) end++
+                    while (end < piece.length && piece[end].isWhitespace()) end++
+                    val token = run.copy(text = piece.substring(cursor, end))
+                    cursor = end
+                    placeToken(token)
+                }
+            }
+        }
+        if (line.isNotEmpty()) flush()
+        return lines.filter { line -> line.any { it.text.isNotBlank() } }
+    }
+
+    /** Drop trailing blanks: a line never ends in air. */
+    private fun trimLineEnd(line: MutableList<ShareInlineRun>) {
+        while (line.isNotEmpty()) {
+            val last = line.last()
+            val text = last.text.trimEnd()
+            if (text.isEmpty()) {
+                line.removeAt(line.lastIndex)
+            } else {
+                line[line.lastIndex] = last.copy(text = text)
+                return
+            }
+        }
+    }
+
+    /**
+     * Wrap one code body (B): source lines keep their indentation, and a line
+     * wider than [maxWidth] breaks by character; continuation lines start at
+     * the left edge, as a `pre-wrap break-word` block does.
+     */
+    fun wrapCode(
+        lines: List<String>,
+        maxWidth: Float,
+        measurer: ShareTextMeasurer,
+        style: ShareCardTextStyle = ShareCardTextStyle.CODE,
+        wrap: Boolean = true,
+    ): List<String> {
+        val out = mutableListOf<String>()
+        for (line in lines) {
+            // Tabs become four spaces: the card has one monospace cell width.
+            val expanded = line.replace("\t", "    ")
+            if (measurer.measureText(expanded, style) <= maxWidth) {
+                out += expanded
+                continue
+            }
+            if (!wrap) {
+                out += clipToWidth(expanded, maxWidth, style, measurer)
+                continue
+            }
+            var rest = expanded
+            while (rest.isNotEmpty()) {
+                var take = rest.length
+                while (take > 1 && measurer.measureText(rest.substring(0, take), style) > maxWidth) take--
+                out += rest.substring(0, take)
+                rest = rest.substring(take)
+            }
+        }
+        return out
+    }
+
+    /**
+     * [text] cut to [maxWidth] under [style], closed by an ellipsis when
+     * characters had to go. Used for table cells (C) and unwrapped code.
+     */
+    fun clipToWidth(
+        text: String,
+        maxWidth: Float,
+        style: ShareCardTextStyle,
+        measurer: ShareTextMeasurer,
+    ): String {
+        if (maxWidth <= 0f) return ""
+        if (measurer.measureText(text, style) <= maxWidth) return text
+        var take = text.length
+        while (take > 0) {
+            val candidate = text.substring(0, take) + CELL_ELLIPSIS
+            if (measurer.measureText(candidate, style) <= maxWidth) return candidate
+            take--
+        }
+        return CELL_ELLIPSIS
+    }
+
     /**
      * Position the whole card. The header (title + caption line) always
-     * renders; body segments are added while they fit whole under
-     * [maxHeightPx] (footer space reserved), a lone segment too tall for
-     * the whole budget is clipped to the lines that fit, and an ellipsis
-     * run closes a cut card. [footerText] renders right-aligned under the
-     * closing rule.
+     * renders; body blocks are added while they fit whole under
+     * [maxHeightPx] (footer space reserved), a lone block too tall for the
+     * whole budget is clipped to the rows that fit, and an ellipsis run closes
+     * a cut card. [footerText] renders right-aligned under the closing rule.
+     *
+     * [imageSizes] carries the intrinsic size of every picture the dialog
+     * managed to decode; a picture missing from it degrades to its file name
+     * (D). [codeWrap] is the preview's wrap toggle (E): code lines break at the
+     * card's width when true, and are clipped with an ellipsis when false.
      */
     fun layoutShareCard(
         title: String,
@@ -140,11 +447,12 @@ object ShareCardLayout {
         metrics: ShareCardMetrics = ShareCardMetrics(width = 1080f),
         maxHeightPx: Float = DEFAULT_MAX_HEIGHT_PX,
         footerText: String = FOOTER_TEXT,
+        imageSizes: Map<String, ShareImageSize> = emptyMap(),
+        codeWrap: Boolean = true,
     ): ShareCard {
         val lines = mutableListOf<ShareCardLine>()
         val bubbles = mutableListOf<ShareCardBubble>()
-        val contentWidth = metrics.width - 2 * metrics.padding
-        val bubbleMaxWidth = contentWidth * metrics.bubbleMaxWidthFraction
+        val contentWidth = metrics.contentWidth
 
         var y = metrics.padding
         for (piece in wrapText(title.trim().ifEmpty { ELLIPSIS }, contentWidth, ShareCardTextStyle.TITLE, measurer)) {
@@ -160,77 +468,27 @@ object ShareCardLayout {
             }
         }
 
-        var truncated = false
-        var placedAnyBody = false
+        val body = BodyLayout(
+            metrics = metrics,
+            measurer = measurer,
+            imageSizes = imageSizes,
+            codeWrap = codeWrap,
+            bodyBudget = maxHeightPx - footerReserve(metrics, measurer),
+        )
         if (segments.isNotEmpty()) {
             y += metrics.captionBodyGap
-            val bodyLineHeight = measurer.lineHeight(ShareCardTextStyle.USER)
-            val bodyBudget = maxHeightPx - footerReserve(metrics, measurer)
-            for (segment in segments) {
-                val isUser = segment.role == "user"
-                val style = if (isUser) ShareCardTextStyle.USER else ShareCardTextStyle.AGENT
-                val maxWidth = if (isUser) bubbleMaxWidth else contentWidth
-                val wrapped = wrapText(segment.text, maxWidth, style, measurer)
-                    .filterNot { it.isEmpty() }
-                if (wrapped.isEmpty()) continue
-                val gap = if (placedAnyBody) metrics.segmentGap else 0f
-                val segmentHeight = wrapped.size * bodyLineHeight +
-                    if (isUser) 2 * metrics.bubblePaddingY else 0f
-                if (placedAnyBody && y + gap + segmentHeight > bodyBudget) {
-                    truncated = true
-                    break
-                }
-                var placedLines = wrapped
-                if (!placedAnyBody && y + gap + segmentHeight > bodyBudget) {
-                    // A single oversize leading segment is clipped to the
-                    // lines that fit (reserving space for the ellipsis run)
-                    // instead of overflowing the cap, so the closing rule
-                    // and footer survive inside [maxHeightPx].
-                    val paddingY = if (isUser) 2 * metrics.bubblePaddingY else 0f
-                    val clipBudget = bodyBudget - (y + gap) -
-                        (metrics.segmentGap + bodyLineHeight) - paddingY
-                    val fitCount = (clipBudget / bodyLineHeight).toInt().coerceAtLeast(1)
-                    placedLines = wrapped.take(fitCount)
-                    truncated = true
-                }
-                val placedHeight = placedLines.size * bodyLineHeight +
-                    if (isUser) 2 * metrics.bubblePaddingY else 0f
-                y += gap
-                if (isUser) {
-                    val widest = placedLines.maxOf { measurer.measureText(it, style) }
-                    val bubbleWidth = (widest + 2 * metrics.bubblePaddingX)
-                        .coerceAtMost(contentWidth)
-                    val bubbleLeft = metrics.width - metrics.padding - bubbleWidth
-                    bubbles += ShareCardBubble(
-                        left = bubbleLeft,
-                        top = y,
-                        right = bubbleLeft + bubbleWidth,
-                        bottom = y + placedHeight,
-                        radius = metrics.bubbleRadius,
-                    )
-                    placedLines.forEachIndexed { index, piece ->
-                        lines += ShareCardLine(
-                            piece, style,
-                            bubbleLeft + metrics.bubblePaddingX,
-                            y + metrics.bubblePaddingY + index * bodyLineHeight,
-                        )
-                    }
-                } else {
-                    placedLines.forEachIndexed { index, piece ->
-                        lines += ShareCardLine(piece, style, metrics.padding, y + index * bodyLineHeight)
-                    }
-                }
-                y += placedHeight
-                placedAnyBody = true
-                if (truncated) break
-            }
-            if (truncated) {
-                y += metrics.segmentGap
-                lines += ShareCardLine(ELLIPSIS, ShareCardTextStyle.AGENT, metrics.padding, y)
-                y += bodyLineHeight
-            }
+            body.y = y
+            body.placeSegments(segments)
         }
 
+        var truncated = body.truncated
+        if (truncated) {
+            body.closeWithEllipsis()
+        }
+        lines += body.lines
+        bubbles += body.bubbles
+
+        y = body.y
         y += metrics.footerGap
         val dividerTop = y
         y += metrics.footerTextGap
@@ -247,6 +505,9 @@ object ShareCardLayout {
             bubbles = bubbles,
             dividerTop = dividerTop,
             truncated = truncated,
+            codeBlocks = body.codeBlocks,
+            tables = body.tables,
+            images = body.images,
         )
     }
 
@@ -255,5 +516,311 @@ object ShareCardLayout {
         metrics.footerGap + metrics.footerTextGap +
             measurer.lineHeight(ShareCardTextStyle.FOOTER) + metrics.padding
 
+    /** Accumulates one card's body blocks under its height budget. */
+    private class BodyLayout(
+        private val metrics: ShareCardMetrics,
+        private val measurer: ShareTextMeasurer,
+        private val imageSizes: Map<String, ShareImageSize>,
+        private val codeWrap: Boolean,
+        private val bodyBudget: Float,
+    ) {
+        val lines = mutableListOf<ShareCardLine>()
+        val bubbles = mutableListOf<ShareCardBubble>()
+        val codeBlocks = mutableListOf<ShareCardCodeBlock>()
+        val tables = mutableListOf<ShareCardTable>()
+        val images = mutableListOf<ShareCardImage>()
+        var y = 0f
+        var truncated = false
+
+        private var placedAnything = false
+        private val contentWidth = metrics.contentWidth
+        private val bubbleMaxWidth = contentWidth * metrics.bubbleMaxWidthFraction
+
+        fun placeSegments(segments: List<ShareTurnSegment>) {
+            loop@ for (segment in segments) {
+                var firstBlock = true
+                for (block in ShareCardMarkdown.blocksFor(segment)) {
+                    val gap = when {
+                        !placedAnything -> 0f
+                        firstBlock -> metrics.segmentGap
+                        else -> metrics.blockGap
+                    }
+                    val fits = when (block) {
+                        is ShareContentBlock.Prose -> placeProse(block, segment.role, gap)
+                        is ShareContentBlock.Code -> placeCode(block, gap)
+                        is ShareContentBlock.Table -> placeTable(block, gap)
+                        is ShareContentBlock.Picture -> placePicture(block, gap)
+                    }
+                    firstBlock = false
+                    if (!fits) break@loop
+                }
+            }
+        }
+
+        /** Room left for a block that starts [gap] below the cursor. */
+        private fun remaining(gap: Float): Float = bodyBudget - (y + gap)
+
+        private fun placeProse(block: ShareContentBlock.Prose, role: String, gap: Float): Boolean {
+            val isUser = role == "user"
+            val style = if (isUser) ShareCardTextStyle.USER else ShareCardTextStyle.AGENT
+            val maxWidth = if (isUser) bubbleMaxWidth else contentWidth
+            val lineHeight = measurer.lineHeight(style)
+            val paddingY = if (isUser) 2 * metrics.bubblePaddingY else 0f
+            val wrapped = ShareCardLayout.wrapRuns(block.runs, maxWidth, style, measurer, metrics)
+            if (wrapped.isEmpty()) return true
+
+            var take = wrapped.size
+            var clipped = false
+            if (wrapped.size * lineHeight + paddingY > remaining(gap)) {
+                if (placedAnything) {
+                    truncated = true
+                    return false
+                }
+                // A single oversize leading block is clipped to the lines that
+                // fit (reserving space for the ellipsis run) instead of
+                // overflowing the cap, so the closing rule and footer survive.
+                val clipBudget = remaining(gap) - paddingY - (metrics.segmentGap + lineHeight)
+                take = (clipBudget / lineHeight).toInt().coerceAtLeast(1)
+                clipped = true
+            }
+            val shown = wrapped.take(take)
+            val height = shown.size * lineHeight + paddingY
+            val top = y + gap
+            if (isUser) {
+                val widest = shown.maxOf { ShareCardLayout.runsWidth(it, style, measurer, metrics) }
+                val bubbleWidth = (widest + 2 * metrics.bubblePaddingX).coerceAtMost(contentWidth)
+                val left = metrics.width - metrics.padding - bubbleWidth
+                bubbles += ShareCardBubble(left, top, left + bubbleWidth, top + height, metrics.bubbleRadius)
+                shown.forEachIndexed { index, runs ->
+                    lines += ShareCardLine(
+                        text = runs.joinToString("") { it.text },
+                        style = style,
+                        left = left + metrics.bubblePaddingX,
+                        top = top + metrics.bubblePaddingY + index * lineHeight,
+                        runs = runs,
+                    )
+                }
+            } else {
+                shown.forEachIndexed { index, runs ->
+                    lines += ShareCardLine(
+                        text = runs.joinToString("") { it.text },
+                        style = style,
+                        left = metrics.padding,
+                        top = top + index * lineHeight,
+                        runs = runs,
+                    )
+                }
+            }
+            y = top + height
+            placedAnything = true
+            if (clipped) {
+                truncated = true
+                return false
+            }
+            return true
+        }
+
+        private fun placeCode(block: ShareContentBlock.Code, gap: Float): Boolean {
+            val style = ShareCardTextStyle.CODE
+            val lineHeight = measurer.lineHeight(style)
+            val innerWidth = contentWidth - 2 * metrics.codePadding
+            val sourceLines = block.text.split('\n').ifEmpty { listOf("") }
+            val labelHeight = if (block.language == null) {
+                0f
+            } else {
+                measurer.lineHeight(ShareCardTextStyle.CODE_LABEL) + metrics.codeLabelGap
+            }
+            val wrapped = ShareCardLayout.wrapCode(sourceLines, innerWidth, measurer, style, codeWrap)
+            val chrome = 2 * metrics.codePadding + labelHeight
+            var take = wrapped.size
+            var clipped = false
+            if (take * lineHeight + chrome > remaining(gap)) {
+                if (placedAnything) {
+                    truncated = true
+                    return false
+                }
+                val clipBudget = remaining(gap) - chrome - (metrics.segmentGap + lineHeight)
+                take = (clipBudget / lineHeight).toInt().coerceAtLeast(1)
+                clipped = true
+            }
+            val shown = wrapped.take(take)
+            val top = y + gap
+            val bottom = top + chrome + shown.size * lineHeight
+            val labelBottom = top + metrics.codePadding + labelHeight
+            codeBlocks += ShareCardCodeBlock(
+                left = metrics.padding,
+                top = top,
+                right = metrics.padding + contentWidth,
+                bottom = bottom,
+                radius = metrics.codeRadius,
+                language = block.language?.uppercase(),
+                labelBottom = labelBottom,
+                padding = metrics.codePadding,
+                lineHeight = lineHeight,
+                lines = shown,
+                text = block.text,
+            )
+            y = bottom
+            placedAnything = true
+            if (clipped) {
+                truncated = true
+                return false
+            }
+            return true
+        }
+
+        private fun placeTable(block: ShareContentBlock.Table, gap: Float): Boolean {
+            val columnCount = maxOf(
+                block.header.size,
+                block.rows.maxOfOrNull { it.size } ?: 0,
+            )
+            if (columnCount == 0) return true
+            val headerText = (0 until columnCount).map { index ->
+                block.header.getOrNull(index)?.joinToString("") { it.text }.orEmpty()
+            }
+            val rowText = block.rows.map { row ->
+                (0 until columnCount).map { index -> row.getOrNull(index)?.joinToString("") { it.text }.orEmpty() }
+            }
+            val headerLineHeight = measurer.lineHeight(ShareCardTextStyle.TABLE_HEADER)
+            val rowLineHeight = measurer.lineHeight(ShareCardTextStyle.TABLE)
+            val headerHeight = headerLineHeight + 2 * metrics.tableCellPaddingY
+            val rowHeight = rowLineHeight + 2 * metrics.tableCellPaddingY
+            val minColumn = 2 * metrics.tableCellPaddingX +
+                measurer.measureText(CELL_ELLIPSIS, ShareCardTextStyle.TABLE)
+
+            // Natural widths, then one shared scale factor so a wide table
+            // still shows every column with its cells clipped (C).
+            val natural = (0 until columnCount).map { index ->
+                val headerWidth = measurer.measureText(headerText[index], ShareCardTextStyle.TABLE_HEADER)
+                val bodyWidth = rowText.maxOfOrNull {
+                    measurer.measureText(it[index], ShareCardTextStyle.TABLE)
+                } ?: 0f
+                maxOf(headerWidth, bodyWidth) + 2 * metrics.tableCellPaddingX
+            }
+            val total = natural.sum()
+            val scale = if (total > contentWidth) contentWidth / total else 1f
+            val columnWidths = natural.map { (it * scale).coerceAtLeast(minOf(minColumn, contentWidth / columnCount)) }
+
+            var takeRows = rowText.size
+            var clipped = false
+            val tableHeight = headerHeight + takeRows * rowHeight
+            if (tableHeight > remaining(gap)) {
+                if (placedAnything) {
+                    truncated = true
+                    return false
+                }
+                val clipBudget = remaining(gap) - headerHeight - (metrics.segmentGap + rowLineHeight)
+                takeRows = (clipBudget / rowHeight).toInt().coerceAtLeast(0)
+                clipped = true
+            }
+            val left = metrics.padding
+            val top = y + gap
+            val innerWidths = columnWidths.map { it - 2 * metrics.tableCellPaddingX }
+            val shownRows = rowText.take(takeRows).map { row ->
+                row.mapIndexed { index, cell ->
+                    ShareCardLayout.clipToWidth(
+                        cell,
+                        innerWidths[index].coerceAtLeast(0f),
+                        ShareCardTextStyle.TABLE,
+                        measurer,
+                    )
+                }
+            }
+            tables += ShareCardTable(
+                left = left,
+                top = top,
+                right = left + columnWidths.sum().coerceAtMost(contentWidth),
+                bottom = top + headerHeight + shownRows.size * rowHeight,
+                radius = metrics.tableRadius,
+                headerHeight = headerHeight,
+                rowHeight = rowHeight,
+                columnWidths = columnWidths,
+                header = headerText.mapIndexed { index, cell ->
+                    ShareCardLayout.clipToWidth(
+                        cell,
+                        innerWidths[index].coerceAtLeast(0f),
+                        ShareCardTextStyle.TABLE_HEADER,
+                        measurer,
+                    )
+                },
+                rows = shownRows,
+                cellPaddingX = metrics.tableCellPaddingX,
+                cellPaddingY = metrics.tableCellPaddingY,
+            )
+            y = top + headerHeight + shownRows.size * rowHeight
+            placedAnything = true
+            if (clipped) {
+                truncated = true
+                return false
+            }
+            return true
+        }
+
+        private fun placePicture(block: ShareContentBlock.Picture, gap: Float): Boolean {
+            val size = imageSizes[block.key]
+            if (size == null || size.width <= 0 || size.height <= 0) {
+                // No bytes to draw: the file name stands in for the picture (D).
+                return placeProse(
+                    ShareContentBlock.Prose(listOf(ShareInlineRun("\uD83D\uDDBC ${block.fallbackLabel}"))),
+                    role = "assistant",
+                    gap = gap,
+                )
+            }
+            val box = fittedImageSize(size, metrics.imageMaxWidth, metrics.imageMaxHeight)
+            val height = box.height.toFloat()
+            if (height > remaining(gap)) {
+                if (placedAnything) {
+                    truncated = true
+                    return false
+                }
+                // Nothing to clip: a picture that cannot fit is dropped.
+                truncated = true
+                return false
+            }
+            val width = box.width.toFloat()
+            val left = metrics.padding + (contentWidth - width) / 2f
+            val top = y + gap
+            images += ShareCardImage(
+                key = block.key,
+                left = left,
+                top = top,
+                right = left + width,
+                bottom = top + height,
+                radius = metrics.imageRadius,
+            )
+            y = top + height
+            placedAnything = true
+            return true
+        }
+
+        /** Web: a body cut short is closed by one ellipsis run. */
+        fun closeWithEllipsis() {
+            val lineHeight = measurer.lineHeight(ShareCardTextStyle.AGENT)
+            y += metrics.segmentGap
+            lines += ShareCardLine(ELLIPSIS, ShareCardTextStyle.AGENT, metrics.padding, y)
+            y += lineHeight
+        }
+    }
+
+    /** Footer line: the card's own attribution. */
     private const val FOOTER_TEXT = "Generated by HAPI"
+}
+
+/**
+ * Aspect-preserving fit of a picture inside ([maxWidth], [maxHeight]) (D):
+ * the source ratio survives, the card's height budget wins when both cannot.
+ */
+fun fittedImageSize(size: ShareImageSize, maxWidth: Float, maxHeight: Float): ShareImageSize {
+    if (size.width <= 0 || size.height <= 0) return ShareImageSize(0, 0)
+    if (maxWidth <= 0f || maxHeight <= 0f) return ShareImageSize(0, 0)
+    // A picture already inside the budgets is drawn at its own size: the card
+    // scales pictures down, never up.
+    if (size.width <= maxWidth && size.height <= maxHeight) return size
+    var width = maxWidth
+    var height = width * size.height / size.width
+    if (height > maxHeight) {
+        height = maxHeight
+        width = height * size.width / size.height
+    }
+    return ShareImageSize(width.roundToInt().coerceAtLeast(1), height.roundToInt().coerceAtLeast(1))
 }

@@ -29,6 +29,32 @@ enum class ComposerToolbarItemId(val storageKey: String) {
      * item existed gets it appended by [ComposerToolbarLayout.normalize].
      */
     TERMINAL("terminal"),
+
+    /**
+     * The model pill (web `ComposerButtons.tsx:966-989`, the layout's `model`
+     * item): the session's current model, and a way into the rows that change
+     * it (the settings sheet). Web's order puts it after `fast`; this client
+     * gained it in P6r, so [ComposerToolbarLayout.normalize] files it with the
+     * items that start out of the row — see [ComposerToolbarLayout.DEFAULT_HIDDEN].
+     */
+    MODEL("model"),
+
+    /**
+     * The fast-mode switch (web `ComposerButtons.tsx:937-965`, `misc.fastMode`
+     * over the codex service tier): the same two states the settings sheet's
+     * fast section posts, as one button.
+     */
+    FAST("fast"),
+
+    /** The effort pill (web `ComposerButtons.tsx:991-1014`): the session's reasoning effort, tapping into the sheet's rows. */
+    EFFORT("effort"),
+
+    /**
+     * The voice microphone (web `ComposerButtons.tsx:1050-1074`, shown only
+     * while a voice session is connected): mutes and unmutes the take in
+     * flight without leaving the conversation.
+     */
+    VOICE_MIC("voiceMic"),
     SCRATCHLIST("scratchlist"),
     SCHEDULE("schedule"),
     ABORT("abort");
@@ -69,7 +95,7 @@ data class ComposerToolbarLayout(
     val mode: ComposerToolbarLayoutMode = ComposerToolbarLayoutMode.LEFT,
     val left: List<ComposerToolbarItemId> = DEFAULT_LEFT,
     val right: List<ComposerToolbarItemId> = emptyList(),
-    val hidden: List<ComposerToolbarItemId> = emptyList(),
+    val hidden: List<ComposerToolbarItemId> = DEFAULT_HIDDEN,
 ) {
     fun groupOf(item: ComposerToolbarItemId): ComposerToolbarGroup = when (item) {
         in left -> ComposerToolbarGroup.LEFT
@@ -137,8 +163,8 @@ data class ComposerToolbarLayout(
          * The web's order, minus the items this client has no button for:
          * attachment, session settings, expand, then the terminal (the web's
          * `terminal` sits after its model/effort pickers, which this client
-         * has no button for), the two that arrived later — scratchlist and
-         * schedule — and abort last.
+         * had no button for until P6r — they are [DEFAULT_HIDDEN]), the two
+         * that arrived later — scratchlist and schedule — and abort last.
          */
         val DEFAULT_LEFT = listOf(
             ComposerToolbarItemId.ATTACHMENT,
@@ -150,6 +176,28 @@ data class ComposerToolbarLayout(
             ComposerToolbarItemId.ABORT,
         )
 
+        /**
+         * The items P6r made placeable — model, fast, effort, the voice
+         * microphone — start out of the row.
+         *
+         * The web puts all four in its default row; its row scrolls sideways
+         * (`overflow-x-auto`) and a 412dp phone's row does not, so four more
+         * controls there would push the dictation button and the send block
+         * off the card. They are real items all the same: the settings page
+         * lists them under "Hidden" and moves them into the row in one tap,
+         * and a Web layout that already has them keeps them where the Web put
+         * them ([normalize] only files an item it has never seen).
+         */
+        val DEFAULT_HIDDEN = listOf(
+            ComposerToolbarItemId.MODEL,
+            ComposerToolbarItemId.FAST,
+            ComposerToolbarItemId.EFFORT,
+            ComposerToolbarItemId.VOICE_MIC,
+        )
+
+        /** Every placeable action, as the editor lists a row it has not placed yet. */
+        val ALL_ITEMS: List<ComposerToolbarItemId> = DEFAULT_LEFT + DEFAULT_HIDDEN
+
         val DEFAULT = ComposerToolbarLayout()
 
         fun normalize(
@@ -160,10 +208,30 @@ data class ComposerToolbarLayout(
         ): ComposerToolbarLayout {
             val seen = LinkedHashSet<ComposerToolbarItemId>()
             val left = rawLeft.filter { seen.add(it) }.toMutableList()
-            val right = rawRight.filter { seen.add(it) }
-            val hidden = rawHidden.filter { seen.add(it) }
+            val right = rawRight.filter { seen.add(it) }.toMutableList()
+            val hidden = rawHidden.filter { seen.add(it) }.toMutableList()
             DEFAULT_LEFT.forEach { id ->
                 if (seen.add(id)) left.add(id)
+            }
+            for (id in DEFAULT_HIDDEN) {
+                if (!seen.add(id)) continue
+                // The Web's own rule for `fast`: beside the model it switches,
+                // then after the settings button that holds it, and the end of
+                // the hidden tools when neither is placed (2026-12-11 web
+                // `normalizeComposerToolbarLayout`).
+                if (id == ComposerToolbarItemId.FAST) {
+                    val modelInRight = right.contains(ComposerToolbarItemId.MODEL)
+                    val modelInLeft = left.contains(ComposerToolbarItemId.MODEL)
+                    if (modelInRight || modelInLeft) {
+                        if (modelInRight) {
+                            right.add(right.indexOf(ComposerToolbarItemId.MODEL) + 1, id)
+                        } else {
+                            left.add(left.indexOf(ComposerToolbarItemId.MODEL) + 1, id)
+                        }
+                        continue
+                    }
+                }
+                hidden.add(id)
             }
             return ComposerToolbarLayout(mode = mode, left = left, right = right, hidden = hidden)
         }

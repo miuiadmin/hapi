@@ -698,54 +698,87 @@ private fun GatewayCardSection(
                 SettingsDivider()
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     models.forEach { model ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().testTag("catalog-model-${model.id}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Checkbox(
-                                checked = model.shownInPicker,
-                                onCheckedChange = { onToggleModel(model.id, it) },
-                                enabled = !busy,
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(
-                                        text = model.name ?: model.model,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        color = tokens.fg,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (model.missing == true) {
-                                        Text(
-                                            text = stringResource(R.string.settings_models_missing_badge),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = tokens.badgeWarningText,
-                                        )
-                                    }
-                                }
-                                if (model.name != null && model.name != model.model) {
-                                    Text(model.model, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
-                                }
-                            }
-                            Text(
-                                text = stringResource(R.string.settings_models_gateway_rename),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = tokens.link,
-                                modifier = Modifier.clickable(enabled = !busy) { onRenameModel(model) }.padding(4.dp),
-                            )
-                            Text(
-                                text = stringResource(R.string.sessions_action_delete),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
-                                modifier = Modifier.clickable(enabled = !busy) { onDeleteModel(model) }.padding(4.dp),
-                            )
-                        }
+                        ModelCatalogModelRow(
+                            model = model,
+                            busy = busy,
+                            onToggle = { shown -> onToggleModel(model.id, shown) },
+                            onRename = { onRenameModel(model) },
+                            onDelete = { onDeleteModel(model) },
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * One row of the catalog's list, the tick that puts a model in the picker
+ * included: the settings page's row, and — since P6r — the in-chat catalog
+ * dialog's ([app.hapi.companion.feature.chat.SessionCatalogDialog]), which is
+ * the Web's `ModelCatalogList` in `compact` dress: the same checkbox, name and
+ * model id, without the rename/delete links a conversation has no business
+ * offering.
+ */
+@Composable
+internal fun ModelCatalogModelRow(
+    model: ModelCatalogModel,
+    /** A write is in flight, or the reader may not edit at all: the tick waits. */
+    busy: Boolean,
+    onToggle: (Boolean) -> Unit,
+    /** The settings page's links; null in the in-chat dialog (web `compact`). */
+    onRename: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    Row(
+        modifier = modifier.fillMaxWidth().testTag("catalog-model-${model.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Checkbox(
+            checked = model.shownInPicker,
+            onCheckedChange = onToggle,
+            enabled = !busy,
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = model.name ?: model.model,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = tokens.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (model.missing == true) {
+                    Text(
+                        text = stringResource(R.string.settings_models_missing_badge),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.badgeWarningText,
+                    )
+                }
+            }
+            if (model.name != null && model.name != model.model) {
+                Text(model.model, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+            }
+        }
+        if (onRename != null) {
+            Text(
+                text = stringResource(R.string.settings_models_gateway_rename),
+                style = MaterialTheme.typography.bodySmall,
+                color = tokens.link,
+                modifier = Modifier.clickable(enabled = !busy, onClick = onRename).padding(4.dp),
+            )
+        }
+        if (onDelete != null) {
+            Text(
+                text = stringResource(R.string.sessions_action_delete),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (tokens.isDark) HapiPalette.red400 else HapiPalette.red600,
+                modifier = Modifier.clickable(enabled = !busy, onClick = onDelete).padding(4.dp),
+            )
         }
     }
 }

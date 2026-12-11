@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat.blocks
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
@@ -27,6 +28,7 @@ import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +37,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
@@ -49,6 +52,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
@@ -74,6 +78,7 @@ import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.feature.chat.LocalChatInspection
 import app.hapi.companion.feature.chat.LocalChatSurfaceColors
 import app.hapi.companion.feature.chat.messagePreview
+import app.hapi.companion.feature.chat.rememberMessageTimestamp
 import app.hapi.companion.feature.chat.composer.ComposerSegments
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.protocol.markdown.SessionPathLinks
@@ -81,6 +86,7 @@ import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.companion.feature.chat.attachments.AttachmentPolicy
 import app.hapi.companion.feature.chat.attachments.PreviewImage
 import app.hapi.companion.feature.chat.attachments.rememberFullPreviewImage
 import app.hapi.companion.feature.chat.attachments.rememberLazyPreviewImage
@@ -99,6 +105,8 @@ import app.hapi.protocol.chat.translatedFrom
 import app.hapi.protocol.chat.translationFailed
 import app.hapi.protocol.chat.userTextTranslationState
 import app.hapi.protocol.wire.isSessionTaskMessageLocalId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import java.util.Locale
@@ -159,6 +167,23 @@ internal fun rememberUserTextPresentation(
 }
 
 /**
+ * The hub injects notices of its own into a conversation as user rows — a job
+ * that woke the agent, a reminder it put there (`meta.sentFrom ===
+ * "hapi-system"`, web `assistant-runtime.ts` `isSystemNoteMeta`). They are not
+ * the operator's words: the row is a centred line, and nothing on it can be
+ * copied, forked, branched or shared.
+ */
+internal fun UserTextBlock.isSystemNote(): Boolean {
+    val sentFrom = ((meta as? kotlinx.serialization.json.JsonObject)?.get("sentFrom")
+        as? kotlinx.serialization.json.JsonPrimitive)
+        ?.takeIf { it.isString }?.content
+    return sentFrom == SYSTEM_NOTE_SENT_FROM
+}
+
+/** Web `sentFrom: 'hapi-system'`: the hub is the one that said this row. */
+internal const val SYSTEM_NOTE_SENT_FROM = "hapi-system"
+
+/**
  * Operator prompt: a right-aligned bubble with attachments, translation and
  * task/branch annotations, and a send line when it did not reach the agent.
  * [bubbleModifier] marks the bubble itself (rather than the full message row).
@@ -183,6 +208,12 @@ internal fun UserTextBlockView(
     sendLine: (@Composable () -> Unit)? = null,
     bubbleModifier: Modifier = Modifier,
 ) {
+    // Web `UserMessage.tsx`: a system note is a line, not a bubble — it has no
+    // send state, no attachments of the operator's and no actions of its own.
+    if (block.isSystemNote()) {
+        SystemNoteLine(block, presentation, modifier)
+        return
+    }
     BoxWithConstraints(modifier.fillMaxWidth()) {
         // web `user-bubble.tsx`: max-w-[92%] of the message row.
         val maxBubbleWidth = maxWidth * 0.92f
@@ -263,6 +294,50 @@ private fun BubbleAnnotations(block: UserTextBlock, presentation: UserTextPresen
     }
 }
 
+/**
+ * Web `UserMessage.tsx`'s system-note branch: a bullet, the hub's words or the
+ * operator's, and when it was said — centred, at the hint colour, in the
+ * small print, and no wider than 92% of the row. Nothing about it is
+ * actionable: what the hub wrote is not a prompt to copy, fork, branch or
+ * share.
+ */
+@Composable
+private fun SystemNoteLine(block: UserTextBlock, presentation: UserTextPresentation, modifier: Modifier) {
+    val hint = MaterialTheme.hapi.hint
+    val text = presentation.text.ifEmpty { block.text }
+    val timestamp = rememberMessageTimestamp(block.invokedAt ?: block.createdAt)
+    BoxWithConstraints(modifier.fillMaxWidth().testTag("chat-system-note")) {
+        // Read out here: a layout scope's own values are not reachable by
+        // implicit receiver inside the row's.
+        val cap = maxWidth * 0.92f
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(
+                modifier = Modifier.widthIn(max = cap),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                // `aria-hidden` on the web: the bullet says nothing.
+                Text(text = "•", style = HapiTypography.caption, color = hint, modifier = Modifier.alpha(0.8f))
+                Text(
+                    text = text,
+                    style = LocalHapiTypeStyles.current.caption,
+                    color = hint.copy(alpha = 0.8f),
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    text = timestamp,
+                    style = HapiTypography.caption.copy(fontSize = 10.sp, lineHeight = 12.sp),
+                    color = hint.copy(alpha = 0.8f),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 /** The words of a prompt and what it carries (web `UserBubbleContent`, `MessageAttachments`). */
 @Composable
 private fun BubbleBody(block: UserTextBlock, presentation: UserTextPresentation) {
@@ -279,7 +354,12 @@ private fun BubbleBody(block: UserTextBlock, presentation: UserTextPresentation)
             verticalArrangement = Arrangement.spacedBy(4.dp),
             horizontalAlignment = Alignment.End,
         ) {
-            attachments.forEach { AttachmentView(it, messageId = block.id) }
+            // The viewer pages through the message's images (web
+            // `MessageAttachments` collects them into one gallery): each
+            // thumbnail opens the same list, on itself.
+            attachments.forEach { attachment ->
+                AttachmentView(attachment, messageId = block.id, viewer = messageImageViewer(attachments, attachment.id))
+            }
         }
     }
 }
@@ -539,7 +619,7 @@ private fun FailedSendLine(block: UserTextBlock) {
  * older hub, offline).
  */
 @Composable
-private fun AttachmentView(attachment: ChatAttachment, messageId: String) {
+private fun AttachmentView(attachment: ChatAttachment, messageId: String, viewer: MessageImageViewer?) {
     val isImage = attachment.mimeType.startsWith("image/")
     if (!isImage) {
         AttachmentChip(attachment)
@@ -550,7 +630,7 @@ private fun AttachmentView(attachment: ChatAttachment, messageId: String) {
             AttachmentChip(attachment)
             return
         }
-        AttachmentPreviewThumbnail(attachment, messageId)
+        AttachmentPreviewThumbnail(attachment, messageId, viewer)
         return
     }
     val preview by rememberPreviewImage(attachment.previewUrl)
@@ -571,12 +651,12 @@ private fun AttachmentView(attachment: ChatAttachment, messageId: String) {
                 // Zoom the original, like the web viewer; the downsampled
                 // thumbnail is the stand-in while it decodes.
                 val fullImage by rememberFullPreviewImage(attachment.previewUrl)
-                ZoomableImageViewerDialog(
-                    images = listOf(
-                        ZoomableImage(
-                            ZoomableImageContent.Decoded(fullImage ?: state.bitmap),
-                            attachment.filename,
-                        ),
+                MessageImageViewerDialog(
+                    viewer = viewer,
+                    tapped = ZoomableImage(
+                        ZoomableImageContent.Decoded(fullImage ?: state.bitmap),
+                        attachment.filename,
+                        attachment.size.toLong(),
                     ),
                     onDismiss = { viewerOpen = false },
                 )
@@ -591,6 +671,80 @@ private fun AttachmentView(attachment: ChatAttachment, messageId: String) {
         }
         PreviewImage.Unavailable -> AttachmentChip(attachment)
     }
+}
+
+/**
+ * The images of one message the viewer can page through, and which one was
+ * tapped (web `MessageAttachments`: the gallery is the message's, not the
+ * thumbnail's).
+ */
+internal data class MessageImageViewer(val attachments: List<ChatAttachment>, val index: Int) {
+    /**
+     * Every one of them carries its own bytes (`previewUrl`). A picture the
+     * page left out — fetched lazily once its row composes — has none on hand
+     * to decode yet, and a gallery built without it would not be the message's.
+     */
+    val complete: Boolean get() = attachments.all { it.previewUrl != null }
+}
+
+/**
+ * What a tapped thumbnail opens: the message's images in the order the bubble
+ * shows them, with where the tapped one sits. Null when the row's attachments
+ * hold no such image (a chip, a file).
+ */
+internal fun messageImageViewer(attachments: List<ChatAttachment>?, tappedId: String): MessageImageViewer? {
+    val images = attachments.orEmpty().filter { it.mimeType.startsWith("image/") }
+    val index = images.indexOfFirst { it.id == tappedId }
+    if (index < 0) return null
+    return MessageImageViewer(images, index)
+}
+
+/**
+ * The viewer for one tapped picture: the message's whole gallery where every
+ * image can be read here, and that one picture otherwise — a lazy preview that
+ * has not landed yet, or a message whose images the hub sent one at a time.
+ * The gallery is decoded while the viewer is open, so the page it opens on is
+ * the one tapped and the pictures beside it are there to page to.
+ */
+@Composable
+private fun MessageImageViewerDialog(viewer: MessageImageViewer?, tapped: ZoomableImage, onDismiss: () -> Unit) {
+    val gallery = viewer?.takeIf { it.complete }?.let { rememberMessageGallery(it, tapped) }
+    when {
+        viewer != null && gallery != null ->
+            ZoomableImageViewerDialog(images = gallery, initialIndex = viewer.index, onDismiss = onDismiss)
+        else -> ZoomableImageViewerDialog(images = listOf(tapped), onDismiss = onDismiss)
+    }
+}
+
+/**
+ * Every image of the message, decoded: the tapped one as the caller decoded it
+ * (its original, or the thumbnail standing in for it), its neighbours at their
+ * own size. Null until they are all there — and for good when one cannot be
+ * decoded, so that the viewer falls back to the single picture it was opened on
+ * rather than paging to a hole.
+ */
+@Composable
+private fun rememberMessageGallery(viewer: MessageImageViewer, tapped: ZoomableImage): List<ZoomableImage>? {
+    var images by remember(viewer) { mutableStateOf<List<ZoomableImage>?>(null) }
+    LaunchedEffect(viewer, tapped) {
+        images = withContext(Dispatchers.Default) {
+            val tappedId = viewer.attachments[viewer.index].id
+            val decoded = viewer.attachments.map { attachment ->
+                if (attachment.id == tappedId) return@map tapped
+                val bytes = attachment.previewUrl?.let(AttachmentPolicy::bytesFromDataUrl)
+                val bitmap = bytes?.let {
+                    try {
+                        BitmapFactory.decodeByteArray(it, 0, it.size)?.asImageBitmap()
+                    } catch (_: OutOfMemoryError) {
+                        null
+                    }
+                }
+                bitmap?.let { ZoomableImage(ZoomableImageContent.Decoded(it), attachment.filename, attachment.size.toLong()) }
+            }
+            decoded.takeIf { list -> list.all { it != null } }?.filterNotNull()
+        }
+    }
+    return images
 }
 
 /**
@@ -637,7 +791,7 @@ private fun DirectiveChip(value: String, modifier: Modifier = Modifier) {
  * when there are none to be had.
  */
 @Composable
-private fun AttachmentPreviewThumbnail(attachment: ChatAttachment, messageId: String) {
+private fun AttachmentPreviewThumbnail(attachment: ChatAttachment, messageId: String, viewer: MessageImageViewer?) {
     val preview by rememberLazyPreviewImage(
         messageId = messageId,
         attachmentId = attachment.id,
@@ -657,8 +811,9 @@ private fun AttachmentPreviewThumbnail(attachment: ChatAttachment, messageId: St
                     .clickable { viewerOpen = true },
             )
             if (viewerOpen) {
-                ZoomableImageViewerDialog(
-                    images = listOf(ZoomableImage(ZoomableImageContent.Decoded(state.bitmap), attachment.filename)),
+                MessageImageViewerDialog(
+                    viewer = viewer,
+                    tapped = ZoomableImage(ZoomableImageContent.Decoded(state.bitmap), attachment.filename, attachment.size.toLong()),
                     onDismiss = { viewerOpen = false },
                 )
             }

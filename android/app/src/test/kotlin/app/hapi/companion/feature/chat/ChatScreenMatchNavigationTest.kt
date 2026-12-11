@@ -58,6 +58,33 @@ class ChatScreenMatchNavigationTest {
     }
 
     @Test
+    fun `the bar says what it searched for and the close keeps its room`() {
+        mount(results(count = 9, currentIndex = 1))
+        // Web `HappyThread`'s bar: the word in quotes, then the count.
+        compose.onNodeWithTag("chat_search_query").assertIsDisplayed()
+        compose.onNodeWithText("\u201cneedle\u201d").assertIsDisplayed()
+        compose.onNodeWithText("2/9").assertIsDisplayed()
+        close().assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(1, dismissed) }
+    }
+
+    @Test
+    fun `a long word is cut with an ellipsis rather than squeezing the close`() {
+        mount(
+            InSessionMatches(
+                query = "a very long search phrase that cannot fit in the bar at all",
+                matches = results(count = 2, currentIndex = 0).matches,
+                total = 2,
+                currentIndex = 0,
+            ),
+        )
+        compose.onNodeWithTag("chat_search_query").assertIsDisplayed()
+        close().assertIsEnabled().assertIsDisplayed()
+        previous().assertIsDisplayed()
+        next().assertIsDisplayed()
+    }
+
+    @Test
     fun `arrows send directions and the displayed position follows the model`() {
         mount(results(count = 5, currentIndex = 0))
         compose.onNodeWithText("1/5").assertIsDisplayed()

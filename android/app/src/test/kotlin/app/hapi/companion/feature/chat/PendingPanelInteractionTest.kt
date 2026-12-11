@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -166,6 +167,44 @@ class PendingPanelInteractionTest {
         compose.waitForIdle()
         assertEquals(listOf("lost"), session.retried)
         assertEquals(1, compose.onAllNodesWithTag("pending-row-steer", useUnmergedTree = true).fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun `a send whose time came and whose request is on the wire can still be taken back`() {
+        // Scheduled for later, its POST is out and the hub has echoed nothing of it:
+        // there is no row of it for a DELETE to find, so the pair acts here.
+        val sending = QueuedRowUi(
+            id = "due", localId = "due", text = "go out now", attachmentNames = emptyList(),
+            scheduledAt = now + 600_000, canAct = false, canSteer = false, sending = true, canStopSend = true,
+        )
+        val panel = Panel(listOf(sending))
+        val session = Session()
+        mount(panel, session)
+        compose.onNodeWithTag("pending-tab").performClick()
+
+        compose.onAllNodesWithTag("pending-row-edit", useUnmergedTree = true)[0].assertIsEnabled()
+        val cancel = compose.onAllNodesWithTag("pending-row-cancel", useUnmergedTree = true)[0]
+        cancel.assertIsEnabled()
+        // Web `cancelLabel`: a send still on this device is stopped, not cancelled.
+        cancel.assertContentDescriptionEquals("Cancel sending").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf("due"), session.cancelled)
+        // The sheet stays: the row is the chat's until the hub says what became of it.
+        compose.onNodeWithTag("pending-panel").assertExists()
+    }
+
+    @Test
+    fun `a message that carries files cannot be taken back into the composer`() {
+        val sending = QueuedRowUi(
+            id = "files", localId = "files", text = "with a picture", attachmentNames = listOf("a.png"),
+            scheduledAt = now + 600_000, canAct = false, canSteer = false, sending = true, canStopSend = true,
+        )
+        val panel = Panel(listOf(sending))
+        mount(panel)
+        compose.onNodeWithTag("pending-tab").performClick()
+        // Web `canEdit`: only its text could go back, so it offers none — but it can be dropped.
+        compose.onAllNodesWithTag("pending-row-edit", useUnmergedTree = true)[0].assertIsNotEnabled()
+        compose.onAllNodesWithTag("pending-row-cancel", useUnmergedTree = true)[0].assertIsEnabled()
     }
 
     @Test

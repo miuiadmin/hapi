@@ -114,6 +114,7 @@ import app.hapi.companion.feature.chat.composer.DictationController
 import app.hapi.companion.feature.chat.composer.DictationEvent
 import app.hapi.companion.feature.chat.composer.DictationState
 import app.hapi.companion.feature.chat.trace.SessionOpenTraceDialog
+import app.hapi.data.api.ModelCatalogApi
 import app.hapi.companion.feature.chat.voice.AndroidVoiceAudioSystem
 import app.hapi.companion.feature.chat.voice.VoiceAssistantController
 import app.hapi.companion.feature.chat.voice.VoiceAssistantState
@@ -126,6 +127,7 @@ import app.hapi.companion.feature.settings.SingleRestartState
 import app.hapi.companion.feature.settings.VoiceInputMode
 import app.hapi.companion.feature.settings.restartMenuDisabledReason
 import app.hapi.companion.feature.chat.composer.displayedPermissionMode
+import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
 import app.hapi.companion.feature.chat.composer.effortStatusLabel
@@ -304,10 +306,13 @@ internal fun ChatScreen(
      */
     onSessionNotFound: () -> Unit = onBack,
     /**
-     * Web `onShowMoreModels`: the hub owner's way from the session's model
-     * rows into the model catalog. Null ⇒ no "Show more models…" row.
+     * The hub's model catalog (`/api/model-catalog`) as this page reads and
+     * writes it: the hub owner's way from the session's model rows into the
+     * catalog, and back into the picker without leaving the conversation (web
+     * `onShowMoreModels` + `ModelCatalogDialog`). Null ⇒ no "Show more
+     * models…" row (tests / previews without a hub).
      */
-    onShowMoreModels: (() -> Unit)? = null,
+    modelCatalogApi: ModelCatalogApi? = null,
 ) {
     val state by viewModel.uiState.collectAsState()
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
@@ -363,6 +368,12 @@ internal fun ChatScreen(
     // A `GET /api/sessions/:id` is out over this session (web `useSession`'s `isFetching`).
     val inactiveChecking by viewModel.inactiveChecking.collectAsState()
     val configState by viewModel.config.collectAsState()
+    // P6r toolbar items (web `ComposerButtons`' `modelValueLabel` / `effortValueLabel` / `fastModeEnabled`
+    // / `voiceMicMuted`): what each pill would say where the operator placed it. Computed here so the
+    // labels come off the same lists the settings sheet shows, and stay null (no pill) without them.
+    val modelValueLabel = modelToolbarLabel(configState)
+    val effortValueLabel = effortToolbarLabel(configState)
+    val fastMode = configState.flavor == "codex" && SessionConfigSections.isFastServiceTier(configState.serviceTier)
     // Feeds the delete dialog's scratchlist count hint (web
     // `useScratchlistCount`, shared by the same store state).
     val scratchlistCount by viewModel.scratchlistCount.collectAsState()
@@ -382,6 +393,9 @@ internal fun ChatScreen(
     val reopenHint =
         if (cursorReopenGate.probeUnverified) stringResource(R.string.sessions_reopen_cursor_unverified) else null
     var configSheetOpen by remember { mutableStateOf(false) }
+    // The in-chat catalog (web `modelCatalogDialogOpen`): open from the model rows' last row, a tick writes
+    // the hub's catalog and the picker is asked for its rows again — the settings page is never pushed.
+    var catalogDialogOpen by remember { mutableStateOf(false) }
     var linkPrDialogOpen by remember { mutableStateOf(false) }
     // The ⋮ menu's session-scoped actions and the dialogs behind them, in one
     // host the files page takes too (web `SessionActionMenu` +
@@ -1115,6 +1129,38 @@ internal fun ChatScreen(
                             onCardHeightChanged = { composerCardHeight = it },
                             // The toolbar's gear opens the same sheet (web `composer.settings`).
                             onOpenSettings = { configSheetOpen = true },
+                            // P6r: the Web's four remaining toolbar items, placed by the operator in
+                            // Settings → chat → toolbar. Each draws only where it has something to do —
+                            // a model/effort label (the sheet's own rows), a fast tier this flavor has,
+                            // a voice session that is connected — as the Web's slots do.
+                            modelValueLabel = modelValueLabel,
+                            onModelValueClick = if (modelValueLabel != null) {
+                                { configSheetOpen = true }
+                            } else {
+                                null
+                            },
+                            effortValueLabel = effortValueLabel,
+                            onEffortValueClick = if (effortValueLabel != null) {
+                                { configSheetOpen = true }
+                            } else {
+                                null
+                            },
+                            fastModeEnabled = fastMode,
+                            onFastModeToggle = if (configState.fastModeAvailable) {
+                                {
+                                    viewModel.setServiceTier(
+                                        if (SessionConfigSections.isFastServiceTier(configState.serviceTier)) "standard" else "fast",
+                                    )
+                                }
+                            } else {
+                                null
+                            },
+                            voiceMicMuted = (voiceAssistantState as? VoiceAssistantState.Connected)?.muted,
+                            onVoiceMicToggle = if (voiceAssistantState is VoiceAssistantState.Connected) {
+                                voiceAssistant?.let { controller -> { controller.toggleMute() } }
+                            } else {
+                                null
+                            },
                             onTextChange = viewModel::onComposerInputChange,
                             currentInput = viewModel::currentComposerInput,
                             onSend = { viewModel.sendMessage() },
@@ -1489,11 +1535,27 @@ internal fun ChatScreen(
             // Terminal-controlled sessions only (web passes it unconditionally;
             // the sheet hides the button where the flag is off).
             onSwitchToRemote = viewModel::switchToRemoteMode,
-            // The sheet gives way to the catalog page (web closes its settings on the tap).
-            onShowMoreModels = onShowMoreModels?.let { open -> { configSheetOpen = false; open() } },
+            // The sheet gives way to the catalog (web closes its settings on the tap).
+            onShowMoreModels = modelCatalogApi?.let {
+                {
+                    configSheetOpen = false
+                    catalogDialogOpen = true
+                }
+            },
             onSetPiModel = viewModel::setPiModel,
             onSetCollaborationMode = viewModel::setCollaborationMode,
             onSetCopilotAgentMode = viewModel::setCopilotAgentMode,
+        )
+    }
+    if (catalogDialogOpen && modelCatalogApi != null) {
+        // Web `ModelCatalogDialog`: the shipping list, tickable in place. `canEdit` is the owner's right the
+        // sheet's own row was gated on; without it the list reads as the hub wrote it.
+        SessionCatalogDialog(
+            api = modelCatalogApi,
+            agent = configState.flavor,
+            canEdit = configState.showMoreModels,
+            onDismiss = { catalogDialogOpen = false },
+            onCatalogChanged = { viewModel.loadModelOptions() },
         )
     }
     if (outlineSheetOpen) {
@@ -2435,6 +2497,24 @@ internal fun ChatScreenMatchNavigation(
                     modifier = Modifier.size(18.dp),
                 )
             }
+            // Web `HappyThread`'s match bar says the word the search was for,
+            // in quotes, before the count ("“needle” 2/9"): as wide as it is
+            // given, then an ellipsis — the ✕ and the arrows keep their room,
+            // whatever the word is.
+            matches.query?.let { query ->
+                Text(
+                    text = "“$query”",
+                    color = tokens.hint,
+                    style = LocalHapiTypeStyles.current.caption,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .widthIn(max = 160.dp)
+                        .padding(start = 4.dp)
+                        .testTag("chat_search_query"),
+                )
+            }
             Box(
                 modifier = Modifier.weight(1f, fill = false).widthIn(min = 40.dp),
                 contentAlignment = Alignment.Center,
@@ -2876,4 +2956,28 @@ internal fun CodexModelsErrorLine(error: String) {
             .background(MaterialTheme.hapiTokens.subtleBg, RoundedCornerShape(6.dp))
             .padding(12.dp),
     )
+}
+
+/**
+ * The toolbar's model pill label (web `modelValueLabel` off the composer's
+ * `availableModelOptions`): the row the session stands on, named as the
+ * settings sheet names it. Null while there is no list — a flavor without a
+ * model catalog, or one whose load has not answered — so no pill is drawn.
+ */
+internal fun modelToolbarLabel(config: SessionConfigUi): String? {
+    val options = config.modelOptions ?: return null
+    val current = if (config.flavor == "claude") ModelCatalog.normalizeClaudeModel(config.model) else config.model
+    // A list the hub's catalog answered marks the session's row itself; any other list is compared by value.
+    val listMarksCurrent = options.any { it.isCurrent }
+    return options.firstOrNull { if (listMarksCurrent) it.isCurrent else it.value == current }?.label
+}
+
+/**
+ * The same for the effort pill (web `effortValueLabel`): the level the sheet's
+ * effort section marks, by the row's own name. Null without that section.
+ */
+internal fun effortToolbarLabel(config: SessionConfigUi): String? {
+    val options = config.effortOptions ?: return null
+    val current = if (config.flavor == "claude") ModelCatalog.normalizeClaudeEffort(config.effort) else config.effort
+    return options.firstOrNull { it.value == current }?.label
 }

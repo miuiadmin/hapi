@@ -492,7 +492,10 @@ internal fun PendingSection(title: String, count: Int, icon: ImageVector = HapiI
 /**
  * One message scheduled for a time still ahead: it has not been sent, and can
  * be taken back or dropped until its time comes. ✎ takes its text and its
- * schedule back to the composer, ✕ drops it (web `ScheduledSendRow`).
+ * schedule back to the composer, ✕ drops it (web `ScheduledSendRow`). While its
+ * time has come and its request is on this device's wire, the pair stays
+ * usable: the row is stopped here, before the hub has a row a DELETE could
+ * find — there is no ✕ that does nothing, and no wait for the echo.
  */
 @Composable
 internal fun ScheduledRow(
@@ -570,8 +573,8 @@ private sealed interface StatusLine {
 /**
  * The row the two lists share (web `WaitingRow`, `ScheduledSendRow`): a card
  * with the message, its state and its buttons. A send scheduled for later has
- * ✎ and ✕ only: it has not been sent, and can be taken back or dropped until
- * its time comes.
+ * ✎ and ✕ only — until its time comes, and while its request is out, when ✕
+ * stops it here.
  */
 @Composable
 private fun PendingRow(
@@ -582,10 +585,18 @@ private fun PendingRow(
     modifier: Modifier = Modifier,
     actions: @Composable RowScope.() -> Unit = {
         val ink = sendLineInk(SendLineSurface.Panel)
-        SendLineButton(stringResource(R.string.pending_action_edit), row.canAct, { onEdit(row.id) }, "pending-row-edit", ink, overhang = false) {
+        // Web `WaitingRow` / `ScheduledSendRow` share the same pair of gates
+        // (`canCancel`, `canEdit` in `queuedMessageActions.tsx`): a send still on
+        // this device's wire can be stopped before the hub echoes it
+        // (`canStopSend`) — until then it has no row of its own for a DELETE to
+        // find, and the only way to stop it is here — and the hub's echo is what
+        // the others take. ✕ says "Cancel sending" while its request is out.
+        val canCancel = row.canAct || row.canStopSend
+        val canEdit = canCancel && !row.fromTask && row.attachmentNames.isEmpty()
+        SendLineButton(stringResource(R.string.pending_action_edit), canEdit, { onEdit(row.id) }, "pending-row-edit", ink, overhang = false) {
             Icon(HapiIcons.QueueEdit, contentDescription = null, tint = ink, modifier = Modifier.size(14.dp))
         }
-        SendLineButton(cancelLabel(row), row.canAct, { onCancel(row.id) }, "pending-row-cancel", HapiPalette.red500, overhang = false) {
+        SendLineButton(cancelLabel(row), canCancel, { onCancel(row.id) }, "pending-row-cancel", HapiPalette.red500, overhang = false) {
             Icon(HapiIcons.QueueCross, contentDescription = null, tint = HapiPalette.red500, modifier = Modifier.size(14.dp))
         }
     },

@@ -73,6 +73,7 @@ import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.blocks.HistoryActionsRow
 import app.hapi.companion.feature.chat.blocks.UserTextBlockView
+import app.hapi.companion.feature.chat.blocks.isSystemNote
 import app.hapi.companion.feature.chat.blocks.rememberUserTextPresentation
 import app.hapi.companion.feature.chat.share.ShareTurnSelection
 import app.hapi.data.store.ChatHistoryPagingState
@@ -802,6 +803,9 @@ internal fun ChatTranscript(
                                 else -> null
                             }
                             val isUserRow = historyRole == "user"
+                            // Web `UserMessage.tsx`: the hub's own notices are a centred line with
+                            // no actions at all — nothing to copy, fork, branch or share.
+                            val systemNote = (row.block as? UserTextBlock)?.isSystemNote() == true
                             // web `MessageTimestamp`: the message's own time, for a user message too.
                             // A user's command output is a message with a time too (web `MessageActions align="end"`).
                             val userTime = when (val block = row.block) {
@@ -813,7 +817,15 @@ internal fun ChatTranscript(
                             // last part ([buildResponseFooters]); a text part that is followed
                             // by a tool or more text in the same run gets none, share button
                             // included. A user message always has its own.
-                            val showsRow = if (isUserRow) (shareable || hasHistory || userText != null || userTime != null) else (footer != null)
+                            val showsRow = showsMessageActionsRow(
+                                isUserRow = isUserRow,
+                                systemNote = systemNote,
+                                shareable = shareable,
+                                hasHistory = hasHistory,
+                                hasText = userText != null,
+                                hasTime = userTime != null,
+                                hasFooter = footer != null,
+                            )
                             if (showsRow) {
                                 val messageAnchorId = blockKey.takeIf { it.isNotBlank() && localId == null }
                                 val branchAction = if (onBranchMessage != null && (localId != null || messageAnchorId != null)) {
@@ -888,6 +900,27 @@ internal fun ChatTranscript(
  * at most — `ScrollToBottomButton`'s `99+`), so the button itself says how
  * much is waiting; the circle keeps this port's 40dp reach under a finger.
  */
+/**
+ * Web `MessageActions`: the line under a message — copy, the history actions,
+ * share-a-turn, details and the time. A user message has one when there is
+ * anything on it (its words, a turn to share, a fork, a time); an assistant
+ * message's is its response footer's. A system note has none at all: what the
+ * hub wrote is not the operator's to copy, fork, branch or share.
+ */
+internal fun showsMessageActionsRow(
+    isUserRow: Boolean,
+    systemNote: Boolean,
+    shareable: Boolean,
+    hasHistory: Boolean,
+    hasText: Boolean,
+    hasTime: Boolean,
+    hasFooter: Boolean,
+): Boolean = if (isUserRow) {
+    !systemNote && (shareable || hasHistory || hasText || hasTime)
+} else {
+    hasFooter
+}
+
 @Composable
 internal fun JumpToLatestButton(
     jumping: Boolean,

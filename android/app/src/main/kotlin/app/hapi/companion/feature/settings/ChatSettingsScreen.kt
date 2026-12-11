@@ -269,7 +269,9 @@ private fun ComposerToolbarLayoutSection(
             ComposerToolbarGroup.LEFT to R.string.settings_chat_toolbar_group_visible,
             ComposerToolbarGroup.HIDDEN to R.string.settings_chat_toolbar_group_hidden,
         )
-        (layout.left + layout.right + layout.hidden).forEach { item ->
+        // Placed items in their order, then anything a layout written elsewhere left out entirely — the editor
+        // is the only way to put an action in the row, so no action may be missing from it (P6r: four new ids).
+        (layout.left + layout.right + layout.hidden + ComposerToolbarLayout.ALL_ITEMS).distinct().forEach { item ->
             key(item) {
                 val group = layout.groupOf(item)
                 val order = layout.orderFor(item)
@@ -316,7 +318,11 @@ private fun toolbarItemLabelRes(item: ComposerToolbarItemId): Int = when (item) 
     ComposerToolbarItemId.ATTACHMENT -> R.string.settings_chat_toolbar_item_attachment
     ComposerToolbarItemId.SETTINGS -> R.string.settings_chat_toolbar_item_settings
     ComposerToolbarItemId.EXPAND -> R.string.settings_chat_toolbar_item_expand
+    ComposerToolbarItemId.MODEL -> R.string.settings_chat_toolbar_item_model
+    ComposerToolbarItemId.FAST -> R.string.settings_chat_toolbar_item_fast
+    ComposerToolbarItemId.EFFORT -> R.string.settings_chat_toolbar_item_effort
     ComposerToolbarItemId.TERMINAL -> R.string.settings_chat_toolbar_item_terminal
+    ComposerToolbarItemId.VOICE_MIC -> R.string.settings_chat_toolbar_item_voice_mic
     ComposerToolbarItemId.SCRATCHLIST -> R.string.settings_chat_toolbar_item_scratchlist
     ComposerToolbarItemId.SCHEDULE -> R.string.settings_chat_toolbar_item_schedule
     ComposerToolbarItemId.ABORT -> R.string.settings_chat_toolbar_item_abort

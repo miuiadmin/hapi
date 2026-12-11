@@ -9,6 +9,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
@@ -76,6 +79,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -253,6 +257,32 @@ internal fun ChatComposer(
     onToggleScratchlist: (() -> Unit)? = null,
     /** null ⇒ no settings button in the toolbar (tests / previews). */
     onOpenSettings: (() -> Unit)? = null,
+    /**
+     * The toolbar's `model` pill (web `ComposerButtons`'s `modelValueLabel`,
+     * `aria-label` the label itself): the session's current model, tapping
+     * into the rows that change it (the settings sheet). Null ⇒ the pill is
+     * not drawn — a flavor whose model list the sheet does not have.
+     */
+    modelValueLabel: String? = null,
+    /** Where the model pill leads; null ⇒ no pill even when a label is known. */
+    onModelValueClick: (() -> Unit)? = null,
+    /** The same pair for `effort` (web `effortValueLabel`, `onEffortValueToggle`). */
+    effortValueLabel: String? = null,
+    onEffortValueClick: (() -> Unit)? = null,
+    /**
+     * The `fast` item (web `onFastModeToggle` with `fastModeEnabled` as its
+     * `aria-pressed`): the codex service tier as one button. Null callback ⇒
+     * no pill (a flavor without the tier).
+     */
+    fastModeEnabled: Boolean = false,
+    onFastModeToggle: (() -> Unit)? = null,
+    /**
+     * The `voiceMic` item (web `voiceMicMuted` / `onVoiceMicToggle`): null ⇒
+     * no button. The web draws it only while a voice session is connected,
+     * which is what null says here too.
+     */
+    voiceMicMuted: Boolean? = null,
+    onVoiceMicToggle: (() -> Unit)? = null,
     /**
      * The session's interactive terminal (web `TerminalButton`, the toolbar's
      * `terminal` item). null ⇒ no button: the screen only offers it on an
@@ -656,6 +686,7 @@ internal fun ChatComposer(
                                 // Measured on the web (412px): the 32px buttons sit at
                                 // the top of the row, 8px above the card's bottom edge.
                                 val toolbarLayout = LocalChatSettings.current.composerToolbarLayout
+                                val toolbarScroll = rememberScrollState()
                                 val toolbarArrangement = when (toolbarLayout.mode) {
                                     ComposerToolbarLayoutMode.LEFT -> Arrangement.spacedBy(4.dp, Alignment.Start)
                                     ComposerToolbarLayoutMode.CENTER -> Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
@@ -688,6 +719,46 @@ internal fun ChatComposer(
                                         }
                                         // Web `ComposerExpandButton`: the same button both ways,
                                         // its glyph and its description saying which way.
+                                        // Web `ComposerButtons.tsx:937-965`: one pill for the codex
+                                        // service tier, pressed while it is on and posting the
+                                        // other of the sheet's two states on a tap.
+                                        ComposerToolbarItemId.FAST -> if (onFastModeToggle != null) {
+                                            ComposerToolPill(
+                                                text = stringResource(R.string.chat_config_fast_mode_fast),
+                                                contentDescription = stringResource(R.string.chat_config_fast_mode),
+                                                selected = fastModeEnabled,
+                                                enabled = !state.isSending && !state.isImportingShare,
+                                                onClick = onFastModeToggle,
+                                                tag = "composer-fast",
+                                            )
+                                        }
+                                        // Web `ComposerButtons.tsx:966-1014`: the model and the effort
+                                        // as pills that say where the session stands and open the sheet
+                                        // whose rows move them.
+                                        ComposerToolbarItemId.MODEL -> {
+                                            val label = modelValueLabel
+                                            if (label != null && onModelValueClick != null) {
+                                                ComposerToolPill(
+                                                    text = label,
+                                                    enabled = !state.isSending && !state.isImportingShare,
+                                                    onClick = onModelValueClick,
+                                                    tag = "composer-model",
+                                                    chevron = true,
+                                                )
+                                            }
+                                        }
+                                        ComposerToolbarItemId.EFFORT -> {
+                                            val label = effortValueLabel
+                                            if (label != null && onEffortValueClick != null) {
+                                                ComposerToolPill(
+                                                    text = label,
+                                                    enabled = !state.isSending && !state.isImportingShare,
+                                                    onClick = onEffortValueClick,
+                                                    tag = "composer-effort",
+                                                    chevron = true,
+                                                )
+                                            }
+                                        }
                                         ComposerToolbarItemId.EXPAND -> ComposerToolButton(
                                             iconRes = 0,
                                             icon = if (expanded) HapiIcons.ComposerCollapse else HapiIcons.ComposerExpand,
@@ -708,6 +779,25 @@ internal fun ChatComposer(
                                                 enabled = !state.isSending && !state.isImportingShare,
                                                 onOpen = onOpenTerminal,
                                             )
+                                        }
+                                        // Web `ComposerButtons.tsx:1050-1074`: only a connected voice
+                                        // session has one (null otherwise), and it mutes the take in
+                                        // flight without leaving the conversation.
+                                        ComposerToolbarItemId.VOICE_MIC -> {
+                                            val muted = voiceMicMuted
+                                            if (muted != null && onVoiceMicToggle != null) {
+                                                ComposerToolButton(
+                                                    iconRes = 0,
+                                                    icon = HapiIcons.VoiceAssistant,
+                                                    contentDescription = stringResource(
+                                                        if (muted) R.string.chat_composer_voice_unmute else R.string.chat_composer_voice_mute,
+                                                    ),
+                                                    onClick = onVoiceMicToggle,
+                                                    container = if (muted) MaterialTheme.hapiTokens.subtleBg else null,
+                                                    touchHeight = 40.dp,
+                                                    tag = "composer-voice-mic",
+                                                )
+                                            }
                                         }
                                         ComposerToolbarItemId.SCRATCHLIST -> if (onToggleScratchlist != null) {
                                             ScratchlistToggleButton(
@@ -753,15 +843,37 @@ internal fun ChatComposer(
                                     verticalAlignment = Alignment.Top,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Row(
-                                        modifier = Modifier.weight(1f),
-                                        verticalAlignment = Alignment.Top,
-                                        horizontalArrangement = toolbarArrangement,
-                                    ) {
-                                        toolbarLayout.visibleLeftItems().forEach { RenderToolbarItem(it) }
-                                        if (toolbarLayout.mode == ComposerToolbarLayoutMode.SPLIT) {
-                                            Spacer(Modifier.weight(1f))
-                                            toolbarLayout.visibleRightItems().forEach { RenderToolbarItem(it) }
+                                    // The item strip scrolls sideways once it outgrows the card (web
+                                    // `overflow-x-auto`), and is never narrower than the card, so the
+                                    // alignment the operator chose still reads while there is room. P6r's
+                                    // model/effort pills are words rather than 32px circles: without this a
+                                    // row holding all four of its actions pushed the last of them off the
+                                    // card, out of reach.
+                                    BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                                        val strip = maxWidth
+                                        Row(
+                                            modifier = Modifier
+                                                .height(40.dp)
+                                                .horizontalScroll(toolbarScroll)
+                                                .widthIn(min = strip)
+                                                .testTag("composer-toolbar-items"),
+                                            verticalAlignment = Alignment.Top,
+                                            horizontalArrangement = if (toolbarLayout.mode == ComposerToolbarLayoutMode.SPLIT) {
+                                                Arrangement.SpaceBetween
+                                            } else {
+                                                toolbarArrangement
+                                            },
+                                        ) {
+                                            if (toolbarLayout.mode == ComposerToolbarLayoutMode.SPLIT) {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    toolbarLayout.visibleLeftItems().forEach { RenderToolbarItem(it) }
+                                                }
+                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    toolbarLayout.visibleRightItems().forEach { RenderToolbarItem(it) }
+                                                }
+                                            } else {
+                                                toolbarLayout.visibleLeftItems().forEach { RenderToolbarItem(it) }
+                                            }
                                         }
                                     }
                                     if (dictation != null) {
@@ -1153,6 +1265,71 @@ private fun ScheduleCapsule(pending: PendingSchedule, onClear: () -> Unit, modif
 
 /** The web's `disabled:opacity-50`, on a whole button. */
 private const val DisabledOpacity = 0.5f
+
+/**
+ * One toolbar pill (web `flex h-8 items-center gap-1 rounded-full px-3 text-xs
+ * font-medium`): the `model` / `effort` labels and the `fast` switch sit in
+ * the row as words rather than as 32px circles.
+ *
+ * P6r brought the Web's four remaining items to this row. The row does not
+ * scroll here, so the pills are only ever drawn where an operator placed them
+ * (they start in the editor's hidden tools), and each one is as tall as its
+ * neighbours' targets: [touchHeight] 40 with a 32px pill inside it.
+ *
+ * A pill that is "on" takes the button colours (web `bg-[var(--app-button)]
+ * text-[var(--app-button-text)]`) and says so as the selected state; a
+ * disabled one is the whole pill at half opacity, as every other toolbar
+ * button is.
+ */
+@Composable
+private fun ComposerToolPill(
+    text: String,
+    onClick: () -> Unit,
+    tag: String,
+    /** What a screen reader calls it; the label itself when the pill only says its own value. */
+    contentDescription: String = text,
+    enabled: Boolean = true,
+    selected: Boolean = false,
+    touchHeight: Dp = 40.dp,
+    /** Web `ChevronIcon`: the pill opens a list. */
+    chevron: Boolean = false,
+) {
+    val tokens = MaterialTheme.hapiTokens
+    Box(contentAlignment = Alignment.TopCenter, modifier = Modifier.height(touchHeight)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier
+                .then(if (tag.isNotEmpty()) Modifier.testTag(tag) else Modifier)
+                .height(32.dp)
+                .clip(CircleShape)
+                .then(if (selected) Modifier.background(tokens.button) else Modifier)
+                .graphicsLayer { alpha = if (enabled) 1f else DisabledOpacity }
+                .combinedClickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = 10.dp)
+                .semantics {
+                    this.contentDescription = contentDescription
+                    this.selected = selected
+                },
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                color = if (selected) tokens.buttonText else tokens.fg.copy(alpha = 0.60f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (chevron) {
+                Icon(
+                    imageVector = HapiIcons.ComposerChevron,
+                    contentDescription = null,
+                    tint = if (selected) tokens.buttonText else tokens.fg.copy(alpha = 0.60f),
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+        }
+    }
+}
 
 /**
  * One toolbar symbol (web `h-8 w-8 rounded-full text-[var(--app-fg)]/60`): a

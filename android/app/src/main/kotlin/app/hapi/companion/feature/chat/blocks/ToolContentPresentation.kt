@@ -1,7 +1,19 @@
 package app.hapi.companion.feature.chat.blocks
 
+import app.hapi.protocol.catalog.ClaudeModels
+import app.hapi.protocol.chat.AgentEventBlock
+import app.hapi.protocol.chat.AgentReasoningBlock
+import app.hapi.protocol.chat.AgentTextBlock
+import app.hapi.protocol.chat.ChatBlock
 import app.hapi.protocol.chat.ChatToolCall
+import app.hapi.protocol.chat.CliOutputBlock
+import app.hapi.protocol.chat.CodexReviewBlock
+import app.hapi.protocol.chat.ToolCallBlock
+import app.hapi.protocol.chat.ToolState
+import app.hapi.protocol.chat.VisibleChatBlock
 import app.hapi.protocol.chat.getInputStringAny
+import app.hapi.protocol.chat.isSubagentToolName
+import app.hapi.protocol.chat.truncate
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -69,11 +81,21 @@ internal fun planProposalShowsResult(tool: ChatToolCall): Boolean {
     return result.textValue()?.isNotBlank() ?: true
 }
 
+/**
+ * Web `parseToolUseError` (`_results.tsx`:27-41): a refused tool call's result
+ * arrives wrapped in the CLI's own `<tool_use_error>` tags, which are markup,
+ * not words — the sentence inside is what the card shows.
+ */
+private val TOOL_USE_ERROR = Regex("<tool_use_error>(.*?)</tool_use_error>", setOf(RegexOption.DOT_MATCHES_ALL))
+
+internal fun stripToolUseError(text: String): String =
+    TOOL_USE_ERROR.find(text)?.groupValues?.getOrNull(1)?.trim() ?: text
+
 /** Mixed content stays JSON, rather than silently discarding images/resources. */
 internal fun extractResultText(result: JsonElement, depth: Int = 0): String? {
     if (depth > 4) return null
     return when (result) {
-        is JsonPrimitive -> result.textValue()
+        is JsonPrimitive -> result.textValue()?.let(::stripToolUseError)
         is JsonArray -> {
             val texts = result.map { entry ->
                 entry.textValue() ?: run {
@@ -177,6 +199,234 @@ internal fun toolResultMetadata(result: JsonElement?, depth: Int = 0): List<Stri
         if (nested.isNotEmpty()) return nested
     }
     return emptyList()
+}
+
+// ------------------------------------------- subagent cards and their trace --
+// A Task/Agent card draws its last few child calls under the header, with the
+// model the subagent ran under (web `ToolCard.tsx` `getTaskSummaryChildren` /
+// `getSubagentModel`, `helpers.tsx` `formatTaskChildLabel`), and its details
+// page draws all of them under one summary line (web `trace.tsx`). All of it
+// reads the children the reducer put under the card — never the card's own
+// `model`, which is the calling session's.
+
+/** The child calls a subagent card shows under its header (web: `children.slice(-3)`). */
+internal const val SUBAGENT_PEEK_LIMIT = 3
+
+/** Web `helpers.tsx` keeps a child's one-line label to 140 characters. */
+internal const val TASK_CHILD_LABEL_LIMIT = 140
+
+/** The kinds that carry a subagent's children: `Task`/`Agent` (web `subagentTool.ts`) and Codex's own agent card. */
+internal fun showsSubagentTrace(name: String): Boolean = isSubagentToolName(name) || name == "CodexAgent"
+
+/** Web `getTaskSummaryChildren`'s filter: a child in one of the four states a row can draw. */
+private val TRACE_CHILD_STATES = setOf(ToolState.PENDING, ToolState.RUNNING, ToolState.COMPLETED, ToolState.ERROR)
+
+/** The child tool calls of a subagent card, in the order they ran. */
+internal fun subagentChildCalls(children: List<ChatBlock>): List<ToolCallBlock> =
+    children.filterIsInstance<ToolCallBlock>().filter { it.tool.state in TRACE_CHILD_STATES }
+
+/** What a subagent card draws of its children: the last few, and how many it left out. */
+internal data class SubagentPeek(val visible: List<ToolCallBlock>, val remaining: Int)
+
+/** Web `getTaskSummaryChildren`: null when the card has no child to show. */
+internal fun subagentPeek(children: List<ChatBlock>): SubagentPeek? {
+    val calls = subagentChildCalls(children)
+    if (calls.isEmpty()) return null
+    val visible = calls.takeLast(SUBAGENT_PEEK_LIMIT)
+    return SubagentPeek(visible, calls.size - visible.size)
+}
+
+/**
+ * Web `formatTaskChildLabel`: "Read: web/src/chat/reducer.ts" — a title, the
+ * detail line after it where there is one, cut where a row ends.
+ */
+internal fun taskChildLabel(title: String, subtitle: String?): String =
+    truncate(if (subtitle == null) title else "$title: $subtitle", TASK_CHILD_LABEL_LIMIT)
+
+// Matches the full SDK model ids Claude Code echoes back for subagents
+// (`claude-sonnet-4-5-20250929`, `claude-opus-4-8`): a name, a major/minor
+// version, and an optional 8-digit date suffix to drop (web
+// `ToolCard.tsx`'s `CLAUDE_SDK_MODEL_ID_PATTERN`).
+private val CLAUDE_SDK_MODEL_ID = Regex("^claude-([a-z]+)-(\\d+)-(\\d+)(?:-\\d{8})?$")
+
+/**
+ * Web `formatSubagentModelLabel`: the preset aliases' own labels
+ * (`ClaudeModels.label`), the name and version of a full SDK id, and anything
+ * else — Gemini, Codex, OpenCode — exactly as it came.
+ */
+internal fun formatSubagentModelLabel(model: String): String {
+    ClaudeModels.label(model)?.let { return it }
+    val match = CLAUDE_SDK_MODEL_ID.matchEntire(model) ?: return model
+    val name = match.groupValues[1]
+    return name.replaceFirstChar { it.uppercase() } + " " + match.groupValues[2] + "." + match.groupValues[3]
+}
+
+/**
+ * Web `getSubagentModel`: the models the subagent's own children ran under, in
+ * the order they first appear, each named as the badge names it — a run that
+ * switched models mid-way says both. The children are authoritative, so an
+ * explicit `input.model` is only the answer when no child says one. Null when
+ * neither knows: the calling session's model is never a fallback.
+ */
+internal fun subagentModel(children: List<ChatBlock>, explicitModel: String?): String? {
+    val seen = LinkedHashSet<String>()
+    for (child in children) {
+        val model = when (child) {
+            is ToolCallBlock -> child.model
+            is AgentTextBlock -> child.model
+            is AgentReasoningBlock -> child.model
+            is CodexReviewBlock -> child.model
+            is CliOutputBlock -> child.model
+            is AgentEventBlock -> child.model
+            else -> null
+        }
+        if (!model.isNullOrEmpty()) seen += model
+    }
+    if (seen.isNotEmpty()) return seen.joinToString(", ") { formatSubagentModelLabel(it) }
+    return explicitModel?.takeIf { it.isNotEmpty() }?.let(::formatSubagentModelLabel)
+}
+
+/** The child calls a details page lists as the call's trace (web `trace.tsx` `getTraceChildren`). */
+internal fun toolTraceChildren(block: ToolCallBlock): List<ToolCallBlock>? {
+    if (!showsSubagentTrace(block.tool.name)) return null
+    return subagentChildCalls(block.children).takeIf { it.isNotEmpty() }
+}
+
+/** Web `readSummaryFields`: the totals a Task result carries about its own run, where it carries them. */
+internal data class ToolTraceSummary(val calls: Int, val totalTokens: Double?, val totalDurationMs: Double?)
+
+/** A `result` field as the number the trace prints, or null when it is not one. */
+private fun JsonElement?.numberValue(): Double? =
+    (this as? JsonPrimitive)?.takeIf { it !is JsonNull && !it.isString }?.content?.toDoubleOrNull()
+
+/** Web `TraceSection`'s counts: the result's own `totalToolUseCount`, else how many children there are. */
+internal fun toolTraceSummary(block: ToolCallBlock, childCalls: Int): ToolTraceSummary {
+    val result = block.tool.result as? JsonObject
+    val declared = result?.get("totalToolUseCount").numberValue()?.toInt()
+    return ToolTraceSummary(
+        calls = declared ?: childCalls,
+        totalTokens = result?.get("totalTokens").numberValue(),
+        totalDurationMs = result?.get("totalDurationMs").numberValue(),
+    )
+}
+
+/**
+ * Web `getTraceSummaryText`: "3 calls · 12.3k tok · 1.2s" — the caller's own
+ * word for a call, then the tokens in thousands (one decimal) and the run's
+ * duration, each only when the result said it.
+ */
+internal fun traceSummaryText(summary: ToolTraceSummary, callsSuffix: String): String {
+    val parts = mutableListOf("${summary.calls} $callsSuffix")
+    summary.totalTokens?.let { tokens ->
+        parts += String.format(java.util.Locale.US, "%.1fk tok", tokens / 1000.0)
+    }
+    summary.totalDurationMs?.let { ms -> parts += formatToolDuration(Math.round(ms)) }
+    return parts.joinToString(" · ")
+}
+
+/**
+ * What a row of a subagent's card says about one child call (web
+ * `formatTaskChildLabel` reads the child's presentation, which is made of
+ * these input fields — the ones `TranscriptProjection` already keeps for a
+ * group's header, so a peek costs no more than a group's title).
+ */
+private val PEEK_INPUT_KEYS = setOf(
+    "file_path", "path", "file", "filePath", "notebook_path", "pattern", "query", "command", "cmd",
+    "description", "url", "prompt", "subagent_type", "name", "recipient",
+)
+private const val PEEK_INPUT_LIMIT = 240
+
+private fun peekInput(input: JsonElement?): JsonElement? {
+    val obj = input as? JsonObject ?: return null
+    val kept = JsonObject(obj.filterKeys { it in PEEK_INPUT_KEYS }.mapNotNull { (key, value) ->
+        val short = when {
+            value is JsonPrimitive && value.isString -> JsonPrimitive(value.content.take(PEEK_INPUT_LIMIT))
+            value is JsonPrimitive -> value
+            else -> null // a nested object is no part of a one-line label
+        } ?: return@mapNotNull null
+        key to short
+    }.toMap())
+    return kept.takeIf { it.isNotEmpty() }
+}
+
+/** One child call as a card's peek keeps it: its state, its clocks and what a label points at — never its result. */
+private fun peekChild(block: ChatBlock): ToolCallBlock? {
+    val tool = block as? ToolCallBlock ?: return null
+    return ToolCallBlock(
+        tool.id, tool.localId, tool.createdAt, tool.invokedAt,
+        durationMs = tool.durationMs, usage = tool.usage, model = tool.model,
+        roundSummary = tool.roundSummary,
+        tool = tool.tool.copy(input = peekInput(tool.tool.input), result = null, permission = null),
+        children = emptyList(), meta = null,
+    )
+}
+
+/**
+ * The children a subagent card draws under its header (web
+ * `getTaskSummaryChildren`). The transcript projection drops every payload —
+ * children included — so a reduced copy of the subagent's own calls is put
+ * back on the card here: their states, their times, and the input fields a
+ * one-line label is made of, never a result.
+ *
+ * Remembered per card by how many children it has — a subagent's trace only
+ * ever grows while it runs — and re-derived when the rows the card actually
+ * draws (the last three) are not the ones it drew, or when one of those
+ * changed state. Both the reduced children and the card they sit on are kept,
+ * so a pass that changed nothing hands Compose the very same row.
+ */
+internal class SubagentPeekProjection {
+    private val peeks = HashMap<String, Pair<Pair<Int, String>, List<ChatBlock>>>()
+    private val cards = HashMap<String, Pair<List<ChatBlock>, ToolCallBlock>>()
+    private val seen = HashSet<String>()
+
+    /** Every projected block, with a subagent card carrying what its peek draws. */
+    fun project(blocks: List<VisibleChatBlock>): List<VisibleChatBlock> {
+        if (blocks.none { it is ToolCallBlock && showsSubagentTrace(it.tool.name) }) {
+            // Nothing here is a subagent's: the rows are the projection's own.
+            if (peeks.isNotEmpty()) peeks.clear()
+            if (cards.isNotEmpty()) cards.clear()
+            return blocks
+        }
+        seen.clear()
+        val rows = blocks.map { block ->
+            if (block !is ToolCallBlock) return@map block
+            val card = cardFor(block)
+            if (card !== block) seen += card.id
+            card
+        }
+        // A card the window no longer holds takes its caches with it.
+        if (peeks.isNotEmpty()) peeks.keys.retainAll(seen)
+        if (cards.isNotEmpty()) cards.keys.retainAll(seen)
+        return rows
+    }
+
+    private fun childrenFor(block: ToolCallBlock): List<ChatBlock> {
+        val children = block.children
+        if (children.isEmpty() || !showsSubagentTrace(block.tool.name)) return emptyList()
+        val key = peekKey(children)
+        peeks[block.id]?.let { (cached, reduced) -> if (cached == key) return reduced }
+        val reduced = children.mapNotNull(::peekChild)
+        if (reduced.isEmpty()) return emptyList()
+        peeks[block.id] = key to reduced
+        return reduced
+    }
+
+    private fun cardFor(block: ToolCallBlock): ToolCallBlock {
+        val children = childrenFor(block)
+        if (children.isEmpty()) return block
+        cards[block.id]?.let { (cachedChildren, card) -> if (cachedChildren === children) return card }
+        val card = ToolCallBlock(
+            block.id, block.localId, block.createdAt, block.invokedAt,
+            durationMs = block.durationMs, usage = block.usage, model = block.model,
+            roundSummary = block.roundSummary, tool = block.tool, children = children, meta = block.meta,
+        )
+        cards[block.id] = children to card
+        return card
+    }
+
+    /** How many children the card has, and what state the three it draws are in. */
+    private fun peekKey(children: List<ChatBlock>): Pair<Int, String> = children.size to
+        children.takeLast(SUBAGENT_PEEK_LIMIT).joinToString(",") { it.id + ":" + (it as? ToolCallBlock)?.tool?.state }
 }
 
 // ----------------------------------------------------------- run streams --

@@ -139,12 +139,14 @@ class ChatViewModelSyncRetryTest {
         val h = Harness(this, ScriptedTransport(listOf("ok")), api)
         openWithRows(h)
         failSyncWithRows(h)
-        val before = tailAsks(api)
 
         // The reader opened a search hit: that jump's own sync is what matters while it runs.
         h.viewModel.openLocateTarget(ChatOpenTarget(messageId = "m1", messageQuery = "first"))
         runCurrent()
         assertEquals("m1", h.viewModel.locateTarget.value?.messageAnchorId, "the target is the one being located")
+        // A fallback poll already on its way before the jump may land after it; the count that must not
+        // grow is the one taken once the target is the state under test.
+        val before = tailAsks(api)
         advanceTimeBy(120_000L)
         runCurrent()
         assertEquals(before, tailAsks(api), "no attempt is made while a target is being located")

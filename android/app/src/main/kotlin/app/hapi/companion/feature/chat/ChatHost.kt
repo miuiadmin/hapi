@@ -3,6 +3,7 @@ package app.hapi.companion.feature.chat
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -27,8 +28,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
@@ -43,6 +50,7 @@ import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
 import app.hapi.companion.ui.components.LocalHapiToasts
 import app.hapi.companion.feature.sessions.ChatOpenTarget
+import app.hapi.data.api.ModelCatalogApi
 import app.hapi.companion.feature.sessions.FuePrefs
 import app.hapi.companion.feature.sessions.LocalSessionActionFailures
 import app.hapi.companion.feature.sessions.SessionActionFailure
@@ -60,6 +68,7 @@ import app.hapi.companion.feature.sessions.SessionExportSupport
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.NeutralChatSurfaces
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.chat.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -92,8 +101,11 @@ internal fun ChatHost(
     voiceAssistant: VoiceAssistantController? = null,
     voiceInputMode: VoiceInputMode = VoiceInputMode.DICTATION,
     chatShortcuts: ChatShortcuts = ChatShortcuts.DEFAULT,
-    /** Web `onShowMoreModels`: into the model catalog from the session's model rows; null ⇒ no row. */
-    onShowMoreModels: (() -> Unit)? = null,
+    /**
+     * The hub's model catalog (web `onShowMoreModels` + `ModelCatalogDialog`): the session's model rows
+     * lead into a tick list that writes the catalog in place; null ⇒ no "Show more models…" row.
+     */
+    modelCatalogApi: ModelCatalogApi? = null,
     /**
      * The hub has no such session (web: the list, replacing the page). The
      * chat's own back when null; the host pops to the list.
@@ -263,7 +275,7 @@ internal fun ChatHost(
                             agentTerminal = agentTerminal,
                             transcriptList = transcriptList, readingState = reading,
                             onSessionNotFound = onSessionNotFound ?: onBack,
-                            onShowMoreModels = onShowMoreModels?.let { open -> { pauseReading(); open() } },
+                            modelCatalogApi = modelCatalogApi,
                         )
                     }
                     for (kind in listOf("group", "tool", "process", "message")) {
@@ -286,8 +298,11 @@ internal fun ChatHost(
                                 }
                                 else -> {
                                     val tool = remember(id, revision) { viewModel.inspection.tool(id) }
+                                    // Web `useExpandTruncatedMessages`: the row may still be a
+                                    // truncated copy, and its page says so while the rest is read.
+                                    val loadingFull = remember(id, revision) { viewModel.blockTextPendingFull(id) }
                                     if (tool == null) MissingInspection(back, close)
-                                    else ToolReader(tool, kind == "process", state.basePath, openFile, back, close)
+                                    else ToolReader(tool, kind == "process", state.basePath, loadingFull, openFile, back, close)
                                 }
                             }
                         }
@@ -429,7 +444,7 @@ internal fun MessageReader(text: String, stale: Boolean, back: () -> Unit, close
 
 @Composable
 private fun ToolReader(
-    inspected: Inspected<ToolCallBlock>, process: Boolean, basePath: String?,
+    inspected: Inspected<ToolCallBlock>, process: Boolean, basePath: String?, loadingFullText: Boolean,
     openFile: (String, Int?) -> Unit, back: () -> Unit, close: () -> Unit,
 ) {
     val block = inspected.value
@@ -441,6 +456,10 @@ private fun ToolReader(
     val presentation = remember(tool.name, tool.input, tool.description, basePath, resources) {
         toolSummaryPresentation(tool, basePath, resources)
     }
+    // Web `trace.tsx` `getTraceChildren`: a subagent's own calls, listed under one
+    // summary line. The page for the process lists them in full already.
+    val traceChildren = remember(block, process) { if (process) null else toolTraceChildren(block) }
+    val openTool = LocalChatInspection.current
     InspectionScaffold(stringResource(if (process) R.string.chat_agent_process else R.string.chat_tool_details), back, close) { padding ->
         ReadingColumn(Modifier.padding(padding)) {
             LazyColumn(
@@ -449,6 +468,9 @@ private fun ToolReader(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 item("notice") { InspectionNotice(inspected.stale) }
+                // Web `ToolDetailDialogContent`'s `loadingFullContent` row: the row on
+                // screen is a truncated copy, and the rest of it is being read.
+                if (loadingFullText) item("loading-full-text") { LoadingFullTextNotice() }
                 item("body") {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         ToolInspectorHeader(presentation, tool.name, tool, path?.let { displayToolPath(it, basePath) })
@@ -463,6 +485,7 @@ private fun ToolReader(
                             }
                         }
                         ToolCallBody(tool, basePath)
+                        if (traceChildren != null) ToolTraceSection(block, traceChildren, basePath) { id -> openTool?.openTool(id) }
                         val permission = tool.permission
                         if (process && !inspected.stale && permission?.status == "pending" && interactions != null) {
                             PendingPermissionFooter(tool, permission.id, interactions.flavor,
@@ -473,6 +496,116 @@ private fun ToolReader(
                 if (process) items(block.children, key = { it.id }, contentType = { it.kind }) { child ->
                     CompositionLocalProvider(LocalChatInteractions provides interactions.takeUnless { inspected.stale }) {
                         ChatBlockCard(child, basePath)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Web `ToolDetailDialogContent`'s `loadingFullContent` row (`role="status"`,
+ * `aria-live="polite"`): the row this page was opened from is a truncated
+ * copy, and its page is reading the rest of it.
+ */
+@Composable
+private fun LoadingFullTextNotice() {
+    val hint = MaterialTheme.hapi.hint
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(MaterialTheme.hapiTokens.subtleBg)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("inspection-loading-full-text")
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+    ) {
+        CircularProgressIndicator(color = hint, trackColor = hint.copy(alpha = 0.25f), strokeWidth = 1.5.dp, modifier = Modifier.size(12.dp))
+        Text(stringResource(R.string.chat_tool_loading_full_text), style = HapiTypography.caption, color = hint)
+    }
+}
+
+/**
+ * Web `trace.tsx` `TraceSection`: the calls a subagent made, under one line
+ * that says how many there were and what the run cost — its tokens and its
+ * time, where the result carries them. Open while the call has not finished (a
+ * failed or waiting one says what went wrong there), closed once it has. A row
+ * opens that call's own page, as the tools of a group do.
+ */
+@Composable
+private fun ToolTraceSection(
+    block: ToolCallBlock,
+    children: List<ToolCallBlock>,
+    basePath: String?,
+    onOpen: (String) -> Unit,
+) {
+    val summary = remember(block.tool.result, children.size) { toolTraceSummary(block, children.size) }
+    val callsSuffix = stringResource(R.string.chat_tool_trace_calls)
+    val summaryText = remember(summary, callsSuffix) { traceSummaryText(summary, callsSuffix) }
+    var open by rememberSaveable(block.id) {
+        mutableStateOf(block.tool.name == "CodexAgent" || block.tool.state != ToolState.COMPLETED)
+    }
+    val hint = MaterialTheme.hapi.hint
+    val resources = LocalContext.current.resources
+    val foldState = stringResource(if (open) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed)
+    Column(Modifier.fillMaxWidth().testTag("tool-trace"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) { open = !open }
+                .semantics { stateDescription = foldState }
+                .heightIn(min = 32.dp)
+                .testTag("tool-trace-toggle"),
+        ) {
+            Text(
+                text = if (open) "▾" else "▸",
+                style = HapiTypography.caption,
+                color = hint,
+                modifier = Modifier.width(12.dp),
+            )
+            Text(
+                text = stringResource(R.string.chat_tool_trace),
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = hint,
+            )
+            Text(
+                text = "($summaryText)",
+                style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                color = hint.copy(alpha = 0.7f),
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 6.dp).testTag("tool-trace-summary"),
+            )
+        }
+        if (open) {
+            Column(
+                Modifier.padding(start = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                children.forEach { child ->
+                    val label = remember(child.tool.name, child.tool.input, child.tool.description, basePath, resources) {
+                        val presentation = toolSummaryPresentation(child.tool, basePath, resources)
+                        taskChildLabel(presentation.title, presentation.subtitle)
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(role = Role.Button) { onOpen(child.id) }
+                            .heightIn(min = 32.dp)
+                            .testTag("tool-trace-row-${child.id}"),
+                    ) {
+                        Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) { ToolStatusIndicator(child.tool.state) }
+                        Text(
+                            text = label,
+                            style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                            color = hint,
+                            maxLines = 2,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
                     }
                 }
             }

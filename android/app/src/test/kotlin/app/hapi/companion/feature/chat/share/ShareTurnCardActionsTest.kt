@@ -51,6 +51,22 @@ class ShareTurnCardActionsTest {
     }
 
     @Test
+    fun `copying the code puts its source on the clipboard`() {
+        // E: the preview's code action copies the block's own text, not the picture.
+        assertTrue(ShareTurnCardActions.copyText(context, "val answer = 42", "Shared turn"))
+
+        val clip = checkNotNull(clipboard().primaryClip) { "the code is on the clipboard" }
+        assertEquals(1, clip.itemCount)
+        assertEquals("val answer = 42", clip.getItemAt(0).text)
+        assertEquals("Shared turn", clip.description.label?.toString())
+    }
+
+    @Test
+    fun `empty code is not copied`() {
+        assertFalse(ShareTurnCardActions.copyText(context, "", "Shared turn"))
+    }
+
+    @Test
     fun `the provider the card is served from is the attachment one`() {
         assertEquals("run.hapi.companion.attachments", ShareTurnCardActions.providerAuthority(context))
     }

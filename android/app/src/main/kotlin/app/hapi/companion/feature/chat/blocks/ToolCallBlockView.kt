@@ -6,10 +6,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -26,8 +29,10 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -56,6 +61,7 @@ import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolGroupActionKind
 import app.hapi.protocol.chat.ToolPermission
 import app.hapi.protocol.chat.ToolState
+import app.hapi.protocol.chat.getInputStringAny
 import app.hapi.protocol.chat.getToolGroupActionKind
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -92,6 +98,21 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
     val inlineTerminal = terminal && LocalChatSettings.current.toolCardDisplayMode == ToolCardDisplayMode.DETAILED
     val pendingApproval = tool.permission?.takeIf { it.status == "pending" }
     val interactions = LocalChatInteractions.current
+    // A subagent card draws its last few child calls under its header and the
+    // model the subagent ran under (web `renderTaskSummary`, `subagentModel`).
+    // The rows a card shows are remembered by how many children it has — a
+    // subagent's trace only grows while it works — and re-derived when the
+    // three it draws are not the three they were, or when one of those changed
+    // state.
+    val subagentTrace = showsSubagentTrace(toolPresentationName(tool.name))
+    val peekKey = remember(block.children) {
+        block.children.size to block.children.takeLast(SUBAGENT_PEEK_LIMIT)
+            .joinToString(",") { it.id + ":" + (it as? ToolCallBlock)?.tool?.state }
+    }
+    val peek = remember(peekKey, subagentTrace) { if (subagentTrace) subagentPeek(block.children) else null }
+    val modelBadge = remember(block.children, peekKey, subagentTrace) {
+        if (!subagentTrace) null else subagentModel(block.children, getInputStringAny(tool.input, listOf("model")))
+    }
     LaunchedEffect(block.id, planProposal, interactions?.ensureFullMessage) {
         if (planProposal) interactions?.ensureFullMessage?.invoke(block.id)
     }
@@ -105,8 +126,15 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
                 // approval…" inside it); a "pending" chip beside it would repeat it (iOS showsStatus).
                 showStatus = pendingApproval == null,
                 compactSubtitle = terminal && !inlineTerminal,
+                modelBadge = modelBadge,
                 onClick = { inspection?.openTool(block.id) },
             )
+
+            // The subagent's own last calls: a state glyph and a one-line label
+            // each, and how many rows the card left out.
+            if (peek != null) {
+                SubagentTracePeek(peek, basePath, resources) { id -> inspection?.openTool(id) }
+            }
 
             // Checklists and plans are independent of terminal display and the
             // exploration-group fold. An expanded terminal preview uses the
@@ -207,6 +235,12 @@ internal fun ToolSummaryRow(
     /** The call whose timing closes the title line; null leaves it out. */
     tool: ChatToolCall? = null,
     compactSubtitle: Boolean = false,
+    /**
+     * The model a subagent ran under, as the badge beside the timing names it
+     * (web `ToolCard.tsx` `subagentModel`); null — every card but a subagent's —
+     * draws no badge.
+     */
+    modelBadge: String? = null,
     onClick: () -> Unit,
 ) {
     ToolSummaryLayout(
@@ -215,6 +249,7 @@ internal fun ToolSummaryRow(
         subtitle = presentation.subtitle,
         expanded = expanded,
         compactSubtitle = compactSubtitle,
+        modelBadge = modelBadge,
         onClick = onClick,
     ) {
         // The web lists a finished tool with its duration and a green check.
@@ -238,6 +273,8 @@ internal fun ToolSummaryLayout(
     subtitle: String?,
     expanded: Boolean? = null,
     compactSubtitle: Boolean = false,
+    /** The subagent's model, as a pill at the end of the title line (web: `max-w-28 truncate`). */
+    modelBadge: String? = null,
     onClick: () -> Unit,
     status: @Composable () -> Unit,
 ) {
@@ -302,19 +339,27 @@ internal fun ToolSummaryLayout(
                     )
                 }
             }
-            if (!stacked) SummaryTrailing(expanded, status, if (subtitle == null) Modifier else Modifier.offset(y = -2.dp))
+            if (!stacked) {
+                SummaryTrailing(expanded, modelBadge, status, if (subtitle == null) Modifier else Modifier.offset(y = -2.dp))
+            }
         }
-        if (stacked) Row(Modifier.padding(start = 22.dp, top = 6.dp)) { SummaryTrailing(expanded, status) }
+        if (stacked) Row(Modifier.padding(start = 22.dp, top = 6.dp)) { SummaryTrailing(expanded, modelBadge, status) }
     }
 }
 
 @Composable
-private fun SummaryTrailing(expanded: Boolean?, status: @Composable () -> Unit, modifier: Modifier = Modifier) {
+private fun SummaryTrailing(
+    expanded: Boolean?,
+    modelBadge: String?,
+    status: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Row(
         modifier.padding(start = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        modelBadge?.let { SubagentModelBadge(it) }
         status()
         // web `DetailsIcon`; an expanded card (Android's inline body) points down.
         Icon(
@@ -362,6 +407,93 @@ internal fun ToolStatusIndicator(state: String) {
             tint = HapiPalette.emerald600,
             modifier = Modifier.size(12.dp),
         )
+    }
+}
+
+/**
+ * The model a subagent ran under, at the end of its card's title line (web
+ * `ToolCard.tsx`: `rounded-full bg-[var(--app-subtle-bg)] px-1.5 py-px
+ * font-mono text-[10px] text-[var(--app-hint)]`, at most `max-w-28`, cut with
+ * an ellipsis — the whole name is still there for a reader that asks for it,
+ * in what the pill says of itself).
+ */
+@Composable
+internal fun SubagentModelBadge(model: String, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = tokens.subtleBg,
+        contentColor = tokens.hint,
+        modifier = modifier
+            .widthIn(max = 112.dp)
+            .testTag("tool-subagent-model")
+            .semantics { contentDescription = model },
+    ) {
+        Text(
+            text = model,
+            style = HapiTypography.code.copy(fontSize = 10.sp, lineHeight = 12.sp),
+            color = tokens.hint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+        )
+    }
+}
+
+/**
+ * A subagent's own last calls, under its card's header (web
+ * `renderTaskSummary`): a state glyph and a one-line label each, then, in
+ * italics, how many older calls the card left out. A row opens that call's
+ * details page, as the trace on a tool's own page does.
+ */
+@Composable
+private fun SubagentTracePeek(
+    peek: SubagentPeek,
+    basePath: String?,
+    resources: android.content.res.Resources,
+    onOpen: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp, end = 12.dp, bottom = 8.dp)
+            .testTag("tool-subagent-peek"),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        peek.visible.forEach { child ->
+            val label = remember(child.tool.name, child.tool.input, child.tool.description, basePath, resources) {
+                val presentation = app.hapi.companion.feature.chat.toolSummaryPresentation(child.tool, basePath, resources)
+                taskChildLabel(presentation.title, presentation.subtitle)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button) { onOpen(child.id) }
+                    .heightIn(min = 20.dp)
+                    .testTag("tool-subagent-peek-row-${child.id}"),
+            ) {
+                Box(Modifier.width(16.dp).height(16.dp), contentAlignment = Alignment.Center) {
+                    ToolStatusIndicator(child.tool.state)
+                }
+                Text(
+                    text = label,
+                    style = HapiTypography.code.copy(fontSize = 12.sp, lineHeight = 16.sp),
+                    color = MaterialTheme.hapi.hint,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+        }
+        if (peek.remaining > 0) {
+            Text(
+                text = stringResource(R.string.chat_task_more_tools, peek.remaining),
+                style = HapiTypography.caption.copy(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic),
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.padding(start = 24.dp).testTag("tool-subagent-peek-more"),
+            )
+        }
     }
 }
 

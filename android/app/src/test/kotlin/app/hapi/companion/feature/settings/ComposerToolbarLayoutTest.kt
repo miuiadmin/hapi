@@ -25,7 +25,18 @@ class ComposerToolbarLayoutTest {
             layout.left,
         )
         assertEquals(listOf(ComposerToolbarItemId.ABORT), layout.right)
-        assertEquals(listOf(ComposerToolbarItemId.SCHEDULE), layout.hidden)
+        // The P6r actions are native but start out of the row: a stored layout gets them in the hidden
+        // tools, where the settings page lists them and one tap moves one into the row.
+        assertEquals(
+            listOf(
+                ComposerToolbarItemId.SCHEDULE,
+                ComposerToolbarItemId.MODEL,
+                ComposerToolbarItemId.FAST,
+                ComposerToolbarItemId.EFFORT,
+                ComposerToolbarItemId.VOICE_MIC,
+            ),
+            layout.hidden,
+        )
     }
 
     @Test
@@ -66,6 +77,7 @@ class ComposerToolbarLayoutTest {
             ),
             layout.left,
         )
+        assertEquals(ComposerToolbarLayout.DEFAULT_HIDDEN, layout.hidden)
         assertEquals(ComposerToolbarGroup.LEFT, layout.groupOf(ComposerToolbarItemId.TERMINAL))
         // And it round-trips as a native item from then on.
         val moved = layout.moveItem(ComposerToolbarItemId.TERMINAL, ComposerToolbarGroup.RIGHT)
@@ -76,18 +88,84 @@ class ComposerToolbarLayoutTest {
     @Test
     fun `a web layout that has the terminal item imports it without a residual copy`() {
         // The Web's own stored layout: `terminal` sits after its model/effort
-        // pickers, which this client keeps opaque (`fast`, `model`, `effort`).
+        // pickers — all of them native now (P6r made `model`, `fast`, `effort`
+        // and `voiceMic` real items), so the Web's order imports as it stands.
         val web = """{"mode":"split","left":["attachment","fast","model","settings"],"right":["expand","effort"],"hidden":["terminal","abort"]}"""
         val layout = SettingsBackupValueCodecs.decodeToolbar(web)
         assertEquals(ComposerToolbarItemId.TERMINAL, layout.hidden.first())
-        // `terminal` is native now: the residual is only the items this client
-        // has no button for, and exporting merges the two without writing it twice.
-        val residual = SettingsBackupValueCodecs.toolbarResidual(web)
-        // Only the pickers this client has no button for are left opaque.
-        assertEquals(true, residual?.contains("\"fast\""))
-        val exported = SettingsBackupValueCodecs.encodeToolbar(layout, residual)!!
-        val hidden = exported.substringAfter("\"hidden\":[").substringBefore("]")
-        assertEquals(1, hidden.split("terminal").size - 1, "terminal is written once")
+        assertEquals(
+            listOf(
+                ComposerToolbarItemId.ATTACHMENT,
+                ComposerToolbarItemId.FAST,
+                ComposerToolbarItemId.MODEL,
+                ComposerToolbarItemId.SETTINGS,
+                // The two the Web layout does not name are appended, as any missing row item is.
+                ComposerToolbarItemId.SCRATCHLIST,
+                ComposerToolbarItemId.SCHEDULE,
+            ),
+            layout.left,
+            "the Web's own order, kept, with what it does not name appended",
+        )
+        assertEquals(
+            listOf(ComposerToolbarItemId.EXPAND, ComposerToolbarItemId.EFFORT),
+            layout.right,
+        )
+        // Nothing of it is opaque any more: these are the client's own items.
+        assertEquals(null, SettingsBackupValueCodecs.toolbarResidual(web))
+        // And a layout whose only leftovers are what this client still cannot draw keeps those
+        // (`switch`), writing no native item twice.
+        val switched = web.replace("\"abort\"", "\"abort\",\"switch\"")
+        val switchedLayout = SettingsBackupValueCodecs.decodeToolbar(switched)
+        val residual = SettingsBackupValueCodecs.toolbarResidual(switched)!!
+        assertEquals(true, residual.contains("\"switch\""))
+        val exported = SettingsBackupValueCodecs.encodeToolbar(switchedLayout, residual)!!
+        assertEquals(1, exported.split("switch").size - 1, "switch is written once")
+        assertEquals(1, exported.split("terminal").size - 1, "terminal is written once")
+    }
+
+    @Test
+    fun `the four P6r actions are native items under the web's ids`() {
+        assertEquals("model", ComposerToolbarItemId.MODEL.storageKey)
+        assertEquals("fast", ComposerToolbarItemId.FAST.storageKey)
+        assertEquals("effort", ComposerToolbarItemId.EFFORT.storageKey)
+        assertEquals("voiceMic", ComposerToolbarItemId.VOICE_MIC.storageKey)
+        assertEquals(ComposerToolbarItemId.MODEL, ComposerToolbarItemId.fromStorageKey("model"))
+        assertEquals(ComposerToolbarItemId.FAST, ComposerToolbarItemId.fromStorageKey("fast"))
+        assertEquals(ComposerToolbarItemId.EFFORT, ComposerToolbarItemId.fromStorageKey("effort"))
+        assertEquals(ComposerToolbarItemId.VOICE_MIC, ComposerToolbarItemId.fromStorageKey("voiceMic"))
+        // The one Web item this client still has no button for is not one of them.
+        assertEquals(null, ComposerToolbarItemId.fromStorageKey("switch"))
+        // Every placeable action the editor lists: the row's own, then the hidden four.
+        assertEquals(11, ComposerToolbarLayout.ALL_ITEMS.size)
+        // A fresh layout keeps the shipped row as it was, with the four out of it.
+        assertEquals(ComposerToolbarLayout.DEFAULT_LEFT, ComposerToolbarLayout.DEFAULT.visibleLeftItems())
+        assertEquals(ComposerToolbarLayout.DEFAULT_HIDDEN, ComposerToolbarLayout.DEFAULT.hidden)
+    }
+
+    @Test
+    fun `fast lands beside the model a stored layout already places`() {
+        // A layout the Web wrote with a model pill and no fast switch (an older Web, a hand-written row).
+        val legacy = """{"mode":"left","left":["attachment","model","settings","terminal"],"right":[],"hidden":[]}"""
+        val layout = ComposerToolbarLayout.decodeJson(legacy)
+        assertEquals(
+            listOf(
+                ComposerToolbarItemId.ATTACHMENT,
+                ComposerToolbarItemId.MODEL,
+                // The Web's own rule: `fast` goes right after the model it switches.
+                ComposerToolbarItemId.FAST,
+                ComposerToolbarItemId.SETTINGS,
+                ComposerToolbarItemId.TERMINAL,
+                ComposerToolbarItemId.EXPAND,
+                ComposerToolbarItemId.SCRATCHLIST,
+                ComposerToolbarItemId.SCHEDULE,
+                ComposerToolbarItemId.ABORT,
+            ),
+            layout.left,
+        )
+        assertEquals(
+            listOf(ComposerToolbarItemId.EFFORT, ComposerToolbarItemId.VOICE_MIC),
+            layout.hidden,
+        )
     }
 
     @Test
@@ -167,7 +245,19 @@ class ComposerToolbarLayoutTest {
 
         assertEquals(layout, layout.moveByOffset(abort, -1))
         val reordered = layout.moveByOffset(scratchlist, -1)
-        assertEquals(listOf(scratchlist, schedule), reordered.hidden)
+        // The hidden group is its own order: the four the row never had, then the two tools just hidden,
+        // which swap places and nothing else.
+        assertEquals(
+            listOf(
+                ComposerToolbarItemId.MODEL,
+                ComposerToolbarItemId.FAST,
+                ComposerToolbarItemId.EFFORT,
+                ComposerToolbarItemId.VOICE_MIC,
+                scratchlist,
+                schedule,
+            ),
+            reordered.hidden,
+        )
         assertEquals(layout.left, reordered.left)
         assertEquals(layout.right, reordered.right)
     }

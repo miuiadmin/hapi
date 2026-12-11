@@ -39,6 +39,25 @@ const val SESSION_RESTART_POLL_MS: Long = 1_000L
 const val SESSION_RESTART_POLL_RETRIES: Int = 3
 
 /**
+ * How long one session must wait before it may be restarted again: the hub's
+ * own window (`restartConfig.minIntervalMs`, `hub/src/sync/syncEngine.ts` — the
+ * 30 s a `restart_too_soon` refusal is about). Mirrored here so a retry button
+ * can say how long is left instead of being refused; change the two together
+ * (web `SESSION_RESTART_RETRY_COOLDOWN_MS`).
+ */
+const val SESSION_RESTART_MIN_INTERVAL_MS: Long = 30_000L
+
+/**
+ * How often the page redraws a countdown to the next attempt: once a minute.
+ * A countdown that says minutes is not worth a second's wake-ups, and the
+ * run's own poll (one second) is about the run, never about this.
+ */
+const val SESSION_RESTART_RETRY_TICK_MS: Long = 60_000L
+
+/** The hub's code for "this session was restarted a moment ago" (`SessionRestartCodes`, a skip and a 429 both). */
+private const val RESTART_TOO_SOON = "restart_too_soon"
+
+/**
  * Where the page is: nothing open ([IDLE]), asking ([CONFIRM]), the ask is on
  * its way ([STARTING]), a run is being watched ([RUNNING]), or it came to an
  * end ([DONE], [CANCELLED]).
@@ -87,6 +106,14 @@ data class RestartSessionsState(
     val refusal: RestartRefusal? = null,
     /** A cancel is on its way: the button says so and takes no second click. */
     val cancelling: Boolean = false,
+    /**
+     * When the failed rows may be asked again, in epoch milliseconds — from
+     * the `retryAfter` a `restart_too_soon` refusal named, or from the hub's
+     * own 30 s window when the run's rows were skipped with that code
+     * ([restartRetryAtMillis]). Null when nothing named a moment: the dialog
+     * then says the words without a countdown rather than invent one.
+     */
+    val retryAtMillis: Long? = null,
 ) {
     /** The sessions of the run that failed: the only ones a retry names. */
     val failed: List<SessionRestartRunResult> get() = run?.failed ?: emptyList()
@@ -125,6 +152,59 @@ internal fun restartStageOf(run: SessionRestartRun?): RestartStage = when {
 }
 
 /**
+ * The `retryAfter` a `restart_too_soon` answer named, in seconds — the body's
+ * `retryAfter`, `retryAfterSeconds` or `retry_after`, whichever the hub wrote.
+ * Null when the answer named none (or was some other refusal): a countdown is
+ * only ever drawn over a moment the hub stood behind.
+ */
+internal fun restartRetryAfterSeconds(error: Throwable): Long? {
+    val apiError = error as? app.hapi.data.api.ApiError ?: return null
+    if (apiError.code != RESTART_TOO_SOON) return null
+    val body = apiError.body ?: return null
+    val parsed = try {
+        app.hapi.protocol.wire.HapiJson.parseToJsonElement(body)
+    } catch (_: Exception) {
+        return null
+    }
+    val obj = parsed as? kotlinx.serialization.json.JsonObject ?: return null
+    for (key in listOf("retryAfter", "retryAfterSeconds", "retry_after")) {
+        val value = (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
+        if (value != null && value >= 0L) return value
+    }
+    return null
+}
+
+/**
+ * The moment the failed rows may be asked again, or null when nothing named
+ * one.
+ *
+ * The hub's own `retryAfter` wins (it is the answer to the click that was
+ * refused); failing that, a run whose rows were skipped with
+ * `restart_too_soon` says the same thing by its finish: every one of those
+ * sessions was restarted inside the hub's 30 s window, so that window has to
+ * run out before a retry can land (web `SESSION_RESTART_RETRY_COOLDOWN_MS`
+ * over `finishedAt`). A run with no such row, or one that never ended, names
+ * no moment at all.
+ */
+internal fun restartRetryAtMillis(
+    /** The seconds a refusal named; null when the refusal named none. */
+    retryAfterSeconds: Long?,
+    /** The run the failed rows came from, as last read. */
+    run: SessionRestartRun?,
+    nowMs: Long,
+): Long? {
+    if (retryAfterSeconds != null) {
+        return nowMs + (retryAfterSeconds * 1_000L).coerceAtLeast(0L)
+    }
+    val finishedAt = run?.finishedAt?.takeIf { it > 0L } ?: return null
+    val tooSoon = run.results.any { result ->
+        result.status == app.hapi.protocol.wire.SessionRestartStatuses.SKIPPED && result.gate == RESTART_TOO_SOON
+    }
+    if (!tooSoon) return null
+    return finishedAt + SESSION_RESTART_MIN_INTERVAL_MS
+}
+
+/**
  * The state machine of one "restart all sessions" ask.
  *
  * Everything the page does goes through here — ask, start, retry what failed,
@@ -138,6 +218,8 @@ class RestartSessionsMachine(
     private val scope: CoroutineScope,
     private val pollMs: Long = SESSION_RESTART_POLL_MS,
     private val pollRetries: Int = SESSION_RESTART_POLL_RETRIES,
+    /** The clock the retry window is read against (tests hand it a fixed one). */
+    private val nowMs: () -> Long = System::currentTimeMillis,
 ) {
     private val mutableState = MutableStateFlow(RestartSessionsState())
 
@@ -202,12 +284,19 @@ class RestartSessionsMachine(
         begin(machineIds = machineIds, sessionIds = null, includeBusy = includeBusy, refusalStage = RestartStage.CONFIRM)
     }
 
-    /** Asks again for the failed sessions only — never for the ones that were merely left alone. */
+    /**
+     * Asks again for the failed sessions only — never for the ones that were
+     * merely left alone. Nothing is asked while the hub's window is still
+     * running ([RestartSessionsState.retryAtMillis]): the answer would be
+     * `restart_too_soon` for every row of it.
+     */
     suspend fun retryFailed() {
         val failedIds = mutableState.value.failed.map { it.sessionId }
         if (failedIds.isEmpty()) return
+        val retryAt = mutableState.value.retryAtMillis
+        if (retryAt != null && retryAt > nowMs()) return
         val keep = restartStageOf(mutableState.value.run)
-        mutableState.value = mutableState.value.copy(stage = RestartStage.STARTING, error = null)
+        mutableState.value = mutableState.value.copy(stage = RestartStage.STARTING, error = null, retryAtMillis = null)
         begin(machineIds = machineIds, sessionIds = failedIds, includeBusy = false, refusalStage = keep)
     }
 
@@ -318,7 +407,12 @@ class RestartSessionsMachine(
                     includeBusy = includeBusy,
                 ),
             )
-            mutableState.value = mutableState.value.copy(stage = RestartStage.RUNNING, run = null, error = null)
+            mutableState.value = mutableState.value.copy(
+                stage = RestartStage.RUNNING,
+                run = null,
+                error = null,
+                retryAtMillis = null,
+            )
             watch(started.runId)
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -326,7 +420,12 @@ class RestartSessionsMachine(
             // A run of this namespace is already going: take it up, it is what the click would have done.
             val runningId = sessionRestartRunInProgressId(thrown)
             if (runningId != null) {
-                mutableState.value = mutableState.value.copy(stage = RestartStage.RUNNING, run = null, error = null)
+                mutableState.value = mutableState.value.copy(
+                    stage = RestartStage.RUNNING,
+                    run = null,
+                    error = null,
+                    retryAtMillis = null,
+                )
                 watch(runningId)
                 return
             }
@@ -334,6 +433,13 @@ class RestartSessionsMachine(
                 stage = refusalStage,
                 error = if (isSessionRestartOwnerOnly(thrown)) RestartFailure.OWNER_ONLY else RestartFailure.START,
                 refusal = restartRefusal(thrown),
+                // A `restart_too_soon` names how long the window has left (or says it by the run's own
+                // window): the retry then counts down instead of failing again (P6r, 2026-12-11).
+                retryAtMillis = restartRetryAtMillis(
+                    retryAfterSeconds = restartRetryAfterSeconds(thrown),
+                    run = mutableState.value.run,
+                    nowMs = nowMs(),
+                ),
             )
         }
     }
@@ -366,7 +472,12 @@ class RestartSessionsMachine(
                 failures = 0
                 mutableState.value = mutableState.value.copy(run = next, stage = RestartStage.RUNNING)
                 if (!next.isRunning) {
-                    mutableState.value = mutableState.value.copy(stage = restartStageOf(next))
+                    mutableState.value = mutableState.value.copy(
+                        stage = restartStageOf(next),
+                        // Rows the hub skipped as `restart_too_soon` put their sessions inside its 30 s
+                        // window: the retry button counts that window out rather than being refused by it.
+                        retryAtMillis = restartRetryAtMillis(null, next, nowMs()),
+                    )
                     return@launch
                 }
                 delay(pollMs)

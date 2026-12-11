@@ -1081,9 +1081,12 @@ fun HapiNavigation() {
                     // three badges and the rename dialog's title padlock.
                     fuePrefs = graph.fuePrefs,
                     sessionExport = hubGraph.sessionExportSupport,
-                    // Web `onShowMoreModels`: the catalog dialog there is the
-                    // Settings models page here, which keeps the chat under it.
-                    onShowMoreModels = { navController.navigate(Routes.SETTINGS_MODELS) { launchSingleTop = true } },
+                    // Web `onShowMoreModels`: the hub owner's model rows lead into the
+                    // catalog's tick list *in this conversation* (P6r) — a tick writes the
+                    // hub's catalog and this page's picker is asked for its rows again, so
+                    // nothing is pushed and the chat stays under it. The hub's own catalog
+                    // routes ride on the session's api.
+                    modelCatalogApi = hubGraph.session.api,
                     // A session the hub has no record of leaves for the list
                     // (web: `/sessions`, replacing) — the list is HOME here,
                     // whatever was opened on the way to the chat.

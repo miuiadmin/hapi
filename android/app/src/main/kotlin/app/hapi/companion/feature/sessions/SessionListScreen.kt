@@ -49,6 +49,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -188,6 +189,7 @@ import app.hapi.companion.feature.settings.SingleRestartState
 import app.hapi.companion.feature.settings.SingleSessionRestart
 import app.hapi.companion.feature.settings.SingleSessionRestartGateway
 import app.hapi.companion.feature.settings.restartMenuDisabledReason
+import app.hapi.companion.feature.chat.trace.SessionOpenTraceDialog
 import app.hapi.protocol.wire.SessionRestartOutcomes
 import app.hapi.protocol.wire.SessionRestartResponse
 import app.hapi.protocol.wire.SessionRestartRun
@@ -292,6 +294,8 @@ fun SessionListScreen(
     val contentSearchActive = isContentSearchActive(state.searchMode, state.searchQuery)
     val showBotsSection = !state.isTextQueryActive && !state.hasActiveFilters && state.activeMachineFilter == null
     val cursorGate by viewModel.cursorReopenGate.collectAsState()
+    // Rows whose archive is on its way (web `quickArchivePending`): the row-end button waits on it.
+    val archivingSessions by viewModel.archivingSessionIds.collectAsState()
     // One session onto the build its machine's runner starts now (web `useSessionRestart`), kept per page: the row menu
     // opens the question and the one dialog says what came of it. A page without the hub's routes has no machine and
     // so no row.
@@ -322,6 +326,8 @@ fun SessionListScreen(
     var sheetRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var menuAt by remember { mutableStateOf<Offset?>(null) }
     var renameRow by remember { mutableStateOf<SessionRowUi?>(null) }
+    /** The row whose "Open timing" dialog is up (P6r): the trace dialog, with no trace of a list click in hand. */
+    var openTraceRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var linkPrRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var archiveRow by remember { mutableStateOf<SessionRowUi?>(null) }
     var deleteRow by remember { mutableStateOf<SessionRowUi?>(null) }
@@ -599,6 +605,17 @@ fun SessionListScreen(
                                 menuAt = at.takeIf { it != Offset.Unspecified }
                                 sheetRow = row
                             },
+                            // The row's end (web hover archive / quick unpin). A conversation a bot lives in is
+                            // never archived behind its back: the same confirmation the menu opens stands here.
+                            onQuickArchive = { target ->
+                                if (viewModel.botOwningSession(target.id) != null) {
+                                    archiveRow = target
+                                } else {
+                                    viewModel.archiveSession(target.id)
+                                }
+                            },
+                            onQuickUnpin = { target -> viewModel.setPinMode(target.id, PinMode.None) },
+                            archivingSessionIds = archivingSessions,
                             onToggleGroup = viewModel::toggleDirectoryGroup,
                             onGroupLongPress = { key, title, directory, at ->
                                 groupMenuAt = at.takeIf { it != Offset.Unspecified }
@@ -759,6 +776,19 @@ fun SessionListScreen(
                 )
                 HapiActionMenuGap()
             }
+            // P6r: the conversation's open timing, as the chat header's ⋮ menu has it (web `session.action.openTrace`,
+            // `SessionOpenTraceDialog`). The list itself opens no conversation, so there is no trace of its own to
+            // show: the dialog says so in its empty state rather than inventing numbers.
+            HapiActionMenuItem(
+                text = stringResource(R.string.sessions_action_open_trace),
+                icon = HapiIcons.Gauge,
+                modifier = Modifier.testTag("session-menu-open-timing"),
+                onClick = {
+                    openTraceRow = row
+                    close()
+                },
+            )
+            HapiActionMenuGap()
             if (!summary.active && !summary.metadata?.agentSessionId.isNullOrBlank()) {
                 when (summary.metadata?.flavor) {
                     "codex" -> {
@@ -1002,6 +1032,14 @@ fun SessionListScreen(
     }
     // Read ownership at the dialog, independently of whether the Bots block is visible under filters.
     val bots = (botListState as? BotListState.Loaded)?.bots.orEmpty()
+    if (openTraceRow != null) {
+        // The trace dialog itself (P6r, reused from the conversation's header): a list click has no open
+        // trace of its own to report, and the dialog's own empty state says just that.
+        SessionOpenTraceDialog(
+            trace = null,
+            onDismiss = { openTraceRow = null },
+        )
+    }
     archiveRow?.let { row ->
         val homeBot = botOwningSession(bots, row.id)
         ArchiveSessionDialog(
@@ -1427,6 +1465,16 @@ internal fun SessionRows(
     onToggleGroup: (String) -> Unit,
     /** A group header long-pressed: its key, the name it shows, the directory it stands for, and where. */
     onGroupLongPress: (key: String, title: String, directory: String, at: Offset) -> Unit = { _, _, _, _ -> },
+    /**
+     * A row's trailing quick archive (web `handleQuickArchive`, the hover
+     * button at the row's end): null hides it. The list decides what it means —
+     * a conversation a bot lives in still goes through its confirmation.
+     */
+    onQuickArchive: ((SessionRowUi) -> Unit)? = null,
+    /** A row's trailing quick unpin (web `showQuickUnpin`): null hides it. */
+    onQuickUnpin: ((SessionRowUi) -> Unit)? = null,
+    /** Rows whose archive is on its way (web `quickArchivePending`): their button waits and spins. */
+    archivingSessionIds: Set<String> = emptySet(),
     /** A rowless directory's copy-path button: the directory that goes to the clipboard; null hides it. */
     onCopyGroupPath: ((directory: String) -> Unit)? = null,
     /** A rowless directory's "new session" button (web `onNewSessionInDirectory`); null hides it. */
@@ -1567,6 +1615,9 @@ internal fun SessionRows(
                                         row = row,
                                         onOpen = onOpen,
                                         onLongPress = onLongPress,
+                                        onQuickArchive = onQuickArchive?.let { run -> { run(row) } },
+                                        onQuickUnpin = onQuickUnpin?.let { run -> { run(row) } },
+                                        quickArchiving = row.id in archivingSessionIds,
                                         inRunningSection = true,
                                         detailedStatus = detailedStatus,
                                         now = now,
@@ -1612,6 +1663,9 @@ internal fun SessionRows(
                                             row = row,
                                             onOpen = onOpen,
                                             onLongPress = onLongPress,
+                                            onQuickArchive = onQuickArchive?.let { run -> { run(row) } },
+                                            onQuickUnpin = onQuickUnpin?.let { run -> { run(row) } },
+                                            quickArchiving = row.id in archivingSessionIds,
                                             inRunningSection = true,
                                             detailedStatus = detailedStatus,
                                             now = now,
@@ -1646,6 +1700,9 @@ internal fun SessionRows(
                             row = row,
                             onOpen = onOpen,
                             onLongPress = onLongPress,
+                            onQuickArchive = onQuickArchive?.let { run -> { run(row) } },
+                            onQuickUnpin = onQuickUnpin?.let { run -> { run(row) } },
+                            quickArchiving = row.id in archivingSessionIds,
                             detailedStatus = detailedStatus,
                             now = now,
                             showStoppedTime = showStoppedTime,
@@ -1705,6 +1762,9 @@ internal fun SessionRows(
                                         row = row,
                                         onOpen = onOpen,
                                         onLongPress = onLongPress,
+                                        onQuickArchive = onQuickArchive?.let { run -> { run(row) } },
+                                        onQuickUnpin = onQuickUnpin?.let { run -> { run(row) } },
+                                        quickArchiving = row.id in archivingSessionIds,
                                         inDirectory = true,
                                         detailedStatus = detailedStatus,
                                         now = now,
@@ -2376,6 +2436,16 @@ private fun SessionRow(
      * `SessionPreviewFold.visible`'s, not this flag's.
      */
     selected: Boolean = false,
+    /**
+     * The row's own trailing quick actions (web `.session-row-quick-action`,
+     * P6r): archive an active row, unpin a pinned one, without the long press.
+     * Null hides the button; the list hands the archive the same confirmation
+     * the menu's entry takes.
+     */
+    onQuickArchive: (() -> Unit)? = null,
+    onQuickUnpin: (() -> Unit)? = null,
+    /** This row's archive is on its way (web `quickArchivePending`): its button waits. */
+    quickArchiving: Boolean = false,
 ) {
     val rowPrefs = LocalSessionRowDisplayPrefs.current
     val compact = rowPrefs.compactRows
@@ -2402,7 +2472,7 @@ private fun SessionRow(
         LocalHapiTokens provides if (selected) tokens.copy(hint = selectedHint) else tokens,
         LocalHapiExtendedColors provides if (selected) extended.copy(hint = selectedHint) else extended,
     ) {
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .testTag("session-row-${row.id}")
             .fillMaxWidth()
@@ -2455,8 +2525,16 @@ private fun SessionRow(
                 if (selected) this.selected = true
             }
             .padding(start = 10.dp, end = 8.dp, top = if (compact) 6.dp else 8.dp, bottom = if (compact) 6.dp else 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
     ) {
+        // How much room the row has is what decides whether the two row-end buttons are drawn at all:
+        // each is a 48dp target, and on a narrow row (a 320dp window, marks and a pending count already
+        // spoken for) they would leave the title nothing to be tapped on. There the long press still
+        // opens the same two actions, with their confirmations.
+        val roomForQuickActions = maxWidth >= QUICK_ACTION_MIN_ROW_WIDTH
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
         AgentIconWithPresence(row, compact = compact, showPresenceBadge = rowPrefs.showPresenceBadge)
         Spacer(modifier = Modifier.width(if (compact) 8.dp else 10.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2471,7 +2549,80 @@ private fun SessionRow(
             row.runningJob?.let { AttachedJobLine(it, now) }
             if (!meta.isNullOrEmpty()) MetaLine(meta)
         }
+        // P6r: the row's own two actions at its end (web `.session-row-quick-action` — the hover
+        // buttons of an active or a pinned row), each a 48dp target, without the long press's menu.
+        // Unpin first, then archive, as the web orders them; a row that is neither shows nothing.
+        val pinnedNow = summary.pinned == true || summary.globalPinned == true
+        val showUnpin = roomForQuickActions && onQuickUnpin != null && pinnedNow && !row.reopening
+        val showArchive = roomForQuickActions && onQuickArchive != null && (summary.active || quickArchiving)
+        if (showUnpin || showArchive) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (showUnpin) {
+                    SessionQuickAction(
+                        icon = HapiIcons.PinOff,
+                        contentDescription = stringResource(R.string.sessions_action_unpin),
+                        tag = "session-quick-unpin-${row.id}",
+                        onClick = onQuickUnpin,
+                    )
+                }
+                if (showArchive) {
+                    SessionQuickAction(
+                        icon = HapiIcons.Archive,
+                        contentDescription = stringResource(R.string.sessions_action_archive),
+                        tag = "session-quick-archive-${row.id}",
+                        onClick = onQuickArchive,
+                        pending = quickArchiving,
+                    )
+                }
+            }
+        }
     }
+    }
+    }
+}
+
+/**
+ * How much room a row needs before its two 48dp row-end buttons are drawn: a
+ * narrow row (a 320dp window, with marks and a pending count) would spend the
+ * title's whole width on them.
+ */
+private val QUICK_ACTION_MIN_ROW_WIDTH = 340.dp
+
+/**
+ * One of a row's trailing actions (web `.session-row-quick-action`'s buttons,
+ * `session.action.unpin` / `session.action.archive`): a 48dp target at the
+ * row's end — the smallest a thumb is asked to hit — with the 16px glyph the
+ * web draws, at 60% of the foreground, and a spinner where the write is on its
+ * way. It sits inside the row's tap area and takes the tap before the row
+ * does, so pressing it never opens the conversation.
+ */
+@Composable
+private fun SessionQuickAction(
+    icon: ImageVector,
+    contentDescription: String,
+    tag: String,
+    onClick: () -> Unit,
+    pending: Boolean = false,
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(48.dp)
+            .testTag(tag)
+            .clip(RoundedCornerShape(24.dp))
+            .clickable(enabled = !pending, role = Role.Button, onClick = onClick)
+            .semantics { this.contentDescription = contentDescription },
+    ) {
+        if (pending) {
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.hapiTokens.fg.copy(alpha = 0.60f),
+                modifier = Modifier.size(16.dp),
+            )
+        }
     }
 }
 

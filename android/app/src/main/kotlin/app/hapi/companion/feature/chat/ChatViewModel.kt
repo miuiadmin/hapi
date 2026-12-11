@@ -12,6 +12,7 @@ import app.hapi.companion.feature.chat.composer.appendSharedText
 import app.hapi.companion.feature.share.PendingShare
 import app.hapi.companion.feature.share.SharedFile
 import app.hapi.companion.feature.share.SharedFileStatus
+import app.hapi.companion.feature.chat.blocks.SubagentPeekProjection
 import app.hapi.companion.feature.chat.blocks.planProposalMarkdown
 import app.hapi.companion.feature.chat.composer.AttachmentDrafts
 import app.hapi.companion.feature.chat.composer.ChatDrafts
@@ -1712,6 +1713,9 @@ class ChatViewModel(
     private var transcriptVisible = true
     internal val inspection = ChatInspectionState()
     private val transcriptProjection = TranscriptProjection()
+
+    /** The subagent cards' own children, put back on the rows the projection reduced (see [SubagentPeekProjection]). */
+    private val subagentPeeks = SubagentPeekProjection()
     val reconnecting: StateFlow<Boolean> = sseEngine.reconnecting(subscriptionKey)
         .stateIn(scope, SharingStarted.Eagerly, false)
 
@@ -3419,6 +3423,18 @@ class ChatViewModel(
             ?: index[blockId.substringBefore(':')]
             ?: return
         messageIds.forEach(::loadFullMessage)
+    }
+
+    /**
+     * Web `useExpandTruncatedMessages`' `loadingFullContent`: the row this block
+     * came from is still the truncated copy the page carries, so the block's
+     * own page is reading the rest of it. True only while that is so — the
+     * fetch clears the truncation, and the next pass says no.
+     */
+    fun blockTextPendingFull(blockId: String): Boolean {
+        if (blockId.isBlank()) return false
+        val index = truncatedMessageIdsByBlockKey
+        return index[blockId] != null || index[blockId.substringBefore(':')] != null
     }
 
     /** Directly fetch and replace one truncated message by id (`R3-12`). */
@@ -10123,7 +10139,9 @@ class ChatViewModel(
             header = buildHeader(inputs),
             flavor = flavor,
             basePath = inputs.detail?.metadata?.path ?: inputs.summary?.metadata?.path,
-            blocks = transcriptProjection.project(visibleBlocks, detailedTerminal = inputs.toolCardDisplayMode == ToolCardDisplayMode.DETAILED),
+            blocks = subagentPeeks.project(
+                transcriptProjection.project(visibleBlocks, detailedTerminal = inputs.toolCardDisplayMode == ToolCardDisplayMode.DETAILED),
+            ),
             messageAggregates = aggregateResponseGroups(visibleBlocks),
             processSteps = visibleBlocks.filterIsInstance<ToolCallBlock>().filter(::opensToolProcess)
                 .associate { it.id to it.children.size },

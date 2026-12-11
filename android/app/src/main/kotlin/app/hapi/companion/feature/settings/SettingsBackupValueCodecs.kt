@@ -68,13 +68,15 @@ internal object SettingsBackupValueCodecs {
 
     /**
      * Web-only toolbar items, kept opaque in the residual. `expand` left this
-     * set in P6i and `terminal` in P6l: the client has those buttons now, so
-     * the items are native and ride in the layout itself
-     * (`ComposerToolbarItemId.EXPAND` / `TERMINAL`), which also means a Web
-     * layout with them in it imports without losing them — and without the
-     * residual writing a second copy of the item next to the native one.
+     * set in P6i, `terminal` in P6l and `model` / `fast` / `effort` /
+     * `voiceMic` in P6r: the client has those buttons now, so the items are
+     * native and ride in the layout itself (`ComposerToolbarItemId`), which
+     * also means a Web layout with them in it imports without losing them —
+     * and without the residual writing a second copy of the item next to the
+     * native one. `switch` (terminal→remote) is the one the client still has
+     * no button for, so it alone stays a residual.
      */
-    private val webOnlyToolbarItems = setOf("fast", "model", "effort", "switch", "voiceMic")
+    private val webOnlyToolbarItems = setOf("switch")
 
     private fun toolbarItems(obj: JsonObject, group: String): List<String> = (obj[group] as? JsonArray).orEmpty()
         .mapNotNull { item -> (item as? JsonPrimitive)?.takeIf { it.isString }?.content }

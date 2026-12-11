@@ -12,7 +12,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -36,6 +38,7 @@ import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.SessionRestartRunResult
+import kotlinx.coroutines.delay
 
 /**
  * "Restart all sessions": one confirm that says how many sessions it takes and
@@ -192,6 +195,21 @@ private fun RestartProgress(
     onDismiss: () -> Unit,
 ) {
     val hint = MaterialTheme.hapi.hint
+    // The countdown to the next attempt is read against a clock that moves a minute at a time — never a
+    // second: the dialog already has the run's one-second poll for what it says, and a minute is what the
+    // retry button counts in ([SESSION_RESTART_RETRY_TICK_MS]).
+    val retryAt = state.retryAtMillis
+    var retryNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(retryAt) {
+        if (retryAt == null) return@LaunchedEffect
+        while (true) {
+            val left = retryAt - System.currentTimeMillis()
+            if (left <= 0L) break
+            delay(SESSION_RESTART_RETRY_TICK_MS)
+            retryNow = System.currentTimeMillis()
+        }
+        retryNow = System.currentTimeMillis()
+    }
     HapiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.restart_all_progress_title)) },
@@ -218,6 +236,16 @@ private fun RestartProgress(
                         style = MaterialTheme.typography.bodySmall,
                         color = hint,
                         modifier = Modifier.padding(top = 8.dp).testTag("restart-cancelled-note"),
+                    )
+                }
+                // The wait the retry button counts is said here, with the rest of what the dialog says of the run:
+                // a footer row is the buttons' own, and a sentence that long there pushed them off the dialog.
+                if (!state.watching && state.failed.isNotEmpty() && retryMinutesLeft(state.retryAtMillis, retryNow) != null) {
+                    Text(
+                        text = stringResource(R.string.restart_all_retry_window),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = hint,
+                        modifier = Modifier.padding(top = 8.dp).testTag("restart-retry-window"),
                     )
                 }
                 val error = state.error
@@ -253,9 +281,19 @@ private fun RestartProgress(
                 )
             }
             if (!state.watching && state.failed.isNotEmpty()) {
+                // The hub restarts one session at most every 30 s, so a retry pressed inside that window is
+                // refused for every row of it (`restart_too_soon`). Where the hub (or its window) named the
+                // moment, the button says how long is left and waits; where nothing named one, it is the plain
+                // retry — the words without a countdown rather than an invented one (P6r).
+                val minutesLeft = retryMinutesLeft(state.retryAtMillis, retryNow)
                 HapiButton(
-                    label = stringResource(R.string.restart_all_retry_failed, state.failed.size),
+                    label = if (minutesLeft != null) {
+                        stringResource(R.string.restart_all_retry_in, minutesLeft)
+                    } else {
+                        stringResource(R.string.restart_all_retry_failed, state.failed.size)
+                    },
                     onClick = onRetryFailed,
+                    enabled = minutesLeft == null,
                     variant = HapiButtonVariant.Outline,
                     modifier = Modifier.testTag("restart-retry-failed"),
                 )
@@ -365,3 +403,15 @@ private fun RestartRow(
 @Composable
 private fun errorColor(): Color =
     if (MaterialTheme.hapiTokens.isDark) HapiPalette.red400 else HapiPalette.red600
+
+/**
+ * How many minutes are left of the hub's window before the failed rows may be
+ * asked again: null when nothing named a moment ([RestartSessionsState.retryAtMillis])
+ * or the window has run out. Rounded up — 30 s left is "1 min", not "0".
+ */
+internal fun retryMinutesLeft(retryAtMillis: Long?, nowMs: Long): Long? {
+    val at = retryAtMillis ?: return null
+    val left = at - nowMs
+    if (left <= 0L) return null
+    return (left + 59_999L) / 60_000L
+}
