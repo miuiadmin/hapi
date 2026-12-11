@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import app.hapi.companion.di.AnimatedImages
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.feature.chat.LocalChatMedia
 import app.hapi.companion.feature.chat.rememberChatLinkHandler
@@ -50,6 +51,8 @@ internal fun FileMarkdownPreview(
             .components {
                 add(WorkspacePreviewImageFetcher(viewModel::markdownImageDataUrl))
                 add(SvgDecoder.Factory())
+                // A picture the preview opens animates here too (P6w): GIF on 26/27, ImageDecoder's set on 28+.
+                add(AnimatedImages.decoderFactory())
             }
             .networkCachePolicy(CachePolicy.DISABLED)
             .memoryCache(null)

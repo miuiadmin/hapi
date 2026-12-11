@@ -438,7 +438,9 @@
     <string name="settings_models_gateway_context_1m">Контекст 1M ([1m])</string>
     <string name="settings_models_gateway_fast_model">Быстрая фоновая модель</string>
     <string name="settings_models_gateway_key_holders">Хранители ключей</string>
-    <string name="settings_models_gateway_no_holders">Нет онлайн-машин с ключом</string>
+    <string name="settings_models_gateway_key_on">Ключ %1$s находится на</string>
+    <string name="settings_models_gateway_key_nowhere">Ни одна машина не держит этот ключ</string>
+    <string name="settings_models_gateway_key_holder">%1$s · %2$s</string>
     <string name="settings_models_filter_placeholder">Фильтр моделей…</string>
     <string name="settings_models_show_all">Выбрать все</string>
     <string name="settings_models_hide_all">Скрыть все</string>
@@ -524,6 +526,11 @@
     <string name="settings_storage">Хранилище</string>
     <string name="settings_storage_description">Место на диске, занимаемое базой SQLite хаба (база, журнал упреждающей записи, общая память).</string>
     <string name="settings_storage_chart_title">Файлы SQLite</string>
+    <string name="settings_storage_pie_description">%1$s. %2$s</string>
+    <string name="settings_storage_pie_slice">%1$s %2$s</string>
+    <string name="settings_storage_pie_separator">", "</string>
+    <string name="settings_storage_legend_selected">Выбрано</string>
+    <string name="settings_storage_legend_not_selected">Не выбрано</string>
     <string name="settings_storage_chart_empty">Данные о хранилище не переданы.</string>
     <string name="settings_storage_database">База данных</string>
     <string name="settings_storage_wal">Журнал упреждающей записи</string>

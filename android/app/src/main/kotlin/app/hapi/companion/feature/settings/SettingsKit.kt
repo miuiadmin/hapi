@@ -44,10 +44,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CollectionInfo
@@ -882,3 +889,72 @@ private fun SettingsStepButton(icon: ImageVector, label: String, enabled: Boolea
         Icon(imageVector = icon, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
     }
 }
+
+/**
+ * Where a key moves a one-of-N group built out of `<button role="radio">`-like
+ * options (the web's `useRovingRadioGroup`): Right/Down to the next, Left/Up to
+ * the previous, both wrapping at the ends, Home to the first and End to the
+ * last. Every other key — and an empty group — is `null`: the option's own key
+ * handling (Enter/Space picking it) is not in the way.
+ *
+ * Pure, so a JVM test pins the walk without a Compose runtime (P6w).
+ */
+internal fun settingsRovingTarget(index: Int, count: Int, key: Key): Int? {
+    if (count <= 0) return null
+    return when (key) {
+        Key.DirectionRight, Key.DirectionDown -> (index + 1).mod(count)
+        Key.DirectionLeft, Key.DirectionUp -> (index - 1).mod(count)
+        Key.MoveHome -> 0
+        Key.MoveEnd -> count - 1
+        else -> null
+    }
+}
+
+/**
+ * The focus requesters of a roving group of [count] options: one per option, so
+ * a move can put the keyboard where the selection went (web: the group's
+ * `nodesRef` + `.focus()`), and so the group can hand focus to its chosen
+ * option when it is reached from outside.
+ */
+@Composable
+internal fun rememberSettingsRovingFocus(count: Int): List<FocusRequester> =
+    remember(count) { List(count) { FocusRequester() } }
+
+/**
+ * A key pressed on the [index]-th option of a roving one-of-N group: picks what
+ * it moves to and answers which option that is — `null` when the key is not the
+ * group's (Enter, Tab, a letter), which the option's own handling keeps.
+ *
+ * Pure, and the whole of the modifier's decision: [settingsRovingOption] is this
+ * plus the focus request, so a JVM test covers the walk *and* the selection
+ * following it without a Compose input system.
+ */
+internal fun settingsRovingMove(index: Int, count: Int, key: Key, onPick: (Int) -> Unit): Int? {
+    val target = settingsRovingTarget(index, count, key) ?: return null
+    if (target != index) onPick(target)
+    return target
+}
+
+/**
+ * One option of a roving one-of-N group: the [index]-th of [count], a radio
+ * button of a [selectableGroup] that answers the arrow keys, Home and End by
+ * moving both the selection and the focus (web `getItemProps` + `onKeyDown`).
+ *
+ * The option is still selected and picked by the plain [selectable] the caller
+ * lays down after this, so a tap, a TalkBack action and Enter/Space all work as
+ * they did; this adds the roving keyboard behaviour and nothing else.
+ */
+internal fun Modifier.settingsRovingOption(
+    index: Int,
+    count: Int,
+    focusRequesters: List<FocusRequester>,
+    onPick: (Int) -> Unit,
+): Modifier = this
+    .focusRequester(focusRequesters[index])
+    .onKeyEvent { event ->
+        if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+        val target = settingsRovingMove(index, count, event.key, onPick) ?: return@onKeyEvent false
+        // The focus goes where the selection went, so the next key lands there.
+        focusRequesters[target].requestFocus()
+        true
+    }

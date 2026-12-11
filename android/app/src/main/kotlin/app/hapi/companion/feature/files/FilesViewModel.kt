@@ -1,5 +1,7 @@
 package app.hapi.companion.feature.files
 
+import app.hapi.companion.feature.chat.FollowSupersedingSession
+import app.hapi.companion.feature.chat.ObservedSupersession
 import app.hapi.protocol.git.GitStatusFiles
 import app.hapi.protocol.git.GitStatusParser
 import app.hapi.protocol.wire.DirectoryEntry
@@ -128,6 +130,40 @@ class FilesStrings(
 )
 
 /**
+ * A page that hangs off one session — the files browser, the file viewer, the
+ * terminal — moving with the conversation when the hub hands it to a newer id
+ * (`metadata.supersededBySessionId`: a resume, a reopen, a merge).
+ *
+ * The rule is the chat's own ([FollowSupersedingSession], web
+ * `SessionDetailRoute`'s `observedSessionRef`): only a supersession that
+ * *appears while the page is open* moves it. A session that was already
+ * superseded when the page opened was opened by name, on purpose — and a
+ * replacement never chases a replacement.
+ *
+ * [observe] answers an id exactly once, on the transition, so the page reports
+ * one move; the route replacement itself is the navigation layer's (a view
+ * model knows nothing about routes).
+ */
+class SessionFollow(private val sessionId: String) {
+    private var previous: ObservedSupersession? = null
+
+    /** The newer session this page has been handed to, or null while it stays where it is. */
+    var target: String? = null
+        private set
+
+    /** One look at the session's `supersededBySessionId`; the id to move to, or null. */
+    fun observe(supersededBySessionId: String?): String? {
+        if (target != null) return null
+        val superseder = FollowSupersedingSession.getSupersedingSessionId(sessionId, supersededBySessionId)
+        val follow = FollowSupersedingSession.shouldFollowSupersedingSession(previous, sessionId, superseder)
+        previous = ObservedSupersession(sessionId, superseder)
+        if (!follow || superseder == null) return null
+        target = superseder
+        return superseder
+    }
+}
+
+/**
  * Files screen state: three independent tabs over the session's git/files
  * endpoints. Changes ports `useGitStatusFiles` (status + both numstat sides
  * merged in `:core:protocol`'s `GitStatusParser.buildGitStatusFiles`); Browse
@@ -211,6 +247,15 @@ class FilesViewModel(
     /** Caps concurrent `listDirectory` RPCs when restoring expanded trees or refreshing. */
     private val restoreDirSemaphore = Semaphore(MAX_CONCURRENT_DIR_LOADS)
 
+    private val followState = MutableStateFlow<String?>(null)
+    /**
+     * The newer session this page moves to when the hub hands the conversation
+     * over after the page opened ([SessionFollow]), or null. The navigation
+     * layer replaces the route with it; this page never navigates itself.
+     */
+    val followTarget: StateFlow<String?> = followState.asStateFlow()
+    private val sessionFollow = SessionFollow(sessionId)
+
     /**
      * The page entered (web: the files route's queries mounting, `DirectoryTree`
      * with them). The first entry reads everything it shows; every later entry
@@ -264,10 +309,20 @@ class FilesViewModel(
         }
         scope.launch {
             sessions.collect { summaries ->
-                val path = summaries.firstOrNull { it.id == sessionId }?.metadata?.path
+                val summary = summaries.firstOrNull { it.id == sessionId }
+                val path = summary?.metadata?.path
                 if (path != workspacePathState.value) {
                     workspacePathState.value = path
                     rebuildBrowse() // the root row is named by the session's path
+                }
+                // The hub handed this conversation to a newer id: the page moves
+                // with it (only a supersession that arrived after the page opened).
+                // A row the list has not answered for yet is no observation at
+                // all — an empty list says nothing about this session, and
+                // reading it as "not superseded" would make a page opened on an
+                // already-superseded session follow it after all.
+                if (summary != null) {
+                    sessionFollow.observe(summary.metadata?.supersededBySessionId)?.let { followState.value = it }
                 }
             }
         }

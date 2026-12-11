@@ -367,4 +367,48 @@ class SessionListFiltersTest {
             SessionListFilters.filterActiveSessionsOnly(sessions, null, nowMs = now).map { it.id },
         )
     }
+
+    // --------------------------------------------------------- working lens --
+
+    /**
+     * The "working" lens reads the *running bucket's* predicate, not raw
+     * `thinking` (web `filterWorkingSessionsOnly`, #2002): a session waiting on
+     * the operator is not working (that is the Pending bucket), and an active one
+     * driving a background task is — even with `thinking` false.
+     */
+    @Test
+    fun `working lens keeps a turn under way and a background task, not a session waiting on the operator`() {
+        val sessions = listOf(
+            summary("turn", updatedAt = 500, active = true).copy(thinking = true),
+            summary("background", updatedAt = 400, active = true).copy(backgroundTaskCount = 2),
+            summary("waiting", updatedAt = 300, active = true).copy(thinking = true, pendingRequestsCount = 1),
+            summary("connected", updatedAt = 200, active = true),
+            summary("cold", updatedAt = 100),
+        )
+
+        assertEquals(
+            listOf("turn", "background"),
+            SessionListFilters.filterWorkingSessionsOnly(sessions, null).map { it.id },
+            "only work keeps a row: waiting on the operator and a quiet connection are not work",
+        )
+    }
+
+    @Test
+    fun `working lens keeps the open session visible, like every other lens`() {
+        val sessions = listOf(
+            summary("turn", updatedAt = 500, active = true).copy(thinking = true),
+            summary("waiting", updatedAt = 400, active = true).copy(thinking = true, pendingRequestsCount = 1),
+            summary("cold", updatedAt = 100),
+        )
+
+        assertEquals(
+            listOf("turn", "waiting"),
+            SessionListFilters.filterWorkingSessionsOnly(sessions, "waiting").map { it.id },
+        )
+        // A connected session is not work, but the one on screen never disappears — next to the work that is.
+        assertEquals(
+            listOf("turn", "cold"),
+            SessionListFilters.filterWorkingSessionsOnly(sessions, "cold").map { it.id },
+        )
+    }
 }

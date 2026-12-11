@@ -106,8 +106,15 @@ class RestartSessionsP6qWordsTest {
         // The endpoints' own codes.
         assertEquals(R.string.restart_error_run_in_progress, restartRefusalWords(RestartRefusal("run_in_progress", 409)))
         assertEquals(R.string.restart_error_namespace_forbidden, restartRefusalWords(RestartRefusal("namespace_forbidden", 403)))
-        // `ApiError.code` falls back to the hub's `error` prose: it is not a code, so the status speaks.
-        assertEquals(R.string.restart_error_session_not_found, restartRefusalWords(RestartRefusal("Session not found", 404)))
+        // `ApiError.code` falls back to the hub's `error` prose: it is not a code, so the status speaks — and a bare
+        // `404` on these endpoints is a *run* this hub does not have (`run_not_found`), not a missing session, which
+        // says so with a code of its own (P6w).
+        assertEquals(R.string.restart_error_run_not_found, restartRefusalWords(RestartRefusal("Session not found", 404)))
+        // The `session_not_found` code keeps the sentence a row of a run says for it: it is a session-level gate, and
+        // the skip table answers codes before the endpoints' table does.
+        assertEquals(R.string.restart_all_skip_session_not_found, restartRefusalWords(RestartRefusal("session_not_found", 404)))
+        assertEquals(R.string.restart_error_run_expired, restartRefusalWords(RestartRefusal("run_expired", 410)))
+        assertEquals(R.string.restart_error_run_expired, restartRefusalWords(RestartRefusal(status = 410)))
         assertEquals(R.string.restart_error_restart_too_soon, restartRefusalWords(RestartRefusal(status = 429)))
         assertEquals(R.string.restart_error_restart_disabled, restartRefusalWords(RestartRefusal(status = 503)))
         // A request that never answered, and a status this version has no words for: the plain sentence.
@@ -136,7 +143,9 @@ class RestartSessionsP6qWordsTest {
         // The other direction of the table: a code the hub names that this app has no words for would be the bug.
         val known = RESTART_SKIP_WORDS.keys + RESTART_FAILED_WORDS.keys + RESTART_ERROR_WORDS.keys
         assertTrue("restart_too_soon" in known && "restart_disabled" in known && "invalid_permission_mode" in known)
-        assertEquals(10, RESTART_ERROR_WORDS.size)
-        assertEquals(9, RESTART_ERROR_STATUS.size)
+        // 11 codes and 10 statuses since P6w: the tombstone a dropped run leaves (`410 run_expired`) has a code and a
+        // status of its own, and a bare `404` now says the *run* is gone rather than a session.
+        assertEquals(11, RESTART_ERROR_WORDS.size)
+        assertEquals(10, RESTART_ERROR_STATUS.size)
     }
 }

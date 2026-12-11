@@ -444,7 +444,9 @@
     <string name="settings_models_gateway_context_1m">1M 上下文（[1m]）</string>
     <string name="settings_models_gateway_fast_model">后台快速模型</string>
     <string name="settings_models_gateway_key_holders">持钥匙机器</string>
-    <string name="settings_models_gateway_no_holders">暂无在线机器持有该网关钥匙</string>
+    <string name="settings_models_gateway_key_on">%1$s 的钥匙在</string>
+    <string name="settings_models_gateway_key_nowhere">没有机器持有这把钥匙</string>
+    <string name="settings_models_gateway_key_holder">%1$s · %2$s</string>
     <string name="settings_models_filter_placeholder">筛选模型…</string>
     <string name="settings_models_show_all">全选</string>
     <string name="settings_models_hide_all">全不选</string>
@@ -530,6 +532,11 @@
     <string name="settings_storage">存储空间</string>
     <string name="settings_storage_description">Hub SQLite 数据库的磁盘占用（数据库、预写日志、共享内存）。</string>
     <string name="settings_storage_chart_title">SQLite 文件</string>
+    <string name="settings_storage_pie_description">%1$s。%2$s</string>
+    <string name="settings_storage_pie_slice">%1$s %2$s</string>
+    <string name="settings_storage_pie_separator">、</string>
+    <string name="settings_storage_legend_selected">已选</string>
+    <string name="settings_storage_legend_not_selected">未选</string>
     <string name="settings_storage_chart_empty">暂无存储数据。</string>
     <string name="settings_storage_database">数据库</string>
     <string name="settings_storage_wal">预写日志</string>

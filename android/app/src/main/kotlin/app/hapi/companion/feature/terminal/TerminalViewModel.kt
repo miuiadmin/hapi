@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.terminal
 
+import app.hapi.companion.feature.files.SessionFollow
 import app.hapi.data.store.SessionDetailStore
 import app.hapi.protocol.wire.Session
 import java.util.UUID
@@ -161,6 +162,17 @@ class TerminalViewModel(
     /** True once the first terminal:output lands — gates clear-then-replay resets. */
     private var receivedOutput = false
 
+    private val followState = MutableStateFlow<String?>(null)
+
+    /**
+     * The newer session this terminal belongs to after the hub hands the
+     * conversation over (`metadata.supersededBySessionId`, appearing after the
+     * screen opened — see [SessionFollow]), or null. The navigation layer
+     * replaces the route; the terminal itself never navigates.
+     */
+    val followTarget: StateFlow<String?> = followState.asStateFlow()
+    private val sessionFollow = SessionFollow(sessionId)
+
     /** Web `connectOnceRef`: the first connect attempt has been made for this size. */
     private var connectStarted = false
 
@@ -196,7 +208,18 @@ class TerminalViewModel(
             }
         }
         scope.launch {
-            sessionStore.sessionDetail(sessionId).collect { detail -> onDetail(detail) }
+            sessionStore.sessionDetail(sessionId).collect { detail ->
+                // The conversation was handed to a newer id while this shell is
+                // open: the terminal follows it (only a supersession that
+                // arrived after the screen opened — see [SessionFollow]). A
+                // detail that has not loaded yet is no observation: the shell
+                // reads it from the hub, and one opened on an already-superseded
+                // session must not follow it when that answer lands.
+                if (detail != null) {
+                    sessionFollow.observe(detail.metadata?.supersededBySessionId)?.let { followState.value = it }
+                }
+                onDetail(detail)
+            }
         }
         // The chat screen below this route usually cached the detail already;
         // fetch only when nothing is cached (terminal opened cold).

@@ -442,7 +442,9 @@
     <string name="settings_models_gateway_context_1m">1M context ([1m])</string>
     <string name="settings_models_gateway_fast_model">Background fast model</string>
     <string name="settings_models_gateway_key_holders">Key holders</string>
-    <string name="settings_models_gateway_no_holders">No online machine holds a key</string>
+    <string name="settings_models_gateway_key_on">%1$s key is on</string>
+    <string name="settings_models_gateway_key_nowhere">No machine holds this key</string>
+    <string name="settings_models_gateway_key_holder">%1$s · %2$s</string>
     <string name="settings_models_filter_placeholder">Filter models…</string>
     <string name="settings_models_show_all">Show all</string>
     <string name="settings_models_hide_all">Hide all</string>
@@ -528,6 +530,11 @@
     <string name="settings_storage">Storage</string>
     <string name="settings_storage_description">Disk footprint of the hub\'s SQLite database (database, write-ahead log, shared memory).</string>
     <string name="settings_storage_chart_title">SQLite files</string>
+    <string name="settings_storage_pie_description">%1$s. %2$s</string>
+    <string name="settings_storage_pie_slice">%1$s %2$s</string>
+    <string name="settings_storage_pie_separator">", "</string>
+    <string name="settings_storage_legend_selected">Selected</string>
+    <string name="settings_storage_legend_not_selected">Not selected</string>
     <string name="settings_storage_chart_empty">No storage data reported.</string>
     <string name="settings_storage_database">Database</string>
     <string name="settings_storage_wal">Write-ahead log</string>

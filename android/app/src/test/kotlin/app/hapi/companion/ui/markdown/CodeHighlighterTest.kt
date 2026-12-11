@@ -37,11 +37,10 @@ class CodeHighlighterTest {
     @Test fun theLanguagesThisCannotColourStayPlain() {
         assertTrue(CodeHighlighter.knows("kotlin"))
         assertTrue(CodeHighlighter.knows("json"))
-        assertTrue(!CodeHighlighter.knows("yaml"))
-        assertTrue(!CodeHighlighter.knows("diff"))
+        assertTrue(!CodeHighlighter.knows("brainfuck"))
         assertTrue(!CodeHighlighter.knows(null))
-        assertEquals(emptyList(), CodeHighlighter.highlight("a: 1", "yaml", colors))
         assertEquals(emptyList(), CodeHighlighter.highlight("   ", "json", colors))
+        assertEquals(emptyList(), CodeHighlighter.highlight("a: 1", "brainfuck", colors))
     }
 
     @Test fun theCliOutputCardReadsAsOnTheWeb() {

@@ -102,6 +102,42 @@ fun modelCatalogChip(machine: ModelCatalogMachineStatus, model: ModelCatalogMode
 fun modelCatalogChips(machines: List<ModelCatalogMachineStatus>, model: ModelCatalogModel): List<ModelCatalogChip> =
     machines.map { machine -> modelCatalogChip(machine, model) }
 
+/**
+ * The agents whose key may sit on a machine for [source] (web
+ * `AGENTS.filter((agent) => source[agent] !== undefined)`): the card places the
+ * key of an agent the hub read the gateway for, and one line per agent — a
+ * gateway that both Claude Code and dsh use has two, even when both point at
+ * the same machines.
+ */
+fun modelCatalogKeyHolderAgents(source: ModelCatalogSourceView): List<String> =
+    listOfNotNull("claude".takeIf { source.claude != null }, "dsh".takeIf { source.dsh != null })
+
+/**
+ * The machines that hold a key of [sourceId] for [agent] (web `keyHoldersOf`),
+ * in the hub's machine order: `holds.claude` is the single gateway Claude Code
+ * is set to on that machine, `holds.dsh` every gateway dsh has a route to —
+ * so dsh's key of one gateway can sit on several machines and Claude's on one
+ * per machine. The two are never mixed: a machine that holds it for one agent
+ * says nothing about the other (P6w).
+ */
+fun modelCatalogKeyHolders(
+    machines: List<ModelCatalogMachineStatus>,
+    sourceId: String,
+    agent: String,
+): List<ModelCatalogMachineStatus> = machines.filter { machine ->
+    if (agent == "dsh") sourceId in machine.holds.dsh else machine.holds.claude == sourceId
+}
+
+/**
+ * Whether a key holder is there to answer: **online alone** — the hub read the
+ * machine and its runner is connected. Its relay is another question (that one
+ * decides whether a *call* can be relayed, not whether the key exists) and the
+ * holder line never mixes it in: a machine whose relay is down still holds the
+ * key, so the card says so and the model row's chip is where the relay shows
+ * up. P6w's rule for A.
+ */
+fun modelCatalogKeyHolderOnline(machine: ModelCatalogMachineStatus): Boolean = machine.online
+
 private fun statusOf(machine: ModelCatalogMachineStatus, agent: String): String =
     if (agent == "dsh") machine.dsh.status else machine.claude.status
 

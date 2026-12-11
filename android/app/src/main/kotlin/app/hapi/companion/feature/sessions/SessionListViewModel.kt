@@ -319,7 +319,11 @@ data class SessionListUiState(
     val statusFilter: SessionListStatus = SessionListStatus.All,
     /** Transient unread lens; the open session always stays listed. */
     val unreadOnly: Boolean = false,
-    /** Transient working lens (`thinking == true`); the open session always stays listed. */
+    /**
+     * Transient working lens (web #2002): a turn under way or a background task —
+     * [SessionBuckets.hasAgentForegroundWork], the running bucket's own predicate,
+     * never raw `thinking`. The open session always stays listed.
+     */
     val workingOnly: Boolean = false,
     /** Transient scratchlist lens (sessions that have scratchlist entries). */
     val scratchlistOnly: Boolean = false,
@@ -2012,11 +2016,14 @@ class SessionListViewModel(
         // never carry rows the lens is about to hide.
         if (lenses.scratchlistOnly && lenses.scratchlist.isPending) return emptyList()
         val scratchlistIds = lenses.scratchlist.ids
+        // The working lens narrows the REQUEST scope by the same predicate the list shows a row by
+        // ([SessionBuckets.hasAgentForegroundWork], web `filterWorkingSessionsOnly`): a request must not carry
+        // sessions the lens is about to hide — nor skip the ones it keeps (a turn under way, a background task).
         val visible = machineScoped.filter { summary ->
             summary.id == corpus.selectedSessionId || (
                 statusFilter.includes(summary) &&
                     (!unreadOnly || LastSeenStore.isUnread(summary, corpus.lastSeen)) &&
-                    (!lenses.workingOnly || summary.thinking) &&
+                    (!lenses.workingOnly || SessionBuckets.hasAgentForegroundWork(summary)) &&
                     (!lenses.scratchlistOnly || summary.id in scratchlistIds)
                 )
         }
@@ -2589,7 +2596,9 @@ class SessionListViewModel(
                 summary.id == selectedSessionId || (
                     statusFilter.includes(summary) &&
                         (!unreadOnly || LastSeenStore.isUnread(summary, lastSeen)) &&
-                        (!workingOnly || summary.thinking) &&
+                        // Display side of the working lens: the running bucket's own predicate, so the two cannot
+                        // disagree about what "working" means (web `filterWorkingSessionsOnly`).
+                        (!workingOnly || SessionBuckets.hasAgentForegroundWork(summary)) &&
                         (!scratchlistOnly || summary.id in scratchlistIds)
                     )
             }

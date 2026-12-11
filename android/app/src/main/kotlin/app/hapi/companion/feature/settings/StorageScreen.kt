@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -33,8 +34,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -195,14 +200,26 @@ internal fun StorageUsageCard(usage: SqliteStorageUsageResponse, modifier: Modif
                 StoragePath(usage.path, Modifier.padding(top = 12.dp))
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    val chartTitle = stringResource(R.string.settings_storage_chart_title)
+                    // The chart's one description (web `<title>` + `<desc>` on the
+                    // `role="img"` svg): what it is, then every slice by name and
+                    // share. The donut and the readout in its middle are one node
+                    // under it, so a reader hears the picture once instead of the
+                    // same three figures again from the middle (P6w).
+                    val chartDescription = storagePieDescription(chartTitle, slices)
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        StoragePie(slices, active, Modifier.size(220.dp))
+                        StoragePie(slices, active, chartDescription, Modifier.size(220.dp))
                     }
                     // `w-full max-w-xs`: 320px at most, under the middle of the donut.
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
                         Column(Modifier.width(320.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            slices.forEach { slice ->
-                                StorageLegendRow(slice = slice, active = slice.key == active.key, onSelect = { picked = slice.key })
+                            // One collection of one-of-N choices, as the web's
+                            // `role="listbox"` is: a row reads "n of m" and its state
+                            // is the page's own word for it (P6w).
+                            Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                slices.forEach { slice ->
+                                    StorageLegendRow(slice = slice, active = slice.key == active.key, onSelect = { picked = slice.key })
+                                }
                             }
                             // `mt-1 border-t … pt-2`: a hairline 4px below the legend, the figures 8px below it.
                             HorizontalDivider(thickness = 1.dp, color = MaterialTheme.hapiTokens.divider)
@@ -220,6 +237,29 @@ internal fun StorageUsageCard(usage: SqliteStorageUsageResponse, modifier: Modif
     }
 }
 
+/**
+ * The donut as one sentence: what the chart is, then every slice by the page's
+ * name for it and its share (web `StorageUsagePie`'s `<title>` + `<desc>`,
+ * "SQLite files. Database 74%, Write-ahead log 20%, Shared memory 6%").
+ *
+ * The shares are the ones the legend shows ([StorageMath.formatPercent]), so a
+ * reader who hears the picture first and then walks the legend hears the same
+ * numbers, in the same words. Composable because every part of it is a string
+ * of this app's — nothing here is formatted by hand.
+ */
+@Composable
+private fun storagePieDescription(title: String, slices: List<StorageMath.Slice>): String {
+    val separator = stringResource(R.string.settings_storage_pie_separator)
+    val parts = slices.map { slice ->
+        stringResource(
+            R.string.settings_storage_pie_slice,
+            stringResource(sliceLabelRes(slice.key)),
+            StorageMath.formatPercent(slice.percent),
+        )
+    }
+    return stringResource(R.string.settings_storage_pie_description, title, parts.joinToString(separator))
+}
+
 /** `tabular-nums`: figures of equal width, so the columns line up. */
 private val TabularNumbers = TextStyle(fontFeatureSettings = "tnum")
 
@@ -229,12 +269,18 @@ private fun StorageLegendRow(slice: StorageMath.Slice, active: Boolean, onSelect
     val tokens = MaterialTheme.hapiTokens
     val color = if (active) tokens.fg else MaterialTheme.hapi.hint
     val text = MaterialTheme.typography.bodyMedium
+    // The row's state, in the page's words (the web's `aria-selected`): a reader
+    // hears whether this is the slice the donut's middle describes.
+    val stateDescription = stringResource(
+        if (active) R.string.settings_storage_legend_selected else R.string.settings_storage_legend_not_selected,
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(if (active) tokens.secondaryBg else Color.Transparent)
             .selectable(selected = active, onClick = onSelect)
+            .semantics { this.stateDescription = stateDescription }
             .padding(8.dp)
             .testTag("storage-legend-${slice.key.name.lowercase()}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -338,15 +384,26 @@ private fun sliceLabelRes(key: StorageMath.SliceKey): Int = when (key) {
  * strength (the others are 82%). Angles come from [StorageMath.slices].
  */
 @Composable
-private fun StoragePie(slices: List<StorageMath.Slice>, active: StorageMath.Slice, modifier: Modifier = Modifier) {
+private fun StoragePie(
+    slices: List<StorageMath.Slice>,
+    active: StorageMath.Slice,
+    /**
+     * What the chart says to a reader (web `aria-labelledby` + `aria-desc`
+     * on the `role="img"` svg): the title and every slice by name and share.
+     * The picture is **one** node — the arcs carry nothing, and the readout in
+     * the middle is hidden — so it is read exactly once (P6w).
+     */
+    description: String,
+    modifier: Modifier = Modifier,
+) {
     val colors = mapOf(
         StorageMath.SliceKey.DATABASE to sliceColor(StorageMath.SliceKey.DATABASE),
         StorageMath.SliceKey.WAL to sliceColor(StorageMath.SliceKey.WAL),
         StorageMath.SliceKey.SHM to sliceColor(StorageMath.SliceKey.SHM),
     )
     val centerLabel = stringResource(sliceLabelRes(active.key))
-    Box(modifier) {
-        Canvas(Modifier.fillMaxSize().testTag("storage-pie")) {
+    Box(modifier.testTag("storage-pie").semantics(mergeDescendants = true) { contentDescription = description }) {
+        Canvas(Modifier.fillMaxSize()) {
             val center = Offset(size.width / 2f, size.height / 2f)
             val inner = 58.dp.toPx()
             slices.forEach { slice ->
@@ -374,9 +431,13 @@ private fun StoragePie(slices: List<StorageMath.Slice>, active: StorageMath.Slic
                 }
             }
         }
-        // `CenterReadout`: what the chosen slice is, how big, what share.
+        // `CenterReadout`: what the chosen slice is, how big, what share. Spoken
+        // once, by the chart's own description above it — never twice (P6w).
         Column(
-            modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .clearAndSetSemantics {}
+                .padding(horizontal = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {

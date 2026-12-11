@@ -729,6 +729,37 @@ private fun OwnRouteCard(route: ModelCatalogGroupView, machine: ModelCatalogMach
 }
 
 /**
+ * One machine that holds a gateway's key, under the line of the agent whose key
+ * it is (web `SourceKeyHolders`' holder span): its name, then whether it is
+ * online — the machine row's own `Online` / `Offline`, and nothing about its
+ * relay (P6w: the key is there whether or not a call could be relayed right
+ * now). Green when it is online, the hint colour when it is away.
+ */
+@Composable
+private fun KeyHolderChip(machine: ModelCatalogMachineStatus) {
+    val tokens = MaterialTheme.hapiTokens
+    val online = modelCatalogKeyHolderOnline(machine)
+    val words = stringResource(
+        R.string.settings_models_gateway_key_holder,
+        machine.name,
+        stringResource(modelCatalogKeyHolderStateRes(machine)),
+    )
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (online) tokens.badgeSuccessBg else tokens.subtleBg,
+        border = BorderStroke(1.dp, tokens.border),
+        modifier = Modifier.testTag("key-holder-${machine.machineId}"),
+    ) {
+        Text(
+            text = words,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (online) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+/**
  * One gateway's card (web `ModelCatalogList` `renderCard`): a heading that folds
  * it — the gateway's name, what its machine uses it for, and how many of its
  * models are ticked of how many there are — over the body that was always
@@ -766,9 +797,14 @@ private fun CatalogGatewayCard(
     chipsOf: (ModelCatalogModel) -> List<ModelCatalogChip> = { emptyList() },
 ) {
     val tokens = MaterialTheme.hapiTokens
-    val holders = remember(machines, source.id) {
-        machines.filter { it.holds.claude == source.id || source.id in it.holds.dsh }
+    // One line per agent whose key this gateway can be (P6w): Claude Code's key
+    // is one per machine, dsh's several — so the two are read, and listed, apart.
+    val holderAgents = remember(source) { modelCatalogKeyHolderAgents(source) }
+    val holdersByAgent = remember(machines, source.id, holderAgents) {
+        holderAgents.associateWith { agent -> modelCatalogKeyHolders(machines, source.id, agent) }
     }
+    val keyHoldersLabel = stringResource(R.string.settings_models_gateway_key_holders)
+    val keyNowhere = stringResource(R.string.settings_models_gateway_key_nowhere)
     val shownCount = allModels.count { it.shownInPicker }
     // The fold's own words, for the heading's screen-reader label.
     val foldLabel = stringResource(if (folded) R.string.settings_models_fold_expand else R.string.settings_models_fold_collapse)
@@ -844,26 +880,49 @@ private fun CatalogGatewayCard(
                         )
                     }
 
-                    // Key holders
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(stringResource(R.string.settings_models_gateway_key_holders), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = MaterialTheme.hapi.hint)
-                        if (holders.isEmpty()) {
-                            Text(stringResource(R.string.settings_models_gateway_no_holders), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
-                        } else {
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                holders.forEach { m ->
-                                    val ok = m.online && m.relayConnected
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = if (ok) tokens.badgeSuccessBg else tokens.subtleBg,
-                                        border = BorderStroke(1.dp, tokens.border),
-                                    ) {
+                    // Key holders — one line per agent (web `SourceKeyHolders`):
+                    // whose key it is, then the machines that hold it, each read
+                    // online or away. A line nobody holds is said to be empty
+                    // rather than left out, so "no machine has dsh's key here"
+                    // is visible before a model is ticked.
+                    if (holderAgents.isEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(keyHoldersLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = MaterialTheme.hapi.hint)
+                            Text(keyNowhere, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier.semantics { contentDescription = keyHoldersLabel },
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            holderAgents.forEach { agent ->
+                                val holders = holdersByAgent[agent].orEmpty()
+                                // One line per agent; its holders wrap under it when a machine is thin.
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth().testTag("key-holders-$agent"),
+                                    itemVerticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.settings_models_gateway_key_on,
+                                            stringResource(modelCatalogAgentLabelRes(agent)),
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.hapi.hint,
+                                    )
+                                    if (holders.isEmpty()) {
                                         Text(
-                                            text = if (ok) "${m.name} ✓" else m.name,
+                                            text = keyNowhere,
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = if (ok) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                            color = MaterialTheme.hapi.hint,
                                         )
+                                    } else {
+                                        holders.forEach { machine ->
+                                            KeyHolderChip(machine)
+                                        }
                                     }
                                 }
                             }

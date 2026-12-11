@@ -2,7 +2,9 @@ package app.hapi.companion.feature.settings
 
 import app.hapi.data.api.isSessionRestartOwnerOnly
 import app.hapi.data.api.isSessionRestartPollFatal
+import app.hapi.data.api.isSessionRestartRunNotFound
 import app.hapi.data.api.isSessionRestartRunNotRunning
+import app.hapi.data.api.sessionRestartExpiredRun
 import app.hapi.data.api.sessionRestartRunInProgressId
 import app.hapi.protocol.wire.SessionRestartAllRequest
 import app.hapi.protocol.wire.SessionRestartCancelResponse
@@ -612,6 +614,28 @@ class RestartSessionsMachine(
                 } catch (cancellation: CancellationException) {
                     throw cancellation
                 } catch (thrown: Exception) {
+                    // A run the hub dropped but remembers the end of (`410 run_expired`): the answer is the run, not a
+                    // failure — it says how it ended and what came of every session, and asking again would get the same
+                    // tombstone (web `useSessionRestartAll`'s `expiredSessionRestartRun` branch, 2026-12-11 audit R2-01).
+                    // A `410` without that run in its body is not this answer and falls through to the failure path.
+                    val expired = sessionRestartExpiredRun(thrown)
+                    if (expired != null) {
+                        mutableState.value = mutableState.value.copy(
+                            run = expired,
+                            stage = restartStageOf(expired),
+                            error = null,
+                            refusal = null,
+                            // The failed rows of that run are the sessions a retry names, under the same window rule.
+                            retryAtMillis = restartRetryAtMillis(null, expired, nowMs()),
+                        )
+                        return@launch
+                    }
+                    // A run id this hub never heard of (`404 run_not_found`: a page from before a hub restart, a stray
+                    // id): asking again asks the same, so the page says so once instead of spending its retries on it.
+                    if (isSessionRestartRunNotFound(thrown)) {
+                        mutableState.value = mutableState.value.copy(error = RestartFailure.WATCH, refusal = restartRefusal(thrown))
+                        return@launch
+                    }
                     // Signed out (401) or the hub cannot say what it is running (503): asking again asks the same.
                     if (isSessionRestartPollFatal(thrown)) {
                         mutableState.value = mutableState.value.copy(error = RestartFailure.WATCH, refusal = restartRefusal(thrown))

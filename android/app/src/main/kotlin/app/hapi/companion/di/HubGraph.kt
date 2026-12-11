@@ -1,6 +1,7 @@
 package app.hapi.companion.di
 
 import android.content.Context
+import android.os.Build
 import app.hapi.companion.feature.chat.composer.AttachmentDrafts
 import app.hapi.companion.feature.chat.composer.ChatDrafts
 import app.hapi.companion.feature.chat.composer.RecentSkills
@@ -56,6 +57,9 @@ import app.hapi.protocol.wire.TelemetryDeviceWire
 import app.hapi.protocol.wire.TelemetryLevel
 import app.hapi.protocol.wire.UpdateFeaturesRequest
 import coil.ImageLoader
+import coil.decode.Decoder
+import coil.decode.GifDecoder
+import coil.decode.ImageDecoderDecoder
 import coil.decode.SvgDecoder
 import java.io.Closeable
 import java.io.File
@@ -567,10 +571,15 @@ class HubGraph(
      * URL) through the authed image client: JWT interceptor + silent 401
      * re-auth + the per-hub 256 MB disk cache (images are immutable + ETagged).
      * `SvgDecoder` rides along so SVG documents (generated images, image-mime
-     * scratchlist attachments) render like the web's `<img>` treatment.
+     * scratchlist attachments) render like the web's `<img>` treatment, and
+     * [AnimatedImages] adds the animated-image decoder (GIF, animated WebP,
+     * P6w) so a `<img>`-matching animation animates here too.
      */
     val imageLoader: ImageLoader = ImageLoader.Builder(context)
-        .components { add(SvgDecoder.Factory()) }
+        .components {
+            add(SvgDecoder.Factory())
+            add(AnimatedImages.decoderFactory())
+        }
         .okHttpClient(session.imageClient)
         .build()
 
@@ -676,4 +685,38 @@ class SessionTokenProvider(
         }
         return session.ensureFreshToken()
     }
+}
+
+/**
+ * Animated images on the app's two Coil loaders (P6w): the hub's
+ * [HubGraph.imageLoader] and the files viewer's local one
+ * (`FileMarkdownPreview`), so a GIF or an animated WebP animates wherever the
+ * web's `<img>` would animate it — a markdown image in a thread, a generated
+ * image, a scratchlist attachment, a picture the files viewer opens.
+ *
+ * Which decoder: `ImageDecoderDecoder` (Coil 2's `AnimatedImageDecoder`) from
+ * API 28, where `ImageDecoder` animates GIF, animated WebP and — from API 30 —
+ * animated HEIF too; `GifDecoder` (the deprecated `Movie`) under it, which is
+ * the only animation API a 26/27 phone has. Animated WebP cannot animate there:
+ * it decodes as its first frame, which is what those phones did before.
+ *
+ * Nothing here decodes anything by itself, and no format is forced: Coil asks
+ * the decoders it has and falls back to BitmapFactory for the rest, so a still
+ * image loads exactly as it did.
+ */
+internal object AnimatedImages {
+
+    /** `P`: the release `android.graphics.ImageDecoder` arrived in. */
+    const val IMAGE_DECODER_API: Int = Build.VERSION_CODES.P
+
+    /** Whether [sdkInt] can animate through `ImageDecoder` (28 and up). */
+    fun usesImageDecoder(sdkInt: Int): Boolean = sdkInt >= IMAGE_DECODER_API
+
+    /**
+     * The decoder both loaders register for [sdkInt] (the running one by
+     * default): one factory, the platform's animated decoder where it exists
+     * and the `Movie`-based GIF decoder below it.
+     */
+    fun decoderFactory(sdkInt: Int = Build.VERSION.SDK_INT): Decoder.Factory =
+        if (usesImageDecoder(sdkInt)) ImageDecoderDecoder.Factory() else GifDecoder.Factory()
 }

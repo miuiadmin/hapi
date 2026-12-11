@@ -420,7 +420,9 @@
     <string name="settings_models_gateway_context_1m">1M コンテキスト ([1m])</string>
     <string name="settings_models_gateway_fast_model">バックグラウンド高速モデル</string>
     <string name="settings_models_gateway_key_holders">キー保持マシン</string>
-    <string name="settings_models_gateway_no_holders">オンラインでキーを持つマシンはありません</string>
+    <string name="settings_models_gateway_key_on">%1$s のキーを持つマシン</string>
+    <string name="settings_models_gateway_key_nowhere">このキーを持つマシンはありません</string>
+    <string name="settings_models_gateway_key_holder">%1$s · %2$s</string>
     <string name="settings_models_filter_placeholder">モデルを絞り込む…</string>
     <string name="settings_models_show_all">すべて表示</string>
     <string name="settings_models_hide_all">すべて隠す</string>
@@ -506,6 +508,11 @@
     <string name="settings_storage">ストレージ</string>
     <string name="settings_storage_description">Hub の SQLite データベースのディスク使用量（データベース、先行書き込みログ、共有メモリ）。</string>
     <string name="settings_storage_chart_title">SQLite ファイル</string>
+    <string name="settings_storage_pie_description">%1$s。%2$s</string>
+    <string name="settings_storage_pie_slice">%1$s %2$s</string>
+    <string name="settings_storage_pie_separator">、</string>
+    <string name="settings_storage_legend_selected">選択中</string>
+    <string name="settings_storage_legend_not_selected">未選択</string>
     <string name="settings_storage_chart_empty">ストレージのデータが報告されていません。</string>
     <string name="settings_storage_database">データベース</string>
     <string name="settings_storage_wal">先行書き込みログ</string>

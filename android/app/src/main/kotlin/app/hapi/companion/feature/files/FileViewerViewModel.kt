@@ -5,16 +5,19 @@ import app.hapi.protocol.git.UnifiedDiffParser
 import app.hapi.protocol.markdown.MarkdownFileAssets
 import app.hapi.protocol.wire.DirectoryEntry
 import app.hapi.protocol.wire.FileReadResponse
+import app.hapi.protocol.wire.SessionSummary
 import java.util.Base64
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -129,9 +132,27 @@ class FileViewerViewModel(
      * targets inert (fail closed), like the web without workspace metadata.
      */
     private val workspacePath: String? = null,
+    /**
+     * Session summaries, read for one thing: `metadata.supersededBySessionId`.
+     * A file lives in a session's workspace, and the hub can hand that
+     * conversation to a newer id while the file is open — the viewer then moves
+     * with it ([SessionFollow], the files page's rule). Empty (JVM tests, a
+     * preview) means the page simply never follows.
+     */
+    private val sessions: Flow<List<SessionSummary>> = emptyFlow(),
     /** CPU-bound parsing/decoding dispatcher (`UnifiedDiffParser`, Base64, UTF-8, binary scan). */
     private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
+    private val followState = MutableStateFlow<String?>(null)
+
+    /**
+     * The newer session this file is read through after the hub hands the
+     * conversation over, or null. The navigation layer replaces the route; the
+     * viewer itself never navigates.
+     */
+    val followTarget: StateFlow<String?> = followState.asStateFlow()
+    private val sessionFollow = SessionFollow(sessionId)
+
     private val stateFlow = MutableStateFlow(
         FileViewerUiState(
             path = path,
@@ -220,6 +241,15 @@ class FileViewerViewModel(
             // DataStore collection instead of stacking two.
             boundPreviewChoice.collectLatest { choice ->
                 choice?.source?.collect { source -> applyStoredPreviewChoice(source) }
+            }
+        }
+        scope.launch {
+            sessions.collect { summaries ->
+                // The hub handed this file's conversation to a newer id: the
+                // viewer moves with it (see [SessionFollow]). A session already
+                // superseded before the file opened stays where it is.
+                val summary = summaries.firstOrNull { it.id == sessionId } ?: return@collect
+                sessionFollow.observe(summary.metadata?.supersededBySessionId)?.let { followState.value = it }
             }
         }
     }

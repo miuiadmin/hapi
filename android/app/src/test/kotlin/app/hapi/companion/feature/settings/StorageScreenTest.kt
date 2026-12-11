@@ -5,8 +5,14 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertContentDescriptionEquals
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -90,5 +96,60 @@ class StorageScreenTest {
         compose.onNodeWithText("hapi.run").assertExists()
         compose.onNodeWithTag("settings-about-website").performClick()
         compose.runOnIdle { assertEquals("https://hapi.run", target) }
+    }
+
+    // ------------------------------------------- the chart's a11y (P6w C) --
+
+    /** 8 bytes: 5 + 2 + 1 — `62.5%`, `25%`, `12.5%`. */
+    private val eightBytes = SqliteStorageUsageResponse("/db.sqlite", 5L, 2L, 1L, 8L)
+
+    private fun showChart() {
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                StorageUsageCard(eightBytes)
+            }
+        }
+    }
+
+    @Test
+    fun `the donut says what it is and every slice once`() {
+        showChart()
+        // One node: the title, then each slice by name and share (web `<title>` + `<desc>`).
+        compose.onNodeWithTag("storage-pie").assertContentDescriptionEquals(
+            "SQLite files. Database 62.5%, Write-ahead log 25%, Shared memory 12.5%",
+        )
+    }
+
+    @Test
+    fun `the readout in the middle is not read a second time`() {
+        showChart()
+        // The middle used to be three texts of its own, so a reader walking the card
+        // heard the chosen slice's name, size and share twice — once in the picture,
+        // once under it. Now the picture is a description only (no text of its own),
+        // and the share is said exactly once, by the legend row.
+        compose.onNodeWithTag("storage-pie")
+            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Text))
+        compose.onAllNodesWithText("62.5%").assertCountEquals(1)
+        compose.onNodeWithTag("storage-share-database", useUnmergedTree = true).assertExists()
+    }
+
+    @Test
+    fun `the legend is one group of choices and says which one is chosen`() {
+        showChart()
+        val state = SemanticsProperties.StateDescription
+        compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.SelectableGroup), useUnmergedTree = true)
+            .assertCountEquals(1)
+        compose.onNodeWithTag("storage-legend-database")
+            .assert(SemanticsMatcher.expectValue(state, "Selected"))
+        compose.onNodeWithTag("storage-legend-wal")
+            .assert(SemanticsMatcher.expectValue(state, "Not selected"))
+        // Picking another row moves the state with the choice.
+        compose.onNodeWithTag("storage-legend-wal").performClick()
+        compose.onNodeWithTag("storage-legend-wal").assert(SemanticsMatcher.expectValue(state, "Selected"))
+        compose.onNodeWithTag("storage-legend-database").assert(SemanticsMatcher.expectValue(state, "Not selected"))
+        // The chart's description is the whole picture, not the chosen slice.
+        compose.onNodeWithTag("storage-pie").assertContentDescriptionEquals(
+            "SQLite files. Database 62.5%, Write-ahead log 25%, Shared memory 12.5%",
+        )
     }
 }

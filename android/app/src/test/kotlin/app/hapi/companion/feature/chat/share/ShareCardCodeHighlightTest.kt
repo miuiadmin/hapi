@@ -121,11 +121,13 @@ class ShareCardCodeHighlightTest {
         val plain = layoutOf(text("```\nplain fence\n```")).codeBlocks.single()
         assertTrue(plain.lineSpans.flatten().isEmpty(), "no language, no colour")
 
-        val yaml = layoutOf(text("```yaml\nkey: value\n```")).codeBlocks.single()
-        assertTrue(yaml.lineSpans.flatten().isEmpty(), "the highlighter does not know yaml")
-        // Both still get their gutter: the numbers are geometry, not colour.
+        // A language the highlighter does not know stays plain on the card too (P6w made
+        // YAML one it does know — `CodeHighlighterP6wTest` pins the nine that joined).
+        val unknown = layoutOf(text("```mermaid\ngraph TD; A-->B\n```")).codeBlocks.single()
+        assertTrue(unknown.lineSpans.flatten().isEmpty(), "the highlighter does not know mermaid")
+        // All still get their gutter: the numbers are geometry, not colour.
         assertTrue(plain.gutterWidth > 0f)
-        assertTrue(yaml.gutterWidth > 0f)
+        assertTrue(unknown.gutterWidth > 0f)
     }
 
     // ------------------------------------------------------------- gutter --

@@ -191,6 +191,24 @@ object SessionListFilters {
     }
 
     /**
+     * "Working only" lens (web `filterWorkingSessionsOnly`, #2002): keep the
+     * sessions whose agent is mid-turn or driving a background task — the same
+     * predicate the in-progress "working" bucket floats by
+     * ([SessionBuckets.hasAgentForegroundWork]), not raw `thinking`. Reading the
+     * raw flag kept a session that is waiting on the operator (a permission ask
+     * sets `thinking` with `pendingRequestsCount > 0`) in a lens called
+     * "working", and hid an active one that is only driving a background task.
+     * The open session stays visible, like every other transient lens: changing
+     * the lens never removes the conversation on screen.
+     */
+    fun filterWorkingSessionsOnly(
+        sessions: List<SessionSummary>,
+        selectedSessionId: String?,
+    ): List<SessionSummary> = sessions.filter { session ->
+        session.id == selectedSessionId || SessionBuckets.hasAgentForegroundWork(session)
+    }
+
+    /**
      * Transient unread lens (`filterUnreadSessionsOnly`): hide sessions the
      * operator has already seen. The open session stays visible. Not "needs
      * attention" — just unread. Plain watermark comparison, exactly like the

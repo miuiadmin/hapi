@@ -53,6 +53,28 @@ internal fun modelCatalogChipReasonRes(reasonCode: String?): Int = when (reasonC
 internal const val MACHINE_HANDLERS_NOT_REGISTERED: String = "handlers-not-registered"
 
 /**
+ * The name of an agent as the page calls it — `Claude Code`, `DSH` — for the
+ * key-holder line that says whose key it is (`AGENT_LABEL_KEY` on the web).
+ */
+@StringRes
+internal fun modelCatalogAgentLabelRes(agent: String): Int =
+    if (agent == "dsh") R.string.settings_models_flavor_dsh else R.string.settings_models_flavor_claude
+
+/**
+ * Whether a key holder is online or away, in the page's words (P6w): the
+ * machine row's own `Online` / `Offline`, decided by [modelCatalogKeyHolderOnline]
+ * — the hub's `online` flag and nothing else, so a machine whose relay is down
+ * still reads online here, as the web's holder dot does.
+ */
+@StringRes
+internal fun modelCatalogKeyHolderStateRes(machine: ModelCatalogMachineStatus): Int =
+    if (modelCatalogKeyHolderOnline(machine)) {
+        R.string.settings_models_machine_online
+    } else {
+        R.string.settings_models_machine_offline
+    }
+
+/**
  * When any of a machine's gateways was last tried from it, as the hub's status
  * has it (-1 when none was): a note that a machine's runner is "not back yet" is
  * true against this, and goes once the status shows a later moment (web

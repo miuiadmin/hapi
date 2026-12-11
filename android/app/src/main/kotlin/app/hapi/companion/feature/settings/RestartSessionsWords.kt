@@ -108,6 +108,9 @@ internal val RESTART_ERROR_WORDS: Map<String, Int> = linkedMapOf(
     "restart_disabled" to R.string.restart_error_restart_disabled,
     "run_in_progress" to R.string.restart_error_run_in_progress,
     "run_not_found" to R.string.restart_error_run_not_found,
+    // The tombstone a run leaves when the hub drops it: the run ended, and its results are all that is left
+    // (`410 run_expired`, 2026-12-11 audit R2-01 — the page used to read it as a failure it should retry).
+    "run_expired" to R.string.restart_error_run_expired,
     "run_not_running" to R.string.restart_error_run_not_running,
     "body_too_large" to R.string.restart_error_body_too_large,
     "invalid_permission_mode" to R.string.restart_error_invalid_permission_mode,
@@ -125,8 +128,12 @@ internal val RESTART_ERROR_STATUS: Map<Int, Int> = linkedMapOf(
     400 to R.string.restart_error_bad_request,
     401 to R.string.restart_error_unauthorized,
     403 to R.string.restart_error_namespace_forbidden,
-    404 to R.string.restart_error_session_not_found,
+    // A `404` from the restart endpoints is a *run* this hub does not have (a hub restart, an aged-out run, a stray
+    // id) — web `restartErrorText`'s `byStatus`. A session the hub cannot find says so with its own code
+    // (`session_not_found`), which the code table above answers first.
+    404 to R.string.restart_error_run_not_found,
     409 to R.string.restart_error_run_in_progress,
+    410 to R.string.restart_error_run_expired,
     429 to R.string.restart_error_restart_too_soon,
     500 to R.string.restart_error_server,
     502 to R.string.restart_error_server,

@@ -524,6 +524,29 @@ fun HapiNavigation() {
     // its browser: back then leaves the column for the chat
     // (`widePanelBackFrom`), because the reader never visited a browser.
     var widePanelFromChat by rememberSaveable { mutableStateOf(false) }
+    // The one place a page moves to a newer session id: the chat reports a
+    // supersession through its events, and the pages that hang off the session —
+    // the files browser, the file viewer, the terminal — through their own view
+    // models (`SessionFollow`, reading `metadata.supersededBySessionId`). One
+    // move, one navigation: those pages are composed together while a push
+    // animates (and the wide workspace keeps the chat under the files column), so
+    // the second report of the same transition is dropped rather than jumping
+    // twice (web `SessionDetailRoute`: one `navigate(replace: true)` per observed
+    // transition).
+    val followedSessions = remember { SupersededSessionFollow() }
+    fun followSupersededSession(source: HubGraph, fromSessionId: String, toSessionId: String) {
+        if (fromSessionId == toSessionId) return
+        if (graph.hubRegistry.activeHubUrl != source.hubUrl || graph.activeHubGraph.value !== source) return
+        // This id has already been handed over once; a page being popped (or its
+        // sibling still on screen) must not push a second conversation.
+        if (!followedSessions.claim(fromSessionId, toSessionId)) return
+        // The wide workspace's files column, and the file open inside it, belong
+        // to the session they were opened for: they move with it instead of
+        // closing (the web keeps its panel `<aside>` on the same route).
+        if (wideFilesSessionId == fromSessionId) wideFilesSessionId = toSessionId
+        widePreview?.takeIf { it.sessionId == fromSessionId }?.let { widePreview = it.copy(sessionId = toSessionId) }
+        navController.replaceSessionPagesWithChat(source.hubUrl, toSessionId)
+    }
     // The wide workspace's rails, dragged (web `useSidebarResize`: 280–600 for the
     // session rail, 320–900 for the files panel). The width lives here, above the
     // layout, so a window resize does not lose it, and is written to DataStore
@@ -1032,10 +1055,10 @@ fun HapiNavigation() {
                     onBack = closeChat,
                     onNavigateToSession = { supersededId ->
                         // Resume/reopen handed the conversation to a different id:
-                        // replace this chat entry with the superseding session.
-                        openChatFromHub(hubGraph, supersededId) {
-                            popUpTo(Routes.CHAT) { inclusive = true }
-                        }
+                        // replace this chat entry with the superseding session —
+                        // through the one gate, so a files/terminal page that
+                        // reports the same transition cannot jump a second time.
+                        followSupersededSession(hubGraph, sessionId, supersededId)
                     },
                     dictation = holder.dictation,
                     voiceAssistant = holder.voiceAssistant,
@@ -1154,6 +1177,13 @@ fun HapiNavigation() {
                     },
                 )
             }
+            // The hub handed this conversation to a newer id while the shell is
+            // open: this route leaves for it (web `SessionDetailRoute`'s replace,
+            // old chat included). Reported once, by the view model.
+            val terminalFollow by holder.viewModel.followTarget.collectAsState()
+            LaunchedEffect(terminalFollow) {
+                terminalFollow?.let { followSupersededSession(hubGraph, sessionId, it) }
+            }
             TerminalScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
@@ -1255,6 +1285,13 @@ fun HapiNavigation() {
             } else {
                 null
             }
+            // Same rule as the terminal's: a conversation handed to a newer id
+            // takes this page (and the chat under it) to that id instead of
+            // leaving the reader on a session the hub has replaced.
+            val filesFollow by holder.viewModel.followTarget.collectAsState()
+            LaunchedEffect(filesFollow) {
+                filesFollow?.let { followSupersededSession(hubGraph, sessionId, it) }
+            }
             FilesScreen(
                 viewModel = holder.viewModel,
                 header = header,
@@ -1344,6 +1381,13 @@ fun HapiNavigation() {
                     )
                 },
             )
+            // A file is read through its session's workspace: when the hub hands
+            // that conversation to a newer id, the viewer follows it like the
+            // files page does, whole route replaced.
+            val viewerFollow by holder.viewModel.followTarget.collectAsState()
+            LaunchedEffect(viewerFollow) {
+                viewerFollow?.let { followSupersededSession(hubGraph, sessionId, it) }
+            }
             FileViewerScreen(
                 viewModel = holder.viewModel,
                 onBack = { navController.popBackStack() },
@@ -2119,6 +2163,50 @@ internal fun NavBackStackEntry.chatOpenTarget(): ChatOpenTarget? = arguments?.le
     ChatOpenTarget(it.getString("messageId"), it.getString("messageQuery"), it.getString("pendingRequestId")).normalized()
 }
 
+/**
+ * Which supersession moves a page, once each: the chat and the page hanging off
+ * it can both report the same transition (a push animates with both composed,
+ * and the wide workspace draws the chat under the files column), and a page that
+ * is being popped may still collect one event.
+ *
+ * Any page of the replaced session says it; the first claim is the move, the rest
+ * are the same move. Keyed by the id being left, so a conversation that is
+ * replaced twice (A → B → C) is still followed twice (web `SessionDetailRoute`:
+ * one `navigate(replace: true)` per observed transition).
+ */
+internal class SupersededSessionFollow {
+    private val claimed = mutableSetOf<String>()
+
+    /** True the first time [fromSessionId] is reported as handed to [toSessionId]. */
+    fun claim(fromSessionId: String, toSessionId: String): Boolean {
+        if (fromSessionId == toSessionId) return false
+        return claimed.add(fromSessionId)
+    }
+}
+
+/**
+ * Replace the pages that hang off a session — its chat, and the files browser /
+ * file viewer / terminal pushed above it — with the conversation the hub handed
+ * that session to.
+ *
+ * This is one route replacement, not an id edit: the new chat takes the old
+ * chat's place and everything of the replaced session goes with it, so back from
+ * the new conversation lands where the old chat would have landed (web
+ * `SessionDetailRoute`: `navigate(to: '/sessions/$id', replace: true)`). A stack
+ * that reaches such a page without a chat under it (a restored or shared link
+ * straight to `…/files`) has only that page to take out.
+ */
+internal fun NavHostController.replaceSessionPagesWithChat(hubUrl: String, sessionId: String) {
+    val chatBelow = runCatching { getBackStackEntry(Routes.CHAT) }.getOrNull()
+    val pageRoute = currentDestination?.route
+    navigateHubChat(hubUrl, sessionId) {
+        when {
+            chatBelow != null -> popUpTo(Routes.CHAT) { inclusive = true }
+            pageRoute != null && pageRoute != Routes.CHAT -> popUpTo(pageRoute) { inclusive = true }
+        }
+    }
+}
+
 internal fun NavHostController.navigateHubChat(
     hubUrl: String,
     sessionId: String,
@@ -2429,6 +2517,9 @@ private class FileViewerViewModelHolder(
         scope = scope,
         strings = strings,
         workspacePath = workspacePath,
+        // Only for `metadata.supersededBySessionId`: a file follows the session
+        // whose workspace it is read from (P6w).
+        sessions = hubGraph.sessionStore.sessions,
     )
 
     override fun onCleared() {

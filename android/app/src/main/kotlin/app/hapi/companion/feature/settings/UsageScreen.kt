@@ -2,7 +2,6 @@ package app.hapi.companion.feature.settings
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
@@ -26,7 +27,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -102,6 +102,13 @@ fun UsageScreen(
  * (`inline-flex overflow-hidden rounded-lg border`), hairlines between the
  * options, each `px-3 py-2 text-sm font-medium`; the chosen one takes the
  * subtle background and the link color.
+ *
+ * TalkBack: the group is one [selectableGroup] named after the range label, its
+ * options radio buttons (P6w) — so a reader hears "chosen, n of 3" instead of a
+ * row of unrelated buttons. The keyboard walks it the way the web's
+ * `useRovingRadioGroup` does: arrows move the selection one option on (wrapping
+ * at the ends), Home and End jump to the ends, and the focus follows the
+ * selection so the next key lands where the eye already is.
  */
 @Composable
 internal fun UsageRangeControl(selected: UsageRange, onSelect: (UsageRange) -> Unit) {
@@ -109,13 +116,15 @@ internal fun UsageRangeControl(selected: UsageRange, onSelect: (UsageRange) -> U
     val options = UsageRange.entries
     val label = stringResource(R.string.settings_usage_range_label)
     val shape = RoundedCornerShape(8.dp)
+    val focusRequesters = rememberSettingsRovingFocus(options.size)
     Row(
         modifier = Modifier
             .clip(shape)
             .background(tokens.bg)
             .semantics { contentDescription = label }
             .border(1.dp, tokens.border, shape)
-            .padding(1.dp),
+            .padding(1.dp)
+            .selectableGroup(),
     ) {
         options.forEachIndexed { index, option ->
             if (index > 0) Box(Modifier.width(1.dp).fillMaxHeight().background(tokens.border))
@@ -123,8 +132,13 @@ internal fun UsageRangeControl(selected: UsageRange, onSelect: (UsageRange) -> U
             Box(
                 modifier = Modifier
                     .background(if (isSelected) tokens.subtleBg else Color.Transparent)
-                    .clickable(role = Role.RadioButton, onClick = { onSelect(option) })
-                    .semantics { this.selected = isSelected }
+                    .settingsRovingOption(
+                        index = index,
+                        count = options.size,
+                        focusRequesters = focusRequesters,
+                        onPick = { target -> onSelect(options.getOrElse(target) { option }) },
+                    )
+                    .selectable(selected = isSelected, role = Role.RadioButton, onClick = { onSelect(option) })
                     .testTag("usage-range-${option.wireValue}")
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center,
