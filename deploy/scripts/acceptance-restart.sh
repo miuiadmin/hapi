@@ -21,7 +21,7 @@
 # Every step prints PASS / FAIL / SKIP, and any FAIL is a non-zero exit — so "green" is a fact about the build, not
 # about who read the screen. Run it twice in a row; a step that only passes once is a step that passes by accident.
 #
-# Usage:     bash deploy/scripts/acceptance-restart.sh --url https://berry.ucyy.cn --token "$TOKEN" --session d1136dbe
+# Usage:     bash deploy/scripts/acceptance-restart.sh --url https://berry.ucyy.cn --token-file /root/.hapi/settings.json#cliApiToken --session d1136dbe
 # Self test: bash deploy/scripts/acceptance-restart.test.sh      (or: this script --self-test)
 #
 set -uo pipefail
@@ -53,7 +53,9 @@ usage: acceptance-restart.sh [options]
 
   --url URL              hub base URL (default $HAPI_ACCEPTANCE_URL, else https://berry.ucyy.cn)
   --token TOKEN          bearer token for /api (default $HAPI_ACCEPTANCE_TOKEN); without it the /api steps SKIP
-  --token-file FILE      read that token from a file (trailing newline ignored)
+  --token-file FILE     read that token from a file (trailing newline ignored)
+  --token-file F#KEY     read F as JSON and take KEY out of it: `--token-file /root/.hapi/settings.json#cliApiToken`
+  --token-stdin          read the token from stdin — neither form puts a token in `ps` or in shell history
   --expect-version TAG   /health.version must be exactly TAG
   --session ID           also check one existing session's job meters (read only)
   --restart-session ID   restart exactly that one session — the only write this script can do
@@ -82,7 +84,9 @@ while [ $# -gt 0 ]; do
         --url=*) URL="${1#--url=}"; shift ;;
         --token) TOKEN="${2:-}"; shift 2 ;;
         --token=*) TOKEN="${1#--token=}"; shift ;;
-        --token-file) TOKEN="$(tr -d '\r\n' < "${2:?--token-file needs a path}")"; shift 2 ;;
+        --token-file) TOKEN_FILE="${2:?--token-file needs a path}"; shift 2 ;;
+        --token-file=*) TOKEN_FILE="${1#--token-file=}"; shift ;;
+        --token-stdin) TOKEN_STDIN=1; shift ;;
         --expect-version) EXPECT_VERSION="${2:-}"; shift 2 ;;
         --expect-version=*) EXPECT_VERSION="${1#--expect-version=}"; shift ;;
         --session) SESSION="${2:-}"; shift 2 ;;
@@ -103,6 +107,46 @@ while [ $# -gt 0 ]; do
         *) usage_error "unknown option: $1" ;;
     esac
 done
+
+# A token from a file, or from one key of a JSON file. `--token-file /root/.hapi/settings.json` with no `#KEY` used
+# to pass the whole settings file as a bearer: argv's limit was the first thing to say so, on the hub, in a stack
+# trace about curl. A bearer is a few hundred bytes; a settings file is not.
+token_from_file() { # FILE -> prints the token
+    local file="$1" key='' path="$1"
+    case "$file" in
+        *'#'*) path="${file%%#*}"; key="${file#*#}" ;;
+    esac
+    [ -r "$path" ] || usage_error "cannot read token file: $path"
+    if [ -n "$key" ]; then
+        python3 - "$path" "$key" <<'PYTOKEN'
+import json, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as handle:
+        settings = json.load(handle)
+except (OSError, ValueError) as error:
+    sys.exit(f'acceptance-restart: {sys.argv[1]} is not JSON: {error}')
+token = settings.get(sys.argv[2])
+if not isinstance(token, str) or not token:
+    sys.exit(f'acceptance-restart: {sys.argv[1]} has no {sys.argv[2]}')
+print(token)
+PYTOKEN
+        return
+    fi
+    if [ "$(head -c 1 "$path" 2>/dev/null)" = "{" ]; then
+        usage_error "$path is JSON, not a token; name the key: --token-file $path#cliApiToken"
+    fi
+    tr -d '\r\n' < "$path"
+}
+
+if [ "${TOKEN_STDIN:-0}" = "1" ]; then
+    TOKEN="$(tr -d '\r\n')"
+fi
+if [ -n "${TOKEN_FILE:-}" ]; then
+    TOKEN="$(token_from_file "$TOKEN_FILE")" || exit 2
+fi
+if [ "${#TOKEN}" -gt 8192 ]; then
+    usage_error "the bearer is ${#TOKEN} bytes; that is a settings file, not a token (--token-file FILE#cliApiToken)"
+fi
 
 [ -n "$URL" ] || usage_error "--url is empty"
 URL="${URL%/}"

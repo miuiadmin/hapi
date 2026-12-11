@@ -40,13 +40,15 @@ while [ $# -gt 0 ]; do
         -o) out="$2"; shift 2 ;;
         -w) shift 2 ;;
         -X) method="$2"; shift 2 ;;
-        -H | --max-time | --data-binary) shift 2 ;;
+        -H) case "${2:-}" in Authorization:*) printf 'auth %s\n' "${2#Authorization: Bearer }" >> "${FAKE_STATE:?}/calls" ;; esac; shift 2 ;;
+        --max-time | --data-binary) shift 2 ;;
         -*) shift ;;
         *) url="$1"; shift ;;
     esac
 done
 path="/${url#*://*/}"
 printf '%s %s\n' "$method" "$path" >> "${FAKE_STATE:?}/calls"
+
 slug="$(printf '%s%s' "$method" "$path" | tr '/' '_' | tr -d '?&=')"
 body_file="$root/$slug.body"
 if [ -f "$root/$slug.queue" ]; then
@@ -133,6 +135,14 @@ run_script() { # extra args... -> sets OUTPUT and RC
     RC=$?
 }
 
+run_script_stdin() { # text extra args... -> same as run_script, with the text on stdin
+    local text="$1"
+    shift
+    OUTPUT="$(printf '%s' "$text" | FAKE_ROOT="$FAKE_ROOT" FAKE_STATE="$FAKE_STATE" PATH="$STUB_DIR:$PATH" \
+        bash "$SCRIPT" --url http://hub.test "$@" 2>&1)"
+    RC=$?
+}
+
 expect_in_output() { # needle label
     # A `case` and not `printf ... | grep -q`: with `pipefail`, a grep that matched and left early can fail the
     # pipeline on the producer's SIGPIPE, which made this suite pass or fail on timing.
@@ -182,6 +192,48 @@ if [ "$(grep -c 'POST /api/sessions/restart-all' "$CALLS")" = "1" ] \
     pass "one dry run, one named restart, no other write"
 else
     fail "unexpected writes: $(tr '\n' ';' < "$CALLS")"
+fi
+
+echo "scenario: the token comes out of a settings file, not out of argv"
+new_case
+fixture_jobs
+fixture_restart_ok
+printf '%s' '{"cliApiToken":"from-settings","other":1}' > "$FIX/settings.json"
+run_script --token-file "$FIX/settings.json#cliApiToken" --expect-version v-test-stack --session s1
+expect_rc 0
+# The bearer that reached the hub is the key's value, not the file.
+if [ "$(grep '^auth ' "$CALLS" | head -1)" = "auth from-settings" ]; then
+    pass "the key's value became the bearer"
+else
+    fail "the bearer was $(grep '^auth ' "$CALLS" | head -1)"
+fi
+
+echo "scenario: a settings file handed over as a whole is refused, not sent"
+new_case
+printf '%s' '{"cliApiToken":"from-settings"}' > "$FIX/settings.json"
+run_script --token-file "$FIX/settings.json" --expect-version v-test-stack
+expect_rc 2
+expect_in_output "#cliApiToken" "the refusal says how to name the key"
+expect_no_calls "nothing was sent"
+
+echo "scenario: a bearer larger than a bearer is refused"
+new_case
+python3 -c 'import sys; sys.stdout.write("x" * 9000)' > "$FIX/huge"
+run_script --token-file "$FIX/huge" --expect-version v-test-stack
+expect_rc 2
+expect_in_output "not a token" "the refusal says what it thinks that file is"
+expect_no_calls "nothing was sent"
+
+echo "scenario: the token can come from stdin, so no argv carries it"
+new_case
+fixture_jobs
+fixture_restart_ok
+run_script_stdin 'from-stdin' --token-stdin --expect-version v-test-stack --session s1
+expect_rc 0
+if [ "$(grep '^auth ' "$CALLS" | head -1)" = "auth from-stdin" ]; then
+    pass "stdin became the bearer"
+else
+    fail "the bearer was $(grep '^auth ' "$CALLS" | head -1)"
 fi
 
 echo "scenario: the build is not the one that was asked for"

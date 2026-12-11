@@ -10,14 +10,14 @@
 | `swap-hub.sh` | 换装本体：固定顺序 + 每步校验 + 收据 + 失败自动回滚 + 单飞锁 |
 | `swap-hub.test.sh` | 自测：假 `systemctl`/`curl`/`sqlite3`，9 个场景 28 条断言，`bash` 即可跑 |
 | `acceptance-restart.sh` | 验收：`/health` 版本、页面 bundle 是否带这一版、批量 plan 的 dryRun 不变量、单会话重启（唯一写操作，可选）；每步 PASS/FAIL/SKIP，任一 FAIL 退出码 1 |
-| `acceptance-restart.test.sh` | 上面的自测：假 `curl` + 一文件夹 fixture，14 个场景（含「批量不给 dryRun 就拒跑且不发任何请求」） |
+| `acceptance-restart.test.sh` | 上面的自测：假 `curl` + 一文件夹 fixture，20 个场景 / 57 条断言（含「批量不给 dryRun 就拒跑且不发任何请求」「设置文件整份当 token 会被拒」） |
 | `../systemd/hapi-hub.service.d/20-build-tag.conf.example` | 脚本写的那份 drop-in 的模板（`HAPI_BUILD_TAG`） |
 | `../systemd/hapi-hub.service.d/20-idle-recycle.conf` | 空闲换代开关（与 `30-session-restart.conf` 是两个开关，别混） |
 
 ## 验收（换完之后）
 
 ```bash
-bash deploy/scripts/acceptance-restart.sh --url https://berry.ucyy.cn --token "$HAPI_TOKEN" --expect-version v29.248-stack --session <会话id>
+bash deploy/scripts/acceptance-restart.sh --url https://berry.ucyy.cn --token-file /root/.hapi/settings.json#cliApiToken --expect-version v29.250-stack --session <会话id>
 bash deploy/scripts/acceptance-restart.test.sh   # 自测（假 curl，不碰任何机器）
 ```
 
