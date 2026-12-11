@@ -55,10 +55,14 @@ describe('updateReleaseVersions', () => {
         // Both app and extension, Debug and Release, must stay in sync.
         expect([...read(paths.ios).matchAll(/MARKETING_VERSION = ([^;]+);/g)].map(match => match[1]))
             .toEqual(['1.2.3', '1.2.3', '1.2.3', '1.2.3']);
+        // Only the literal moves; the assignment keeps whatever shape it has today (the berry line reflowed it
+        // across three lines with a nested `orElse`, and this expectation was pinned to the old one-liner —
+        // it read the real file but compared against a shape that no longer existed, 2026-12-12).
         expect(read(paths.android)).toBe(android.replace(
-            /versionName = .*/,
-            'versionName = providers.gradleProperty("hapiVersionName").orElse("1.2.3").get()'
+            /(versionName\s*=[\s\S]*?orElse\(\s*")[^"]+(")/,
+            '$11.2.3$2'
         ));
+        expect([...read(paths.android).matchAll(/versionName/g)]).toHaveLength(1);
     });
 
     it('does not change any files in dry-run mode', () => {
