@@ -30,7 +30,10 @@ func storeSummary(
     agentStateVersion: Int = 0,
     todosUpdatedAt: Int = 0,
     futureScheduledMessageCount: Int = 0,
-    nextScheduledAt: Int? = nil
+    nextScheduledAt: Int? = nil,
+    attachedJob: AttachedJob? = nil,
+    attachedJobState: AttachedJobPrimaryState? = nil,
+    attachedJobLiveUntil: Int? = nil
 ) -> SessionSummary {
     SessionSummary(
         id: id,
@@ -52,6 +55,9 @@ func storeSummary(
         backgroundTaskCount: 0,
         futureScheduledMessageCount: futureScheduledMessageCount,
         nextScheduledAt: nextScheduledAt,
+        attachedJob: attachedJob,
+        attachedJobState: attachedJobState,
+        attachedJobLiveUntil: attachedJobLiveUntil,
         model: nil,
         modelReasoningEffort: nil,
         effort: nil

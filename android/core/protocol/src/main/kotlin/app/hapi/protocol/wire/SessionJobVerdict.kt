@@ -67,6 +67,35 @@ fun sessionJobState(
 }
 
 /**
+ * The row's verdict as a **claim** about the Hub's work, or `null` when this device
+ * has no Hub clock to make it on (`HubClock.hubNowMs`).
+ *
+ * The one entry point every claiming surface reads — the presence badge, the
+ * stale-record menu item, the job line's "· stale" / "no heartbeat …", both delete
+ * confirmations. A surface that *renders an age* keeps `HubClock.now` (a duration
+ * off by the skew is a lesser evil than a blank), but a surface that *claims*
+ * something happened must not: `null` is neither `live`, nor `stale`, nor `none`.
+ */
+fun SessionSummary.jobClaim(nowMs: Long?): AttachedJobPrimaryState? =
+    nowMs?.let { jobState(it) }
+
+/**
+ * The row without the Hub's verdict on it — the form the cold-start snapshot keeps
+ * (`SessionStore` writes it), and the form a test reads back to prove the snapshot
+ * carries no claim.
+ *
+ * The verdict is only ever an answer about the clock sample that came beside it:
+ * [SessionSummary.attachedJobLiveUntil] is an instant on the Hub's timeline, and the
+ * sample never reaches the disk. A snapshot that kept the two keys would offer a
+ * restored row's verdict to whoever asks next — and the restore path has no sample
+ * at all, so the only clock there is the device's. The projection
+ * ([SessionSummary.attachedJob]) stays: it is a fact from the moment it was written,
+ * and the meter chip draws it without claiming anything about now.
+ */
+fun SessionSummary.withoutAttachedJobVerdict(): SessionSummary =
+    copy(attachedJobState = null, attachedJobLiveUntil = null)
+
+/**
  * What this row's job is, as of [nowMs] on the Hub's clock — the single
  * consumption point. The row's job line, the stale-record question and the
  * delete confirmations all ask this, so no surface re-derives liveness with its

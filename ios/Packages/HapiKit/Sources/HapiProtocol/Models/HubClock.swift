@@ -18,8 +18,12 @@ import Foundation
 /// in-flight request cannot overwrite a newer observation.
 ///
 /// Without a sample the device's wall clock is the only answer available, and
-/// every caller falls back to it (documented at each call site) — that is the
-/// pre-v29.256 behaviour, kept only for hubs that never send `serverTime`.
+/// every *age* falls back to it (documented at each call site) — that is the
+/// pre-v29.256 behaviour, kept only for hubs that never send `serverTime`. A
+/// *claim* about the hub's work does not: it asks ``hubNowMs(deviceUptimeMs:)``,
+/// which answers `nil` rather than a number measured on a clock nobody shares.
+/// (A cold start is exactly this state — the snapshot keeps the rows, the sample
+/// stays in memory — so the list comes back with no verdict to render.)
 ///
 /// **A sample only ages on the boot it was taken on.** `uptimeMs` is time since
 /// the device was restarted, so it starts over at zero: a sample taken before a
@@ -139,9 +143,37 @@ public struct HubClock: Equatable, Sendable {
     /// The hub's clock now: the sample advanced by the elapsed monotonic time.
     /// The device's wall clock until a sample exists, and again once the sample
     /// belongs to a boot the device has left behind (`Sample.isOnCurrentBoot`).
+    ///
+    /// For **ages** ("5 minutes ago", a meter's elapsed time). A question about
+    /// the hub's work — is this session busy, is this meter a record that may be
+    /// erased — asks ``hubNowMs(deviceUptimeMs:)`` instead, which refuses to
+    /// answer without a sample.
     public func now(deviceUptimeMs: Int = HubClock.uptimeMs) -> Int {
+        hubNowMs(deviceUptimeMs: deviceUptimeMs) ?? Self.wallClockMs
+    }
+
+    /// The hub's instant, or `nil` when this device has no sample on the boot it is running.
+    ///
+    /// `now()` answers with the device's wall clock when there is no sample, which is
+    /// right for an age ("5 minutes ago", measured for a human) and wrong for a
+    /// verdict. A verdict is a claim about the hub's work — "this session is busy",
+    /// "this meter is a record that may be erased" — and a device twenty minutes fast
+    /// turns a live meter into a zombie while one twenty minutes slow keeps a dead
+    /// meter pulsing. With no sample there is no claim to make: not `live`, not
+    /// `stale`, and not `none` either (which would quietly say "Stopped").
+    ///
+    /// So callers that claim read this and `SessionSummary.jobClaim(now:)`, which
+    /// answers `nil` — unknown — and the row falls back to what the session itself
+    /// says (`active` / `thinking`) plus the meter chip it already has. The `nil` is
+    /// not a hedge: it is the honest answer, and it ends with the first answer that
+    /// carries a clock (`X-Hapi-Server-Time`, or `serverTime` from a hub older than
+    /// the header).
+    ///
+    /// Ages keep the wall-clock fallback (`now()`): a relative time that is off by the
+    /// skew is a lesser evil than a blank one, and nothing acts on it.
+    public func hubNowMs(deviceUptimeMs: Int = HubClock.uptimeMs) -> Int? {
         guard let sample, sample.isOnCurrentBoot(atUptimeMs: deviceUptimeMs) else {
-            return Self.wallClockMs
+            return nil
         }
         return sample.hubMs + (deviceUptimeMs - sample.deviceUptimeMs)
     }

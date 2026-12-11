@@ -66,6 +66,10 @@ public protocol SessionListStoring: AnyObject {
     /// model evaluates must be handed `hubClock.now()`, never `Date()`. Without
     /// a sample it answers with the device's wall clock — the pre-v29.256
     /// behaviour, kept only for hubs that never send a clock at all.
+    ///
+    /// Ages ask `now()`; a **claim** about the hub's work ("still busy",
+    /// "clearable") asks `hubNowMs()` and takes `nil` as the answer when there is
+    /// no sample — `SessionSummary.jobClaim(now:)` is how a surface reads it.
     var hubClock: HubClock { get }
 }
 
@@ -524,6 +528,12 @@ public final class SessionListStore: SessionListStoring {
     private func setSessions(_ next: [SessionSummary]) {
         sessions = next
         listRevision += 1
-        snapshot?.scheduleWrite(next)
+        // The snapshot keeps the rows, not their verdict: `attachedJobLiveUntil` is
+        // an instant on the hub's timeline and the sample that ages it
+        // (`HubClock.Sample`) lives in memory only, so a restored row would carry an
+        // answer nothing on this device can age — see `HubClock.hubNowMs()` for why
+        // that answer is worse than none. The in-memory rows keep it (the next read
+        // or patch replaces it, and a sample may already be standing).
+        snapshot?.scheduleWrite(next.map { $0.withoutAttachedJobVerdict() })
     }
 }

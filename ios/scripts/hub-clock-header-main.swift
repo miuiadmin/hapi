@@ -13,6 +13,10 @@
 //      has no body and therefore no `serverTime` (hub v29.265+);
 //   2. a header from an older in-flight read does not move the clock backwards;
 //   3. an answer with no readable header is not a sample at all;
+//   4. a cold start has no sample at all — the snapshot keeps the rows, not the
+//      clock — so the row's verdict is *no claim* (`jobClaim(now: nil)`) until an
+//      answer carries one, and it is back on the first answer that does
+//      (2026-12-12: `HubClock.hubNowMs()`, and the reason a claim needs it);
 // and, because a sample taken out of `URLCache`'s own copy of an older answer
 // would be just as frozen as one taken from an older body, that the list read
 // asks past the cache (`reloadIgnoringLocalCacheData`).
@@ -104,7 +108,9 @@ private func makeJWT(exp: Int) -> String {
 }
 
 @MainActor
-private func makeStore() -> (performer: ScriptedPerformer, store: SessionListStore) {
+private func makeStore(
+    snapshotDirectory: URL? = nil
+) -> (performer: ScriptedPerformer, store: SessionListStore) {
     let performer = ScriptedPerformer()
     let baseURL = URL(string: hubURLString)!
     let credentials = InMemoryCredentialStore()
@@ -120,7 +126,7 @@ private func makeStore() -> (performer: ScriptedPerformer, store: SessionListSto
         now: { Date(timeIntervalSince1970: 1_700_000_000) }
     )
     let api = APIClient(baseURL: baseURL, authManager: auth, performer: performer)
-    return (performer, SessionListStore(api: api))
+    return (performer, SessionListStore(api: api, snapshotDirectory: snapshotDirectory))
 }
 
 /// One list row, and the envelope's own clock (`serverTime`) — present on a
@@ -139,6 +145,21 @@ private func listJSON(rowIds: [String], serverTime: Int?) -> String {
         return "{\"sessions\":[\(envelope)],\"serverTime\":\(serverTime)}"
     }
     return "{\"sessions\":[\(envelope)]}"
+}
+
+/// A row carrying the hub's verdict beside its meter: what a `?jobStates=true` read
+/// sends, and the only shape whose rendering depends on the hub's clock.
+private func verdictRowJSON(id: String, liveUntil: Int, heartbeatAt: Int) -> String {
+    """
+    {"id":"\(id)","active":false,"thinking":false,"activeAt":0,"updatedAt":0,\
+    "metadataVersion":0,"agentStateVersion":0,"todosUpdatedAt":0,\
+    "pendingRequestsCount":0,"pendingRequestKinds":[],"pendingRequests":[],\
+    "backgroundTaskCount":0,"futureScheduledMessageCount":0,\
+    "attachedJob":{"key":"import","label":"Import","status":"running",\
+    "heartbeatAt":\(heartbeatAt),"startedAt":\(heartbeatAt),"updatedAt":\(heartbeatAt)},\
+    "attachedJobUpdatedAt":7,\
+    "attachedJobState":"live","attachedJobLiveUntil":\(liveUntil)}
+    """
 }
 
 // MARK: - Harness
@@ -259,6 +280,70 @@ enum HubClockHeaderHarness {
         }
         if store.sessions.map(\.id) != ["fast"] {
             failures.append("an older in-flight read replaced the newer rows with \(store.sessions.map(\.id))")
+        }
+
+        // ── 5. A cold start: no sample, therefore no claim — and the first answer
+        // that carries a clock puts the verdict back, aged on it (`HubClock.hubNowMs`).
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hapi-hub-clock-header-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let liveUntil = hubNow + 900_000
+        let heartbeatAt = hubNow - 60_000
+        var seeded: SessionListStore
+        (performer, seeded) = makeStore(snapshotDirectory: directory)
+        await performer.enqueue(
+            json: "{\"sessions\":[\(verdictRowJSON(id: "meter", liveUntil: liveUntil, heartbeatAt: heartbeatAt))],\"serverTime\":\(hubNow)}",
+            headers: [HubClock.headerName: "\(hubNow)"]
+        )
+        do {
+            try await seeded.refresh()
+        } catch {
+            return failures + ["the seeding refresh of the cold-start case failed: \(error)"]
+        }
+        if seeded.sessions.first?.jobClaim(now: seeded.hubClock.hubNowMs()) != .live {
+            failures.append("a row read with a sample is not live: \(String(describing: seeded.sessions.first?.attachedJobState))")
+        }
+        await seeded.flushPersistence()
+
+        var cold: SessionListStore
+        (performer, cold) = makeStore(snapshotDirectory: directory)
+        if cold.hubClock.hubNowMs() != nil {
+            failures.append("a cold start already has a clock sample: \(String(describing: cold.hubClock.hubNowMs()))")
+        }
+        if cold.sessions.map(\.id) != ["meter"] {
+            failures.append("the snapshot did not restore the row: \(cold.sessions.map(\.id))")
+        }
+        if cold.sessions.first?.attachedJob?.isRunning != true {
+            failures.append("the restored row lost its meter: the projection is a fact, not a claim")
+        }
+        if cold.sessions.first?.attachedJobState != nil {
+            failures.append("the snapshot carried the verdict: \(String(describing: cold.sessions.first?.attachedJobState)) — the sample it is aged on never reached the disk")
+        }
+        if cold.sessions.first?.jobClaim(now: cold.hubClock.hubNowMs()) != nil {
+            failures.append("a restored row made a claim with no hub sample")
+        }
+
+        // The first answer that carries a clock ends the unknown.
+        await performer.enqueue(
+            json: "{\"sessions\":[\(verdictRowJSON(id: "meter", liveUntil: liveUntil, heartbeatAt: heartbeatAt))],\"serverTime\":\(hubNow)}",
+            headers: [HubClock.headerName: "\(hubNow)"]
+        )
+        do {
+            try await cold.refresh()
+        } catch {
+            return failures + ["the cold store's first refresh failed: \(error)"]
+        }
+        guard let sample = cold.hubClock.hubNowMs() else {
+            return failures + ["the first answer did not end the unknown: no sample"]
+        }
+        if cold.sessions.first?.jobClaim(now: sample) != .live {
+            failures.append("the verdict did not come back with the first answer: \(String(describing: cold.sessions.first?.attachedJobState))")
+        }
+        if cold.sessions.first?.jobClaim(now: liveUntil + 1) != .stale {
+            failures.append("past the deadline the restored row is \(String(describing: cold.sessions.first?.jobClaim(now: liveUntil + 1))), not stale")
+        }
+        if cold.sessions.first?.jobClaim(now: nil) != nil {
+            failures.append("jobClaim(now: nil) still answers without a clock")
         }
 
         return failures

@@ -32,7 +32,11 @@ package app.hapi.data.clock
  * With no sample yet (a hub of an earlier build, or a list read before the
  * first heartbeat) the clock falls back to the phone's wall reading **anchored
  * once and advanced monotonically** from there: still epoch-shaped, so relative
- * times work, and still unable to step backwards under the reader.
+ * times work, and still unable to step backwards under the reader. That fallback
+ * is for **ages**. A *claim* about the Hub's work asks [hubNowMs], which answers
+ * `null` instead of a number measured on a clock nobody shares — the cold start
+ * is exactly that state, because the snapshot keeps the rows but not the sample
+ * (`SessionSummary.jobClaim`).
  *
  * Not a wall clock: [now] is for the list's own arithmetic. Anything shown as a
  * date or a time of day keeps using the device's zone on these epoch values.
@@ -80,6 +84,32 @@ class HubClock(
         if (s != null) return s.epochMs + (monotonicMs() - s.receivedAtMs)
         val anchor = fallback ?: Sample(wallMs(), monotonicMs(), 0L).also { fallback = it }
         anchor.epochMs + (monotonicMs() - anchor.receivedAtMs)
+    }
+
+    /**
+     * The hub's instant, or `null` when this device has no sample.
+     *
+     * [now] answers with the device's wall clock when there is no sample, which is
+     * right for an age ("5 minutes ago", measured for a human) and wrong for a
+     * verdict. A verdict is a claim about the hub's work — "this session is busy",
+     * "this meter is a record that may be erased" — and a device twenty minutes fast
+     * turns a live meter into a zombie while one twenty minutes slow keeps a dead
+     * meter pulsing. With no sample there is no claim to make: not `live`, not
+     * `stale`, and not `none` either (which would quietly say "Stopped").
+     *
+     * So callers that claim read this and `SessionSummary.jobClaim(nowMs:)`, which
+     * answers `null` — unknown — and the row falls back to what the session itself
+     * says (`active` / `thinking`) plus the meter chip it already has. The `null` is
+     * not a hedge: it is the honest answer, and it ends with the first answer that
+     * carries a clock (`X-Hapi-Server-Time`, or `serverTime` from a hub older than
+     * the header).
+     *
+     * Ages keep the wall-clock fallback ([now]): a relative time that is off by the
+     * skew is a lesser evil than a blank one, and nothing acts on it.
+     */
+    val hubNowMs: Long? get() = synchronized(lock) {
+        val s = sample ?: return@synchronized null
+        s.epochMs + (monotonicMs() - s.receivedAtMs)
     }
 
     /** Whether a hub timestamp has been taken yet (false = [now] is the monotonic wall fallback). */

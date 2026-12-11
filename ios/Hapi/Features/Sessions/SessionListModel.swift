@@ -21,9 +21,10 @@ struct SessionRowUI: Identifiable, Equatable {
     var id: String { summary.id }
     var status: SessionRowStatus? { SessionRowStatus(summary: summary) }
     /// Presence is a *liveness* question (a meter whose supervisor went quiet is
-    /// a record, not work), so it needs the clock: the row re-reads it per
-    /// minute, exactly like its age label.
-    func presence(nowMs: Int) -> SessionPresence { SessionPresence(summary: summary, nowMs: nowMs) }
+    /// a record, not work), so it needs the clock — the hub's, when this device has
+    /// a sample of it (`HubClock.hubNowMs()`), and no answer at all when it has
+    /// none. The row re-reads it per minute, exactly like its age label.
+    func presence(nowMs: Int?) -> SessionPresence { SessionPresence(summary: summary, nowMs: nowMs) }
     /// Only a running job is shown; finished ones leave no trace on the row.
     var runningJob: AttachedJob? { summary.runningAttachedJob }
 }
@@ -58,11 +59,14 @@ enum SessionPresence: Equatable {
     /// silence is, and clearing it is the hub's call.
     case stalled
 
-    init(summary: SessionSummary, nowMs: Int) {
+    /// - `nowMs` is the hub's clock, or `nil` when this device holds no sample of
+    ///   it (`HubClock.hubNowMs()`): then the row's verdict is unknown and takes no
+    ///   part in the badge.
+    init(summary: SessionSummary, nowMs: Int?) {
         // The hub's own verdict, aged on the hub's clock (`?jobStates=true`):
         // `live` work, a `stale` record, or no running row at all. A row that
         // carries no verdict falls back to the same predicate the hub used.
-        let job = summary.jobState(nowMs: nowMs)
+        let job = summary.jobClaim(now: nowMs)
         // Same precedence as web: background-only before an attached job.
         if summary.active && !summary.thinking && summary.backgroundTaskCount > 0 {
             self = .background
@@ -76,6 +80,10 @@ enum SessionPresence: Equatable {
             // Gone, but its meter is still on the row: a record, not work.
             self = .stalled
         } else {
+            // Unknown is not `stalled`: "Job not reporting" is a claim, and without
+            // a hub sample there is no clock to make it on (a fast device would say
+            // it of work still in progress). The chip stays — it is the projection,
+            // a fact from the moment it was written, not a claim about now.
             self = .stopped
         }
     }
@@ -250,7 +258,17 @@ final class SessionListModel {
     ///
     /// Falls back to the device's wall clock until the first sample (hubs older
     /// than v29.258 send no `serverTime` at all).
+    ///
+    /// For **ages** only. Anything that *claims* — the badge, the stale-record
+    /// menu item, the job line's amber suffix, both delete confirmations — reads
+    /// ``hubClaimMs``, which is `nil` when there is no sample and ends the claim
+    /// with the first answer that carries a clock.
     var hubNowMs: Int { hubClock.now() }
+
+    /// The instant a claim about the hub's work may be measured on, or `nil` when
+    /// this device holds no hub sample (`HubClock.hubNowMs()` — the reason, and
+    /// why a claim is worse than no claim, is documented there).
+    var hubClaimMs: Int? { hubClock.hubNowMs() }
 
     /// The sample the job predicates are evaluated on, for views that tick
     /// their own clock (`TimelineView`): reading it at each tick keeps elapsed
@@ -609,23 +627,39 @@ final class SessionListModel {
         Task {
             do {
                 let jobs = try await store.sessionJobs(sessionId: sessionId)
-                // The hub's clock when it sends one: a device a few minutes off
-                // must not age a live meter past the window (or the reverse).
-                let nowMs = jobs.serverTime ?? Self.currentEpochMs()
                 guard let job = jobs.jobs.first(where: { $0.key == jobKey }) ?? jobs.primary else {
                     self.actionError = String(localized: "Job changed; check its current status.")
                     return
                 }
                 // For the row the hub itself answers for, its verdict wins over
-                // our arithmetic: `live` is work, whatever our clock says.
+                // our arithmetic: `live` is work, whatever our clock says — and it
+                // is the hub's word, so it needs no clock of this device's.
                 let hubSaysLive = jobs.primaryState == .live && jobs.primary?.key == job.key
-                guard job.isRunning, !hubSaysLive, job.isStale(nowMs: nowMs) else {
-                    self.actionError = job.isRunning
-                        ? String(
-                            format: String(localized: "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed."),
-                            job.label
-                        )
-                        : String(localized: "Job changed; check its current status.")
+                let stillReporting = String(
+                    format: String(localized: "“%@” is still reporting. Wait for it to finish before deleting the session; no further archive is needed."),
+                    job.label
+                )
+                guard job.isRunning else {
+                    self.actionError = String(localized: "Job changed; check its current status.")
+                    return
+                }
+                guard !hubSaysLive else {
+                    self.actionError = stillReporting
+                    return
+                }
+                // Its *silence*, though, is a claim, and a claim needs the hub's
+                // clock: an erase is irreversible, and a deadline aged on the
+                // device's wall clock is a claim nobody made — a phone twenty minutes
+                // fast names a meter that is still reporting (`HubClock.hubNowMs()`).
+                // A hub that sends no `serverTime` sends no clock to age this record
+                // on, so the row is not offered at all; the hub's own
+                // `409 attached_job_running` still guards the ones it does refuse.
+                guard let nowMs = jobs.serverTime else {
+                    self.actionError = String(localized: "The hub didn't say what time it is, so this record was not checked. Nothing was removed.")
+                    return
+                }
+                guard job.isStale(nowMs: nowMs) else {
+                    self.actionError = stillReporting
                     return
                 }
                 self.staleJobClearTarget = StaleJobClearTarget(sessionId: sessionId, job: job)

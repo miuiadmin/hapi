@@ -196,6 +196,30 @@ final class SessionLifecycleActionTests: XCTestCase {
         XCTAssertTrue(sessions.clearCalls.isEmpty)
     }
 
+    /// A hub that sends no `serverTime` sends no clock to age the record on, and the
+    /// silence question is a claim: nothing is offered rather than aged on the
+    /// device's wall clock (`HubClock.hubNowMs()`).
+    func testStaleJobClearRefusesToOfferARecordWithoutTheHubsClock() async {
+        let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
+        let now = SessionListModel.currentEpochMs()
+        let stale = AttachedJob(
+            key: "build", label: "build the docs", status: .running, runId: "run-1",
+            heartbeatAt: now - 20 * 60 * 1000, startedAt: now - 60 * 60 * 1000, updatedAt: now - 20 * 60 * 1000
+        )
+        sessions.jobsResponse = SessionJobsResponse(jobs: [stale], primary: stale, primaryState: .stale)
+        let model = makeModel(sessions)
+
+        model.requestStaleJobClear(sessionId: "s1", jobKey: "build")
+
+        await waitUntil { model.actionError != nil }
+        XCTAssertNil(model.staleJobClearTarget, "no clock, no claim, no erase")
+        XCTAssertEqual(
+            model.actionError,
+            String(localized: "The hub didn't say what time it is, so this record was not checked. Nothing was removed.")
+        )
+        XCTAssertTrue(sessions.clearCalls.isEmpty)
+    }
+
     func testStaleJobClearReportsAChangedRow() async throws {
         let sessions = HomeFilterTestSessions([HomeFilterTestData.summary("s1", machine: "m1")])
         let now = SessionListModel.currentEpochMs()

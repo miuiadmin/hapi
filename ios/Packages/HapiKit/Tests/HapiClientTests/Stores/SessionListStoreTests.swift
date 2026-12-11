@@ -633,6 +633,112 @@ struct SessionListStoreTests {
         #expect(removals == ["s1", "s2", "s2"])
     }
 
+    // MARK: - The verdict and the clock (cold start, 2026-12-12)
+
+    /// A meter whose deadline is in the future of *this device's* clock — the row a
+    /// phone twenty minutes slow would keep pulsing and one twenty minutes fast
+    /// would declare a record.
+    private func meterRow(liveUntil: Int, active: Bool = false) -> SessionSummary {
+        storeSummary(
+            "meter",
+            active: active,
+            attachedJob: AttachedJob(
+                key: "import",
+                label: "Import",
+                heartbeatAt: 1_000,
+                startedAt: 1_000,
+                updatedAt: 1_000
+            ),
+            attachedJobState: .live,
+            attachedJobLiveUntil: liveUntil
+        )
+    }
+
+    /// **Assertion 1** — a restored row's verdict does not take part in rendering.
+    ///
+    /// The snapshot keeps the row and its meter, never the clock sample the verdict
+    /// was aged on (`HubClock.hubNowMs()`), so the restore path has no clock to make
+    /// the claim on and `jobClaim` answers `nil` — not `live`, not `stale`, not
+    /// `none`.
+    @Test func aRestoredRowMakesNoClaimUntilAnAnswerCarriesAClock() async throws {
+        let directory = makeTempDirectory()
+        let hubNow = 1_700_000_000_000
+        let liveUntil = hubNow + 900_000
+
+        let (performer, seeded) = try makeStore(snapshotDirectory: directory)
+        await performer.enqueue(
+            json: try sessionsResponseJSON(meterRow(liveUntil: liveUntil)),
+            headers: [HubClock.headerName: "\(hubNow)"]
+        )
+        try await seeded.refresh()
+        #expect(seeded.hubClock.hubNowMs() != nil, "the 200 carried the clock")
+        #expect(seeded.sessions.first?.attachedJobState == .live, "the row keeps the hub's verdict")
+        await seeded.flushPersistence()
+
+        let (_, cold) = try makeStore(snapshotDirectory: directory)
+        #expect(cold.sessions.map(\.id) == ["meter"], "the row itself is restored")
+        #expect(cold.hubClock.hubNowMs() == nil, "no sample survives a cold start: it lives in memory")
+        #expect(cold.sessions.first?.runningJob != nil, "the meter chip is the projection — a fact, not a claim")
+        #expect(cold.sessions.first?.attachedJobState == nil, "the snapshot carried no verdict to restore")
+        #expect(
+            cold.sessions.first?.jobClaim(now: cold.hubClock.hubNowMs()) == nil,
+            "with no hub sample there is no claim to make"
+        )
+        // What a claim must not become: `none` says "Stopped", `stale` offers an
+        // erase — and `jobClaim` answers neither, it answers "unknown".
+        let coldRow = try #require(cold.sessions.first)
+        #expect(coldRow.jobClaim(now: nil) == nil)
+        #expect(coldRow.jobClaim(now: cold.hubClock.hubNowMs()) == nil)
+    }
+
+    /// The snapshot on disk is the write-side half of the same rule: no verdict, so
+    /// even an older build's reader cannot age one on its own clock.
+    @Test func theSnapshotKeepsTheRowButNotItsVerdict() async throws {
+        let directory = makeTempDirectory()
+        let hubNow = 1_700_000_000_000
+        let (performer, store) = try makeStore(snapshotDirectory: directory)
+        await performer.enqueue(
+            json: try sessionsResponseJSON(meterRow(liveUntil: hubNow + 900_000)),
+            headers: [HubClock.headerName: "\(hubNow)"]
+        )
+        try await store.refresh()
+        await store.flushPersistence()
+
+        let data = try Data(contentsOf: directory.appendingPathComponent("sessions.json"))
+        let text = try #require(String(data: data, encoding: .utf8))
+        #expect(!text.contains("attachedJobState"), "the snapshot keeps no verdict: \(text)")
+        #expect(!text.contains("attachedJobLiveUntil"), "the snapshot keeps no deadline: \(text)")
+        #expect(text.contains("attachedJob"), "the projection stays: the meter chip draws it offline")
+        let restored = try HapiJSON.decoder.decode([SessionSummary].self, from: data)
+        #expect(restored.first?.attachedJobState == nil)
+        #expect(restored.first?.runningJob?.key == "import")
+    }
+
+    /// **Assertions 2 and 3** — the first answer that carries a clock puts the verdict
+    /// back, and a store that already holds a sample is left alone: the verdict is
+    /// neither dropped nor re-derived, it is aged (`attachedJobStateHolds`), with the
+    /// deadline exclusive.
+    @Test func theFirstAnswerWithAClockPutsTheVerdictBackAndASampleLeavesItAlone() async throws {
+        let hubNow = 1_700_000_000_000
+        let liveUntil = hubNow + 900_000
+        let (performer, store) = try makeStore()
+        await performer.enqueue(
+            json: try sessionsResponseJSON(meterRow(liveUntil: liveUntil)),
+            headers: [HubClock.headerName: "\(hubNow)"]
+        )
+        try await store.refresh()
+
+        let sample = try #require(store.hubClock.hubNowMs(), "the 200's header is a sample")
+        #expect(abs(sample - hubNow) < 60_000)
+        let row = try #require(store.sessions.first)
+        #expect(row.attachedJobState == .live, "the verdict is not touched by the read")
+        #expect(row.attachedJobLiveUntil == liveUntil)
+        #expect(row.jobClaim(now: sample) == .live)
+        #expect(row.jobClaim(now: liveUntil) == .live, "the deadline is exclusive (`now > until`)")
+        #expect(row.jobClaim(now: liveUntil + 1) == .stale, "one millisecond past it the row is a record")
+        #expect(row.jobClaim(now: nil) == nil, "no clock, no claim — whatever the row carries")
+    }
+
     @Test func summariesRoundTripThroughTheSnapshotIntoAColdStore() async throws {
         let directory = makeTempDirectory()
         let (performer, store) = try makeStore(snapshotDirectory: directory)

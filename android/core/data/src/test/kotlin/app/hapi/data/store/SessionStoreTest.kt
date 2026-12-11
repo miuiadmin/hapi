@@ -1,10 +1,13 @@
 package app.hapi.data.store
 
+import app.hapi.data.api.HapiApi
+import app.hapi.data.clock.HubClock
 import app.hapi.data.sse.SseSubscriptionKey
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.AttachedJobPrimaryState
 import app.hapi.protocol.wire.PendingRequest
 import app.hapi.protocol.wire.SessionSummaryMetadata
+import app.hapi.protocol.wire.jobClaim
 import app.hapi.protocol.wire.jobState
 import java.io.File
 import java.nio.file.Files
@@ -12,6 +15,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -22,6 +26,7 @@ import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.RecordedRequest
 
 class SessionStoreTest {
@@ -907,6 +912,132 @@ class SessionStoreTest {
         // Optimistic active flag on the RETURNED id, before the refetch lands.
         assertTrue(store.sessions.value.first { it.id == "s2" }.active)
         store.sessions.first { list -> list.first { it.id == "s2" }.active }
+    }
+
+    // ------------------------------------------- the verdict and the clock --
+
+    /**
+     * A row whose meter is live on the *hub's* timeline: the deadline the hub sent
+     * is ahead of the heartbeat, so a phone twenty minutes slow keeps it pulsing and
+     * one twenty minutes fast declares it a record.
+     */
+    private fun meterRow(liveUntil: Long) = summary(
+        "meter",
+        attachedJob = AttachedJob(
+            key = "import",
+            label = "Import",
+            heartbeatAt = 1_000,
+            startedAt = 1_000,
+            updatedAt = 1_000,
+        ),
+        attachedJobState = AttachedJobPrimaryState.LIVE.wire,
+        attachedJobLiveUntil = liveUntil,
+    )
+
+    private fun clockAt(wall: Long) = HubClock(wallMs = { wall }, monotonicMs = { 0L })
+
+    /**
+     * Assertion 1 — a restored row's verdict does not take part in rendering.
+     *
+     * The snapshot keeps the row and its meter, never the clock sample the verdict is
+     * aged on (`HubClock.hubNowMs`), so the restore path has no claim to make:
+     * `jobClaim(null)` is `null` — not `live`, not `stale`, not `none`.
+     */
+    @Test
+    fun `a restored row makes no claim until an answer carries the hub clock`() = runTest {
+        val dir = Files.createTempDirectory("session-store-verdict").toFile()
+        val server = MockWebServer()
+        server.start()
+        val hubNow = 1_700_000_000_000L
+        val liveUntil = hubNow + 900_000L
+        try {
+            val seedingClock = clockAt(0L)
+            val seeded = SessionStore(
+                HapiApi(server.url("/"), OkHttpClient(), hubClock = seedingClock),
+                backgroundScope,
+                dir,
+            )
+            server.enqueueJson(sessionsResponseJson(meterRow(liveUntil), serverTime = hubNow))
+            seeded.refresh()
+            assertEquals(AttachedJobPrimaryState.LIVE.wire, seeded.sessions.value.first().attachedJobState)
+            assertEquals(hubNow, seedingClock.hubNowMs)
+            seeded.flushPersistence()
+
+            val coldClock = clockAt(0L)
+            val cold = SessionStore(
+                HapiApi(server.url("/"), OkHttpClient(), hubClock = coldClock),
+                backgroundScope,
+                dir,
+            )
+            val row = cold.sessions.value.single()
+            assertEquals("meter", row.id)
+            assertNull(coldClock.hubNowMs, "no sample survives a cold start: it lives in memory")
+            assertNull(row.attachedJobState, "the snapshot carried no verdict to restore")
+            assertEquals("import", row.attachedJob?.key, "the meter chip is the projection — a fact, not a claim")
+            assertNull(row.jobClaim(coldClock.hubNowMs), "with no hub sample there is no claim to make")
+            assertNull(row.jobClaim(null))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    /** The write-side half: the snapshot on disk keeps the projection and no verdict. */
+    @Test
+    fun `the snapshot keeps the row but not its verdict`() = runTest {
+        val dir = Files.createTempDirectory("session-store-verdict").toFile()
+        val server = MockWebServer()
+        server.start()
+        val hubNow = 1_700_000_000_000L
+        try {
+            val store = SessionStore(
+                HapiApi(server.url("/"), OkHttpClient(), hubClock = clockAt(0L)),
+                backgroundScope,
+                dir,
+            )
+            server.enqueueJson(sessionsResponseJson(meterRow(hubNow + 900_000L), serverTime = hubNow))
+            store.refresh()
+            store.flushPersistence()
+
+            val text = File(dir, "sessions.json").readText()
+            assertFalse(text.contains("attachedJobState"), "the snapshot keeps no verdict: $text")
+            assertFalse(text.contains("attachedJobLiveUntil"), "the snapshot keeps no deadline: $text")
+            assertTrue(text.contains("attachedJob"), "the projection stays: the meter draws offline")
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    /**
+     * Assertions 2 and 3 — the first answer that carries a clock puts the verdict
+     * back, and a store that already holds a sample is left alone: the verdict is
+     * neither dropped nor re-derived, it is aged (`attachedJobStateHolds`), with the
+     * deadline exclusive.
+     */
+    @Test
+    fun `the first sampled answer puts the verdict back and a sample leaves it alone`() = runTest {
+        val server = MockWebServer()
+        server.start()
+        val hubNow = 1_700_000_000_000L
+        val liveUntil = hubNow + 900_000L
+        try {
+            val clock = clockAt(0L)
+            val store = SessionStore(HapiApi(server.url("/"), OkHttpClient(), hubClock = clock), backgroundScope)
+            assertNull(clock.hubNowMs, "nothing sampled yet")
+            server.enqueueJson(sessionsResponseJson(meterRow(liveUntil), serverTime = hubNow))
+            store.refresh()
+
+            val row = store.sessions.value.single()
+            val sample = assertNotNull(clock.hubNowMs)
+            assertEquals(hubNow, sample)
+            assertEquals(AttachedJobPrimaryState.LIVE.wire, row.attachedJobState, "the read does not touch the verdict")
+            assertEquals(liveUntil, row.attachedJobLiveUntil)
+            assertEquals(AttachedJobPrimaryState.LIVE, row.jobClaim(sample))
+            assertEquals(AttachedJobPrimaryState.LIVE, row.jobClaim(liveUntil), "the deadline is exclusive")
+            assertEquals(AttachedJobPrimaryState.STALE, row.jobClaim(liveUntil + 1))
+            assertNull(row.jobClaim(null), "no clock, no claim — whatever the row carries")
+        } finally {
+            server.shutdown()
+        }
     }
 
     // ------------------------------------------------------------ snapshot --

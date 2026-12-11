@@ -2637,13 +2637,39 @@ export function createSessionsRoutes(
         // `ATTACHED_JOB_STALE_MS` (or the reverse) and disagree with
         // `primaryState` about the same row. Same field
         // `GET /sessions` already sends (2026-12-11 audit, C).
+        //
+        // **One clock read for the whole answer** (2026-12-12 audit, C). The
+        // verdict is *about an instant*, and `serverTime` is that instant: the
+        // caller ages `primary` with it. Two `Date.now()` calls — the shape this
+        // route had until now, one inside `attachedJobPrimaryState` and one for
+        // the body — can straddle a millisecond, and a heartbeat sitting exactly
+        // `ATTACHED_JOB_STALE_MS` back is then answered `live` by a body whose
+        // own clock says the row is one millisecond past `stale`. Nothing in the
+        // response can tell the caller which field to trust, and the caller's
+        // recomputation (`attachedJobStateHolds`) is the one the erasure flow
+        // uses: a body that contradicts itself is a body that can make
+        // `clear-stale` erase a live meter. `GET /sessions` reads its clock once
+        // for the same reason (v29.252); this is that rule on the one read whose
+        // word is also an erasure criterion.
+        //
+        // The header carries the same instant, spelled with the list's own
+        // constant (`HUB_CLOCK_HEADER` via `hubClockHeaders`), so the two hub
+        // surfaces a client samples clocks from cannot disagree. This read has no
+        // validator on purpose — a `304` would drop `primaryState`, which is the
+        // only erasure criterion there is — so the body (and its `serverTime`) is
+        // always present; the header is the belt to that suspender.
+        const now = Date.now()
         const primary = engine.getPrimaryAttachedJob(sessionResult.sessionId)
-        return c.json({
-            jobs: engine.listSessionJobs(sessionResult.sessionId),
-            primary,
-            primaryState: attachedJobPrimaryState(primary),
-            serverTime: Date.now()
-        })
+        return c.json(
+            {
+                jobs: engine.listSessionJobs(sessionResult.sessionId),
+                primary,
+                primaryState: attachedJobPrimaryState(primary, now),
+                serverTime: now
+            },
+            200,
+            hubClockHeaders(now)
+        )
     })
 
     app.put('/sessions/:id/jobs/:jobKey', async (c) => {

@@ -274,13 +274,53 @@ struct SessionJobVerdictTests {
         #expect(clock.now(deviceUptimeMs: 1) == 1_000, "the older request is dropped")
     }
 
-    /// Without a sample the device's wall clock is the only answer available
-    /// (hubs older than v29.258 send no `serverTime`).
-    @Test func theDeviceClockIsTheDocumentedFallback() {
+    /// Without a sample the device's wall clock is the only answer available for an
+    /// age (hubs older than v29.258 send no `serverTime`) — and it is not an answer for
+    /// a verdict: `jobClaim` takes the hub's clock, and this device has none.
+    @Test func theDeviceClockIsTheDocumentedFallbackForAgesOnly() {
         let clock = HubClock()
         let before = HubClock.wallClockMs
         let now = clock.now()
         #expect(abs(now - before) < 5_000)
+        #expect(clock.hubNowMs() == nil, "no sample, no claim")
+
+        var row = SessionSummary(
+            id: "s", active: false, thinking: false, activeAt: 0, updatedAt: 0,
+            metadataVersion: 0, agentStateVersion: 0, todosUpdatedAt: 0,
+            pendingRequestsCount: 0
+        )
+        row.attachedJob = AttachedJob(key: "k", label: "Import", heartbeatAt: 0, startedAt: 0, updatedAt: 0)
+        row.attachedJobState = .live
+        row.attachedJobLiveUntil = 1
+        #expect(row.jobClaim(now: clock.hubNowMs()) == nil, "the verdict takes no part in rendering")
+        #expect(row.jobClaim(now: now) == .stale, "…while the wall clock would have made it a record")
+    }
+
+    /// The verdict is a claim about the hub's work, and `jobClaim` is the one entry
+    /// point a claiming surface reads: unknown without a clock, and the hub's own
+    /// answer aged on it — deadline exclusive — with one.
+    @Test func theVerdictIsAClaimThatNeedsTheHubsClock() {
+        var row = SessionSummary(
+            id: "s", active: false, thinking: false, activeAt: 0, updatedAt: 0,
+            metadataVersion: 0, agentStateVersion: 0, todosUpdatedAt: 0,
+            pendingRequestsCount: 0
+        )
+        row.attachedJob = AttachedJob(key: "k", label: "Import", heartbeatAt: 1_000, startedAt: 1_000, updatedAt: 1_000)
+        row.attachedJobState = .live
+        row.attachedJobLiveUntil = 900_000
+
+        #expect(row.jobClaim(now: nil) == nil, "no clock, no claim — not `none`, not `stale`")
+        #expect(row.jobClaim(now: 0) == .live)
+        #expect(row.jobClaim(now: 900_000) == .live, "the deadline is exclusive")
+        #expect(row.jobClaim(now: 900_001) == .stale)
+        // A row whose projection is replaced loses the verdict with it, and a row that
+        // never carried one answers from the shared predicate — on a clock it was given.
+        // 901_001 − 1_000 = 900_001 > `staleAfterMs`: the shared predicate's own window,
+        // which is what a verdict-less row answers from (`jobState(nowMs:)`).
+        #expect(row.withoutAttachedJobVerdict().jobClaim(now: 901_001) == .stale)
+        #expect(row.withoutAttachedJobVerdict().attachedJobState == nil)
+        #expect(row.withoutAttachedJobVerdict().attachedJobLiveUntil == nil)
+        #expect(row.withoutAttachedJobVerdict().attachedJob?.key == "k")
     }
 
     /// The restart counterexample: `uptimeMs` counts from the last boot, so a
@@ -305,6 +345,9 @@ struct SessionJobVerdictTests {
         #expect(now - heartbeat >= 0, "a restart must not put the hub clock behind the sample")
         #expect(now - heartbeat < 60_000, "the wall clock answers, not an eon of drift: \(now - heartbeat)ms")
         #expect(abs(now - HubClock.wallClockMs) < 5_000)
+        // The wall clock is an *age* answer. A claim on the same clock is no claim
+        // (`HubClock.hubNowMs()`), and the cold-start snapshot is exactly this state.
+        #expect(clock.hubNowMs(deviceUptimeMs: 1_000) == nil)
 
         // Any uptime below the sample's is the same evidence — the timeline
         // moved backwards, and it only moves backwards when the boot changed.

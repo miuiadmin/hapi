@@ -56,6 +56,38 @@ public enum SessionJobVerdict {
 }
 
 extension SessionSummary {
+    /// The row's verdict as a **claim** about the hub's work, or `nil` when this
+    /// device has no hub clock to make it on (`HubClock.hubNowMs()`).
+    ///
+    /// The one entry point every claiming surface reads — the presence badge, the
+    /// stale-record menu item, the job line's "· stale" / "no heartbeat …", both
+    /// delete confirmations. A surface that *renders an age* keeps `HubClock.now()`
+    /// (a duration off by the skew is a lesser evil than a blank), but a surface
+    /// that *claims* something happened must not: `nil` is neither `live`, nor
+    /// `stale`, nor `none`.
+    public func jobClaim(now: Int?) -> AttachedJobPrimaryState? {
+        guard let now else { return nil }
+        return jobState(nowMs: now)
+    }
+
+    /// The row without the hub's verdict on it — the form the cold-start snapshot
+    /// keeps (``SessionListStore`` writes it, both ends), and the form a test reads
+    /// back to prove the snapshot carries no claim.
+    ///
+    /// The verdict is only ever an answer about the clock sample that came beside
+    /// it: `attachedJobLiveUntil` is an instant on the hub's timeline, and the
+    /// sample never reaches the disk. A snapshot that kept the two keys would offer
+    /// a restored row's verdict to whoever asks next — and the restore path has no
+    /// sample at all, so the only clock there is the device's. The projection
+    /// (`attachedJob`) stays: it is a fact from the moment it was written, and the
+    /// meter chip draws it without claiming anything about now.
+    public func withoutAttachedJobVerdict() -> SessionSummary {
+        var row = self
+        row.attachedJobState = nil
+        row.attachedJobLiveUntil = nil
+        return row
+    }
+
     /// What this row's job is, as of `now` on the **hub's** clock
     /// (`HubClock.now()`): `live` work, a `stale` record that can be cleared,
     /// or `none`.
@@ -64,6 +96,10 @@ extension SessionSummary {
     /// stale-record menu gate and the delete confirmations all ask this, so no
     /// surface re-derives liveness with its own window and its own clock
     /// (web `sessionJobState`, 2026-12-11 audit, A).
+    ///
+    /// The hub clock it is handed is not optional here — this is the pure function.
+    /// A surface reaches it through ``jobClaim(now:)``, which takes the clock from
+    /// `HubClock.hubNowMs()` and answers `nil` (unknown) when there is no sample.
     public func jobState(nowMs: Int) -> AttachedJobPrimaryState {
         SessionJobVerdict.state(
             job: attachedJob,

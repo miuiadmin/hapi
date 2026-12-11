@@ -82,6 +82,9 @@ struct HubClockHeaderTests {
         #expect(clock.sample == nil, "an unreadable header must not become a sample")
         let now = clock.now(deviceUptimeMs: 1_000)
         #expect(abs(now - HubClock.wallClockMs) < 5_000, "the wall clock is the documented fallback")
+        // …for an *age* only. The same state is no claim at all: a verdict aged on the
+        // device's wall clock is a claim nobody made (`HubClock.hubNowMs()`).
+        #expect(clock.hubNowMs(deviceUptimeMs: 1_000) == nil)
 
         // With a sample standing, a header-less answer leaves it untouched.
         clock.observe(hubMs: 1_700_000_000_000, order: order, deviceUptimeMs: 1_000)
@@ -90,5 +93,17 @@ struct HubClockHeaderTests {
             clock.observe(hubMs: header, order: nextOrder, deviceUptimeMs: 1_500)
         }
         #expect(clock.now(deviceUptimeMs: 1_500) == 1_700_000_000_500)
+        #expect(clock.hubNowMs(deviceUptimeMs: 1_500) == 1_700_000_000_500, "with a sample, the claim clock is the hub's")
+    }
+
+    /// The claim clock is the age clock while there is a sample, and nothing at all
+    /// without one — never the wall clock, which is the whole point (`hubNowMs`).
+    @Test func theClaimClockIsTheHubOrNothing() {
+        var clock = HubClock()
+        #expect(clock.hubNowMs(deviceUptimeMs: 5_000) == nil)
+        clock.observe(hubMs: 1_700_000_000_000, order: 1, deviceUptimeMs: 5_000)
+        #expect(clock.hubNowMs(deviceUptimeMs: 5_000) == 1_700_000_000_000)
+        #expect(clock.hubNowMs(deviceUptimeMs: 5_000 + 1_234) == 1_700_000_001_234)
+        #expect(clock.hubNowMs(deviceUptimeMs: 5_000) == clock.now(deviceUptimeMs: 5_000))
     }
 }

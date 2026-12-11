@@ -259,6 +259,15 @@ class SessionRowTest {
             noHeartbeat = { "no heartbeat" },
             stale = { "stale" },
         )
+        fun statusIn(job: AttachedJob, now: Long, claimNow: Long?) = attachedJobStatus(
+            job,
+            now,
+            claimNowMs = claimNow,
+            left = { "left" },
+            running = { "running" },
+            noHeartbeat = { "no heartbeat" },
+            stale = { "stale" },
+        )
         val counted = job.copy(done = 12.0, total = 30.0, unit = "files", heartbeatAt = 184 * minute)
         // First what the web draws semibold (nothing, for a live job), then the rest.
         assertEquals("" to "· 40% · 12/30 files · 3h 5m", status(counted, 185 * minute))
@@ -271,6 +280,14 @@ class SessionRowTest {
         assertEquals(
             "· stale" to " · 18 files left · 5m · no heartbeat · 21m",
             status(job.copy(remaining = 18.0, unit = "files", startedAt = 16 * minute, heartbeatAt = 0), 21 * minute),
+        )
+        // No hub sample (`HubClock.hubNowMs` — a cold start): the line keeps the age it
+        // can measure and makes no claim — no amber mark, no "no heartbeat …".
+        assertEquals("" to "· running · 20m", statusIn(job, 20 * minute, claimNow = null))
+        assertEquals(
+            "" to "· 40% · 12/30 files · 3h 20m",
+            statusIn(counted, 200 * minute, claimNow = null),
+            "the claim is withheld, not the progress",
         )
     }
 

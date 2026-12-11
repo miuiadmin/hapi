@@ -5,6 +5,7 @@ import { Store } from '../../store'
 import { RpcRegistry } from '../../socket/rpcRegistry'
 import type { SessionCache } from '../../sync/sessionCache'
 import { SyncEngine, type Session } from '../../sync/syncEngine'
+import { HUB_CLOCK_HEADER } from '../listJobState'
 import type { WebAppEnv } from '../middleware/auth'
 import { createSessionsRoutes } from './sessions'
 
@@ -610,6 +611,59 @@ describe('GET /sessions/:id/jobs primaryState', () => {
         expect(body.primaryState).toBe('none')
         expect(typeof body.serverTime).toBe('number')
         expect(Math.abs(Date.now() - body.serverTime)).toBeLessThan(60_000)
+    })
+
+    /**
+     * The boundary to the millisecond — and why the verdict and the clock beside
+     * it have to be *one* clock read (2026-12-12 audit, C).
+     *
+     * `isAttachedJobStale` compares with `>`, so a heartbeat exactly
+     * `ATTACHED_JOB_STALE_MS` back is still `live` and one millisecond further
+     * is a record. The response therefore has exactly one value of
+     * `serverTime` that is consistent with the `primaryState` it reports, and a
+     * route that reads the clock twice can hand back the other one: the verdict
+     * computed on instant T, the body's `serverTime` at T+1, and the caller —
+     * which ages the row with `serverTime`, the only clock it is told to trust —
+     * recomputing `stale` from a body that just said `live`. The stub below
+     * advances 1 ms per read, so the second read is not hypothetical: it is
+     * exactly what such an answer would carry.
+     */
+    it('reads the hub clock once, so the verdict and the clock that ages it are the same instant', async () => {
+        const cases: Array<{ offset: number; expected: string }> = [
+            // Exactly the window: `>` keeps it live, and the body must say so.
+            { offset: 0, expected: 'live' },
+            // One millisecond past it: the first instant the row is a record.
+            { offset: 1, expected: 'stale' }
+        ]
+
+        for (const { offset, expected } of cases) {
+            const base = 1_700_000_000_000
+            const job: AttachedJob = {
+                key: 'beets', label: 'beets import', status: 'running',
+                heartbeatAt: base - ATTACHED_JOB_STALE_MS - offset, startedAt: 1, updatedAt: 1
+            }
+            let reads = 0
+            const clock = spyOn(Date, 'now').mockImplementation(() => base + reads++)
+            try {
+                const { app, session } = appFor(job)
+                const res = await app.request(`http://localhost/api/sessions/${session.id}/jobs`)
+                expect(res.status).toBe(200)
+                const body = await res.json() as { primaryState: string; serverTime: number }
+
+                expect(body.primaryState).toBe(expected)
+                // Foot to foot, not within a tolerance: the clock in the body
+                // places the heartbeat on the side of the window the verdict
+                // claims, and the header is that same instant — a client that
+                // samples headers and one that reads the body cannot end up on
+                // two clocks, and one read is all this answer gets.
+                expect(reads).toBe(1)
+                expect(body.serverTime).toBe(base)
+                expect(body.serverTime - job.heartbeatAt).toBe(ATTACHED_JOB_STALE_MS + offset)
+                expect(res.headers.get(HUB_CLOCK_HEADER)).toBe(String(base))
+            } finally {
+                clock.mockRestore()
+            }
+        }
     })
 })
 

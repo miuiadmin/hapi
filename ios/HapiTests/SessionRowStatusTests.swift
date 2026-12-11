@@ -115,18 +115,22 @@ final class SessionRowStatusTests: XCTestCase {
         var job = AttachedJob(key: "k", label: "Import", done: 12, total: 30, unit: "files",
                               heartbeatAt: 0, startedAt: 0, updatedAt: 0)
         job.heartbeatAt = 184 * minute
-        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 185 * minute),
+        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 185 * minute, claimNowMs: 185 * minute),
                        "Import · 40% · 12/30 files · 3h 5m")
         job.remaining = 18
         job.heartbeatAt = 5 * minute
-        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 5 * minute), "Import · 18 files left · 5m",
+        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 5 * minute, claimNowMs: 5 * minute),
+                       "Import · 18 files left · 5m",
                        "Remaining wins, as on web")
         job.remaining = nil
         job.total = nil
         job.heartbeatAt = 0
-        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 0), "Import · <1m")
-        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 20 * minute), "Import · no heartbeat 20m",
+        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 0, claimNowMs: 0), "Import · <1m")
+        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 20 * minute, claimNowMs: 20 * minute),
+                       "Import · no heartbeat 20m",
                        "A frozen job is not passed off as live")
+        XCTAssertEqual(AttachedJobLine.text(job, nowMs: 20 * minute, claimNowMs: nil), "Import · 20m",
+                       "With no hub sample the line keeps the age it can measure and claims nothing about the heartbeat")
     }
 
     func testReadingDoesNotResolveAttentionAndResolutionKeepsTheProject() async throws {

@@ -169,6 +169,7 @@ import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.data.store.BotListState
 import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.AttachedJobPrimaryState
 import app.hapi.protocol.wire.botOwningSession
 import app.hapi.protocol.wire.PrChipDisplayProfile
 import app.hapi.protocol.wire.getPrimaryGithubPrRef
@@ -182,7 +183,7 @@ import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.TodoProgress
 import app.hapi.protocol.wire.formatCompactElapsed
 import app.hapi.protocol.wire.formatJobQuantity
-import app.hapi.protocol.wire.hasLiveAttachedJob
+import app.hapi.protocol.wire.jobClaim
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -595,6 +596,7 @@ fun SessionListScreen(
                             showPresenceBadge = state.showPresenceBadge,
                             // The hub's clock, not the phone's: every "3m ago" and every stale job on these rows.
                             clockNow = viewModel::nowMillis,
+                            claimClockNow = viewModel::hubNowMillis,
                             botsHeader = if (showBotsSection) {
                                 {
                                     BotsSection(
@@ -1086,14 +1088,16 @@ fun SessionListScreen(
         // like, and it is never used to erase (see `SessionStore.clearStaleAttachedJobs`).
         val hasRunningAttachedJob = summary.attachedJob?.isRunning == true
         // The hub's clock, not the phone's (A): this is the answer the copy's "still reporting"
-        // reads, and a laptop 20 minutes fast would name a live meter as a leftover.
-        val jobNowMs by produceState(viewModel.nowMillis(), target.id) {
+        // reads, and a laptop 20 minutes fast would name a live meter as a leftover. With no
+        // sample there is no claim at all (`HubClock.hubNowMs`), so the copy simply omits it —
+        // the hub's own 409 still refuses a delete it would rather not make.
+        val jobClaimMs by produceState(viewModel.hubNowMillis(), target.id) {
             while (true) {
                 delay(60_000)
-                value = viewModel.nowMillis()
+                value = viewModel.hubNowMillis()
             }
         }
-        val hasLiveAttachedJob = summary.hasLiveAttachedJob(jobNowMs)
+        val hasLiveAttachedJob = summary.jobClaim(jobClaimMs) == AttachedJobPrimaryState.LIVE
         val homeBot = botOwningSession(bots, target.id)
         // Web `useIsMutating` over this session's archive key: a delete cannot be
         // confirmed while the row's own archive is still on its way.
@@ -1653,11 +1657,21 @@ internal fun SessionRows(
     nowMs: Long? = null,
     /** The clock the minute tick reads: the hub's own (`HubClock.now`), as the page hands it over. */
     clockNow: () -> Long = System::currentTimeMillis,
+    /**
+     * The instant a claim is measured on (`HubClock.hubNowMs`), or `null` when this phone
+     * holds no sample of the hub's clock. Rows are *claimed* about on it — the presence
+     * mark, the job line's "· stale" / "no heartbeat …", the stale-record menu item — while
+     * [clockNow] keeps drawing their ages.
+     */
+    claimClockNow: () -> Long? = { null },
     /** The list's scroll state, kept here so the anchor can read and move it. */
     listState: LazyListState = rememberLazyListState(),
 ) {
     val tick = if (nowMs == null) rememberMinuteNow(clockNow) else null
     val now = nowMs ?: tick?.value ?: 0L
+    // Read on the same tick as the ages: a claim is only ever as fresh as the clock it is
+    // measured on, and that clock is the hub's or nothing at all.
+    val claimNow = claimClockNow()
     val showStoppedTime = activeFirst && !textQueryActive
     // The two section folds come with the sections themselves
     // ([SessionSectionUi.collapsed]): they are saved per account, so the list
@@ -1770,6 +1784,7 @@ internal fun SessionRows(
                                         inRunningSection = true,
                                         detailedStatus = detailedStatus,
                                         now = now,
+                                        claimNow = claimNow,
                                         showStoppedTime = showStoppedTime,
                                         showPrChip = showPrChip,
                                         prChipDisplay = prChipDisplay,
@@ -1818,6 +1833,7 @@ internal fun SessionRows(
                                             inRunningSection = true,
                                             detailedStatus = detailedStatus,
                                             now = now,
+                                            claimNow = claimNow,
                                             showStoppedTime = showStoppedTime,
                                             showPrChip = showPrChip,
                                             prChipDisplay = prChipDisplay,
@@ -1854,6 +1870,7 @@ internal fun SessionRows(
                             quickArchiving = row.id in archivingSessionIds,
                             detailedStatus = detailedStatus,
                             now = now,
+                            claimNow = claimNow,
                             showStoppedTime = showStoppedTime,
                             showPrChip = showPrChip,
                             prChipDisplay = prChipDisplay,
@@ -1917,6 +1934,7 @@ internal fun SessionRows(
                                         inDirectory = true,
                                         detailedStatus = detailedStatus,
                                         now = now,
+                                        claimNow = claimNow,
                                         showStoppedTime = showStoppedTime,
                                         showPrChip = showPrChip,
                                         prChipDisplay = prChipDisplay,
@@ -2733,6 +2751,8 @@ private fun SessionRow(
     inDirectory: Boolean = false,
     detailedStatus: Boolean = false,
     now: Long,
+    /** The hub's clock, or `null` with no sample: what this row may *claim* (`HubClock.hubNowMs`). */
+    claimNow: Long? = null,
     showStoppedTime: Boolean = true,
     showPrChip: Boolean = false,
     prChipDisplay: PrChipDisplayProfile? = null,
@@ -2853,7 +2873,7 @@ private fun SessionRow(
                 },
             )
             row.contentHit?.let { hit -> ContentHitLine(hit) }
-            row.runningJob?.let { AttachedJobLine(it, now) }
+            row.runningJob?.let { AttachedJobLine(it, now, claimNow) }
             if (!meta.isNullOrEmpty()) MetaLine(meta)
         }
         // P6r: the row's own two actions at its end (web `.session-row-quick-action` — the hover
@@ -3425,12 +3445,13 @@ private fun ContentHitLine(hit: ContentHitUi) {
  * honest fraction, or moves when there is none.
  */
 @Composable
-private fun AttachedJobLine(job: AttachedJob, now: Long) {
+private fun AttachedJobLine(job: AttachedJob, now: Long, claimNow: Long?) {
     val context = LocalContext.current
     val tokens = MaterialTheme.hapiTokens
     val (mark, rest) = attachedJobStatus(
         job,
         now,
+        claimNowMs = claimNow,
         left = { context.getString(R.string.sessions_job_left) },
         running = { context.getString(R.string.sessions_job_running) },
         noHeartbeat = { context.getString(R.string.sessions_job_no_heartbeat) },
@@ -3520,6 +3541,12 @@ private fun JobWords(label: @Composable () -> Unit, status: @Composable () -> Un
 internal fun attachedJobStatus(
     job: AttachedJob,
     nowMs: Long,
+    /**
+     * The hub's instant, or `null` with no sample. `null` withholds the claim half of the
+     * line — the "· stale" mark, the "no heartbeat …" age, the amber — and keeps the
+     * elapsed time it can measure (`HubClock.hubNowMs`).
+     */
+    claimNowMs: Long? = nowMs,
     left: () -> String,
     running: () -> String,
     noHeartbeat: () -> String,
@@ -3534,7 +3561,8 @@ internal fun attachedJobStatus(
     // reads `isAttachedJobStale` the same way), while "busy?" and "clearable?" are the
     // row's verdict (`SessionSummary.jobState`). A fresh sibling keeps the session busy and
     // this line amber, which is exactly what the two questions differ on.
-    val isStale = job.isStale(nowMs)
+    val claimMs: Long? = claimNowMs
+    val isStale = claimMs != null && job.isStale(claimMs)
     val elapsed = formatCompactElapsed(maxOf(0, nowMs - job.startedAt))
     val progress = when {
         remaining != null -> "${formatJobQuantity(remaining)}$unit ${left()} · $elapsed"
@@ -3544,8 +3572,8 @@ internal fun attachedJobStatus(
         isStale -> elapsed
         else -> "${running()} · $elapsed"
     }
-    return if (isStale) {
-        "· ${stale()}" to " · $progress · ${noHeartbeat()} · ${formatCompactElapsed(maxOf(0, nowMs - job.heartbeatAt))}"
+    return if (isStale && claimMs != null) {
+        "· ${stale()}" to " · $progress · ${noHeartbeat()} · ${formatCompactElapsed(maxOf(0, claimMs - job.heartbeatAt))}"
     } else {
         "" to "· $progress"
     }

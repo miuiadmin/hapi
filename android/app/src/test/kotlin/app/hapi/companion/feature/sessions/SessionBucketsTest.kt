@@ -109,6 +109,13 @@ class SessionBucketsTest {
         // The leftover still counts as a running job: the store may erase its record.
         assertTrue(SessionBuckets.hasRunningAttachedJob(summary("stale", job = job(16))))
         assertFalse(SessionBuckets.hasRunningAttachedJob(summary("done", job = job(1).copy(status = "completed"))))
+        // No hub sample (`HubClock.hubNowMs`): no claim at all — `null` is not `live` *and*
+        // not `stale`, so nothing floats as work and nothing is offered for erasure.
+        assertFalse(SessionBuckets.hasLiveAttachedJob(summary("live", job = job(1)), null))
+        assertFalse(SessionBuckets.hasLiveUnarchivedJob(summary("live", job = job(1)), null))
+        assertFalse(SessionBuckets.hasInProgressJobSession(summary("live", job = job(1)), null))
+        assertFalse(SessionBuckets.isPinnedInProgressSession(summary("live", job = job(1)), null))
+        assertNull(SessionBuckets.bucketOf(summary("live", job = job(1)), null))
     }
 
     @Test

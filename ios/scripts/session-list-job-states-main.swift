@@ -20,7 +20,10 @@
 //   2. a `SessionPatch` that does not replace the job projection keeps both,
 //   3. the verdict degrades only once the hub's clock passes `attachedJobLiveUntil`,
 //   4. a row read exactly at its deadline still reads `live` (the deadline is
-//      exclusive — the same `now > until` boundary `isAttachedJobStale` uses).
+//      exclusive — the same `now > until` boundary `isAttachedJobStale` uses);
+//   5. with no hub clock sample there is no claim at all (the cold-start case):
+//      `jobClaim(now: nil)` is nil, the badge falls back to what the session
+//      itself says, and the meter chip — the projection, a fact — stays.
 //
 // Run: bash ios/scripts/session-list-job-states.sh
 
@@ -340,6 +343,46 @@ enum SessionListJobStatesHarness {
             from: Data(rowJSON(state: "quiescing", until: nil).utf8)
         ), decoded.attachedJobState != AttachedJobPrimaryState.none {
             failures.append("an unknown wire state decoded as \(String(describing: decoded.attachedJobState)), not none")
+        }
+
+        // ── 6. No hub sample, no claim (2026-12-12, cold start). The snapshot
+        // restores rows without the sample that aged them, so the restore path has
+        // no clock but the device's — and a claim made on that is worse than none
+        // (`HubClock.hubNowMs()`).
+        guard var restored = try? HapiJSON.decoder.decode(
+            SessionSummary.self,
+            from: Data(rowJSON().utf8)
+        ) else {
+            return failures + ["the restored-row fixture did not decode"]
+        }
+        if restored.jobClaim(now: nil) != nil {
+            failures.append("jobClaim(now: nil) answered \(String(describing: restored.jobClaim(now: nil))) — a claim needs a hub clock")
+        }
+        // The row's meter is a record in every local reading: its deadline is now and
+        // the agent is gone. Locally aged, the badge would say "Job not reporting".
+        restored.active = false
+        restored.thinking = false
+        if SessionPresence(summary: restored, nowMs: nil) == .stalled {
+            failures.append("with no hub sample the badge still claims \"Job not reporting\"")
+        }
+        if SessionPresence(summary: restored, nowMs: nil) == .working {
+            failures.append("with no hub sample the badge treats the meter as work")
+        }
+        if SessionPresence(summary: restored, nowMs: nil) != .stopped {
+            failures.append("without a clock the badge is \(SessionPresence(summary: restored, nowMs: nil)), not the session's own state")
+        }
+        if restored.runningAttachedJob == nil {
+            failures.append("the meter chip went with the clock: it is the projection, not a claim")
+        }
+        // An agent that is connected keeps its own mark — unknown never outranks it.
+        restored.active = true
+        if SessionPresence(summary: restored, nowMs: nil) != .waiting {
+            failures.append("a connected row with no hub sample is \(SessionPresence(summary: restored, nowMs: nil)), not waiting")
+        }
+        // And the same row *with* a sample is claimed on as before: the rule only
+        // takes the claim away when there is no clock, it does not weaken it.
+        if SessionPresence(summary: restored, nowMs: liveUntil) != .working {
+            failures.append("with a hub sample the live meter is \(SessionPresence(summary: restored, nowMs: liveUntil)), not working")
         }
 
         return failures

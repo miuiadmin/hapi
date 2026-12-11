@@ -1,7 +1,8 @@
 package app.hapi.companion.feature.sessions
 
+import app.hapi.protocol.wire.AttachedJobPrimaryState
 import app.hapi.protocol.wire.SessionSummary
-import app.hapi.protocol.wire.hasLiveAttachedJob
+import app.hapi.protocol.wire.jobClaim
 
 /**
  * The "in progress" section's buckets — a port of `bucketRunningSessions` /
@@ -45,14 +46,17 @@ object SessionBuckets {
      * not come is worse than none (web `dialog.delete.attachedJob`, whose `409
      * attached_job_running` marks the same split, for a row the list did not show).
      *
-     * Read from the row's verdict (`SessionSummary.hasLiveAttachedJob`): the
-     * hub's own answer when the list asked for it (`?jobStates=true`), aged on
-     * the hub's clock ([nowMs]); the shared protocol predicate only when the row
-     * carries none. No surface recomputes liveness from a heartbeat any more
-     * (2026-12-11 audit, A).
+     * Read from the row's verdict (`SessionSummary.jobClaim`): the Hub's own answer
+     * when the list asked for it (`?jobStates=true`), aged on the Hub's clock
+     * ([nowMs]); the shared protocol predicate only when the row carries none. No
+     * surface recomputes liveness from a heartbeat any more (2026-12-11 audit, A).
+     *
+     * `nowMs = null` means this device holds no Hub sample, and then the answer is
+     * `false` — **not** `stale`: `jobClaim` refuses to make a claim, and a claim no
+     * one made is not the licence an erase needs (see `HubClock.hubNowMs`).
      */
-    fun hasLiveAttachedJob(summary: SessionSummary, nowMs: Long): Boolean =
-        summary.hasLiveAttachedJob(nowMs)
+    fun hasLiveAttachedJob(summary: SessionSummary, nowMs: Long?): Boolean =
+        summary.jobClaim(nowMs) == AttachedJobPrimaryState.LIVE
 
     /**
      * `hasUnarchivedJob`: a process can outlive its session. Its meter stays
@@ -76,11 +80,11 @@ object SessionBuckets {
      * the hub's own answer when the list asked for it, the shared protocol
      * predicate otherwise — never this client's own reading of a heartbeat.
      */
-    fun hasLiveUnarchivedJob(summary: SessionSummary, nowMs: Long): Boolean =
+    fun hasLiveUnarchivedJob(summary: SessionSummary, nowMs: Long?): Boolean =
         summary.metadata?.lifecycleState != LIFECYCLE_ARCHIVED && hasLiveAttachedJob(summary, nowMs)
 
     /** `hasInProgressJobSession`: a running job whose supervisor still reports — the row's verdict, not a heartbeat count. */
-    fun hasInProgressJobSession(summary: SessionSummary, nowMs: Long): Boolean =
+    fun hasInProgressJobSession(summary: SessionSummary, nowMs: Long?): Boolean =
         hasUnarchivedJob(summary) && hasLiveAttachedJob(summary, nowMs)
 
     /**
@@ -104,7 +108,7 @@ object SessionBuckets {
      * (the web's `all`): a live job, or an agent at work or waiting. Quiet
      * connected never floats.
      */
-    fun isPinnedInProgressSession(summary: SessionSummary, nowMs: Long): Boolean =
+    fun isPinnedInProgressSession(summary: SessionSummary, nowMs: Long?): Boolean =
         hasInProgressJobSession(summary, nowMs) || hasAgentInProgressActivity(summary)
 
     /**
@@ -112,7 +116,7 @@ object SessionBuckets {
      * pins keep their pinned section and nothing else floats without work.
      * Operator action outranks the Jobs meter when both apply.
      */
-    fun bucketOf(summary: SessionSummary, nowMs: Long): RunningBucket? {
+    fun bucketOf(summary: SessionSummary, nowMs: Long?): RunningBucket? {
         if (summary.globalPinned == true || summary.pinned == true) return null
         if (!isPinnedInProgressSession(summary, nowMs)) return null
         val agentWorking = hasAgentForegroundWork(summary)
@@ -131,7 +135,7 @@ object SessionBuckets {
      * rest. Order-preserving: the canonical Android sort already orders the
      * rows, so within-bucket order follows it.
      */
-    fun bucketSessionRows(rows: List<SessionRowUi>, nowMs: () -> Long): SessionBucketsUi {
+    fun bucketSessionRows(rows: List<SessionRowUi>, nowMs: () -> Long?): SessionBucketsUi {
         val pinned = rows.takeWhile { it.summary.globalPinned == true || it.summary.pinned == true }
         val jobs = mutableListOf<SessionRowUi>()
         val working = mutableListOf<SessionRowUi>()

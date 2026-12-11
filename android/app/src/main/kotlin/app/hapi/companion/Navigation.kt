@@ -2329,6 +2329,11 @@ private class SessionListViewModelHolder : ViewModel() {
             // A: the hub's clock (REST `serverTime` + SSE heartbeats), not the phone's wall clock —
             // grouping, relative times and the stale-job judgement all read it.
             nowMs = hubGraph.hubClock::now,
+            // ... and the same clock only when it actually has a sample: everything that *claims*
+            // (the presence mark, the job line's stale suffix, the in-progress buckets, the delete
+            // prompt) reads this, so a cold start with no sample claims nothing. `nowMs` keeps
+            // drawing ages (`HubClock.hubNowMs`).
+            hubNowMs = { hubGraph.hubClock.hubNowMs },
             orderStore = orderStore,
             // The Display settings' list preferences, as the web reads them
             // (`pinInProgressSessions` in its "working & pending" mode,
@@ -2599,6 +2604,7 @@ private class ChatViewModelHolder(
         abortedSends = hubGraph.abortedSends,
         // Ages of the hub's own rows (heartbeats) come from the hub's clock, never the device's.
         hubNow = hubGraph.hubClock::now,
+        hubClaimNow = { hubGraph.hubClock.hubNowMs },
         sendOutbox = hubGraph.sendOutbox,
         sessionTasks = hubGraph.sessionTasks,
         lifecycleForeground = hubGraph.lifecycleForeground,

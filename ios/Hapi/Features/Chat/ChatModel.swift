@@ -182,8 +182,14 @@ final class ChatModel {
     /// passed, `stale` after (a record nobody names and nothing blocks), `none`
     /// with no running row. A row that predates the switch falls back to the
     /// same predicate the hub used — a second caller, never a second opinion.
+    ///
+    /// A *claim*, so it is made on the hub's clock or not at all: with no sample
+    /// this device answers "not known to be live" rather than ageing a deadline on
+    /// its own wall clock (`HubClock.hubNowMs()`, `SessionSummary.jobClaim(now:)`).
+    /// The confirmation then simply omits the sentence about a running job — the
+    /// hub's own `409 attached_job_running` still refuses the delete if one is.
     var attachedJobIsLive: Bool {
-        sessionListRow?.hasLiveAttachedJob(nowMs: hub.sessionStore.hubClock.now()) == true
+        sessionListRow?.jobClaim(now: hub.sessionStore.hubClock.hubNowMs()) == .live
     }
 
     // MARK: Wiring

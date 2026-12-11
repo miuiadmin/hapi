@@ -361,7 +361,10 @@ questions, and so must a client:
   when the session has both). It is the same projection the session row renders, and it is kept
   byte-for-byte for older clients. Do not read `primary.status` as "busy".
 - `primaryState` — `'live'` | `'stale'` | `'none'`. This is the criterion, and it is additive: a
-  client that only knows `jobs`/`primary` is unaffected.
+  client that only knows `jobs`/`primary` is unaffected. The boundary is exact: a heartbeat exactly
+  `ATTACHED_JOB_STALE_MS` old is still `live` (`isAttachedJobStale` compares with `>`), one
+  millisecond more is `stale` — and the `serverTime` in the same body is the instant that verdict was
+  measured on, so the two can never disagree.
 - `serverTime` — the hub's epoch milliseconds at answer time (the field `GET /api/sessions` already
   sends). **Age a heartbeat against this clock, not the device's**: `primaryState` is a verdict about
   `serverTime - primary.heartbeatAt`, and a client whose own clock is minutes off would otherwise

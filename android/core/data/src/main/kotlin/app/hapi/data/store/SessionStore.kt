@@ -22,6 +22,7 @@ import app.hapi.protocol.wire.SummaryPatching
 import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.SyncEvent
 import app.hapi.protocol.wire.sortSessionSummaries
+import app.hapi.protocol.wire.withoutAttachedJobVerdict
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
@@ -844,7 +845,13 @@ class SessionStore(
             val next = transform(previous)
             if (next === previous) return
             if (_sessions.compareAndSet(previous, next)) {
-                snapshot?.scheduleWrite(next)
+                // The snapshot keeps the rows, not their verdict: `attachedJobLiveUntil`
+                // is an instant on the Hub's timeline and the sample that ages it lives in
+                // memory only, so a restored row would carry an answer nothing on this
+                // phone can age — see `HubClock.hubNowMs` for why that answer is worse than
+                // none. The in-memory rows keep it (the next read or patch replaces it, and
+                // a sample may already be standing).
+                snapshot?.scheduleWrite(next.map { it.withoutAttachedJobVerdict() })
                 return
             }
         }

@@ -83,7 +83,17 @@ export function jobStateFields(job: AttachedJob | null, now: number): JobStateFi
  */
 export const HUB_CLOCK_HEADER = 'X-Hapi-Server-Time'
 
-/** `HUB_CLOCK_HEADER` for the instant `now` (hub epoch ms). */
+/**
+ * `HUB_CLOCK_HEADER` for the instant `now` (hub epoch ms).
+ *
+ * Every surface that states a verdict in a body names the instant it was
+ * measured on: the conditional list reads (whose `304` would otherwise lose the
+ * clock), and `GET /sessions/:id/jobs` — its `primaryState` is the erasure
+ * criterion, and a caller ages `primary` with the `serverTime` beside it. One
+ * `now` per answer: the header and the body field are the same number, never
+ * two reads that a millisecond can put on two sides of
+ * `ATTACHED_JOB_STALE_MS` (2026-12-12 audit, C).
+ */
 export function hubClockHeaders(now: number): Record<string, string> {
     return { [HUB_CLOCK_HEADER]: String(now) }
 }

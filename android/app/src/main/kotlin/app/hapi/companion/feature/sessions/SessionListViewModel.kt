@@ -599,6 +599,14 @@ class SessionListViewModel(
      */
     private val nowMs: () -> Long = System::currentTimeMillis,
     /**
+     * The instant a *claim* about the Hub's work may be measured on, or `null` with no
+     * sample of the Hub's clock (`HubClock.hubNowMs`): "still reporting?", "clearable?",
+     * the presence badge and the in-progress buckets all ask through it, and a claim no
+     * one can make is not made. [nowMs] keeps answering ages. Defaults to [nowMs] where
+     * there is no Hub (tests, previews), so an injected clock stands in as the sample.
+     */
+    private val hubNowMs: () -> Long? = nowMs,
+    /**
      * Sort key + Active first. Home passes the persisted prefs; the default is
      * Home's unpersisted default, and the share picker passes the base order.
      */
@@ -654,6 +662,13 @@ class SessionListViewModel(
      * arithmetic and not the phone's.
      */
     fun nowMillis(): Long = nowMs()
+
+    /**
+     * The instant a claim is measured on, or `null` when this phone holds no Hub sample:
+     * the screens read this for everything that *claims* (a meter still reporting, a
+     * record that may be erased) and [nowMillis] for everything that only *ages*.
+     */
+    fun hubNowMillis(): Long? = hubNowMs()
 
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
@@ -2885,7 +2900,9 @@ class SessionListViewModel(
                 openingSessionIds = reopeningIds,
                 sectionFolds = sectionFolds,
                 filtering = filtering,
-                nowMs = nowMs,
+                // Only the in-progress buckets read it, and they only *claim*: the hub's
+                // clock, or none at all (`HubClock.hubNowMs`).
+                nowMs = hubNowMs,
             ),
             groupPinnedKeys = groupDisplay.pinned,
             machineFilters = filters,
@@ -2950,7 +2967,7 @@ class SessionListViewModel(
         sectionFolds: Map<SessionSectionFold, Boolean> = emptyMap(),
         /** Any lens or query is on: every section is forced open (web `isFiltering`). */
         filtering: Boolean = false,
-        nowMs: () -> Long,
+        nowMs: () -> Long?,
     ): List<SessionSectionUi> {
         if (grouped) {
             return buildGroupedSections(
@@ -3047,7 +3064,7 @@ class SessionListViewModel(
         openingSessionIds: Set<String>,
         sectionFolds: Map<SessionSectionFold, Boolean>,
         filtering: Boolean,
-        nowMs: () -> Long,
+        nowMs: () -> Long?,
     ): List<SessionSectionUi> {
         val globalPinned = rows.filter { it.summary.globalPinned == true }
         val buckets = if (pinInProgressMode != PinInProgressMode.OFF) {

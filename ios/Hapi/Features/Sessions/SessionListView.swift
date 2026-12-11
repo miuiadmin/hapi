@@ -114,7 +114,7 @@ struct SessionListView: View {
         } message: { row in
             Text(SessionNameRules.deleteMessage(
                 title: row.title,
-                attachedJobIsLive: row.summary.hasLiveAttachedJob(nowMs: model.hubNowMs)
+                attachedJobIsLive: row.summary.jobClaim(now: model.hubClaimMs) == .live
             ))
         }
         // The one place a leftover meter can be removed: the row that says it
@@ -371,10 +371,12 @@ struct SessionListView: View {
         // re-checks generation, start and heartbeat before it removes it).
         //
         // The gate is the hub's own verdict, aged on the hub's clock — not this
-        // device's arithmetic about someone else's heartbeat. `live` rows are
-        // never offered (the hub answers `409 job_changed`), and a row that
-        // reports again between the read and the clear is refused the same way.
-        if let job = row.runningJob, row.summary.hasStaleAttachedJob(nowMs: model.hubNowMs) {
+        // device's arithmetic about someone else's heartbeat, and not at all when
+        // this device holds no hub sample (`model.hubClaimMs` is nil: no clock, no
+        // offer). `live` rows are never offered (the hub answers `409 job_changed`),
+        // and a row that reports again between the read and the clear is refused
+        // the same way.
+        if let job = row.runningJob, row.summary.jobClaim(now: model.hubClaimMs) == .stale {
             Button {
                 model.requestStaleJobClear(sessionId: row.id, jobKey: job.key)
             } label: {
@@ -522,7 +524,7 @@ struct SessionRowView: View {
             .frame(width: iconSize, height: iconSize)
             .overlay(alignment: .bottomTrailing) {
                 TimelineView(.periodic(from: .now, by: 60)) { _ in
-                    SessionPresenceBadge(presence: row.presence(nowMs: hubClock.now()),
+                    SessionPresenceBadge(presence: row.presence(nowMs: hubClock.hubNowMs()),
                                          size: iconSize * 0.3)
                 }
                 .offset(x: 2, y: 2)
@@ -612,6 +614,11 @@ struct SessionRowView: View {
 /// Both ages ("elapsed", "no heartbeat …") are measured on the hub's clock: a
 /// device that is minutes off would otherwise print a duration nobody — the
 /// hub, the supervisor, or the operator's other client — agrees with.
+///
+/// The amber suffix is the one thing here that is a verdict rather than an age,
+/// so it is also the one thing that can be *withheld*: with no hub sample this
+/// device makes no claim about the meter's heartbeat (`HubClock.hubNowMs()`),
+/// and the line keeps the elapsed time it can measure.
 struct AttachedJobLine: View {
     @Environment(\.hapiTheme) private var theme
     let job: AttachedJob
@@ -620,9 +627,16 @@ struct AttachedJobLine: View {
     var body: some View {
         // Minute ticks: elapsed and stale age are minute-granular.
         TimelineView(.periodic(from: .now, by: 60)) { _ in
+            // Two clocks, on purpose: the ages below are measured on the hub's
+            // (`now()`, which falls back to the device's wall clock), but the amber
+            // "· stale" / "no heartbeat …" is a *claim* — and a claim is made on the
+            // hub's clock or not at all (`HubClock.hubNowMs()`). Without a sample the
+            // line keeps the projection's elapsed time and says nothing about
+            // liveness.
+            let claimNowMs = hubClock.hubNowMs()
             let nowMs = hubClock.now()
-            let stale = job.isStale(nowMs: nowMs)
-            Text(verbatim: Self.text(job, nowMs: nowMs))
+            let stale = claimNowMs.map { job.isStale(nowMs: $0) } ?? false
+            Text(verbatim: Self.text(job, nowMs: nowMs, claimNowMs: claimNowMs))
                 .lineLimit(1)
                 .foregroundStyle(stale ? staleColor : theme.success)
         }
@@ -632,7 +646,7 @@ struct AttachedJobLine: View {
         warningAmber(theme)
     }
 
-    static func text(_ job: AttachedJob, nowMs: Int) -> String {
+    static func text(_ job: AttachedJob, nowMs: Int, claimNowMs: Int?) -> String {
         var parts = [job.label]
         let unit = job.unit.map { " \($0)" } ?? ""
         if let remaining = job.remaining {
@@ -641,9 +655,12 @@ struct AttachedJobLine: View {
             parts.append("\(percent)%")
             parts.append("\(formatJobQuantity(done))/\(formatJobQuantity(total))\(unit)")
         }
-        if job.isStale(nowMs: nowMs) {
+        // The stale question needs a hub clock; without one the line falls back to
+        // the elapsed age it can measure, never to "no heartbeat …" (which would be
+        // a claim about someone else's heartbeat on this device's arithmetic).
+        if let claimNowMs, job.isStale(nowMs: claimNowMs) {
             parts.append(String(format: String(localized: "no heartbeat %@"),
-                                formatCompactElapsed(ms: max(0, nowMs - job.heartbeatAt))))
+                                formatCompactElapsed(ms: max(0, claimNowMs - job.heartbeatAt))))
         } else {
             parts.append(formatCompactElapsed(ms: max(0, nowMs - job.startedAt)))
         }
