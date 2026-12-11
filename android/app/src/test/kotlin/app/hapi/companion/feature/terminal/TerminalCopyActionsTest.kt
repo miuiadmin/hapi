@@ -119,12 +119,15 @@ class TerminalCopyActionsTest {
     }
 
     @Test
-    fun `the grid itself offers the copy entry, and every line is selectable`() {
+    fun `the grid itself offers the copy entry, and no selection strip until there is one`() {
         mount("alpha" to false, "beta" to false)
         compose.onNodeWithTag("terminal-copy-visible").assertIsDisplayed()
         compose.onNodeWithTag("terminal-copy-buffer").assertIsDisplayed()
-        // One container per row: a selection starts and ends inside a line of the grid.
-        assertEquals(2, compose.onAllNodesWithTag("terminal-line-selectable", useUnmergedTree = true).fetchSemanticsNodes().size)
+        // P6v: the selection is the grid's own (long press + drag), so its strip appears only once
+        // a span is held — there is no per-line container any more.
+        compose.onNodeWithTag("terminal-copy-selection").assertDoesNotExist()
+        compose.onNodeWithTag("terminal-selection-clear").assertDoesNotExist()
+        assertEquals(0, compose.onAllNodesWithTag("terminal-line-selectable", useUnmergedTree = true).fetchSemanticsNodes().size)
     }
 
     @Test

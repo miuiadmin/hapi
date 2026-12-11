@@ -57,6 +57,23 @@ object SessionBuckets {
     fun hasUnarchivedJob(summary: SessionSummary): Boolean =
         summary.metadata?.lifecycleState != LIFECYCLE_ARCHIVED && hasRunningAttachedJob(summary)
 
+    /**
+     * [hasUnarchivedJob] read live: the meter is still reporting, not a
+     * leftover past the stale window, and the session is not archived.
+     *
+     * This is the list's job exception — the row the empty-stub test lets
+     * through, the duplicate the dedup keeps, the idle session the Active lens
+     * keeps — and it asks it this way for one reason: a `running` row whose
+     * heartbeat stopped is a record the hub cascades over, so keeping a
+     * conversation the operator archived, or a "New session" stub, on the
+     * strength of it would put something on the list that has no process
+     * behind it. The web reads raw `status` here; the projection's
+     * `latestRunningHeartbeatAt` is what this client has to tell the two apart
+     * (see [hasLiveAttachedJob]).
+     */
+    fun hasLiveUnarchivedJob(summary: SessionSummary, nowMs: Long): Boolean =
+        summary.metadata?.lifecycleState != LIFECYCLE_ARCHIVED && hasLiveAttachedJob(summary, nowMs)
+
     /** `hasInProgressJobSession`: a running job whose heartbeat is live (the newest running one when the hub names it). */
     fun hasInProgressJobSession(summary: SessionSummary, nowMs: Long): Boolean =
         summary.attachedJob?.let { hasUnarchivedJob(summary) && !it.isStaleForSection(nowMs) } ?: false

@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.sessions
 
 import app.hapi.data.store.LastSeenState
+import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
 import app.hapi.protocol.wire.SummaryText
@@ -27,6 +28,9 @@ class SessionListFiltersTest {
         pinned: Boolean? = null,
         globalPinned: Boolean? = null,
         hasConversationContent: Boolean = true,
+        machineId: String? = null,
+        lifecycleState: String? = null,
+        attachedJob: AttachedJob? = null,
     ): SessionSummary = SessionSummary(
         id = id,
         active = active,
@@ -34,14 +38,33 @@ class SessionListFiltersTest {
         hasConversationContent = hasConversationContent,
         pinned = pinned,
         globalPinned = globalPinned,
+        attachedJob = attachedJob,
         metadata = SessionSummaryMetadata(
             name = name,
             path = "/repo/app",
             summary = summaryText?.let { SummaryText(it) },
             flavor = flavor,
             agentSessionId = agentSessionId,
+            machineId = machineId,
+            lifecycleState = lifecycleState,
         ),
     )
+
+    /** The list's clock for every staleness reading below: `AttachedJob.STALE_AFTER_MS` is measured against it. */
+    private val now = 1_797_000_000_000L
+
+    /** A meter that reported [agoMs] before [now]. */
+    private fun job(agoMs: Long = 1_000L, status: String = AttachedJob.STATUS_RUNNING): AttachedJob {
+        val heartbeat = now - agoMs
+        return AttachedJob(
+            key = "beets",
+            label = "beets import",
+            status = status,
+            heartbeatAt = heartbeat,
+            startedAt = heartbeat,
+            updatedAt = heartbeat,
+        )
+    }
 
     // ------------------------------------------------------------ dedup key --
 
@@ -101,6 +124,96 @@ class SessionListFiltersTest {
         )
     }
 
+    @Test
+    fun `machine-local agent ids are kept apart per machine`() {
+        // Web `MACHINE_LOCAL_AGENT_FLAVORS`: the ids these four agents write are
+        // names in one machine's local store, and the hub keeps sessions recorded
+        // on different machines apart — so the same id on two machines is two
+        // sessions, and only the same machine's duplicates collapse.
+        for (flavor in listOf("codex", "claude", "pi", "opencode")) {
+            val onA = summary("$flavor-a", updatedAt = 100, flavor = flavor, agentSessionId = "native-1", machineId = "machine-a")
+            val onB = summary("$flavor-b", updatedAt = 200, flavor = flavor, agentSessionId = "native-1", machineId = "machine-b")
+            val newerOnB = summary("$flavor-b2", updatedAt = 300, flavor = flavor, agentSessionId = "native-1", machineId = "machine-b")
+            assertEquals("$flavor:machine-a:native-1", SessionListFilters.getSessionDedupKey(onA))
+            assertEquals(
+                listOf("$flavor-a", "$flavor-b2"),
+                SessionListFilters.deduplicateSessionsByAgentId(listOf(onA, onB, newerOnB), nowMs = now).map { it.id },
+            )
+        }
+        // A flavor whose id is not local to a machine keeps flavor and id alone (web).
+        val cursor = summary("c", flavor = "cursor", agentSessionId = "acp-1", machineId = "machine-a")
+        assertEquals("cursor:acp-1", SessionListFilters.getSessionDedupKey(cursor))
+        // A machine-local flavor with no machine id has nothing else to go on.
+        assertEquals(
+            "codex:native-1",
+            SessionListFilters.getSessionDedupKey(summary("x", flavor = "codex", agentSessionId = "native-1")),
+        )
+    }
+
+    @Test
+    fun `a duplicate that still drives a live job keeps its row`() {
+        val winner = summary("winner-active", updatedAt = 300, active = true, flavor = "codex", agentSessionId = "thread-1")
+        val jobLoser = summary(
+            "job-loser",
+            updatedAt = 100,
+            flavor = "codex",
+            agentSessionId = "thread-1",
+            attachedJob = job(),
+        )
+        // The hub skips the merge while a job is running: hiding the losing view
+        // would hide the outliving meter behind a jobless duplicate.
+        assertEquals(
+            listOf("winner-active", "job-loser"),
+            SessionListFilters.deduplicateSessionsByAgentId(listOf(winner, jobLoser), nowMs = now).map { it.id },
+        )
+        // A meter past the stale window is a leftover the hub cascades over, not
+        // work in progress: it does not keep the row.
+        val staleLoser = summary(
+            "stale-loser",
+            updatedAt = 100,
+            flavor = "codex",
+            agentSessionId = "thread-1",
+            attachedJob = job(agoMs = AttachedJob.STALE_AFTER_MS + 1),
+        )
+        assertEquals(
+            listOf("winner-active"),
+            SessionListFilters.deduplicateSessionsByAgentId(listOf(winner, staleLoser), nowMs = now).map { it.id },
+        )
+        // Nor does an archived conversation's leftover meter pull it back.
+        val archivedLoser = summary(
+            "archived-loser",
+            updatedAt = 100,
+            flavor = "codex",
+            agentSessionId = "thread-1",
+            attachedJob = job(),
+            lifecycleState = "archived",
+        )
+        assertEquals(
+            listOf("winner-active"),
+            SessionListFilters.deduplicateSessionsByAgentId(listOf(winner, archivedLoser), nowMs = now).map { it.id },
+        )
+    }
+
+    @Test
+    fun `a second live claude row survives the dedup, a live codex one does not`() {
+        // The hub does not merge two live Claude rows: both are real processes,
+        // and hiding one would leave no way to reach or stop it.
+        val runner = summary("runner", updatedAt = 100, active = true, agentSessionId = "claude-1")
+        val terminal = summary("terminal", updatedAt = 200, active = true, agentSessionId = "claude-1")
+        val old = summary("old", updatedAt = 300, agentSessionId = "claude-1")
+        assertEquals(
+            listOf("terminal", "runner"),
+            SessionListFilters.deduplicateSessionsByAgentId(listOf(runner, terminal, old), nowMs = now).map { it.id },
+        )
+        // Codex is the one flavor whose duplicates the hub does merge.
+        val codexA = summary("a", updatedAt = 100, active = true, flavor = "codex", agentSessionId = "thread-1")
+        val codexB = summary("b", updatedAt = 200, active = true, flavor = "codex", agentSessionId = "thread-1")
+        assertEquals(
+            listOf("b"),
+            SessionListFilters.deduplicateSessionsByAgentId(listOf(codexA, codexB), nowMs = now).map { it.id },
+        )
+    }
+
     // ---------------------------------------------------------- stub rules --
 
     @Test
@@ -121,6 +234,37 @@ class SessionListFiltersTest {
                 SessionSummary(id = "s", active = false, hasConversationContent = false),
             ),
         )
+    }
+
+    @Test
+    fun `an idle stub with a live job is shown, and a stale one is not`() {
+        // A job registers before agentSessionId / name / summary land: the row is
+        // still a stub by every other test, and it still belongs on the list.
+        val jobStub = summary("job-stub", hasConversationContent = false, attachedJob = job())
+        assertTrue(SessionListFilters.isSidebarEmptySessionStub(jobStub))
+        assertTrue(SessionListFilters.shouldShowSessionInSidebar(jobStub, nowMs = now))
+        assertEquals(
+            listOf("job-stub"),
+            SessionListFilters.prepareSidebarSessions(listOf(jobStub), nowMs = now).map { it.id },
+        )
+
+        // A leftover meter is not a reason to show a stub nobody asked for.
+        val staleStub = summary(
+            "stale-stub",
+            hasConversationContent = false,
+            attachedJob = job(agoMs = AttachedJob.STALE_AFTER_MS + 1),
+        )
+        assertFalse(SessionListFilters.shouldShowSessionInSidebar(staleStub, nowMs = now))
+        assertTrue(SessionListFilters.prepareSidebarSessions(listOf(staleStub), nowMs = now).isEmpty())
+
+        // An archived conversation stays where it was put.
+        val archivedStub = summary(
+            "archived-stub",
+            hasConversationContent = false,
+            attachedJob = job(),
+            lifecycleState = "archived",
+        )
+        assertFalse(SessionListFilters.shouldShowSessionInSidebar(archivedStub, nowMs = now))
     }
 
     @Test
@@ -198,6 +342,29 @@ class SessionListFiltersTest {
         assertEquals(
             listOf("live"),
             SessionListFilters.filterActiveSessionsOnly(sessions, null).map { it.id },
+        )
+    }
+
+    @Test
+    fun `active lens keeps an idle session that drives an unarchived live job`() {
+        val sessions = listOf(
+            summary("live", updatedAt = 500, active = true),
+            summary("job", updatedAt = 400, attachedJob = job()),
+            summary("stale-job", updatedAt = 300, attachedJob = job(agoMs = AttachedJob.STALE_AFTER_MS + 1)),
+            summary("archived-job", updatedAt = 200, attachedJob = job(), lifecycleState = "archived"),
+            summary("cold", updatedAt = 100),
+            summary("open", updatedAt = 50),
+        )
+        // An idle session driving a job is the headline case for session jobs:
+        // a lens called "active" that hid it would answer the wrong question.
+        // Archived rows and leftovers stay out, and order is preserved.
+        assertEquals(
+            listOf("live", "job", "open"),
+            SessionListFilters.filterActiveSessionsOnly(sessions, "open", nowMs = now).map { it.id },
+        )
+        assertEquals(
+            listOf("live", "job"),
+            SessionListFilters.filterActiveSessionsOnly(sessions, null, nowMs = now).map { it.id },
         )
     }
 }

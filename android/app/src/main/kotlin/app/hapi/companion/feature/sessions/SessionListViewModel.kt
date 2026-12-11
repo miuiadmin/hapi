@@ -1979,9 +1979,12 @@ class SessionListViewModel(
         appActiveSessionsOnly: Boolean,
         zone: ZoneId,
     ): List<String> {
-        val prepared = SessionListFilters.prepareSidebarSessions(corpus.sessions, corpus.selectedSessionId)
+        val prepared = SessionListFilters.prepareSidebarSessions(corpus.sessions, corpus.selectedSessionId, nowMs())
+        // The app-wide lens is the same "active" question the view's own lens
+        // asks, job exception included — a row that drives a job while idle is
+        // in scope for a search as much as it is on the list.
         val appActiveLensed = if (appActiveSessionsOnly) {
-            prepared.filter { it.active || it.id == corpus.selectedSessionId }
+            SessionListFilters.filterActiveSessionsOnly(prepared, corpus.selectedSessionId, nowMs())
         } else {
             prepared
         }
@@ -1995,7 +1998,7 @@ class SessionListViewModel(
         // it only at display time would spend the request limit on sessions
         // the list then hides.
         val activeOnlyScoped = if (lenses.activeOnly) {
-            SessionListFilters.filterActiveSessionsOnly(timeScoped, corpus.selectedSessionId)
+            SessionListFilters.filterActiveSessionsOnly(timeScoped, corpus.selectedSessionId, nowMs())
         } else {
             timeScoped
         }
@@ -2518,15 +2521,17 @@ class SessionListViewModel(
         // so excluding a winner cannot resurrect an older duplicate. Restore
         // pinned/active order after dedup regroups the rows.
         val preparedEarly = sortSessionSummaries(
-            SessionListFilters.prepareSidebarSessions(sessions, selectedSessionId),
+            SessionListFilters.prepareSidebarSessions(sessions, selectedSessionId, nowMs()),
         )
 
         // "Active sessions only" lens (web `filterActiveSessionsOnly`): hide
         // inactive sessions, but never the one the operator currently has
         // open — toggling the lens must not yank the selection out from
-        // under them. Order-preserving, so the sort above survives.
+        // under them. Idle rows driving a job stay visible too (the lens's own
+        // rule, `hasLiveUnarchivedJob`); order-preserving, so the sort above
+        // survives.
         val corpus = if (showActiveSessionsOnly) {
-            preparedEarly.filter { it.active || it.id == selectedSessionId }
+            SessionListFilters.filterActiveSessionsOnly(preparedEarly, selectedSessionId, nowMs())
         } else {
             preparedEarly
         }
@@ -2553,7 +2558,9 @@ class SessionListViewModel(
             .map { SessionDateRangeFilter.activityEpochDay(it.updatedAt, timeZone.value) }
             .toSet()
         val searchedCorpus = if (contentActive) {
-            sortSessionSummaries(SessionListFilters.prepareSidebarSessions(contentResults.map { it.session }, selectedSessionId))
+            sortSessionSummaries(
+                SessionListFilters.prepareSidebarSessions(contentResults.map { it.session }, selectedSessionId, nowMs()),
+            )
         } else {
             corpus
         }
@@ -2593,7 +2600,7 @@ class SessionListViewModel(
         // session" stubs, then re-apply the canonical order — dedup regroups
         // rows and must not leave the store's pinned/active ordering behind.
         val prepared = sortSessionSummaries(
-            SessionListFilters.prepareSidebarSessions(visible, selectedSessionId),
+            SessionListFilters.prepareSidebarSessions(visible, selectedSessionId, nowMs()),
         )
 
         // Active-only lens, on the prepared list BEFORE search like the
@@ -2601,7 +2608,7 @@ class SessionListViewModel(
         val activeLensed = if (!showActiveOnly) {
             prepared
         } else {
-            SessionListFilters.filterActiveSessionsOnly(prepared, selectedSessionId)
+            SessionListFilters.filterActiveSessionsOnly(prepared, selectedSessionId, nowMs())
         }
 
         // Text search: relevance ranking over the already-prepared corpus,

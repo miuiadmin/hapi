@@ -1,6 +1,9 @@
 package app.hapi.companion.feature.terminal
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +22,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -44,13 +46,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -107,6 +117,9 @@ internal fun TerminalScreen(
     LaunchedEffect(state.exitReturnDue) {
         if (state.exitReturnDue) onBack()
     }
+    // The grid's selection (P6v), held here because two of the screen's own strips read it: the grid
+    // paints and copies it, and "Selection to agent" quotes it into the composer.
+    val selection = remember { TerminalSelectionState() }
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
@@ -122,7 +135,12 @@ internal fun TerminalScreen(
             ReadingColumn {
                 Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
                     if (onAppendToComposer != null) {
-                        TerminalDraftActions(state.snapshot, state.session.supported, onAppendToComposer)
+                        TerminalDraftActions(
+                            snapshot = state.snapshot,
+                            supported = state.session.supported,
+                            selection = selection.text(),
+                            onAppendToComposer = onAppendToComposer,
+                        )
                     }
                     TerminalInputArea(state = state, onWrite = viewModel::write, modifier = Modifier.fillMaxWidth())
                 }
@@ -140,9 +158,10 @@ internal fun TerminalScreen(
                     state = state,
                     onGridMeasured = viewModel::onGridMeasured,
                     linksEnabled = true,
-                    // Selecting the web's xterm canvas has no twin in a grid of rows: copy what is
-                    // on screen, or the whole buffer, from the strip above it.
+                    // What the web gets by dragging across the xterm canvas: a cross-row selection on
+                    // the grid, beside the strips that copy what is on screen or the whole buffer.
                     copyActions = true,
+                    selection = selection,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -319,13 +338,19 @@ private fun UnsupportedBody(modifier: Modifier = Modifier) {
  * an address in them opens (web `WebLinksAddon` on `TerminalView`). The agent
  * terminal panel draws model-run output and keeps plain text.
  *
- * The output is not a canvas here, so what the web gets by dragging across the
- * xterm screen comes two ways: each line sits in its own [SelectionContainer]
- * (a long press selects and copies within that line), and [copyActions] puts the
- * [TerminalCopyActions] row above the grid — "copy what is on screen" and "copy
- * the whole buffer". Both read a frozen snapshot, so a running command cannot
- * move what was copied, and neither touches the follow-pause: the copy row is a
- * fixed strip, and the grid keeps its own scroll state.
+ * What the web gets by dragging across the xterm canvas (P6v) is a selection over
+ * the whole grid: a long press on a cell puts an anchor down, the drag extends it
+ * across rows — folded (wrapped) rows included — and the strip above the grid
+ * [terminalCopyText]s either what is on screen or the whole buffer while
+ * [TerminalSelectionActions] copies or clears the selected span. The frame is
+ * frozen for as long as the selection is held, so output arriving mid-drag cannot
+ * move either end, and the gesture only claims the pointer *after* the long press
+ * fired: a drag that starts as a scroll stays a scroll, and a tap on an address
+ * still opens it.
+ *
+ * [selection] is the screen's own state, so the draft actions under the grid can
+ * quote the selection; a caller that only reads the output (the agent panel)
+ * leaves it out and gets a private one.
  */
 @Composable
 internal fun TerminalGrid(
@@ -335,8 +360,10 @@ internal fun TerminalGrid(
     modifier: Modifier = Modifier,
     /** Show the [TerminalCopyActions] row (the terminal screen and the agent panel both do). */
     copyActions: Boolean = false,
-    /** Make every line selectable on its own (long press a line to select and copy from it). */
+    /** Long press a cell to select, drag to extend, copy or quote the span. */
     selectionEnabled: Boolean = true,
+    /** The screen's selection, quoted by its draft actions; null ⇒ the grid keeps its own. */
+    selection: TerminalSelectionState? = null,
 ) {
     val fontSizeSp = state.fontSizeSp
     val textMeasurer = rememberTextMeasurer()
@@ -347,6 +374,14 @@ internal fun TerminalGrid(
         textMeasurer.measure(AnnotatedString("M"), style).size
     }
     val snapshot = state.snapshot
+    val selectionState = selection ?: remember { TerminalSelectionState() }
+    // The clipboard and the long-press haptic the grid's copy reads: the same pair the copy row uses.
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val haptic = LocalHapticFeedback.current
+    // A held selection shows the frame it was taken from: the highlight, the copied text and what the
+    // reader sees are one thing, and the terminal's output resumes when the selection lets it go.
+    val displayed = selectionState.frame ?: snapshot
     val listState = rememberLazyListState()
     val atBottom by remember {
         derivedStateOf {
@@ -354,28 +389,69 @@ internal fun TerminalGrid(
             (info.visibleItemsInfo.lastOrNull()?.index ?: -1) >= info.totalItemsCount - 2
         }
     }
-    LaunchedEffect(snapshot) {
-        if (snapshot.lines.isNotEmpty() && atBottom) {
-            listState.scrollToItem(snapshot.lines.lastIndex)
+    LaunchedEffect(displayed) {
+        if (selectionState.frame == null && displayed.lines.isNotEmpty() && atBottom) {
+            listState.scrollToItem(displayed.lines.lastIndex)
         }
     }
     // 8dp horizontal line padding (TerminalLineText) is subtracted from the
     // measured width before the char-count floor division.
     val horizontalChromePx = with(LocalDensity.current) { 8.dp.toPx() }
+    // The line text's own 4dp inset: the hit test counts cells from where the glyphs start.
+    val lineInsetPx = with(LocalDensity.current) { 4.dp.toPx() }
     // Read when a copy button is tapped, not when it is composed: the window the reader sees is the
     // one to copy, whatever the last layout pass was. A grid that has not laid out yet has no window
     // to report, and then the whole buffer is what "visible" means.
     val visibleRange = {
         val visible = listState.layoutInfo.visibleItemsInfo
         val first = visible.firstOrNull()?.index ?: 0
-        val last = visible.lastOrNull()?.index ?: snapshot.lines.lastIndex.coerceAtLeast(0)
+        val last = visible.lastOrNull()?.index ?: displayed.lines.lastIndex.coerceAtLeast(0)
         first..last
+    }
+    // The painted highlight, one span per line it covers (an empty row needs no paint).
+    val highlight = remember(selectionState.selection, displayed) {
+        selectionState.selection
+            ?.let { selected -> terminalSelectionSpans(selected, displayed.lines).filter { it.to > it.from } }
+            ?.associateBy { it.line }
+            .orEmpty()
+    }
+    /**
+     * The cell under a pointer. The rows are read from the list's own layout at the moment of the
+     * gesture — what the reader can see is what can be hit.
+     */
+    fun cellAt(position: Offset): TerminalCellPosition? {
+        if (cellSize.width <= 0 || cellSize.height <= 0) return null
+        val rows = listState.layoutInfo.visibleItemsInfo.map { info ->
+            // A list item's `size` is its main-axis extent, which for these rows is the height.
+            TerminalRowWindow(info.index, info.offset.toFloat(), info.size.toFloat())
+        }
+        return terminalCellAt(
+            lines = displayed.lines,
+            rows = rows,
+            point = position,
+            cellWidth = cellSize.width.toFloat(),
+            horizontalPadding = lineInsetPx,
+        )
     }
     Column(modifier = modifier.fillMaxSize()) {
         if (copyActions) {
             TerminalCopyActions(
-                snapshot = snapshot,
+                snapshot = displayed,
                 visibleRange = visibleRange,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (selectionState.selection != null) {
+            TerminalSelectionActions(
+                label = stringResource(R.string.terminal_selection_active),
+                onCopy = {
+                    // Sync clipboard API is the deliberate choice (PathRow / FileActionsMenu precedent).
+                    selectionState.text()?.let { text ->
+                        clipboard.setText(AnnotatedString(text))
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    }
+                },
+                onClear = { selectionState.clear() },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
@@ -383,38 +459,108 @@ internal fun TerminalGrid(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
+                .testTag("terminal-grid")
                 .onSizeChanged { size ->
                     if (cellSize.width <= 0 || cellSize.height <= 0) return@onSizeChanged
                     val cols = ((size.width - horizontalChromePx) / cellSize.width)
                         .toInt().coerceAtLeast(1)
                     val rows = (size.height / cellSize.height).toInt().coerceAtLeast(1)
                     if (cols > 0 && rows > 0) onGridMeasured(cols, rows)
-                },
+                }
+                .terminalSelectionGestures(
+                    enabled = selectionEnabled,
+                    onStart = { position ->
+                        cellAt(position)?.let { cell -> selectionState.begin(displayed, cell) }
+                    },
+                    onMove = { position -> cellAt(position)?.let { cell -> selectionState.extend(cell) } },
+                    onFinish = { selectionState.finish() },
+                ),
         ) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                items(count = snapshot.lines.size, key = { index -> index }) { index ->
-                    if (selectionEnabled) {
-                        // One container per line: a grid row is where a selection starts and ends,
-                        // since a LazyColumn cannot select across the rows it may not even keep.
-                        SelectionContainer(Modifier.testTag("terminal-line-selectable")) {
-                            TerminalLineText(
-                                line = snapshot.lines[index],
-                                fontSizeSp = fontSizeSp,
-                                cursorVisible = snapshot.cursorVisible,
-                                linksEnabled = linksEnabled,
-                            )
-                        }
-                    } else {
-                        TerminalLineText(
-                            line = snapshot.lines[index],
-                            fontSizeSp = fontSizeSp,
-                            cursorVisible = snapshot.cursorVisible,
-                            linksEnabled = linksEnabled,
-                        )
-                    }
+                items(count = displayed.lines.size, key = { index -> index }) { index ->
+                    TerminalLineText(
+                        line = displayed.lines[index],
+                        fontSizeSp = fontSizeSp,
+                        cursorVisible = displayed.cursorVisible,
+                        linksEnabled = linksEnabled,
+                        // The cells this row contributes to the selection, painted over its styles.
+                        selection = highlight[index]?.let { span -> span.from until span.to },
+                    )
                 }
             }
         }
+    }
+}
+
+/**
+ * One drag over the grid, as the reader means it (P6v): the pointer is claimed **after** the long
+ * press has fired. Before that the events go where they went — a drag scrolls the grid, a tap opens
+ * the address under it — and only then does the gesture consume what follows, so scrolling and
+ * selecting are two answers to one pointer and never both.
+ */
+@Composable
+private fun Modifier.terminalSelectionGestures(
+    enabled: Boolean,
+    onStart: (Offset) -> Unit,
+    onMove: (Offset) -> Unit,
+    onFinish: () -> Unit,
+): Modifier {
+    val start by rememberUpdatedState(onStart)
+    val move by rememberUpdatedState(onMove)
+    val finish by rememberUpdatedState(onFinish)
+    if (!enabled) return this
+    return pointerInput(enabled) {
+        awaitEachGesture {
+            // The down is not consumed: the scroll and the links still see it.
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            // A pointer that moves (or is consumed) before the press is held is a scroll, not a
+            // selection — this returns null and the grid keeps its own gesture.
+            val longPress = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+            start(longPress.position)
+            while (true) {
+                // Initial pass: consuming here means the scrollable and the line's links never see
+                // the move that extends the selection.
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == longPress.id } ?: break
+                if (change.changedToUpIgnoreConsumed()) {
+                    change.consume()
+                    finish()
+                    break
+                }
+                if (change.positionChanged()) {
+                    change.consume()
+                    move(change.position)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * The selected span's own row (P6v): it says a selection is holding the frame, and offers the two
+ * things a selection is for — copy it, or let the grid follow the terminal again.
+ */
+@Composable
+private fun TerminalSelectionActions(
+    label: String,
+    onCopy: () -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .padding(horizontal = 8.dp)
+            .semantics { contentDescription = label },
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        TextButton(
+            onClick = onCopy,
+            modifier = Modifier.weight(1f).testTag("terminal-copy-selection"),
+        ) { Text(stringResource(R.string.terminal_copy_selection)) }
+        TextButton(
+            onClick = onClear,
+            modifier = Modifier.weight(1f).testTag("terminal-selection-clear"),
+        ) { Text(stringResource(R.string.terminal_clear_selection)) }
     }
 }
 
@@ -424,11 +570,12 @@ private fun TerminalLineText(
     fontSizeSp: Int,
     cursorVisible: Boolean,
     linksEnabled: Boolean,
+    selection: IntRange?,
 ) {
     // Web `WebLinksAddon`: an address printed by the shell opens where it points.
     // The handler is read per composition (a share/test surface may swap it).
     val uriHandler = LocalUriHandler.current
-    val text = remember(line, cursorVisible, uriHandler, linksEnabled) {
+    val text = remember(line, cursorVisible, uriHandler, linksEnabled, selection) {
         buildLineAnnotatedString(
             line = line,
             cursorVisible = cursorVisible,
@@ -438,6 +585,7 @@ private fun TerminalLineText(
             } else {
                 null
             },
+            selection = selection,
         )
     }
     Text(
@@ -501,12 +649,17 @@ private fun hasTerminalUrlHost(url: String): Boolean {
  *
  * [onOpenUrl] makes every [terminalLineLinks] address a tappable link over its
  * whole range; every other character stays the plain text the screen copies.
+ *
+ * [selection] is the cells of this row a grid selection covers (P6v): they are
+ * painted over whatever colours the run resolved to, so the span reads as chosen
+ * without losing the VT colours underneath it.
  */
 internal fun buildLineAnnotatedString(
     line: TerminalSnapshotLine,
     cursorVisible: Boolean,
     links: List<TerminalLineLink> = terminalLineLinks(line),
     onOpenUrl: ((String) -> Unit)? = null,
+    selection: IntRange? = null,
 ): AnnotatedString = buildAnnotatedString {
     for (run in line.runs) {
         pushStyle(runSpanStyle(run, cursorVisible))
@@ -524,7 +677,19 @@ internal fun buildLineAnnotatedString(
             link.end,
         )
     }
+    selection?.let { cells ->
+        val from = terminalLineCharOffset(line, cells.first).coerceIn(0, length)
+        val to = terminalLineCharOffset(line, cells.last + 1).coerceIn(from, length)
+        if (to > from) addStyle(SpanStyle(background = TerminalSelectionBackground), from, to)
+    }
 }
+
+/**
+ * The selected cells' wash. Terminal colours are theme-independent (see
+ * [TerminalDefaultForeground]), and a translucent blue reads as a selection over
+ * both the dark default background and a painted VT background.
+ */
+private val TerminalSelectionBackground = Color(0x663B82F6)
 
 /**
  * The web underlines a link under the pointer; with no pointer the underline is

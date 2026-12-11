@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat.composer
 
+import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.FileSearchItem
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
@@ -692,6 +693,77 @@ class MentionsTest {
         assertEquals(1, rows.filterIsInstance<MentionSuggestion.ActionRow>().size)
         assertTrue(rows.any { it is MentionSuggestion.SessionMention && it.id == "i1" })
         assertEquals(3, rows.size)
+    }
+
+    @Test
+    fun `the mention pool keeps one agent id apart on two machines`() {
+        // The sidebar's key, used by the @ list too (P6v): a native id written by
+        // one of the machine-local agents names a session in one machine's store,
+        // so the same id on two machines is two sessions to cite, not one row seen
+        // twice — and two on the same machine still collapse.
+        val onA = makeSession(
+            id = "machine-a-row",
+            updatedAt = 100,
+            metadata = SessionSummaryMetadata(
+                path = "/w/a",
+                name = "shared native id",
+                flavor = "codex",
+                agentSessionId = "native-1",
+                machineId = "machine-a",
+            ),
+        )
+        val onB = makeSession(
+            id = "machine-b-row",
+            updatedAt = 200,
+            metadata = SessionSummaryMetadata(
+                path = "/w/b",
+                name = "shared native id",
+                flavor = "codex",
+                agentSessionId = "native-1",
+                machineId = "machine-b",
+            ),
+        )
+        val newerOnB = onB.copy(id = "machine-b-row-2", updatedAt = 300)
+        assertEquals(
+            listOf("machine-a-row", "machine-b-row-2"),
+            Mentions.matchSessionsForMention(listOf(onA, onB, newerOnB), "shared").map { it.id }.sorted(),
+        )
+    }
+
+    @Test
+    fun `the mention pool keeps a duplicate that still drives a live job`() {
+        // A row whose job outlives the agent is not hidden behind a jobless
+        // duplicate here either: the @ list pools what the sidebar lists.
+        val winner = makeSession(
+            id = "winner",
+            active = true,
+            updatedAt = 300,
+            metadata = SessionSummaryMetadata(path = "/w/a", name = "beets import", agentSessionId = "claude-1"),
+        )
+        val heartbeat = 1_797_000_000_000L
+        val jobLoser = makeSession(
+            id = "job-loser",
+            updatedAt = 100,
+            metadata = SessionSummaryMetadata(path = "/w/a", name = "beets import", agentSessionId = "claude-1"),
+        ).copy(
+            attachedJob = AttachedJob(
+                key = "beets",
+                label = "beets import",
+                heartbeatAt = heartbeat,
+                startedAt = heartbeat,
+                updatedAt = heartbeat,
+            ),
+        )
+        val hits = Mentions.matchSessionsForMention(listOf(winner, jobLoser), "beets", nowMs = heartbeat + 1_000L)
+        assertTrue(hits.any { it.id == "winner" })
+        assertTrue(hits.any { it.id == "job-loser" })
+        // …until the meter goes quiet: a leftover is not work in progress.
+        val stale = Mentions.matchSessionsForMention(
+            listOf(winner, jobLoser),
+            "beets",
+            nowMs = heartbeat + AttachedJob.STALE_AFTER_MS + 1,
+        )
+        assertEquals(listOf("winner"), stale.map { it.id })
     }
 
     @Test

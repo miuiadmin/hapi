@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat.composer
 
+import app.hapi.companion.feature.sessions.SessionListFilters
 import app.hapi.protocol.wire.FileSearchItem
 import app.hapi.protocol.wire.SessionSummary
 import java.text.BreakIterator
@@ -397,40 +398,20 @@ object Mentions {
         return session.id.take(8)
     }
 
-    /** Dedupe key `flavor:agentSessionId` (`getSessionDedupKey`); null = no key. */
-    private fun sessionDedupKey(session: SessionSummary): String? {
-        val agentId = session.metadata?.agentSessionId?.trim()
-        if (agentId.isNullOrEmpty()) return null
-        val flavor = session.metadata?.flavor ?: "unknown"
-        return "$flavor:$agentId"
-    }
-
-    /** Sidebar dedupe (`deduplicateSessionsByAgentId`): one representative per agent id. */
+    /**
+     * Sidebar dedupe (`deduplicateSessionsByAgentId`), borrowed whole rather
+     * than copied: the `@` list must pool the same rows the sidebar lists —
+     * one representative per dedup key (`flavor:agentSessionId`, with the
+     * machine in it for the flavors whose ids are local to one machine), plus
+     * the losing views that hold work the sidebar keeps too (a job still
+     * reporting on an unarchived session). The empty-stub gate below then
+     * decides which of those are mentionable at all.
+     */
     private fun deduplicateSessionsByAgentId(
         sessions: List<SessionSummary>,
         selectedSessionId: String?,
-    ): List<SessionSummary> {
-        val byAgentId = LinkedHashMap<String, MutableList<SessionSummary>>()
-        val result = ArrayList<SessionSummary>()
-        for (session in sessions) {
-            val key = sessionDedupKey(session)
-            if (key == null) {
-                result += session
-                continue
-            }
-            byAgentId.getOrPut(key) { mutableListOf() }.add(session)
-        }
-        val comparator = compareByDescending<SessionSummary> { it.active }
-            .thenBy { it.id != selectedSessionId }
-            .thenByDescending { it.globalPinned == true }
-            .thenByDescending { it.pinned == true }
-            .thenByDescending { it.updatedAt }
-        for (group in byAgentId.values) {
-            group.sortWith(comparator)
-            result += group.first()
-        }
-        return result
-    }
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<SessionSummary> = SessionListFilters.deduplicateSessionsByAgentId(sessions, selectedSessionId, nowMs)
 
     /** Searchable fields — web diverges by also matching worktree/machine labels. */
     private fun sessionSearchFields(session: SessionSummary): List<String> {
@@ -494,9 +475,11 @@ object Mentions {
         query: String,
         excludeId: String? = null,
         limit: Int = SESSION_LIMIT,
+        /** The list's clock, for the job exception the dedup carries (see [deduplicateSessionsByAgentId]). */
+        nowMs: Long = System.currentTimeMillis(),
     ): List<SessionSummary> {
         val normalized = query.trim().lowercase()
-        val candidates = deduplicateSessionsByAgentId(sessions, excludeId)
+        val candidates = deduplicateSessionsByAgentId(sessions, excludeId, nowMs)
         class Scored(val session: SessionSummary, val score: Long)
         val scored = ArrayList<Scored>()
         for (session in candidates) {
@@ -549,8 +532,9 @@ object Mentions {
         query: String,
         excludeId: String? = null,
         limit: Int = SESSION_LIMIT,
+        nowMs: Long = System.currentTimeMillis(),
     ): List<MentionSuggestion.SessionMention> =
-        matchSessionsForMention(sessions, query, excludeId, limit).map(::sessionSuggestion)
+        matchSessionsForMention(sessions, query, excludeId, limit, nowMs).map(::sessionSuggestion)
 
     // ------------------------------------------------ two-segment shortlist --
 
@@ -569,11 +553,12 @@ object Mentions {
         sessions: List<SessionSummary>,
         query: String,
         excludeId: String? = null,
+        nowMs: Long = System.currentTimeMillis(),
     ): List<SessionSummary> {
         val normalized = query.trim().lowercase()
         class Scored(val session: SessionSummary, val score: Long)
         val scored = ArrayList<Scored>()
-        for (session in deduplicateSessionsByAgentId(sessions, excludeId)) {
+        for (session in deduplicateSessionsByAgentId(sessions, excludeId, nowMs)) {
             if (excludeId != null && session.id == excludeId) continue
             // Empty stubs are not reference targets, regardless of their title.
             if (session.hasConversationContent != true) continue
@@ -604,8 +589,9 @@ object Mentions {
         query: String,
         excludeId: String? = null,
         inactiveCollapsed: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
     ): List<MentionSuggestion> {
-        val matches = rankSessionsForMention(sessions, query, excludeId)
+        val matches = rankSessionsForMention(sessions, query, excludeId, nowMs)
         val active = matches.filter { it.active }.take(SESSION_LIMIT)
         val inactive = matches.filter { !it.active }.take(SESSION_LIMIT)
         val rows: MutableList<MentionSuggestion> = active.map(::sessionSuggestion).toMutableList()

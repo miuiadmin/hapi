@@ -110,6 +110,21 @@ class SessionBucketsTest {
         assertFalse(SessionBuckets.hasRunningAttachedJob(summary("done", job = job(1).copy(status = "completed"))))
     }
 
+    @Test
+    fun `hasLiveUnarchivedJob is the list's exception, read live`() {
+        // The row a stub test or the Active lens keeps: reporting work that the
+        // hub has not let go of, on a conversation nobody archived.
+        assertTrue(SessionBuckets.hasLiveUnarchivedJob(summary("live", job = job(1)), now))
+        assertTrue(SessionBuckets.hasLiveUnarchivedJob(summary("edge", job = job(15)), now), "15 minutes is still live")
+        // A leftover past the stale window keeps nothing on the list.
+        assertFalse(SessionBuckets.hasLiveUnarchivedJob(summary("stale", job = job(16)), now))
+        // Nor does an archived conversation's meter bring the row back.
+        assertFalse(SessionBuckets.hasLiveUnarchivedJob(summary("archived", job = job(1), lifecycleState = "archived"), now))
+        assertFalse(SessionBuckets.hasLiveUnarchivedJob(summary("none"), now))
+        // The raw question the delete dialog asks keeps its own answer.
+        assertTrue(SessionBuckets.hasUnarchivedJob(summary("stale", job = job(16))))
+    }
+
     // --------------------------------------------------------- splitting --
 
     @Test

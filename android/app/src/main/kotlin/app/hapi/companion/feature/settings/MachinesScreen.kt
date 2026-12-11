@@ -37,6 +37,8 @@ import app.hapi.companion.R
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiTextField
+import app.hapi.companion.ui.components.HapiTextFieldSize
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
@@ -256,9 +258,14 @@ internal fun MachineListContent(
  * the name at 14/20 medium (tap it to rename) over the host and the platform
  * at 12px in the hint color, 2px below. While the name is edited it is the
  * web's input: an 8px-cornered box with a hairline that takes the link color
- * while it has the focus. Done on the keyboard saves, as Enter does on the
- * web; back or Escape leaves the name as it was, as Escape does there. A save
- * the hub refuses keeps the editor and says so 4px under the row.
+ * while it has the focus.
+ *
+ * The editor closes three ways, as the web's does: Done on the keyboard saves
+ * (Enter there), losing the focus saves (the web's `onBlur`), and back or
+ * Escape gives the name up without sending anything. A save the hub refuses
+ * keeps the editor and says so 4px under the row. One request per save: the
+ * field is disabled while the request is in flight, and disabling a focused
+ * field is itself a blur — the guard in `save` is what keeps that to one.
  */
 @Composable
 internal fun MachineRow(
@@ -288,18 +295,24 @@ internal fun MachineRow(
     }
 
     fun save() {
-        // Guard against a double submit while the request is in flight (the
-        // web twin's savingRef): the field is disabled under `saving`, but IME
-        // events can still race the recomposition.
+        // One request per save, however many ways it was asked for. The web twin
+        // records the same thing with a ref (`savingRef`), and for the same two
+        // reasons: the field is disabled under `saving`, and disabling a focused
+        // field forces a blur — so a single Enter reaches `save` twice. The flag is
+        // set here, before the coroutine starts, so the second call (in the same
+        // frame, from that blur) already sees it; a guard inside the coroutine
+        // would be too late.
         if (saving) return
+        saving = true
         scope.launch {
-            saving = true
             try {
                 when (onRename(machine.id, draft)) {
                     RenameOutcome.Saved, RenameOutcome.Unchanged -> {
                         editing = false
                         error = false
                     }
+                    // The hub refused: the editor stays, with what was typed and
+                    // the reason under it, so the operator can try again.
                     RenameOutcome.Failed -> error = true
                 }
             } finally {
@@ -308,7 +321,23 @@ internal fun MachineRow(
         }
     }
 
+    /**
+     * Losing the focus saves, as the web's `onBlur={save}` does: tapping away is
+     * how a rename is committed on a page whose only buttons are somewhere else.
+     *
+     * Only while the editor is still open, though. Escape, back, and a save that
+     * landed all close the editor, and closing it clears the focus too — that
+     * last report arrives after `editing` is already false, so it is recognised
+     * here and sends nothing. (Without the check, Escape would save the name it
+     * was asked to give up: the editor's own departure would look like a blur.)
+     */
+    fun saveOnBlur() {
+        if (editing) save()
+    }
+
     fun cancelEditing() {
+        // Close first, then let the field go: the blur that follows is the editor
+        // leaving, and [saveOnBlur] must not mistake it for a save.
         editing = false
         error = false
     }
@@ -328,7 +357,10 @@ internal fun MachineRow(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 if (editing) {
-                    SettingsTextField(
+                    // The web's input at the page's small size (`SettingsTextField`'s
+                    // compact height), the machines page's own field so the row can also
+                    // answer a blur.
+                    HapiTextField(
                         value = draft,
                         onValueChange = { draft = it },
                         enabled = !saving,
@@ -337,9 +369,11 @@ internal fun MachineRow(
                         tag = "machine-name-field",
                         onDone = ::save,
                         onEscape = ::cancelEditing,
+                        onFocusLost = ::saveOnBlur,
                         modifier = Modifier.fillMaxWidth(),
                         maxLength = MACHINE_DISPLAY_NAME_MAX_LENGTH,
                         autoFocus = true,
+                        size = HapiTextFieldSize.Compact,
                     )
                 } else {
                     Text(

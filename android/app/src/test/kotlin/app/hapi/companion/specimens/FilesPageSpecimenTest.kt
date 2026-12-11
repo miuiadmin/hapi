@@ -502,6 +502,9 @@ class FilesPageSpecimenTest {
 
     private fun descendants(node: SemanticsNode): Sequence<SemanticsNode> = node.children.asSequence().flatMap { sequenceOf(it) + descendants(it) }
 
+    /** [node] and everything above it, so a bar can be traced to the tab it sits in. */
+    private fun SemanticsNode.ancestors(): List<SemanticsNode> = generateSequence(this) { it.parent }.toList()
+
     private fun textNode(root: SemanticsNode, word: String): SemanticsNode = descendants(root).first { wordsOf(it) == word }
 
     /** The 22px file glyph a row starts its name with (it is named: an icon that says nothing has no node otherwise). */
@@ -531,9 +534,20 @@ class FilesPageSpecimenTest {
         assertBox(box(tag("files-tab-changes")), left = 0f, top = 125f, width = 206f, height = 44f, "变更: half the width")
         assertBox(box(tag("files-tab-directories")), left = 206f, top = 125f, width = 206f, height = 44f, "目录: the other half")
         assertEquals("变更目录", all("files-tab-changes").flatMap { textsOf(it) }.joinToString("") + all("files-tab-directories").flatMap { textsOf(it) }.joinToString(""))
+        // The underline is decoration and says nothing (P6v E): `aria-selected`
+        // is the tab's, so the bar that is drawn is read off the tab it belongs
+        // to, not off a second `selected` on the bar itself.
+        val tabs = listOf("changes", "directories")
+        assertEquals(
+            listOf(open),
+            tabs.filter { name -> tag("files-tab-$name").fetchSemanticsNode().config.getOrNull(SemanticsProperties.Selected) == true },
+            "the open tab is the selected one",
+        )
         val bars = all("files-tab-indicator")
         assertEquals(2, bars.size)
-        val shown = bars.single { it.config.getOrNull(SemanticsProperties.Selected) == true }.rect()
+        val openTab = tag("files-tab-$open").fetchSemanticsNode()
+        // By id: every `fetchSemanticsNodes()` hands out fresh wrappers for the same nodes.
+        val shown = bars.single { bar -> bar.ancestors().any { it.id == openTab.id } }.rect()
         assertBox(shown, left = if (open == "changes") 83f else 289f, top = 167f, width = 40f, height = 2f, "the open tab's bar: 40 × 2 on the hairline, centred")
     }
 

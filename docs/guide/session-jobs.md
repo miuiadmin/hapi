@@ -84,11 +84,14 @@ hapi job run "$HAPI_SESSION_ID" wait --label 'Wait five minutes' \
 
 Inference applies only to direct positive integer sleep operands. Shell scripts, wrappers, `sleep infinity`, and other commands still require an explicit mode. Explicit progress flags are validated as supplied.
 
-The bar and stripes are the Web list. The native lists show the same job as one
-text line (`label · remaining or percent · elapsed`, amber with `no heartbeat`
-after ~15m) and a working presence badge: Android adds a thin bar under the
-row's meta line (Material indeterminate animation instead of stripes); iOS puts
-the line in place of the project name, without a bar.
+The web list draws the bar and its stripes. The native lists show the same job as
+one text line (`label · remaining or percent · elapsed`, amber with
+`no heartbeat` after ~15m) and a working presence badge. Android's line sits
+under the row's title line and above its meta line, and carries the bar too, at
+its right end: a 64×4 track filled to the fraction the job reports, or the web's
+own drifting diagonal stripes when it reports none (the stripes hold still under
+reduced motion). iOS puts the line in place of the project name and draws no
+bar.
 
 #### Alive-only / indeterminate (`--progress unknown`)
 

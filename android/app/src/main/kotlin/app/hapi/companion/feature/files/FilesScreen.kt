@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -76,8 +77,10 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CollectionInfo
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.collectionInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.liveRegion
@@ -952,6 +955,12 @@ private fun sortDirectionLabelRes(field: DirectorySortField, direction: Director
  * The two tabs (`grid grid-cols-2` under a hairline): each 44 tall — 12, a 14/20 semibold line,
  * 12 — in the foreground when open and in the hint color when not, with a 40 × 2 rounded bar in
  * the link color on the bottom edge of the open one.
+ *
+ * The row is the web's `role="tablist"`: a [selectableGroup] of one collection, two cells wide, so
+ * a screen reader reads a tab as "selected, 1 of 2" and the arrow keys walk the pair instead of
+ * tabbing out to whatever is beside the page. The selection lives on the tab itself (`aria-selected`
+ * on the web's `role="tab"` button); the underline is decoration and says nothing — a second
+ * `selected` on it would be the same fact twice, and the reading jumps from one to the other.
  */
 @Composable
 private fun Tabs(tab: FilesTab, onSelect: (FilesTab) -> Unit) {
@@ -963,6 +972,11 @@ private fun Tabs(tab: FilesTab, onSelect: (FilesTab) -> Unit) {
             .testTag("files-tabs")
             .fillMaxWidth()
             .height(45.dp)
+            .selectableGroup()
+            .semantics {
+                // One row of the two tabs, in reading order: what a cell is read against.
+                collectionInfo = CollectionInfo(rowCount = 1, columnCount = 2)
+            }
             .drawBehind {
                 val y = size.height - 1.dp.toPx()
                 drawLine(tokens.divider, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
@@ -986,14 +1000,14 @@ private fun Tabs(tab: FilesTab, onSelect: (FilesTab) -> Unit) {
                     color = if (open) tokens.fg else tokens.hint,
                 )
                 // `absolute bottom-0 left-1/2 h-0.5 w-10 -translate-x-1/2 rounded-full`: on the hairline.
+                // Decoration only — no `selected` here, the tab itself carries it.
                 Box(
                     Modifier
                         .testTag("files-tab-indicator")
                         .align(Alignment.BottomCenter)
                         .size(40.dp, 2.dp)
                         .clip(CircleShape)
-                        .background(if (open) tokens.link else Color.Transparent)
-                        .semantics { selected = open },
+                        .background(if (open) tokens.link else Color.Transparent),
                 )
             }
         }

@@ -127,13 +127,90 @@ class ModelCatalogViewModel(
         return if (machineLastTriedAt(machine) == note.lastTriedAt) note else null
     }
 
+    /**
+     * Ticks one model in or out of the pickers (web `mutations.setShown` with a
+     * single id). Optimistic — see [toggleModelsShown].
+     */
     fun toggleModelShown(modelId: String, shown: Boolean) {
-        runStatusMutation { api.setModelCatalogModelsShown(SetModelCatalogModelsShownRequest(listOf(modelId), shown)) }
+        toggleModelsShown(listOf(modelId), shown)
     }
 
+    /** Ticks several at once down the same path (web `setShown`'s `ids` list). */
     fun toggleManyShown(ids: List<String>, shown: Boolean) {
         if (ids.isEmpty()) return
-        runStatusMutation { api.setModelCatalogModelsShown(SetModelCatalogModelsShownRequest(ids, shown)) }
+        toggleModelsShown(ids, shown)
+    }
+
+    /**
+     * The optimistic tick (web `useModelCatalogMutations`' `onMutate` /
+     * `onError` / `onSuccess`): the checkbox follows the click at once —
+     * `status.catalog.models[].shownInPicker` is set before the hub is asked —
+     * so the row is never the last thing to know it was tapped.
+     *
+     * The rollback puts back *only the flags this click changed*, read off the
+     * status as it is now, and not the whole snapshot it was taken from: a
+     * refresh that landed while the request was in flight owes the page a
+     * newer answer than a snapshot can hold, and restoring the snapshot would
+     * throw that answer away — the machine note it re-derived included. The
+     * hub's answer replaces the status on success, through [withStatus], which
+     * is what keeps a note raised concurrently from being dropped either.
+     */
+    private fun toggleModelsShown(ids: List<String>, shown: Boolean) {
+        if (mutableState.value.mutationBusy) return
+        val idSet = ids.toSet()
+        // What each ticked model said before the click, for the rollback.
+        val before = mutableState.value.status?.catalog?.models
+            ?.filter { it.id in idSet }
+            ?.associate { it.id to it.shownInPicker }
+            .orEmpty()
+        mutableState.update { cur ->
+            cur.copy(
+                mutationBusy = true,
+                mutationError = null,
+                status = cur.status?.let { status -> status.withShown(idSet, shown) },
+            )
+        }
+        scope.launch {
+            try {
+                val updated = api.setModelCatalogModelsShown(SetModelCatalogModelsShownRequest(ids, shown))
+                mutableState.update { cur -> withStatus(cur.copy(mutationBusy = false), updated) }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                mutableState.update { cur ->
+                    cur.copy(
+                        mutationBusy = false,
+                        mutationError = e.message?.takeIf { m -> m.isNotBlank() } ?: "",
+                        status = cur.status?.let { status -> status.restoreShown(before) },
+                    )
+                }
+            }
+        }
+    }
+
+    /** [status] with [ids]'s flag set to [shown] — the optimistic half of the tick. */
+    private fun ModelCatalogStatusResponse.withShown(ids: Set<String>, shown: Boolean): ModelCatalogStatusResponse {
+        val snapshot = catalog ?: return this
+        return copy(
+            catalog = snapshot.copy(
+                models = snapshot.models.map { model ->
+                    if (model.id in ids) model.copy(shownInPicker = shown) else model
+                },
+            ),
+        )
+    }
+
+    /** [status] with the flags [before] remembers put back — the rollback half. */
+    private fun ModelCatalogStatusResponse.restoreShown(before: Map<String, Boolean>): ModelCatalogStatusResponse {
+        if (before.isEmpty()) return this
+        val snapshot = catalog ?: return this
+        return copy(
+            catalog = snapshot.copy(
+                models = snapshot.models.map { model ->
+                    before[model.id]?.let { model.copy(shownInPicker = it) } ?: model
+                },
+            ),
+        )
     }
 
     fun setSourceContext1m(sourceId: String, enabled: Boolean) {

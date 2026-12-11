@@ -52,9 +52,16 @@ enum class HapiTextFieldSize { Field, Compact, Roomy, Small }
  * The web's text input — `pl-3 pr-12 py-2.5 text-base` in a dialog's form,
  * `px-2 py-1 text-sm` on the machines page: 8px corners and a hairline — the
  * border color until it has the focus, the link color after — at 60% while
- * disabled. Done on the keyboard calls [onDone]; Escape, [onEscape]. [tag]
- * names the box to tests (the field in it is `"$tag-input"`), [label] to
- * accessibility services.
+ * disabled. Done on the keyboard calls [onDone]; Escape, [onEscape]; losing
+ * the focus, [onFocusLost] (the web's `onBlur`, which is how a rename saves
+ * when the operator simply taps away). [tag] names the box to tests (the field
+ * in it is `"$tag-input"`), [label] to accessibility services.
+ *
+ * [onFocusLost] is told apart from a field that is simply going away: clearing
+ * focus because the page unmounts the editor (Escape, back, a save that landed)
+ * is not the operator leaving the field, and a caller that closes its editor
+ * must ignore that last report — see `MachineRow`, which saves on blur only
+ * while the editor is still open.
  *
  * How it shows the focus is the web's three ways: the machines page turns its
  * hairline into the link color; a dialog's form field ([focusRing]) keeps a
@@ -77,6 +84,12 @@ fun HapiTextField(
     onDone: () -> Unit,
     onEscape: () -> Unit,
     modifier: Modifier = Modifier,
+    /**
+     * The field lost the focus the operator gave it (the web's `onBlur`); null
+     * for fields that only act on Done and Escape. Called after the field's own
+     * focus bookkeeping, so a caller may close the editor from here.
+     */
+    onFocusLost: (() -> Unit)? = null,
     maxLength: Int = Int.MAX_VALUE,
     autoFocus: Boolean = false,
     size: HapiTextFieldSize = HapiTextFieldSize.Field,
@@ -126,7 +139,14 @@ fun HapiTextField(
                 shape,
             )
             .background(tokens.bg, shape)
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { state ->
+                val had = focused
+                focused = state.isFocused
+                // Only a field the editor was still holding reports a blur: the
+                // report that comes with the field being disabled or taken out of
+                // the composition is the editor closing, not the operator leaving.
+                if (had && !state.isFocused) onFocusLost?.invoke()
+            }
             // The hairline is part of the box's height.
             .padding(1.dp)
             .padding(

@@ -99,7 +99,7 @@ directory browsing and session creation.
 | Capability | Current native behavior |
 |---|---|
 | Chat and permissions | Streaming messages, history, tool inspection, approvals and question answering on both platforms. |
-| Composer | Text, photos/camera/files, drafts, queued-message actions, `/` command suggestions and steering when supported by the session. iOS also offers `@` session references, plus file references for Codex/Copilot (editable text, not inline chips). |
+| Composer | Text, photos/camera/files, drafts, queued-message actions, `/` command suggestions and steering when supported by the session. Both apps offer `@` references to other sessions, plus file references on Codex/Copilot. Android keeps a chosen session reference as one inline chip that is inserted, moved and deleted as a unit (`@name` on the wire); iOS, and file references on both apps, are editable text. |
 | Android incoming shares | Share files, photos, text or links to HAPI, choose a session and confirm sending from its composer. The picker can switch paired hubs and explicitly restore stopped sessions. |
 | Session controls | Both support pin, rename, stopping a turn and sending to resume an inactive session. Active sessions can be archived; inactive sessions can be reopened explicitly or deleted. |
 | Files and Git | Open **Session files** from the chat menu to browse/search files, inspect Git status and read diffs. |
@@ -128,7 +128,10 @@ Android and iOS use the shared base session-list order: global-pinned sessions,
 project-pinned sessions, then your most recent input (`lastUserMessageAt`,
 falling back to creation time) descending, with creation time and session ID
 breaking ties; see [Session list](./session-list.md#ordering-and-grouping). The
-Web sidebar adds directory grouping, client-side search ranking and a sort and
+Web sidebar and the Android list also group sessions by working directory — on
+Android that grouping is a display switch, on by default, with a flat list as
+the alternative; the iOS list is one list with pinned rows first, without
+directory groups. The Web sidebar adds client-side search ranking and a sort and
 filter menu. Both native apps mirror that menu: sort by last message or date
 created, **Active first** (on by default; manual pins still come first), show
 all, active or archived sessions, and an unread-only lens, alongside machine

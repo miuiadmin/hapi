@@ -23,7 +23,6 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performFirstLinkClick
-import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.LinkAnnotation
@@ -110,7 +109,7 @@ class TerminalScreenInputTest {
         val writes = mutableListOf<String>()
         compose.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {
-                TerminalDraftActions(snapshot, supported = true) { writes += it }
+                TerminalDraftActions(snapshot, supported = true, selection = null) { writes += it }
             }
         }
         compose.onNodeWithTag("terminal-quote-buffer").performClick()
@@ -120,22 +119,40 @@ class TerminalScreenInputTest {
     }
 
     @Test
-    fun `selection quotes only the range from the frozen terminal frame`() {
-        val snapshot = mutableStateOf(TerminalEmulator().snapshot().copy(lines = listOf(line("left middle right"))))
+    fun `selection quotes only the range the grid selected`() {
+        val snapshot = TerminalEmulator().snapshot().copy(lines = listOf(line("left middle right")))
+        val selection = TerminalSelectionState()
         val quotes = mutableListOf<String>()
         compose.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {
-                TerminalDraftActions(snapshot.value, supported = true) { quotes += it }
+                TerminalDraftActions(
+                    snapshot = snapshot,
+                    supported = true,
+                    selection = selection.text(),
+                ) { quotes += it }
             }
         }
+        // Nothing selected yet is not a reason to quote the buffer instead: the target stands disabled.
         compose.onNodeWithTag("terminal-quote-select").performClick()
-        compose.onNodeWithTag("terminal-quote-confirm").assertIsNotEnabled()
-        compose.runOnIdle { snapshot.value = snapshot.value.copy(lines = listOf(line("different output arriving"))) }
-        compose.onNodeWithTag("terminal-quote-selection").performSemanticsAction(SemanticsActions.SetSelection) {
-            assertTrue(it(5, 12, false))
+        compose.runOnIdle { assertEquals(emptyList(), quotes) }
+        compose.runOnIdle {
+            selection.begin(snapshot, TerminalCellPosition(line = 0, column = 5))
+            selection.extend(TerminalCellPosition(line = 0, column = 11))
         }
-        compose.onNodeWithTag("terminal-quote-confirm").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("terminal-quote-select").performClick()
         compose.runOnIdle { assertEquals(listOf("### Terminal selection\n\n```text\nmiddle\n```"), quotes) }
+        // The whole-buffer target is the other one, and its heading is the other label.
+        compose.onNodeWithTag("terminal-quote-buffer").performClick()
+        compose.runOnIdle {
+            assertEquals(
+                listOf(
+                    "### Terminal selection\n\n```text\nmiddle\n```",
+                    "### Terminal output\n\n```text\nleft middle right\n```",
+                ),
+                quotes,
+            )
+        }
     }
 
     @Test

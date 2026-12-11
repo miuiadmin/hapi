@@ -266,6 +266,77 @@ internal fun clipAttachableUris(clip: ClipData?): List<Uri> {
 }
 
 /**
+ * One drag over the conversation (P6v). The thread and the composer are two targets — the session
+ * area takes a drop anywhere above the input strip, the strip keeps its own — but they are one
+ * session: one hover flag, so the overlay does not flicker as the drag crosses from one into the
+ * other, and one ingest, so a drop the framework hands to both is attached once.
+ *
+ * A target leaving the pointer does not take the hint with it: the conversation's other area is
+ * right there, and the framework reports the beacons of the two in either order, so the hint is up
+ * for as long as the drag is over the conversation and goes when the drag ends or drops.
+ *
+ * [intake] is read at drop time (the screen's `ingestUrisFromOutside`, which asks the attachment gate
+ * and says why when it refuses); [dropTaken] is what the second target of the same drag sees.
+ */
+internal class ChatDropSession(private val intake: (List<Uri>) -> Boolean) {
+    /** Whether a drag is over the conversation, from either target. */
+    var hovering by mutableStateOf(false)
+        private set
+
+    private var dropTaken = false
+
+    fun started() {
+        dropTaken = false
+        hovering = true
+    }
+
+    fun entered() {
+        hovering = true
+    }
+
+    /** Leaving one area while the drag goes on: the other area of the same conversation has it. */
+    fun exited() = Unit
+
+    fun ended() {
+        hovering = false
+        dropTaken = false
+    }
+
+    /**
+     * The files of a drop. True when this screen has taken them — the first target of a drag to
+     * reach here ingests them, the second one of the same drag is answered without a second copy.
+     */
+    fun drop(uris: List<Uri>): Boolean {
+        hovering = false
+        if (uris.isEmpty()) return false
+        if (dropTaken) return true
+        dropTaken = true
+        return intake(uris)
+    }
+}
+
+/**
+ * The Compose side of [ChatDropSession]: one target object shared by every drop area of the screen,
+ * so the same drag reaches the session once.
+ */
+internal fun chatDropTarget(session: ChatDropSession): DragAndDropTarget = object : DragAndDropTarget {
+    override fun onStarted(event: DragAndDropEvent) = session.started()
+
+    override fun onEntered(event: DragAndDropEvent) = session.entered()
+
+    override fun onExited(event: DragAndDropEvent) = session.exited()
+
+    override fun onEnded(event: DragAndDropEvent) = session.ended()
+
+    override fun onDrop(event: DragAndDropEvent): Boolean =
+        session.drop(clipAttachableUris(event.toAndroidDragEvent().clipData))
+}
+
+/** Only a drag carrying files is ours: plain text, and this app's own drags, fall through. */
+internal fun isAttachmentDrag(event: DragAndDropEvent): Boolean =
+    clipAttachableUris(event.toAndroidDragEvent().clipData).isNotEmpty()
+
+/**
  * The line a drag over the composer shows: what letting go does — attach the
  * files — or, while the intake gate is closed, the same sentence a refused
  * paste gets, so the reader learns before letting go instead of after. Drawn
@@ -751,6 +822,14 @@ internal fun ChatScreen(
         return true
     }
 
+    // One drag session for the whole conversation (P6v): the thread's area and the composer strip are
+    // two targets over one [ChatDropSession], so the overlay does not flicker as a drag crosses
+    // between them and a drop the framework hands to both is ingested once. The intake is read at
+    // drop time through a state holder, so the closure always sees the current gate and schedule.
+    val outsideIntake = rememberUpdatedState<(List<Uri>) -> Boolean> { uris -> ingestUrisFromOutside(uris) }
+    val dropSession = remember { ChatDropSession { uris -> outsideIntake.value(uris) } }
+    val dropTarget = remember(dropSession) { chatDropTarget(dropSession) }
+
     // Paste-to-attach: the framework clipboard service, because another
     // app's content-URI grants travel via ClipData and Compose's
     // ClipboardManager is text-only.
@@ -890,6 +969,12 @@ internal fun ChatScreen(
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
+            // The whole session area takes a file drop (P6v): the thread above the composer, the
+            // notices, and the strip itself — one target for the page, one for the strip below.
+            .dragAndDropTarget(
+                shouldStartDragAndDrop = { event -> isAttachmentDrag(event) },
+                target = dropTarget,
+            )
             .onPreviewKeyEvent { event ->
                 val chord = ChatShortcuts.shortcutFromComposeKeyEvent(event) ?: return@onPreviewKeyEvent false
                 val action = chatShortcuts.matchingAction(chord) ?: return@onPreviewKeyEvent false
@@ -1105,37 +1190,10 @@ internal fun ChatScreen(
                     // desktop's drag that Android hands over as a `ClipData`): the
                     // same intake a clipboard paste uses, with the same gate — and
                     // an overlay saying what the drop will do while the drag is over
-                    // the composer. The composer's own attach button keeps its rule.
-                    var dragHovering by remember { mutableStateOf(false) }
-                    val dropIntake = rememberUpdatedState<(List<Uri>) -> Boolean> { uris ->
-                        ingestUrisFromOutside(uris)
-                    }
-                    val dropTarget = remember {
-                        object : DragAndDropTarget {
-                            override fun onStarted(event: DragAndDropEvent) {
-                                dragHovering = true
-                            }
-
-                            override fun onEntered(event: DragAndDropEvent) {
-                                dragHovering = true
-                            }
-
-                            override fun onExited(event: DragAndDropEvent) {
-                                dragHovering = false
-                            }
-
-                            override fun onEnded(event: DragAndDropEvent) {
-                                dragHovering = false
-                            }
-
-                            override fun onDrop(event: DragAndDropEvent): Boolean {
-                                dragHovering = false
-                                val uris = clipAttachableUris(event.toAndroidDragEvent().clipData)
-                                if (uris.isEmpty()) return false
-                                return dropIntake.value(uris)
-                            }
-                        }
-                    }
+                    // the composer. The strip keeps its own target over the page's
+                    // (P6v): both answer through the one [dropSession], so nothing is
+                    // ingested twice and the hint has a single source. The composer's
+                    // own attach button keeps its rule.
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1143,9 +1201,7 @@ internal fun ChatScreen(
                                 // Only a drag that carries files is ours: text dragged
                                 // inside the field, and this app's own drags, fall through
                                 // to their own targets.
-                                shouldStartDragAndDrop = { event ->
-                                    clipAttachableUris(event.toAndroidDragEvent().clipData).isNotEmpty()
-                                },
+                                shouldStartDragAndDrop = { event -> isAttachmentDrag(event) },
                                 target = dropTarget,
                             ),
                     ) {
@@ -1369,7 +1425,7 @@ internal fun ChatScreen(
                         }
                     // What a drag over the composer will do, said in one line:
                     // the drop hint, or the same sentence a refused paste gets.
-                    if (dragHovering) {
+                    if (dropSession.hovering) {
                         ChatComposerDropOverlay(
                             block = attachmentIntakeBlock(
                                 hasSchedule = pendingSchedule != null,
