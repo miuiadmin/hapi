@@ -2041,6 +2041,9 @@ private class SessionListViewModelHolder : ViewModel() {
             scope = nextScope,
             hubKey = hubGraph.hubUrl,
             connectionState = hubGraph.sseEngine.connectionState(SseSubscriptionKey.Global),
+            // A: the hub's clock (REST `serverTime` + SSE heartbeats), not the phone's wall clock —
+            // grouping, relative times and the stale-job judgement all read it.
+            nowMs = hubGraph.hubClock::now,
             orderStore = orderStore,
             // The Display settings' list preferences, as the web reads them
             // (`pinInProgressSessions` in its "working & pending" mode,

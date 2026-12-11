@@ -178,7 +178,9 @@ class MachinesRestartScreenTest {
             restart = RestartSessionsState(stage = RestartStage.RUNNING, run = run("running", row("ending"))),
         )
 
-        compose.onAllNodesWithText(word(R.string.restart_all_machine_button)).assertCountEquals(0)
+        // P6t: one machine's button stays where it is and waits, rather than vanishing under the operator's finger.
+        compose.onAllNodesWithTag("restart-machine-button").assertCountEquals(1)
+        compose.onNodeWithTag("restart-machine-button").assertIsNotEnabled()
         compose.onNodeWithText(word(R.string.restart_all_button)).assertIsNotEnabled()
     }
 
@@ -223,7 +225,7 @@ class MachinesRestartScreenTest {
     // -------------------------------------------------------- the progress --
 
     @Test
-    fun `the progress line is a polite live region and says which session it is on`() {
+    fun `the progress line says which session it is on, and the region that speaks is the hidden one`() {
         mount(
             restart = RestartSessionsState(
                 stage = RestartStage.RUNNING,
@@ -232,10 +234,13 @@ class MachinesRestartScreenTest {
             sessionName = { id -> if (id == "s2") "Nightly" else null },
         )
 
-        compose.onNodeWithTag("restart-progress")
+        // P6t: the eye's line reads exactly and says nothing out loud; the one live region is its own node.
+        compose.onNodeWithTag("restart-progress").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.LiveRegion))
+        compose.onNodeWithTag("restart-progress-announcement")
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
         // Two of the three are done (one restarted, one being reopened); the third is still queued.
-        compose.onNodeWithText(word(R.string.restart_all_progress, 2, 3, "Nightly")).assertIsDisplayed()
+        // Said twice — the exact line for the eye, and the same number spoken, since a run of three has no step.
+        compose.onAllNodesWithText(word(R.string.restart_all_progress, 2, 3, "Nightly")).assertCountEquals(2)
     }
 
     @Test
@@ -307,7 +312,8 @@ class MachinesRestartScreenTest {
         )
 
         compose.onNodeWithTag("restart-cancelled-note").assertIsDisplayed()
-        compose.onNodeWithText(word(R.string.restart_all_cancelled_note)).assertIsDisplayed()
+        // The sentence is said twice: under the run's rows for the eye, and by the hidden live region for the reader.
+        compose.onAllNodesWithText(word(R.string.restart_all_cancelled_note)).assertCountEquals(2)
         // A run that ended is closable, whatever became of it.
         compose.onNodeWithText(word(R.string.dialog_close)).assertIsDisplayed()
     }

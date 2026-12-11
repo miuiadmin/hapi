@@ -6,6 +6,7 @@ import app.hapi.data.auth.AuthInterceptor
 import app.hapi.data.auth.CredentialStore
 import app.hapi.data.auth.HubUrls
 import app.hapi.data.auth.TokenAuthenticator
+import app.hapi.data.clock.HubClock
 import app.hapi.data.net.EndpointRewriteInterceptor
 import app.hapi.data.net.HubEndpointRouter
 import app.hapi.data.net.Ipv4PreferredDns
@@ -45,6 +46,8 @@ class HubSession internal constructor(
     /** Optional multi-URL failover router; rewrites requests targeting [baseUrl] transparently. */
     val endpointRouter: HubEndpointRouter? = null,
     dns: Dns = Ipv4PreferredDns.INSTANCE,
+    /** The hub's clock, fed by this session's REST list reads and its SSE heartbeats (web `ApiClient.hubClock`). */
+    private val hubClock: HubClock? = null,
 ) : Closeable {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
@@ -55,6 +58,7 @@ class HubSession internal constructor(
         imageCacheMaxBytes: Long = DEFAULT_IMAGE_CACHE_BYTES,
         endpointRouter: HubEndpointRouter? = null,
         dns: Dns = Ipv4PreferredDns.INSTANCE,
+        hubClock: HubClock? = null,
     ) : this(
         baseUrl = requireHttpsBaseUrl(hubUrl),
         credentialStore = credentialStore,
@@ -63,6 +67,7 @@ class HubSession internal constructor(
         imageCacheMaxBytes = imageCacheMaxBytes,
         endpointRouter = endpointRouter,
         dns = dns,
+        hubClock = hubClock,
     )
 
     private val baseUrl: HttpUrl = baseUrl.newBuilder()
@@ -130,6 +135,7 @@ class HubSession internal constructor(
         client = apiClient,
         imageClient = imageClient,
         authClient = baseClient,
+        hubClock = hubClock,
     )
 
     /**

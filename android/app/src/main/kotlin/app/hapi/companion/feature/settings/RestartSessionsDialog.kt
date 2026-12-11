@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -20,11 +21,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -37,6 +41,7 @@ import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
+import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.protocol.wire.SessionRestartRunResult
 import app.hapi.protocol.wire.SessionRestartStaleJob
 import kotlinx.coroutines.delay
@@ -401,10 +406,21 @@ private fun RestartProgress(
     )
 }
 
-/** The dialog's one line of progress, in a polite live region (web `<span role="status" aria-live="polite">`). */
+/**
+ * The run's progress, said twice over, the way the web's dialog says it
+ * (2026-12-11 audit; ported in P6t):
+ *
+ * - the line the eye reads is **not** a live region. A region that changes once
+ *   a second asks the reader to listen to "1/82, 2/82, 3/82…" once a second,
+ *   which no one can follow for a run of eighty sessions, and it interrupts
+ *   everything else the reader is saying;
+ * - the one live region is a separate node, hidden from the eye, whose count is
+ *   coarsened to about ten steps ([restartSpokenDone]): a run of ten sessions
+ *   or fewer is spoken exactly, because there is nothing to coarsen.
+ */
 @Composable
 private fun ProgressLine(state: RestartSessionsState, sessionName: (String) -> String?) {
-    val text = when (val line = restartProgressLine(state.run)) {
+    val visible = when (val line = restartProgressLine(state.run)) {
         RestartProgressLine.Starting -> stringResource(R.string.restart_all_starting)
         is RestartProgressLine.Count -> stringResource(
             R.string.restart_all_progress_count,
@@ -418,14 +434,72 @@ private fun ProgressLine(state: RestartSessionsState, sessionName: (String) -> S
             sessionName(line.sessionId) ?: line.sessionId.take(8),
         )
     }
-    Text(
-        text = text,
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.hapi.hint,
-        modifier = Modifier
-            .testTag("restart-progress")
-            .semantics { liveRegion = LiveRegionMode.Polite },
-    )
+    val announcement = when (val said = restartAnnouncement(state.stage, state.run)) {
+        RestartAnnouncement.Starting -> stringResource(R.string.restart_all_starting)
+        RestartAnnouncement.Cancelled -> stringResource(R.string.restart_all_cancelled_note)
+        is RestartAnnouncement.Done -> stringResource(R.string.restart_all_progress_done, said.done, said.total)
+        is RestartAnnouncement.Count -> stringResource(R.string.restart_all_progress_count, said.done, said.total)
+        is RestartAnnouncement.Current -> stringResource(
+            R.string.restart_all_progress,
+            said.done,
+            said.total,
+            sessionName(said.sessionId) ?: said.sessionId.take(8),
+        )
+    }
+    Column {
+        // For the eye only: the live region below is what is spoken.
+        Text(
+            text = visible,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.testTag("restart-progress"),
+        )
+        // The one live region: out of the layout's way, still in the semantics tree.
+        Text(
+            text = announcement,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier
+                .height(1.dp)
+                .clipToBounds()
+                .testTag("restart-progress-announcement")
+                .semantics { liveRegion = LiveRegionMode.Polite },
+        )
+    }
+}
+
+/** What the run's live region says, already coarsened (web `announcement` in `RestartSessionsDialog.tsx`). */
+internal sealed interface RestartAnnouncement {
+    data object Starting : RestartAnnouncement
+    data object Cancelled : RestartAnnouncement
+    data class Done(val done: Int, val total: Int) : RestartAnnouncement
+    data class Count(val done: Int, val total: Int) : RestartAnnouncement
+    data class Current(val done: Int, val total: Int, val sessionId: String) : RestartAnnouncement
+}
+
+/**
+ * How many sessions the live region counts as done: rounded down to a tenth of
+ * the run, so an eighty-session run speaks at 0, 8, 16 … and a ten-session one
+ * speaks exactly (web: `bucket = max(1, floor(total / 10))`; a run of ten or
+ * fewer has a bucket of one, and nothing is coarsened).
+ */
+internal fun restartSpokenDone(done: Int, total: Int): Int {
+    val bucket = maxOf(1, total / 10)
+    return (done / bucket) * bucket
+}
+
+/** What a run at [stage] says out loud, with the session it is on named when there is one. */
+internal fun restartAnnouncement(stage: RestartStage, run: SessionRestartRun?): RestartAnnouncement {
+    if (run == null) return RestartAnnouncement.Starting
+    if (stage == RestartStage.CANCELLED) return RestartAnnouncement.Cancelled
+    if (stage == RestartStage.DONE) return RestartAnnouncement.Done(run.done, run.total)
+    val spoken = restartSpokenDone(run.done, run.total)
+    val current = run.current
+    return if (current != null) {
+        RestartAnnouncement.Current(spoken, run.total, current.sessionId)
+    } else {
+        RestartAnnouncement.Count(spoken, run.total)
+    }
 }
 
 /** One session of the run: its name, its state in words, and the hub's reason where there is one. */
@@ -515,6 +589,7 @@ private fun StaleMeterRow(
     enabled: Boolean,
     onClear: () -> Unit,
 ) {
+    val clearLabel = stringResource(R.string.restart_all_stale_clear_for, name)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -527,7 +602,10 @@ private fun StaleMeterRow(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.hapiTokens.fg,
             maxLines = 1,
-            modifier = Modifier.weight(1f),
+            // For the eye: the button below carries the name in its own label, and a row read twice ("Session A",
+            // then "clear the record of Session A") is one sentence too many in a dialog a reader is already
+            // listening to (web: the name is `aria-hidden`).
+            modifier = Modifier.weight(1f).clearAndSetSemantics { },
         )
         HapiButton(
             label = stringResource(
@@ -536,7 +614,11 @@ private fun StaleMeterRow(
             onClick = onClear,
             enabled = enabled,
             variant = HapiButtonVariant.Outline,
-            modifier = Modifier.testTag("restart-clear-stale-${meter.sessionId}"),
+            // The name is in the button's own label: a list of identical "Clear the record" buttons tells a screen
+            // reader nothing about which one it is on (web `staleJobs.clearFor`).
+            modifier = Modifier
+                .testTag("restart-clear-stale-${meter.sessionId}")
+                .semantics { contentDescription = clearLabel },
         )
     }
 }

@@ -48,7 +48,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
+import app.hapi.companion.feature.chat.MessagePageBudget
+import app.hapi.companion.feature.chat.PagedTextContent
 import app.hapi.companion.feature.chat.displayPath
+import app.hapi.companion.feature.chat.readTextPage
 import app.hapi.companion.feature.chat.terminalCommand
 import app.hapi.companion.ui.components.DiffView
 import app.hapi.companion.ui.components.HapiCircleDotGlyph
@@ -73,6 +76,7 @@ import app.hapi.protocol.chat.canShowGoalPreview
 import app.hapi.protocol.chat.formatDuration
 import app.hapi.protocol.chat.getPendingGoalRequest
 import app.hapi.protocol.chat.isGoalToolName
+import app.hapi.protocol.chat.isSubagentToolName
 import app.hapi.protocol.chat.parseGoalToolResult
 import app.hapi.protocol.chat.parsePluginManagerResult
 import app.hapi.protocol.chat.parseRunCodeResult
@@ -318,6 +322,11 @@ private fun ToolInputSection(tool: ChatToolCall, basePath: String?) {
         // the whole prompt, then the call's own key fields as chips. The raw
         // JSON stays behind the body's "Source" fold, as the web's dialog does.
         name in CODEX_AGENT_TOOLS -> AgentToolInput(name, input)
+
+        // P6t C: `Task`/`Agent` (and their `<name>:<type>` flavors) are the same
+        // subagent concept — prompt as the body, the call's fields as chips —
+        // instead of the raw JSON dump this branch used to end in.
+        isSubagentToolName(name) -> AgentToolInput(name, input)
 
         else -> GenericJsonInput(input)
     }
@@ -745,6 +754,7 @@ private enum class AgentField(val label: String) {
     FORK_CONTEXT("Fork context"),
     TIMEOUT("Timeout"),
     PATH_PREFIX("Path prefix"),
+    BACKGROUND("Background"),
     TARGETS("Target"),
 }
 
@@ -752,6 +762,12 @@ private val SPAWN_FIELDS = listOf(
     AgentField.AGENT, AgentField.STATUS, AgentField.WORK, AgentField.TYPE, AgentField.MODEL,
     AgentField.REASONING, AgentField.FORK_CONTEXT, AgentField.TIMEOUT, AgentField.PATH_PREFIX,
     AgentField.TARGETS,
+)
+
+/** The fields a `Task`/`Agent` call carries: the prompt is its body, these are its chips. */
+private val SUBAGENT_FIELDS = listOf(
+    AgentField.AGENT, AgentField.STATUS, AgentField.WORK, AgentField.TYPE, AgentField.MODEL,
+    AgentField.BACKGROUND, AgentField.TARGETS,
 )
 
 /**
@@ -770,11 +786,22 @@ private val AGENT_FIELDS: Map<String, List<AgentField>> = mapOf(
     "close_agent" to listOf(AgentField.TARGETS, AgentField.AGENT, AgentField.STATUS, AgentField.WORK),
     "interrupt_agent" to listOf(AgentField.TARGETS, AgentField.AGENT, AgentField.STATUS, AgentField.WORK),
     "list_agents" to emptyList(),
+    // P6t C: the SDK's own subagent call (`Task`, its newer `Agent` twin, and
+    // the flavored `Task:<type>` / `Agent:<type>` names) carries a prompt and
+    // the same kind of fields; its details page draws those as chips too.
+    "Task" to SUBAGENT_FIELDS,
+    "Agent" to SUBAGENT_FIELDS,
 )
 
 /** The chips an agent call shows: `label to value`, per the tool's field map (web `getCodexAgentFieldRows`). */
 internal fun codexAgentFieldRows(toolName: String, input: JsonElement?): List<Pair<String, String>> {
-    val name = toolPresentationName(toolName)
+    val raw = toolPresentationName(toolName)
+    // `Agent:Explore` / `Task:Plan` are the same call under a type suffix.
+    val name = when {
+        raw.startsWith("Agent:") -> "Agent"
+        raw.startsWith("Task:") -> "Task"
+        else -> raw
+    }
     val order = AGENT_FIELDS[name] ?: return emptyList()
     val obj = input as? JsonObject ?: return emptyList()
     val targets = codexAgentTargets(obj)
@@ -790,6 +817,8 @@ internal fun codexAgentFieldRows(toolName: String, input: JsonElement?): List<Pa
             ?.takeIf { !it.isString }?.booleanOrNull?.let { if (it) "true" else "false" },
         AgentField.TIMEOUT to agentNumber(obj["timeout_ms"])?.let { "$it ms" },
         AgentField.PATH_PREFIX to agentText(obj["path_prefix"]),
+        AgentField.BACKGROUND to (obj["run_in_background"] as? JsonPrimitive)
+            ?.takeIf { !it.isString }?.booleanOrNull?.let { if (it) "true" else "false" },
         // The same agent named as both id and target is one chip, not two.
         AgentField.TARGETS to targets
             .takeIf { it.isNotEmpty() && (agentValue == null || it != listOf(agentValue)) }
@@ -902,10 +931,123 @@ internal fun codexAgentResultSummary(toolName: String, result: JsonElement?): St
     }
 }
 
+// ------------------------------------- one card per agent on the details page --
+
 /**
- * An agent call's input (web `CodexAgentView`'s body): "Prompt" over the whole
- * prompt as text — the full message, never truncated — then the call's key
- * fields as chips. A call with neither falls back to its JSON.
+ * One agent as a `wait_agent` / `list_agents` details page lists it (P6t D):
+ * who it is, where it stands, and the last words the result carried of it.
+ */
+internal data class AgentStatusCard(val agentId: String, val state: String, val text: String?)
+
+/** Web `extractStatusText`'s candidate keys: what a status object says of the agent. */
+private val AGENT_STATUS_TEXT_KEYS =
+    listOf("completed", "errored", "failed", "error", "message", "output", "text", "reason")
+
+/**
+ * Web `extractStatusText`: a plain string is words unless it is itself a state
+ * word (then the state has already said it); an object is its first sentence
+ * field, else its own JSON — and nothing when the object is only a state
+ * spelled as a key (`{"completed":true}`), which the state chip already shows.
+ */
+private fun agentStatusText(value: JsonElement?): String? = when (value) {
+    is JsonPrimitive -> if (value.isString && normalizeAgentState(value.content) == null) value.content else null
+    is JsonObject -> AGENT_STATUS_TEXT_KEYS.firstNotNullOfOrNull { key -> agentText(value[key]) }
+        ?: value.takeIf { obj -> AGENT_STATUS_STATES.none { it in obj.keys } }?.let(::prettyJson)
+    else -> null
+}
+
+/**
+ * The agents a result names, one card each: `wait_agent`'s `status` map (agent
+ * id to its state) and `list_agents`' `agents` array (web
+ * `parseCodexWaitAgentResult` / `parseCodexListAgentsResult`). Every other
+ * agent tool — and a payload neither shape — has none, and the page keeps the
+ * one-line outcome alone.
+ */
+internal fun codexAgentCards(toolName: String, result: JsonElement?): List<AgentStatusCard> {
+    val obj = codexAgentObject(result) ?: return emptyList()
+    return when (toolPresentationName(toolName)) {
+        "wait_agent" -> (obj["status"] as? JsonObject).orEmpty().map { (agentId, value) ->
+            AgentStatusCard(agentId, agentState(value), agentStatusText(value))
+        }
+        "list_agents" -> (obj["agents"] as? JsonArray).orEmpty().mapNotNull { entry ->
+            val agent = entry as? JsonObject ?: return@mapNotNull null
+            val id = agentText(agent["agent_name"]) ?: agentText(agent["agentName"])
+                ?: agentText(agent["agent_id"]) ?: agentText(agent["agentId"])
+                ?: return@mapNotNull null
+            val status = agent["agent_status"] ?: agent["agentStatus"] ?: agent["status"]
+            AgentStatusCard(id, agentState(status), agentStatusText(status))
+        }
+        else -> emptyList()
+    }
+}
+
+/** The details page's per-agent cards: who, where it stands, and what it last said. */
+@Composable
+private fun AgentStatusCards(cards: List<AgentStatusCard>) {
+    val tokens = MaterialTheme.hapiTokens
+    Column(
+        modifier = Modifier.padding(top = 6.dp).testTag("tool-agent-cards"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        cards.forEach { card ->
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, tokens.border, RoundedCornerShape(12.dp))
+                    .background(tokens.subtleBg, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .testTag("tool-agent-card"),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = card.agentId,
+                        style = HapiTypography.rowSubtitle.copy(fontFamily = HapiTypography.monoFamily),
+                        color = tokens.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).testTag("tool-agent-card-id"),
+                    )
+                    Text(
+                        text = card.state,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.padding(start = 8.dp).testTag("tool-agent-card-state"),
+                    )
+                }
+                card.text?.takeIf { it.isNotBlank() }?.let { text ->
+                    // A long account of an agent's last turn is a document, paged
+                    // rather than cut: the reader moves through it a page at a time.
+                    val long = remember(text) { readTextPage(text, budget = MessagePageBudget).end < text.length }
+                    if (long) {
+                        PagedTextContent(text, MessagePageBudget) { page ->
+                            Text(
+                                text = page,
+                                style = HapiTypography.rowSubtitle,
+                                color = MaterialTheme.hapi.textSecondary,
+                                modifier = Modifier.testTag("tool-agent-card-text"),
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = text,
+                            style = HapiTypography.rowSubtitle,
+                            color = MaterialTheme.hapi.textSecondary,
+                            modifier = Modifier.testTag("tool-agent-card-text"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * An agent call's details page (web `CodexAgentView`'s body, and — for the
+ * SDK's own subagent call — P6t C): "Prompt" over the whole prompt, drawn as
+ * the document it is — headings, lists, emphasis and fenced code, not a code
+ * block — then the call's key fields as chips. A call with neither falls back
+ * to its JSON.
  */
 @Composable
 private fun AgentToolInput(toolName: String, input: JsonElement?) {
@@ -918,7 +1060,9 @@ private fun AgentToolInput(toolName: String, input: JsonElement?) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (prompt != null) {
             SectionLabel("Prompt")
-            ToolTextContent(code = prompt, language = null)
+            // The prompt is the subagent's brief: a Markdown document, read as
+            // one (P6t C). Fenced code in it keeps its own block.
+            Markdown(text = prompt)
         }
         if (rows.isNotEmpty()) {
             FlowRow(
@@ -1036,6 +1180,11 @@ private fun ToolResultBody(tool: ChatToolCall, basePath: String?) {
             color = MaterialTheme.hapi.hint,
             modifier = Modifier.padding(top = 4.dp).testTag("tool-agent-result"),
         )
+        // P6t D: the one line says how many; the cards say which — every agent
+        // `wait_agent` / `list_agents` answered for, with its state and the last
+        // words of it. A long text is paged, never cut.
+        val cards = remember(tool.name, result) { codexAgentCards(toolPresentationName(tool.name), result) }
+        if (cards.isNotEmpty()) AgentStatusCards(cards)
         return
     }
     val rendering by produceState<ResultRendering?>(null, tool) {

@@ -115,6 +115,12 @@ class SseEngine(
     private val onUnsubscribed: (SseSubscriptionKey) -> Unit = {},
     private val onTransportSuccess: (String) -> Unit = {},
     private val onTransportFailure: (String, Int?) -> Unit = { _, _ -> },
+    /**
+     * Every post-handshake `heartbeat` frame's `data.timestamp`, the hub's own epoch (web
+     * `useSSE`: `options.hubClock?.observe(event.data.timestamp)`). The frame is still the
+     * watchdog's food and nothing else; this only lets a [app.hapi.data.clock.HubClock] hear it.
+     */
+    private val onHeartbeatTimestamp: (Long) -> Unit = { },
 ) {
     constructor(
         baseUrl: String,
@@ -127,6 +133,7 @@ class SseEngine(
         onUnsubscribed: (SseSubscriptionKey) -> Unit = {},
         onTransportSuccess: (String) -> Unit = {},
         onTransportFailure: (String, Int?) -> Unit = { _, _ -> },
+        onHeartbeatTimestamp: (Long) -> Unit = { },
     ) : this(
         baseUrlProvider = { baseUrl },
         transport = transport,
@@ -138,6 +145,7 @@ class SseEngine(
         onUnsubscribed = onUnsubscribed,
         onTransportSuccess = onTransportSuccess,
         onTransportFailure = onTransportFailure,
+        onHeartbeatTimestamp = onHeartbeatTimestamp,
     )
     private val lock = Any()
     private val subscriptions = mutableMapOf<String, Subscription>()
@@ -668,7 +676,8 @@ class SseEngine(
 
         when (parsed) {
             is SyncEvent.Heartbeat -> {
-                // Watchdog food only (activity recorded above); no emission.
+                // Watchdog food (activity recorded above) and the hub's clock sample; no emission.
+                parsed.data?.timestamp?.let(onHeartbeatTimestamp)
             }
             is SyncEvent.ConnectionChanged -> {
                 // One handshake per connection normally; surface a repeat the

@@ -13,6 +13,7 @@ import app.hapi.companion.feature.sessions.SessionExportSupport
 import app.hapi.companion.feature.settings.isOwnerNamespace
 import app.hapi.companion.feature.telemetry.TelemetryService
 import app.hapi.data.HubSession
+import app.hapi.data.clock.HubClock
 import app.hapi.data.auth.AuthEvents
 import app.hapi.data.auth.CredentialStore
 import app.hapi.data.auth.HubUrls
@@ -132,12 +133,21 @@ class HubGraph(
         onEndpointChanged = { onEndpointSwitched() },
     )
 
+    /**
+     * The hub's clock (web `ApiClient.hubClock`): every REST list read's `serverTime` and every
+     * SSE `heartbeat` timestamp is a sample, and the list's "minutes ago", its in-progress
+     * buckets and its stale-job judgement all read [HubClock.now] rather than the phone's wall
+     * clock, which a time zone or an NTP step can put hours away from the hub's.
+     */
+    val hubClock: HubClock = HubClock()
+
     val session: HubSession = HubSession(
         hubUrl = normalizedPrimaryUrl,
         credentialStore = credentialStore,
         authEvents = authEvents,
         imageCacheDir = File(File(context.cacheDir, "hub-images"), dirNameFor(normalizedPrimaryUrl)),
         endpointRouter = endpointRouter,
+        hubClock = hubClock,
     )
 
     /** Normalized primary origin (logical hub identity / persistence key). */
@@ -182,6 +192,8 @@ class HubGraph(
                 endpointRouter.recordHttpResponse(code, endpoint)
             }
         },
+        // The pipe's heartbeats are the clock's samples while no REST read is in flight.
+        onHeartbeatTimestamp = { timestamp -> hubClock.observe(timestamp) },
     )
 
     private val mutableLifecycleForeground = MutableStateFlow(true)

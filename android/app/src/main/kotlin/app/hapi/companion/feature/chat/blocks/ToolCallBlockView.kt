@@ -43,6 +43,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.hapi.companion.ui.components.DiffView
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.LocalChatInteractions
@@ -164,6 +165,29 @@ private fun ActivityToolCard(block: ToolCallBlock, basePath: String?, modifier: 
                 interactions?.let { CodexPlanActionsView(planId = tool.id, interactions = it) }
             }
 
+            // P6t B — a Codex patch/diff small enough to read stays in the card
+            // (web `CodexPatchView` / `CodexDiffCompactView` draw it in place).
+            // The body is not a door: a tap on the diff stays in the diff, and
+            // only a folded one asks the details page, through its own row.
+            val diffPreview = remember(tool.name, tool.input) { toolDiffPreview(tool) }
+            if (diffPreview != null && diffPreview.files.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 12.dp)
+                        .testTag("tool-inline-diff"),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    diffPreview.files.forEach { file -> DiffView(file = file, compact = false) }
+                }
+            }
+            if (diffPreview?.folded == true) {
+                ToolCardLink(
+                    text = stringResource(R.string.chat_tool_diff_folded),
+                    onClick = { inspection?.openTool(block.id) },
+                    modifier = Modifier.testTag("tool-inline-diff-fold"),
+                )
+            }
+
             tool.permission?.let { permission ->
                 if (pendingApproval != null && interactions != null) {
                     // Web `CardContent` (`px-3 pb-3 pt-1`) around `PermissionFooter`.
@@ -199,10 +223,10 @@ internal fun ToolCardSurface(modifier: Modifier = Modifier, content: @Composable
 
 /** Caption-sized navigation row inside a tool card ("View process · 4 steps ›"). */
 @Composable
-private fun ToolCardLink(text: String, onClick: () -> Unit) {
+private fun ToolCardLink(text: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 40.dp)

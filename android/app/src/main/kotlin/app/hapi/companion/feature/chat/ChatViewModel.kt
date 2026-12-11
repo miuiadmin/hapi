@@ -5956,6 +5956,13 @@ class ChatViewModel(
                     queueTick.value += 1
                     next.settled.complete(taken)
                 }
+                // Web `SessionChat.tsx` `setForceScrollToken` in `handleSend`: the
+                // composer's own send, once the hub has taken it, brings the reader
+                // back to the tail — also from a stretch of history, where the row it
+                // is about to show is not on screen. Nothing else moves the viewport
+                // on a send: a message the agent (or anyone else) writes lands where
+                // the reader is, and a retry or a replay left no composer.
+                if (taken && next.fromComposer) jumpToLatest()
                 // What follows a send that reached the hub: the next one waits for the agent to take it.
                 // One that did not reach it, or was stopped here, holds nobody.
                 if (taken && !next.stopped && next.request.scheduledAt == null) holdTheQueueFor(store, next)
@@ -10645,6 +10652,17 @@ class ChatViewModel(
                 ?: summary?.let(SessionListViewModel::sessionTitle)
                 ?: sessionId.take(8),
             flavor = detail?.metadata?.flavor ?: summary?.metadata?.flavor,
+            // P6t: the project fact the caption shows right after the agent.
+            // Its switch is the header metadata preference (Display settings),
+            // on by default — off leaves the value out of the card.
+            project = if (inputs.headerMetadata.project) {
+                SessionListViewModel.projectLabel(
+                    detail?.metadata?.worktree?.basePath ?: detail?.metadata?.path
+                        ?: summary?.metadata?.worktree?.basePath ?: summary?.metadata?.path,
+                )
+            } else {
+                null
+            },
             machineLabel = machineDisplayName(inputs),
             lastActiveAtMs = positiveTimestamp(
                 detail?.activeAt ?: detail?.updatedAt ?: detail?.createdAt,

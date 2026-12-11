@@ -70,10 +70,18 @@ data class MessageContextResponse(
     val page: MessageContextPage,
 )
 
-/** `GET /api/sessions`. */
+/**
+ * `GET /api/sessions`.
+ *
+ * [serverTime] is the hub's own epoch at the moment it answered (`shared/src/apiTypes.ts`
+ * `SessionsResponse.serverTime`): the list's clock sample (`HubClock`), so a phone whose
+ * wall clock is off still ages its rows against the hub rather than against itself. Absent
+ * on hubs of an earlier build, and on listings that never carried it.
+ */
 @Serializable
 data class SessionsResponse(
     val sessions: List<SessionSummary>,
+    val serverTime: Long? = null,
 )
 
 /** `GET /api/sessions/:id`. */

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -30,10 +31,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,12 +50,14 @@ import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
+import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiTextField
 import app.hapi.companion.ui.components.Text
 import app.hapi.companion.ui.theme.HapiPalette
 import app.hapi.companion.ui.theme.hapi
 import app.hapi.companion.ui.theme.hapiTokens
 import app.hapi.protocol.wire.ModelCallAuditRow
+import app.hapi.protocol.wire.ModelCatalogGroupView
 import app.hapi.protocol.wire.ModelCatalogMachineStatus
 import app.hapi.protocol.wire.ModelCatalogModel
 import app.hapi.protocol.wire.ModelCatalogSourceView
@@ -331,15 +338,32 @@ internal fun SettingsModelsContent(
                         }
                         .groupBy { it.sourceId }
                 }
+                val allBySource = remember(catalog.models) { catalog.models.groupBy { it.sourceId } }
+                // A gateway folded by the operator (web `collapsed`); a search opens every one of them, so a hit never
+                // hides behind a folded heading.
+                var foldedSourceIds by remember { mutableStateOf(emptySet<String>()) }
+                val sections = remember(catalog.sources, machines) { catalogMachineSections(catalog.sources, machines) }
+                val sourcesById = remember(catalog.sources) { catalog.sources.associateBy { it.id } }
 
-                catalog.sources.forEach { source ->
+                // The chips of a model are per machine, in the page's order: which machine can reach this gateway,
+                // which cannot (and why), which was never asked (web `chipForMachine`).
+                val chipsOf: (ModelCatalogModel) -> List<ModelCatalogChip> = { model -> modelCatalogChips(machines, model) }
+
+                val card: @Composable (ModelCatalogSourceView, CatalogCardPlacement?) -> Unit = { source, placement ->
                     val sourceModels = modelsBySource[source.id].orEmpty()
-                    GatewayCardSection(
+                    CatalogGatewayCard(
                         source = source,
                         models = sourceModels,
+                        allModels = allBySource[source.id].orEmpty(),
+                        placement = placement,
                         machines = machines,
                         busy = state.mutationBusy,
                         discovering = state.discoveringSourceId == source.id,
+                        folded = q.isEmpty() && source.id in foldedSourceIds,
+                        onToggleFold = {
+                            foldedSourceIds = if (source.id in foldedSourceIds) foldedSourceIds - source.id
+                            else foldedSourceIds + source.id
+                        },
                         onRenameSource = { sourceEditTarget = SourceEditTarget.Rename(source) },
                         onEditAddress = { sourceEditTarget = SourceEditTarget.Address(source) },
                         onEditFastModel = { sourceEditTarget = SourceEditTarget.FastModel(source) },
@@ -351,7 +375,24 @@ internal fun SettingsModelsContent(
                         onToggleMany = { shown -> onToggleManyShown(sourceModels.map { it.id }, shown) },
                         onRenameModel = { renameModelTarget = it },
                         onDeleteModel = { deleteTarget = ModelsDeleteTarget.Model(it) },
+                        chipsOf = chipsOf,
                     )
+                }
+
+                if (sections == null) {
+                    // A hub that says nothing of a machine's groups: one flat run of gateways, as before.
+                    catalog.sources.forEach { source -> card(source, null) }
+                } else {
+                    sections.forEach { section ->
+                        // A search hides the gateways it has no hit in, and the section that would then be empty.
+                        val shown = section.sourceIds.filter { id -> q.isEmpty() || modelsBySource[id].orEmpty().isNotEmpty() }
+                        if (shown.isEmpty() && section.own.isEmpty()) return@forEach
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CatalogMachineHeading(section)
+                            shown.forEach { id -> sourcesById[id]?.let { source -> card(source, section.placements[id]) } }
+                            section.own.forEach { route -> OwnRouteCard(route, section.machine) }
+                        }
+                    }
                 }
             }
             null -> Unit
@@ -558,14 +599,158 @@ internal fun SettingsModelsContent(
     }
 }
 
+/**
+ * One heading of the grouped list: the machine whose groups follow, whether it
+ * is online, and how many groups it has (web `ModelCatalogList` `sections`).
+ */
+@Composable
+private fun CatalogMachineHeading(section: CatalogMachineSection) {
+    val tokens = MaterialTheme.hapiTokens
+    val machine = section.machine
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp, vertical = 2.dp).testTag("catalog-section-${section.key}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = machine?.name ?: stringResource(R.string.settings_models_group_unassigned),
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = tokens.fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (machine != null) {
+            // The dot says online the way the machine list does; grey when away.
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (machine.online) tokens.badgeSuccessText else tokens.border),
+            )
+            Text(
+                text = stringResource(
+                    if (machine.online) R.string.settings_models_machine_online else R.string.settings_models_machine_offline,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (machine.online) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
+            )
+        }
+        val count = section.sourceIds.size + section.own.size
+        Text(
+            text = pluralStringResource(R.plurals.settings_models_group_count, count, count),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.testTag("catalog-section-count-${section.key}"),
+        )
+    }
+}
+
+/**
+ * What a group is for on its machine (web `GroupBadges`): which agent uses it,
+ * whether it is dsh's default route, which of the machine's own routes lead to
+ * it, and the other machines that have it as a group too.
+ */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GatewayCardSection(
+private fun GroupBadges(placement: CatalogCardPlacement) {
+    val usage = when {
+        placement.agents.contains("claude") && placement.agents.contains("dsh") -> R.string.settings_models_group_both
+        placement.agents.contains("dsh") -> R.string.settings_models_group_dsh_only
+        else -> R.string.settings_models_group_cc_only
+    }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        GroupBadge(stringResource(usage))
+        if (placement.fixed) GroupBadge(stringResource(R.string.settings_models_group_dsh_default))
+        if (placement.routes.isNotEmpty()) {
+            GroupBadge(stringResource(R.string.settings_models_group_dsh_routes, placement.routes.joinToString(", ")), monospace = true)
+        }
+        placement.alsoOn.forEach { machine ->
+            GroupBadge(stringResource(R.string.settings_models_group_also_on, machine.name))
+        }
+    }
+}
+
+/** One badge of a group's heading (web `GROUP_BADGE_CLASS`). */
+@Composable
+private fun GroupBadge(text: String, monospace: Boolean = false) {
+    val tokens = MaterialTheme.hapiTokens
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = tokens.subtleBg,
+        border = BorderStroke(1.dp, tokens.border),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = if (monospace) FontFamily.Monospace else null,
+            color = tokens.fg,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}
+
+/**
+ * A dsh route of the machine's own whose key the runner could not read: its
+ * models as the route lists them, and nothing to tick — there is no gateway of
+ * the catalog behind it (web `sections[].own`).
+ */
+@Composable
+private fun OwnRouteCard(route: ModelCatalogGroupView, machine: ModelCatalogMachineStatus?) {
+    val tokens = MaterialTheme.hapiTokens
+    Column(modifier = Modifier.fillMaxWidth().testTag("catalog-own-route-${route.name}")) {
+        SettingsCard {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(route.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = tokens.fg)
+                    if (machine != null) {
+                        GroupBadges(
+                            CatalogCardPlacement(
+                                machine = machine,
+                                agents = route.agents,
+                                fixed = route.dsh?.fixed == true,
+                                routes = route.dsh?.routes.orEmpty(),
+                                alsoOn = emptyList(),
+                            ),
+                        )
+                    }
+                }
+                route.routeModels.orEmpty().forEach { entry ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(entry.name ?: entry.id, style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                        if (entry.name != null) {
+                            Text(entry.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One gateway's card (web `ModelCatalogList` `renderCard`): a heading that folds
+ * it — the gateway's name, what its machine uses it for, and how many of its
+ * models are ticked of how many there are — over the body that was always
+ * there: its address, the machines that hold its key, Claude Code's settings,
+ * the read/add buttons, and one row per model with a reachability chip for each
+ * machine (P6t).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CatalogGatewayCard(
     source: ModelCatalogSourceView,
+    /** The models to draw: the search's hits, or all of them. */
     models: List<ModelCatalogModel>,
+    /** Every model the catalog holds for this gateway: the ticked count's denominator, search or not. */
+    allModels: List<ModelCatalogModel>,
+    /** What the machine this card sits under uses the gateway for; null in the flat list. */
+    placement: CatalogCardPlacement?,
     machines: List<ModelCatalogMachineStatus>,
     busy: Boolean,
     discovering: Boolean,
+    folded: Boolean,
+    onToggleFold: () -> Unit,
     onRenameSource: () -> Unit,
     onEditAddress: () -> Unit,
     onEditFastModel: () -> Unit,
@@ -577,16 +762,50 @@ private fun GatewayCardSection(
     onToggleMany: (Boolean) -> Unit,
     onRenameModel: (ModelCatalogModel) -> Unit,
     onDeleteModel: (ModelCatalogModel) -> Unit,
+    /** One chip per machine, under each model's name (web `chipForMachine`). */
+    chipsOf: (ModelCatalogModel) -> List<ModelCatalogChip> = { emptyList() },
 ) {
     val tokens = MaterialTheme.hapiTokens
     val holders = remember(machines, source.id) {
         machines.filter { it.holds.claude == source.id || source.id in it.holds.dsh }
     }
-
-    SettingsSection(
-        title = source.name,
-        titleTrailing = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    val shownCount = allModels.count { it.shownInPicker }
+    // The fold's own words, for the heading's screen-reader label.
+    val foldLabel = stringResource(if (folded) R.string.settings_models_fold_expand else R.string.settings_models_fold_collapse)
+    Column {
+        SettingsCard {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(role = Role.Button, onClick = onToggleFold)
+                    .semantics { contentDescription = foldLabel }
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .testTag("gateway-fold-${source.id}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = HapiIcons.Chevron,
+                    contentDescription = null,
+                    tint = MaterialTheme.hapi.hint,
+                    modifier = Modifier.size(16.dp).rotate(if (folded) 0f else 90f),
+                )
+                Text(
+                    text = source.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Text(
+                    text = stringResource(R.string.settings_models_shown_count, shownCount, allModels.size),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.hapi.hint,
+                    maxLines = 1,
+                    modifier = Modifier.testTag("gateway-count-${source.id}"),
+                )
                 Text(
                     text = stringResource(R.string.settings_models_gateway_rename),
                     style = MaterialTheme.typography.bodySmall,
@@ -600,119 +819,170 @@ private fun GatewayCardSection(
                     modifier = Modifier.clickable(enabled = !busy) { onDeleteSource() },
                 )
             }
-        },
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = source.baseUrl,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.hapi.hint,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = stringResource(R.string.settings_models_gateway_address_edit),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = tokens.link,
-                    modifier = Modifier.clickable(enabled = !busy) { onEditAddress() },
-                )
-            }
+            if (!folded) {
+                SettingsDivider()
+                Column(
+                    modifier = Modifier.padding(12.dp).testTag("gateway-body-${source.id}"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    placement?.let { GroupBadges(it) }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = source.baseUrl,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.hapi.hint,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_models_gateway_address_edit),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.link,
+                            modifier = Modifier.clickable(enabled = !busy) { onEditAddress() },
+                        )
+                    }
 
-            // Key holders
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.settings_models_gateway_key_holders), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = MaterialTheme.hapi.hint)
-                if (holders.isEmpty()) {
-                    Text(stringResource(R.string.settings_models_gateway_no_holders), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
-                } else {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        holders.forEach { m ->
-                            val ok = m.online && m.relayConnected
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = if (ok) tokens.badgeSuccessBg else tokens.subtleBg,
-                                border = BorderStroke(1.dp, tokens.border),
-                            ) {
-                                Text(
-                                    text = if (ok) "${m.name} ✓" else m.name,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (ok) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    // Key holders
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.settings_models_gateway_key_holders), style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium, color = MaterialTheme.hapi.hint)
+                        if (holders.isEmpty()) {
+                            Text(stringResource(R.string.settings_models_gateway_no_holders), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.hapi.hint)
+                        } else {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                holders.forEach { m ->
+                                    val ok = m.online && m.relayConnected
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (ok) tokens.badgeSuccessBg else tokens.subtleBg,
+                                        border = BorderStroke(1.dp, tokens.border),
+                                    ) {
+                                        Text(
+                                            text = if (ok) "${m.name} ✓" else m.name,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (ok) tokens.badgeSuccessText else MaterialTheme.hapi.hint,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    source.claude?.let { claude ->
+                        SettingsSwitchRow(
+                            label = stringResource(R.string.settings_models_gateway_context_1m),
+                            checked = claude.context1m,
+                            onCheckedChange = onToggleContext1m,
+                            enabled = !busy,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) { onEditFastModel() }.padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(stringResource(R.string.settings_models_gateway_fast_model), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
+                            Text(claude.fastModel ?: "—", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+                        }
+                    }
+
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        HapiButton(
+                            label = stringResource(if (discovering) R.string.settings_models_gateway_discovering else R.string.settings_models_gateway_discover),
+                            onClick = onDiscover,
+                            enabled = !discovering && !busy,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                            modifier = Modifier.testTag("gateway-discover-${source.id}"),
+                        )
+                        HapiButton(
+                            label = stringResource(R.string.settings_models_gateway_add_model),
+                            onClick = onAddModel,
+                            enabled = !busy,
+                            size = HapiButtonSize.Small,
+                            variant = HapiButtonVariant.Outline,
+                        )
+                        if (models.isNotEmpty()) {
+                            HapiButton(
+                                label = stringResource(R.string.settings_models_show_all),
+                                onClick = { onToggleMany(true) },
+                                enabled = !busy,
+                                size = HapiButtonSize.Small,
+                                variant = HapiButtonVariant.Secondary,
+                            )
+                            HapiButton(
+                                label = stringResource(R.string.settings_models_hide_all),
+                                onClick = { onToggleMany(false) },
+                                enabled = !busy,
+                                size = HapiButtonSize.Small,
+                                variant = HapiButtonVariant.Secondary,
+                            )
+                        }
+                    }
+
+                    if (models.isNotEmpty()) {
+                        SettingsDivider()
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            models.forEach { model ->
+                                ModelCatalogModelRow(
+                                    model = model,
+                                    busy = busy,
+                                    onToggle = { shown -> onToggleModel(model.id, shown) },
+                                    onRename = { onRenameModel(model) },
+                                    onDelete = { onDeleteModel(model) },
+                                    chips = chipsOf(model),
                                 )
                             }
                         }
                     }
                 }
             }
-
-            source.claude?.let { claude ->
-                SettingsSwitchRow(
-                    label = stringResource(R.string.settings_models_gateway_context_1m),
-                    checked = claude.context1m,
-                    onCheckedChange = onToggleContext1m,
-                    enabled = !busy,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().clickable(enabled = !busy) { onEditFastModel() }.padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(stringResource(R.string.settings_models_gateway_fast_model), style = MaterialTheme.typography.bodyMedium, color = tokens.fg)
-                    Text(claude.fastModel ?: "—", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
-                }
-            }
-
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                HapiButton(
-                    label = stringResource(if (discovering) R.string.settings_models_gateway_discovering else R.string.settings_models_gateway_discover),
-                    onClick = onDiscover,
-                    enabled = !discovering && !busy,
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Outline,
-                    modifier = Modifier.testTag("gateway-discover-${source.id}"),
-                )
-                HapiButton(
-                    label = stringResource(R.string.settings_models_gateway_add_model),
-                    onClick = onAddModel,
-                    enabled = !busy,
-                    size = HapiButtonSize.Small,
-                    variant = HapiButtonVariant.Outline,
-                )
-                if (models.isNotEmpty()) {
-                    HapiButton(
-                        label = stringResource(R.string.settings_models_show_all),
-                        onClick = { onToggleMany(true) },
-                        enabled = !busy,
-                        size = HapiButtonSize.Small,
-                        variant = HapiButtonVariant.Secondary,
-                    )
-                    HapiButton(
-                        label = stringResource(R.string.settings_models_hide_all),
-                        onClick = { onToggleMany(false) },
-                        enabled = !busy,
-                        size = HapiButtonSize.Small,
-                        variant = HapiButtonVariant.Secondary,
-                    )
-                }
-            }
-
-            if (models.isNotEmpty()) {
-                SettingsDivider()
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    models.forEach { model ->
-                        ModelCatalogModelRow(
-                            model = model,
-                            busy = busy,
-                            onToggle = { shown -> onToggleModel(model.id, shown) },
-                            onRename = { onRenameModel(model) },
-                            onDelete = { onDeleteModel(model) },
-                        )
-                    }
-                }
-            }
         }
+    }
+}
+
+/**
+ * One machine's chip under a model row (web `CHIP_CLASS`): green when some
+ * agent on that machine reaches the gateway, red when none does and why, grey
+ * when there is nothing to say yet — a machine away, never asked, on an old
+ * hapi, or keeping its own setup for that agent.
+ */
+@Composable
+private fun CatalogChipView(chip: ModelCatalogChip) {
+    val tokens = MaterialTheme.hapiTokens
+    val (background, foreground, border) = when (chip.kind) {
+        ModelCatalogChipKind.OK -> Triple(tokens.badgeSuccessBg, tokens.badgeSuccessText, tokens.badgeSuccessBorder)
+        ModelCatalogChipKind.BAD -> Triple(tokens.badgeErrorBg, tokens.badgeErrorText, tokens.badgeErrorBorder)
+        ModelCatalogChipKind.MUTED -> Triple(tokens.subtleBg, MaterialTheme.hapi.hint, tokens.border)
+    }
+    val text = when (val note = chip.note) {
+        ModelCatalogChipNote.Reachable -> stringResource(R.string.settings_models_chip_ok, chip.machineName)
+        ModelCatalogChipNote.NotCheckedYet ->
+            stringResource(R.string.settings_models_chip_muted, chip.machineName, stringResource(R.string.settings_models_chip_not_checked))
+        ModelCatalogChipNote.OldRunner ->
+            stringResource(R.string.settings_models_chip_muted, chip.machineName, stringResource(R.string.settings_models_chip_old_runner))
+        ModelCatalogChipNote.Offline ->
+            stringResource(R.string.settings_models_chip_muted, chip.machineName, stringResource(R.string.settings_models_chip_offline))
+        ModelCatalogChipNote.Unsupported ->
+            stringResource(R.string.settings_models_chip_muted, chip.machineName, stringResource(R.string.settings_models_chip_unsupported))
+        ModelCatalogChipNote.OwnSetup ->
+            stringResource(R.string.settings_models_chip_muted, chip.machineName, stringResource(R.string.settings_models_chip_own_setup))
+        is ModelCatalogChipNote.Unavailable ->
+            stringResource(R.string.settings_models_chip_bad, chip.machineName, stringResource(modelCatalogChipReasonRes(note.reasonCode)))
+    }
+    Surface(
+        shape = RoundedCornerShape(4.dp),
+        color = background,
+        border = BorderStroke(1.dp, border),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = foreground,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp).testTag("model-chip-${chip.machineId}"),
+        )
     }
 }
 
@@ -724,6 +994,7 @@ private fun GatewayCardSection(
  * model id, without the rename/delete links a conversation has no business
  * offering.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun ModelCatalogModelRow(
     model: ModelCatalogModel,
@@ -733,6 +1004,8 @@ internal fun ModelCatalogModelRow(
     /** The settings page's links; null in the in-chat dialog (web `compact`). */
     onRename: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
+    /** One reachability chip per machine, under the model's name (P6t; the settings page's list only). */
+    chips: List<ModelCatalogChip> = emptyList(),
     modifier: Modifier = Modifier,
 ) {
     val tokens = MaterialTheme.hapiTokens
@@ -766,6 +1039,17 @@ internal fun ModelCatalogModelRow(
             }
             if (model.name != null && model.name != model.model) {
                 Text(model.model, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.hapi.hint)
+            }
+            if (chips.isNotEmpty()) {
+                // Which machine can reach this gateway for this model, which cannot and why, and which was never
+                // asked (web `chipForMachine`): said before the operator ticks a model a machine cannot run.
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(top = 2.dp),
+                ) {
+                    chips.forEach { chip -> CatalogChipView(chip) }
+                }
             }
         }
         if (onRename != null) {
@@ -986,6 +1270,14 @@ private fun RecentCallsSection(
         },
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            // What this section is about, in the page's own words (web `modelCatalog.calls.description`): calls that
+            // went through the hub because the gateway's key is on another machine — and what is never recorded.
+            Text(
+                text = stringResource(R.string.settings_models_calls_description),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.hapi.hint,
+                modifier = Modifier.testTag("model-calls-description"),
+            )
             if (machines.size > 1) {
                 SettingsChoiceGroup(
                     label = stringResource(R.string.settings_models_machines_section),
@@ -1015,11 +1307,21 @@ private fun RecentCallsSection(
                     )
                     val refused = res.refusedWithoutToken?.total ?: 0L
                     val limited = res.rateLimited?.total ?: 0L
-                    if (refused > 0L || limited > 0L) {
+                    if (res.refusedWithoutToken != null || res.rateLimited != null) {
+                        // Said also when it is nothing, as the web says it: the hub counts what its entry turned away
+                        // without a row, in all and in the last hour (`lastHour` — the field this port read as
+                        // `lastAt` and so always showed 0).
                         Text(
-                            text = stringResource(R.string.settings_models_calls_counters, refused, limited),
+                            text = stringResource(
+                                R.string.settings_models_calls_counters,
+                                refused,
+                                limited,
+                                res.refusedWithoutToken?.lastHour ?: 0L,
+                                res.rateLimited?.lastHour ?: 0L,
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = tokens.badgeWarningText,
+                            modifier = Modifier.testTag("model-calls-blocked"),
                         )
                     }
                     if (res.calls.isEmpty()) {

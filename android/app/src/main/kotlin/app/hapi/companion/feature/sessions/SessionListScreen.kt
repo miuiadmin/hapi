@@ -585,6 +585,8 @@ fun SessionListScreen(
                             keepUnreadSessionsVisible = state.keepUnreadSessionsVisible,
                             compactRows = state.compactRows,
                             showPresenceBadge = state.showPresenceBadge,
+                            // The hub's clock, not the phone's: every "3m ago" and every stale job on these rows.
+                            clockNow = viewModel::nowMillis,
                             botsHeader = if (showBotsSection) {
                                 {
                                     BotsSection(
@@ -1291,14 +1293,19 @@ internal fun MachineStrip(state: SessionListUiState, onSelectMachine: (String?) 
 
 // ------------------------------------------------------------------ list --
 
-/** The list's clock, ticked once a minute: every row's time and job line read it (web `useMinuteTick`). */
+/**
+ * The list's clock, ticked once a minute: every row's time and job line read it (web
+ * `useMinuteTick`). [clockNow] is the hub's own clock (A) — a row's age is arithmetic over
+ * timestamps the hub wrote, and the phone's wall clock is the third, wrong number.
+ */
 @Composable
-private fun rememberMinuteNow(): State<Long> = produceState(System.currentTimeMillis()) {
-    while (true) {
-        delay(60_000)
-        value = System.currentTimeMillis()
+private fun rememberMinuteNow(clockNow: () -> Long = System::currentTimeMillis): State<Long> =
+    produceState(clockNow()) {
+        while (true) {
+            delay(60_000)
+            value = clockNow()
+        }
     }
-}
 
 /** How far each directory is unfolded, by group key: absent = the preview limit. */
 private val UnfoldedSaver = mapSaver(
@@ -1518,10 +1525,12 @@ internal fun SessionRows(
     botsHeader: (@Composable () -> Unit)? = null,
     /** A fixed clock, for specimens; null = the list's own, ticked once a minute. */
     nowMs: Long? = null,
+    /** The clock the minute tick reads: the hub's own (`HubClock.now`), as the page hands it over. */
+    clockNow: () -> Long = System::currentTimeMillis,
     /** The list's scroll state, kept here so the anchor can read and move it. */
     listState: LazyListState = rememberLazyListState(),
 ) {
-    val tick = if (nowMs == null) rememberMinuteNow() else null
+    val tick = if (nowMs == null) rememberMinuteNow(clockNow) else null
     val now = nowMs ?: tick?.value ?: 0L
     val showStoppedTime = activeFirst && !searching
     var pinnedCollapsed by rememberSaveable { mutableStateOf(false) }

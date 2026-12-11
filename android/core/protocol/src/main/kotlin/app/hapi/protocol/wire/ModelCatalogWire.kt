@@ -87,6 +87,41 @@ data class ModelCatalogMachineHolds(
     val dsh: List<String> = emptyList(),
 )
 
+/** How dsh reaches a group on a machine (web `groups[].dsh`): its fixed route, and its own routes that lead here. */
+@Serializable
+data class ModelCatalogGroupDsh(
+    val fixed: Boolean? = null,
+    val routes: List<String> = emptyList(),
+)
+
+/** A model of a dsh route that has no catalog gateway, as the machine's own route lists it. */
+@Serializable
+data class ModelCatalogRouteModel(
+    val id: String,
+    val name: String? = null,
+)
+
+/**
+ * One group a machine has, as it lists them itself (`ModelCatalogMachineStatus.groups` in
+ * `shared/src/modelCatalog.ts`): what it uses for Claude Code, then what it uses for dsh —
+ * its default route first, then each of its own routes in its order. A gateway that serves
+ * both agents on this machine is one group, named for both.
+ */
+@Serializable
+data class ModelCatalogGroupView(
+    /** The catalog gateway; absent for a dsh route with no gateway of the catalog. */
+    val sourceId: String? = null,
+    /** What the machine calls it: the dsh route's own name, else the gateway's name. */
+    val name: String = "",
+    /** The agents this machine uses this group for (`claude`, `dsh`). */
+    val agents: List<String> = emptyList(),
+    val dsh: ModelCatalogGroupDsh? = null,
+    /** Of a dsh route with no catalog gateway: its models as the route lists them. */
+    val routeModels: List<ModelCatalogRouteModel>? = null,
+    /** How many models the catalog holds for this group, for these agents. */
+    val models: Int = 0,
+)
+
 @Serializable
 data class ModelCatalogMachineStatus(
     val machineId: String,
@@ -101,6 +136,12 @@ data class ModelCatalogMachineStatus(
     val dsh: ModelCatalogMachineAgentView,
     val reachability: Map<String, ModelCatalogReachabilityView> = emptyMap(),
     val holds: ModelCatalogMachineHolds = ModelCatalogMachineHolds(),
+    /**
+     * The groups this machine has, as it lists them itself; absent until the machine was read,
+     * and absent from a hub of an earlier build — the page then shows one flat list of gateways
+     * (web `ModelCatalogList.tsx`: `machines.some((machine) => Array.isArray(machine.groups))`).
+     */
+    val groups: List<ModelCatalogGroupView>? = null,
 )
 
 @Serializable
@@ -152,10 +193,17 @@ data class ModelCallAuditRow(
     val bytesOut: Long? = null,
 )
 
+/**
+ * Calls the entry did not keep a row for, only counted (`ModelCallCountersSchema` in
+ * `shared/src/modelCatalog.ts`): in all since the hub started, and in the last hour.
+ *
+ * `lastHour` is the hub's own window (`modelRelay.ts`'s ring), not a time stamp: the field this
+ * struct named `lastAt` read nothing at all, so every "in the last hour" figure was a zero (P6t).
+ */
 @Serializable
 data class ModelCallCounters(
     val total: Long = 0L,
-    val lastAt: Long? = null,
+    val lastHour: Long = 0L,
 )
 
 @Serializable

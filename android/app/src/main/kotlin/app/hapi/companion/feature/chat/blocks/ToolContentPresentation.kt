@@ -11,9 +11,11 @@ import app.hapi.protocol.chat.CodexReviewBlock
 import app.hapi.protocol.chat.ToolCallBlock
 import app.hapi.protocol.chat.ToolState
 import app.hapi.protocol.chat.VisibleChatBlock
+import app.hapi.protocol.chat.getInputString
 import app.hapi.protocol.chat.getInputStringAny
 import app.hapi.protocol.chat.isSubagentToolName
 import app.hapi.protocol.chat.truncate
+import app.hapi.protocol.git.DiffFile
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -230,6 +232,65 @@ internal fun toolResultMetadata(result: JsonElement?, depth: Int = 0): List<Stri
         if (nested.isNotEmpty()) return nested
     }
     return emptyList()
+}
+
+// --------------------------------------- Codex diffs inside the card (P6t) --
+// Web `_all.tsx` draws `CodexPatch` and `CodexDiff` in the card itself
+// (`CodexPatchView` / `CodexDiffCompactView`): the changed files under the
+// summary row, not only in the details page. The phone keeps that shape for a
+// diff small enough to read at a glance, and folds a larger one away to the
+// page the reader opens on purpose — the fold is the card's, so a tap on the
+// diff itself never leaves the thread.
+
+/** A diff at or past this many characters is folded to the details page. */
+internal const val INLINE_DIFF_MAX_CHARS = 2_000
+
+/** A diff at or past this many lines is folded to the details page. */
+internal const val INLINE_DIFF_MAX_LINES = 50
+
+/** Whether a diff source is small enough for a card's body (lines counted as the document has them). */
+internal fun diffFitsInline(text: String): Boolean =
+    text.length < INLINE_DIFF_MAX_CHARS && splitDiffLines(text).size < INLINE_DIFF_MAX_LINES
+
+/** What a patch/diff call carries: the path a file is titled with (null for a whole-input diff) and its source. */
+internal fun toolDiffSources(tool: ChatToolCall): List<Pair<String?, String>> = when (toolPresentationName(tool.name)) {
+    "CodexPatch" -> {
+        val changes = codexPatchFiles(tool.input).mapNotNull { change -> change.diff?.let { change.path to it } }
+        if (changes.isNotEmpty()) {
+            changes
+        } else {
+            toolSourceInput(tool.input, listOf("patch", "input", "command"))?.let { listOf(null to it) }.orEmpty()
+        }
+    }
+    "CodexDiff" -> listOfNotNull(getInputString(tool.input, "unified_diff")?.let { null to it })
+    else -> emptyList()
+}
+
+/** One file of a diff source, parsed the way the card and the details page both draw it. */
+private fun parseDiffSource(path: String?, text: String): List<DiffFile> =
+    if (path != null) {
+        codexPatchDiff(text, path)?.let(::listOf).orEmpty()
+    } else {
+        tryParseDiff(text).orEmpty()
+    }
+
+/**
+ * What a card does with a call's diff: [files] are the parsed files it draws
+ * in its body (empty when the diff is folded, or when the source is not a diff
+ * anybody can draw), [folded] says the details page holds it instead.
+ */
+internal data class ToolDiffPreview(
+    val files: List<DiffFile>,
+    val folded: Boolean,
+)
+
+/** Null when the call carries no diff at all: the card then draws nothing new. */
+internal fun toolDiffPreview(tool: ChatToolCall): ToolDiffPreview? {
+    val sources = toolDiffSources(tool)
+    if (sources.isEmpty()) return null
+    val files = sources.flatMap { (path, text) -> parseDiffSource(path, text) }
+    val folded = files.isEmpty() || sources.any { (_, text) -> !diffFitsInline(text) }
+    return ToolDiffPreview(files = if (folded) emptyList() else files, folded = folded)
 }
 
 // ------------------------------------------- subagent cards and their trace --

@@ -30,6 +30,44 @@ interface ShareTextMeasurer {
      */
     fun measureRun(text: String, style: ShareCardTextStyle, inline: ShareInlineStyle): Float =
         measureText(text, style)
+
+    /**
+     * Rendered width of one slice of a highlighted code line (P6t): what
+     * [measureSpan] says for its coloured slices and [measureText] for the
+     * plain runs between them.
+     *
+     * The layout wraps a code block through this and the renderer draws it
+     * slice by slice through [measureSpan], so measurement and drawing are the
+     * same span set under the same advances — a bold token can never be wrapped
+     * as if it were plain.
+     */
+    fun measureCodeLine(
+        text: String,
+        spans: List<ShareCardCodeSpan>,
+        style: ShareCardTextStyle = ShareCardTextStyle.CODE,
+    ): Float {
+        if (spans.isEmpty()) return measureText(text, style)
+        var width = 0f
+        var cursor = 0
+        for (span in spans) {
+            val start = span.start.coerceIn(cursor, text.length)
+            val end = span.end.coerceIn(start, text.length)
+            if (end <= start) continue
+            if (start > cursor) width += measureText(text.substring(cursor, start), style)
+            width += measureSpan(text.substring(start, end), style, span)
+            cursor = end
+        }
+        if (cursor < text.length) width += measureText(text.substring(cursor), style)
+        return width
+    }
+
+    /**
+     * Width of one highlighted slice of a code line. Defaults to [measureText]:
+     * a monospace face gives a bold token the same advance as a plain one, so a
+     * measurer that knows no weights is still right about the wrap.
+     */
+    fun measureSpan(text: String, style: ShareCardTextStyle, span: ShareCardCodeSpan): Float =
+        measureText(text, style)
 }
 
 /** Card geometry in pixels. */
@@ -91,9 +129,17 @@ data class ShareCardBubble(
 )
 
 /**
- * A placed code block (B): the background box, the language label band, and
- * the monospace lines inside it. [bodyTop] is where the first code line's box
- * starts, so the renderer needs no geometry of its own.
+ * A placed code block (B/P6t): the background box, the language label band, a
+ * gutter of line numbers, and the monospace lines inside it — each with its
+ * slice of the chat highlighter's colours ([ShareCardCodeSpan]).
+ *
+ * [labelBottom] is where the first code line's box starts, so the renderer
+ * needs no geometry of its own. [lineNumbers] runs parallel to [lines] (blank for a
+ * wrapped continuation, which continues the line above rather than starting
+ * one); [lineSpans] does too, with offsets into that line's own text.
+ * [gutterWidth] is reserved out of [padding]'s inner width, so the code starts
+ * at `left + padding + gutterWidth` and the numbers' right edge sits
+ * [ShareCardCodeStyle.GUTTER_GAP] before it.
  */
 data class ShareCardCodeBlock(
     val left: Float,
@@ -108,7 +154,37 @@ data class ShareCardCodeBlock(
     val lines: List<String>,
     /** Whole body, for the preview's copy action (E). */
     val text: String,
-)
+    /** The gutter's width inside the box; 0 for a block drawn without one. */
+    val gutterWidth: Float = 0f,
+    /** One gutter entry per placed line: the source line's number, or blank for a continuation. */
+    val lineNumbers: List<String> = emptyList(),
+    /** One span list per placed line, parallel to [lines]. */
+    val lineSpans: List<List<ShareCardCodeSpan>> = emptyList(),
+) {
+    /** Where the first code glyph of every line starts. */
+    val codeLeft: Float get() = left + padding + gutterWidth
+
+    /** The spans of placed line [index]; empty when it has none. */
+    fun spansOf(index: Int): List<ShareCardCodeSpan> = lineSpans.getOrNull(index).orEmpty()
+
+    /** The gutter text of placed line [index]; empty when it continues the line above. */
+    fun numberOf(index: Int): String = lineNumbers.getOrNull(index).orEmpty()
+}
+
+/**
+ * One placed code line before it reaches the card (P6t): the text as drawn,
+ * the source line it was taken from, and the `[start, end)` slice of that line
+ * — which is what its colour spans are cut to.
+ */
+data class ShareCardCodePlacement(
+    val text: String,
+    val sourceLine: Int,
+    val start: Int,
+    val end: Int,
+) {
+    /** True when this placement starts its source line (and so carries its number). */
+    val startsSourceLine: Boolean get() = start == 0
+}
 
 /**
  * A placed table (C): the grid box, a header row, and one row height for
@@ -136,7 +212,10 @@ data class ShareCardTable(
  *
  * A display formula (A) travels the same way — same rect, same bitmap map —
  * and only marks itself with [math] so the preview knows not to offer it in
- * the picture gallery and the renderer draws it square-cornered.
+ * the picture gallery and the renderer draws it square-cornered. A rendered
+ * `mermaid` fence (B/P6t) does the same with [diagram]: it is the card's text
+ * drawn as a picture, so it keeps its rounded corners but stays out of the
+ * gallery too.
  */
 data class ShareCardImage(
     val key: String,
@@ -146,6 +225,7 @@ data class ShareCardImage(
     val bottom: Float,
     val radius: Float,
     val math: Boolean = false,
+    val diagram: Boolean = false,
 ) {
     /** True when [x], [y] (card coordinates) land inside this picture. */
     fun contains(x: Float, y: Float): Boolean = x >= left && x <= right && y >= top && y <= bottom
@@ -194,8 +274,8 @@ data class ShareCard(
      */
     fun imageAt(x: Float, y: Float): ShareCardImage? = images.firstOrNull { it.contains(x, y) }
 
-    /** The drawn pictures, formulas excluded: what the preview's gallery may open. */
-    val pictures: List<ShareCardImage> get() = images.filterNot { it.math }
+    /** The drawn pictures, formulas and diagrams excluded: what the preview's gallery may open. */
+    val pictures: List<ShareCardImage> get() = images.filterNot { it.math || it.diagram }
 }
 
 /**
@@ -442,25 +522,54 @@ object ShareCardLayout {
         measurer: ShareTextMeasurer,
         style: ShareCardTextStyle = ShareCardTextStyle.CODE,
         wrap: Boolean = true,
-    ): List<String> {
-        val out = mutableListOf<String>()
-        for (line in lines) {
+    ): List<String> = wrapCodePlacements(lines, maxWidth, measurer, style, wrap).map { it.text }
+
+    /**
+     * The same wrap as [wrapCode], but each placed line remembers where it came
+     * from (P6t): its source line and the `[start, end)` slice of it. That slice
+     * is what its colour spans are cut to, so a wrapped or clipped line keeps
+     * the colours of the characters it actually shows, and a continuation line
+     * can leave the gutter blank.
+     *
+     * Widths come from [ShareTextMeasurer.measureCodeLine] under [spans] — the
+     * spans the renderer draws with — so measurement and drawing cannot
+     * disagree about a line.
+     */
+    fun wrapCodePlacements(
+        lines: List<String>,
+        maxWidth: Float,
+        measurer: ShareTextMeasurer,
+        style: ShareCardTextStyle = ShareCardTextStyle.CODE,
+        wrap: Boolean = true,
+        spans: List<List<ShareCardCodeSpan>> = emptyList(),
+    ): List<ShareCardCodePlacement> {
+        val out = mutableListOf<ShareCardCodePlacement>()
+        lines.forEachIndexed { index, line ->
             // Tabs become four spaces: the card has one monospace cell width.
             val expanded = line.replace("\t", "    ")
-            if (measurer.measureText(expanded, style) <= maxWidth) {
-                out += expanded
-                continue
+            val lineSpans = spans.getOrNull(index).orEmpty()
+            fun width(from: Int, to: Int): Float = measurer.measureCodeLine(
+                expanded.substring(from, to),
+                ShareCardCodeStyle.sliceSpans(lineSpans, from, to),
+                style,
+            )
+            if (width(0, expanded.length) <= maxWidth) {
+                out += ShareCardCodePlacement(expanded, index, 0, expanded.length)
+                return@forEachIndexed
             }
             if (!wrap) {
-                out += clipToWidth(expanded, maxWidth, style, measurer)
-                continue
+                val ellipsis = measurer.measureText(CELL_ELLIPSIS, style)
+                var take = expanded.length
+                while (take > 0 && width(0, take) + ellipsis > maxWidth) take--
+                out += ShareCardCodePlacement(expanded.substring(0, take) + CELL_ELLIPSIS, index, 0, take)
+                return@forEachIndexed
             }
-            var rest = expanded
-            while (rest.isNotEmpty()) {
-                var take = rest.length
-                while (take > 1 && measurer.measureText(rest.substring(0, take), style) > maxWidth) take--
-                out += rest.substring(0, take)
-                rest = rest.substring(take)
+            var cursor = 0
+            while (cursor < expanded.length) {
+                var take = expanded.length - cursor
+                while (take > 1 && width(cursor, cursor + take) > maxWidth) take--
+                out += ShareCardCodePlacement(expanded.substring(cursor, cursor + take), index, cursor, cursor + take)
+                cursor += take
             }
         }
         return out
@@ -494,9 +603,10 @@ object ShareCardLayout {
      * whole budget is clipped to the rows that fit, and an ellipsis run closes
      * a cut card. [footerText] renders right-aligned under the closing rule.
      *
-     * [imageSizes] carries the intrinsic size of every picture the dialog
-     * managed to decode; a picture missing from it degrades to its file name
-     * (D). [codeWrap] is the preview's wrap toggle (E): code lines break at the
+     * [imageSizes] carries the intrinsic size of every picture, formula and
+     * diagram the dialog managed to render; a picture missing from it degrades
+     * to its file name (D), a formula to its LaTeX and a diagram to its fence
+     * source. [codeWrap] is the preview's wrap toggle (E): code lines break at the
      * card's width when true, and are clipped with an ellipsis when false.
      */
     fun layoutShareCard(
@@ -611,6 +721,7 @@ object ShareCardLayout {
                         is ShareContentBlock.Table -> placeTable(block, gap)
                         is ShareContentBlock.Picture -> placePicture(block, gap)
                         is ShareContentBlock.Math -> placeMath(block, gap)
+                        is ShareContentBlock.Mermaid -> placeMermaid(block, gap)
                     }
                     firstBlock = false
                     if (!fits) break@loop
@@ -684,14 +795,26 @@ object ShareCardLayout {
         private fun placeCode(block: ShareContentBlock.Code, gap: Float): Boolean {
             val style = ShareCardTextStyle.CODE
             val lineHeight = measurer.lineHeight(style)
-            val innerWidth = contentWidth - 2 * metrics.codePadding
-            val sourceLines = block.text.split('\n').ifEmpty { listOf("") }
+            // Tabs are expanded up front (the card has one monospace cell
+            // width) so the colour spans and the placed lines share offsets.
+            val sourceLines = block.text.split('\n').ifEmpty { listOf("") }.map { it.replace("\t", "    ") }
+            // P6t: the thread's own colours, computed once for the fence.
+            val spans = ShareCardCodeStyle.spansOf(sourceLines, block.language)
+            val gutter = ShareCardCodeStyle.gutterWidth(ShareCardCodeStyle.gutterDigits(sourceLines.size), measurer)
+            val innerWidth = contentWidth - 2 * metrics.codePadding - gutter
             val labelHeight = if (block.language == null) {
                 0f
             } else {
                 measurer.lineHeight(ShareCardTextStyle.CODE_LABEL) + metrics.codeLabelGap
             }
-            val wrapped = ShareCardLayout.wrapCode(sourceLines, innerWidth, measurer, style, codeWrap)
+            val wrapped = ShareCardLayout.wrapCodePlacements(
+                lines = sourceLines,
+                maxWidth = innerWidth,
+                measurer = measurer,
+                style = style,
+                wrap = codeWrap,
+                spans = spans,
+            )
             val chrome = 2 * metrics.codePadding + labelHeight
             var take = wrapped.size
             var clipped = false
@@ -718,8 +841,22 @@ object ShareCardLayout {
                 labelBottom = labelBottom,
                 padding = metrics.codePadding,
                 lineHeight = lineHeight,
-                lines = shown,
+                lines = shown.map { it.text },
                 text = block.text,
+                gutterWidth = gutter,
+                // The gutter numbers the source line's first placed piece; a
+                // wrapped continuation continues the line above, as the thread's
+                // gutter does, so it keeps the cell blank.
+                lineNumbers = shown.map { placement ->
+                    if (placement.startsSourceLine) (placement.sourceLine + 1).toString() else ""
+                },
+                lineSpans = shown.map { placement ->
+                    ShareCardCodeStyle.sliceSpans(
+                        spans.getOrNull(placement.sourceLine).orEmpty(),
+                        placement.start,
+                        placement.end,
+                    )
+                },
             )
             y = bottom
             placedAnything = true
@@ -845,8 +982,31 @@ object ShareCardLayout {
             return placeBox(block.key, size, gap, radius = 0f, math = true)
         }
 
-        /** Place one bitmap box (picture or formula) inside the card's budgets. */
-        private fun placeBox(key: String, size: ShareImageSize, gap: Float, radius: Float, math: Boolean): Boolean {
+        /**
+         * A `mermaid` fence (B/P6t): the diagram the dialog rendered off-screen
+         * in place of the fence, or — when that renderer gave nothing back — the
+         * fence's own source as the code block the card always drew. The
+         * diagram is a picture of the card's text, not a photo: it keeps the
+         * code box's rounded corners, stays out of the picture gallery, and
+         * lives inside the same height budget as every other block.
+         */
+        private fun placeMermaid(block: ShareContentBlock.Mermaid, gap: Float): Boolean {
+            val size = imageSizes[block.key]
+            if (size == null || size.width <= 0 || size.height <= 0) {
+                return placeCode(ShareContentBlock.Code(language = "mermaid", text = block.source), gap)
+            }
+            return placeBox(block.key, size, gap, radius = metrics.codeRadius, diagram = true)
+        }
+
+        /** Place one bitmap box (picture, formula or diagram) inside the card's budgets. */
+        private fun placeBox(
+            key: String,
+            size: ShareImageSize,
+            gap: Float,
+            radius: Float,
+            math: Boolean = false,
+            diagram: Boolean = false,
+        ): Boolean {
             val box = fittedImageSize(size, metrics.imageMaxWidth, metrics.imageMaxHeight)
             val height = box.height.toFloat()
             if (height > remaining(gap)) {
@@ -869,6 +1029,7 @@ object ShareCardLayout {
                 bottom = top + height,
                 radius = radius,
                 math = math,
+                diagram = diagram,
             )
             y = top + height
             placedAnything = true

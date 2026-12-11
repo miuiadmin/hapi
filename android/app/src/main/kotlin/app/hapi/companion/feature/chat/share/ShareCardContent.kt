@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat.share
 
+import app.hapi.companion.ui.markdown.isMermaidFence
 import app.hapi.protocol.markdown.MarkdownTransforms
 import app.hapi.protocol.markdown.MathBlockNode
 import app.hapi.protocol.markdown.MathInlineNode
@@ -76,8 +77,9 @@ data class ShareImageSize(
  *
  * The card is not a markdown blob any more: prose arrives as rich
  * [ShareContentBlock.Prose] runs, fences and CLI output as
- * [ShareContentBlock.Code], GFM tables as [ShareContentBlock.Table], and
- * pictures as [ShareContentBlock.Picture] (A–D).
+ * [ShareContentBlock.Code], `mermaid` fences as [ShareContentBlock.Mermaid]
+ * (P6t), GFM tables as [ShareContentBlock.Table], and pictures as
+ * [ShareContentBlock.Picture] (A–D).
  */
 sealed interface ShareContentBlock {
 
@@ -107,6 +109,15 @@ sealed interface ShareContentBlock {
      */
     data class Math(val key: String, val latex: String) : ShareContentBlock
 
+    /**
+     * A `mermaid` fence (B/P6t). [key] identifies the diagram the dialog
+     * rendered off-screen through the same pipeline the formulas use, and
+     * [source] is the fence's own text — the code block the card falls back to
+     * when that renderer gives nothing back, exactly as the thread shows the
+     * source while a diagram has not rendered.
+     */
+    data class Mermaid(val key: String, val source: String) : ShareContentBlock
+
     /** True when the block would draw nothing. */
     val isEmpty: Boolean
         get() = when (this) {
@@ -115,6 +126,7 @@ sealed interface ShareContentBlock {
             is Table -> header.isEmpty() && rows.isEmpty()
             is Picture -> key.isBlank()
             is Math -> latex.isBlank()
+            is Mermaid -> source.isBlank()
         }
 }
 
@@ -173,7 +185,17 @@ object ShareCardMarkdown {
             is Heading -> prose(runsOf(node).map { it.copy(inline = it.inline.copy(bold = true)) })
                 ?.let(out::add)
 
-            is FencedCodeBlock -> out += ShareContentBlock.Code(languageOf(node.info), node.literal.orEmpty().trimEnd('\n'))
+            // A `mermaid` fence is a diagram before it is a code block (B/P6t):
+            // the web dispatches on the very same exact language key.
+            is FencedCodeBlock -> {
+                val language = languageOf(node.info)
+                val literal = node.literal.orEmpty().trimEnd('\n')
+                out += if (isMermaidFence(language)) {
+                    ShareContentBlock.Mermaid(key = ShareCardMermaid.keyFor(literal), source = literal)
+                } else {
+                    ShareContentBlock.Code(language, literal)
+                }
+            }
             is IndentedCodeBlock -> out += ShareContentBlock.Code(null, node.literal.orEmpty().trimEnd('\n'))
             is TableBlock -> tableOf(node)?.let(out::add)
             is BulletList -> appendList(node, ordered = false, out)

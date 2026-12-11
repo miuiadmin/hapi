@@ -1,6 +1,9 @@
 package app.hapi.companion.feature.settings
 
 import androidx.compose.material3.Surface
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -125,7 +128,11 @@ class RestartSessionsP6sDialogTest {
 
         compose.onNodeWithTag("restart-plan-stale-jobs").assertExists()
         compose.onNodeWithText("Stale background-job records").assertExists()
-        compose.onNodeWithText("Session s1").assertExists()
+        // P6t: the row's name is for the eye only; the button carries it, so a list of identical buttons is not a list
+        // of identical labels for a screen reader.
+        compose.onNodeWithTag("restart-clear-stale-s1").assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.ContentDescription, listOf("Clear the background-job record of Session s1")),
+        )
         compose.onNodeWithTag("restart-clear-stale-s1").assertIsEnabled().performClick()
         compose.waitForIdle()
         assertEquals(listOf(meter), cleared)

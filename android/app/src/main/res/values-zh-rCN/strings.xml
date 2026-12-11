@@ -480,7 +480,7 @@
     <string name="settings_models_calls_refresh">刷新</string>
     <string name="settings_models_calls_empty">该机器暂无远程模型调用记录。</string>
     <plurals name="settings_models_calls_retained"><item quantity="other">保留 %1$d 天</item></plurals>
-    <string name="settings_models_calls_counters">无令牌拒绝：%1$d · 限流：%2$d</string>
+    <string name="settings_models_calls_counters">入口拦下：无有效会话 %1$d 次、超限流 %2$d 次（最近一小时：%3$d 与 %4$d）。</string>
     <string name="settings_models_disable_title">关闭模型目录</string>
     <string name="settings_models_disable_hint">关闭后各机器恢复使用各自本地的模型列表。</string>
     <string name="settings_models_disable_button">关闭</string>

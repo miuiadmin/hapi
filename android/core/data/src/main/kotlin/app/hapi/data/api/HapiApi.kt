@@ -1,5 +1,6 @@
 package app.hapi.data.api
 
+import app.hapi.data.clock.HubClock
 import app.hapi.data.store.BotApi
 import app.hapi.protocol.wire.BotDeletedResponse
 import app.hapi.protocol.wire.GeminiTokenResponse
@@ -270,6 +271,12 @@ class HapiApi internal constructor(
     private val authClient: OkHttpClient = client,
     internal val callTimeouts: HapiCallTimeouts = HapiCallTimeouts.DEFAULT,
     private val uploadRetryDelayMs: suspend (Long) -> Unit = { delay(it) },
+    /**
+     * The hub's clock, sampled from `GET /api/sessions`'s `serverTime` (web
+     * `ApiClient.getSessions`): a reservation is taken before the request and the
+     * answer observed against it. Null keeps this client's answers unsampled (tests).
+     */
+    private val hubClock: HubClock? = null,
 ) : ChatSessionApi, SessionTasksApi, BotApi, ModelCatalogApi, VoiceApi {
     /** Public production entry point: cleartext hub origins are rejected. */
     constructor(
@@ -277,12 +284,14 @@ class HapiApi internal constructor(
         client: OkHttpClient,
         imageClient: OkHttpClient = client,
         authClient: OkHttpClient = client,
+        hubClock: HubClock? = null,
     ) : this(
         baseUrl = requireHttpsBaseUrl(hubUrl),
         client = client,
         imageClient = imageClient,
         authClient = authClient,
         callTimeouts = HapiCallTimeouts.DEFAULT,
+        hubClock = hubClock,
     )
 
     private val baseUrl: HttpUrl = baseUrl.newBuilder()
@@ -540,14 +549,24 @@ class HapiApi internal constructor(
 
     // ------------------------------------------------------------ sessions --
 
-    /** `GET /api/sessions?view=slim` — `order = "updatedAt"` for pure recency. */
+    /**
+     * `GET /api/sessions?view=slim` — `order = "updatedAt"` for pure recency.
+     *
+     * The answer's `serverTime` is a clock sample (web `getSessions`): the reservation is taken
+     * before the request, so an answer that took a while is still placed correctly against a
+     * newer one that landed while it was on the wire.
+     */
     suspend fun getSessions(limit: Int? = null, order: String? = null): SessionsResponse {
         val target = url("api", "sessions").apply {
             addQueryParameter("view", "slim")
             limit?.let { addQueryParameter("limit", it.toString()) }
             order?.let { addQueryParameter("order", it) }
         }
-        return request("GET", target.build())
+        val reservation = hubClock?.beginSample()
+        val response: SessionsResponse = request("GET", target.build())
+        val serverTime = response.serverTime
+        if (serverTime != null && reservation != null) hubClock.observe(serverTime, reservation)
+        return response
     }
 
     /** `POST /api/sessions/content-search` — scoped search, batched for large scopes. */

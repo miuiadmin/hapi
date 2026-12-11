@@ -474,7 +474,7 @@
     <string name="settings_models_calls_refresh">Обновить</string>
     <string name="settings_models_calls_empty">Для этой машины нет записей удалённых вызовов.</string>
     <plurals name="settings_models_calls_retained"><item quantity="one">Хранится %1$d день</item><item quantity="few">Хранится %1$d дня</item><item quantity="many">Хранится %1$d дней</item><item quantity="other">Хранится %1$d дней</item></plurals>
-    <string name="settings_models_calls_counters">Без токена: %1$d · Лимит частоты: %2$d</string>
+    <string name="settings_models_calls_counters">Задержано на входе: %1$d без действующей сессии, %2$d сверх лимита частоты (за последний час: %3$d и %4$d).</string>
     <string name="settings_models_disable_title">Выключить каталог моделей</string>
     <string name="settings_models_disable_hint">Машины вернутся к своим локальным спискам моделей.</string>
     <string name="settings_models_disable_button">Выключить</string>

@@ -456,7 +456,7 @@
     <string name="settings_models_calls_refresh">更新</string>
     <string name="settings_models_calls_empty">このマシンのリモート呼び出し記録はありません。</string>
     <plurals name="settings_models_calls_retained"><item quantity="other">%1$d 日間保持</item></plurals>
-    <string name="settings_models_calls_counters">トークンなし拒否: %1$d · レート制限: %2$d</string>
+    <string name="settings_models_calls_counters">入口で止めた呼び出し：有効なセッションなし %1$d 件、レート制限超過 %2$d 件（直近 1 時間：%3$d と %4$d）。</string>
     <string name="settings_models_disable_title">モデルカタログをオフにする</string>
     <string name="settings_models_disable_hint">各マシンは独自のローカルモデルリストに戻ります。</string>
     <string name="settings_models_disable_button">オフにする</string>

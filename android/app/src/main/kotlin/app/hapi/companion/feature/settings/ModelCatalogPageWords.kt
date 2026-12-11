@@ -32,6 +32,23 @@ internal fun modelCatalogReadErrorRes(code: String?): Int? = when (code) {
     else -> null
 }
 
+/**
+ * The chip's short reason for a probe's code, under a model's row (web
+ * `formatChipUnavailableReason`): a refused key, a gateway the machine cannot
+ * connect to, no key anywhere, a machine that is away, a hapi that cannot relay
+ * — and "can't use" for a code this build has no words of its own for, as the
+ * web says it too. `null`/blank keeps the generic words.
+ */
+@StringRes
+internal fun modelCatalogChipReasonRes(reasonCode: String?): Int = when (reasonCode) {
+    "http-401", "http-403" -> R.string.settings_models_chip_reason_bad_key
+    "network", "timeout" -> R.string.settings_models_chip_reason_unreachable
+    "no-key" -> R.string.settings_models_chip_reason_no_key
+    "machine-offline" -> R.string.settings_models_chip_reason_machine_offline
+    "machine-old-runner" -> R.string.settings_models_chip_reason_machine_old_runner
+    else -> R.string.settings_models_chip_reason_unavailable
+}
+
 /** The hub's code of a refused model-list action that is not a failure (`web MACHINE_ACTION_WORDS`). */
 internal const val MACHINE_HANDLERS_NOT_REGISTERED: String = "handlers-not-registered"
 

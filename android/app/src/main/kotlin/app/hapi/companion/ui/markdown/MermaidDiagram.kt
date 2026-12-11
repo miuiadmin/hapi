@@ -2,6 +2,8 @@ package app.hapi.companion.ui.markdown
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.os.Handler
 import android.os.Looper
@@ -9,6 +11,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +38,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -45,6 +52,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import app.hapi.companion.R
 import app.hapi.companion.ui.components.FullTextAction
+import app.hapi.companion.ui.components.ZoomableImage
+import app.hapi.companion.ui.components.ZoomableImageContent
+import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.ui.theme.HapiExtendedColors
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
@@ -94,6 +104,59 @@ internal fun mermaidFallbackUi(state: MermaidRenderState): MermaidFallbackUi = w
  */
 internal fun mermaidRenderedHeightDp(reportedCssPx: Int): Float? =
     if (reportedCssPx > 0) cssPxToDp(reportedCssPx) else null
+
+/** How much larger than the laid-out diagram the full-screen capture is drawn (a phone's density would otherwise soften it). */
+internal const val MERMAID_CAPTURE_SCALE = 2
+
+/** A captured diagram's pixel size; null when the laid-out view has no area to capture. */
+internal fun mermaidCaptureSize(
+    widthPx: Int,
+    heightPx: Int,
+    scale: Int = MERMAID_CAPTURE_SCALE,
+): Pair<Int, Int>? {
+    if (widthPx <= 0 || heightPx <= 0 || scale <= 0) return null
+    return (widthPx * scale) to (heightPx * scale)
+}
+
+/**
+ * Only a rendered diagram opens full screen: [MermaidRenderState.Rendered] is
+ * what the document's own callback says about the picture. While the source
+ * fallback is up there is nothing to show, and after a failure the source is
+ * the reader's exit, not a picture.
+ */
+internal fun mermaidFullScreenAvailable(state: MermaidRenderState): Boolean =
+    state is MermaidRenderState.Rendered
+
+/**
+ * Draws the rendered diagram into a bitmap of [MERMAID_CAPTURE_SCALE] times its
+ * laid-out size, on the diagram's own ground (the document is transparent).
+ * The view is forced through a software layer for the draw: a hardware
+ * accelerated WebView renders its content into a separate surface that a
+ * bitmap canvas never receives.
+ */
+internal fun captureMermaidBitmap(
+    view: WebView,
+    widthPx: Int,
+    heightPx: Int,
+    background: Int,
+    scale: Int = MERMAID_CAPTURE_SCALE,
+): ImageBitmap? {
+    val (width, height) = mermaidCaptureSize(widthPx, heightPx, scale) ?: return null
+    return runCatching {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(background)
+        canvas.scale(scale.toFloat(), scale.toFloat())
+        val previousLayer = view.layerType
+        view.setLayerType(android.view.View.LAYER_TYPE_SOFTWARE, null)
+        try {
+            view.draw(canvas)
+        } finally {
+            view.setLayerType(previousLayer, null)
+        }
+        bitmap.asImageBitmap()
+    }.getOrNull()
+}
 
 /** Events forwarded from the document (bridge) and the WebView client. */
 internal sealed interface MermaidViewEvent {
@@ -241,6 +304,12 @@ internal fun MermaidDiagramView(code: String, modifier: Modifier = Modifier) {
     }
     val fallback = mermaidFallbackUi(renderState)
     val rendered = renderState is MermaidRenderState.Rendered
+    // The laid-out WebView, kept so a tap can draw it (P6t E). A capture is
+    // made only from a diagram the document says has rendered; the viewer is
+    // the same full-screen zoom the app's pictures open in.
+    var diagramView by remember { mutableStateOf<WebView?>(null) }
+    var captured by remember(spec) { mutableStateOf<ZoomableImage?>(null) }
+    val openFullScreenLabel = stringResource(R.string.mermaid_open_fullscreen)
 
     Column(
         modifier = modifier
@@ -286,10 +355,14 @@ internal fun MermaidDiagramView(code: String, modifier: Modifier = Modifier) {
                                     renderState = MermaidRenderState.Error(event.message)
                             }
                         }
+                        diagramView = view
                     }
                 },
                 update = { it.render(spec) },
-                onRelease = { it.destroy() },
+                onRelease = { view ->
+                    if (diagramView === view) diagramView = null
+                    view.destroy()
+                },
             )
             if (fallback.showSource) {
                 MermaidDiagramFallback(
@@ -299,7 +372,35 @@ internal fun MermaidDiagramView(code: String, modifier: Modifier = Modifier) {
                     contentColor = contentColor,
                 )
             }
+            if (mermaidFullScreenAvailable(renderState)) {
+                // A tap on the diagram opens it full screen, zoomable, instead of
+                // scrolling a picture too wide for the column (P6t E). Wide
+                // diagrams are pannable in the viewer; the card stays a picture.
+                Box(
+                    modifier = Modifier
+                        .matchParentSize()
+                        .clickable(onClickLabel = openFullScreenLabel) {
+                            val view = diagramView ?: return@clickable
+                            captured = captureMermaidBitmap(
+                                view = view,
+                                widthPx = view.width,
+                                heightPx = view.height,
+                                background = colors.codeBackground.toArgb(),
+                            )?.let { bitmap ->
+                                ZoomableImage(ZoomableImageContent.Decoded(bitmap), fileName = "mermaid")
+                            }
+                        }
+                        .semantics { contentDescription = openFullScreenLabel }
+                        .testTag("mermaid-fullscreen-target"),
+                )
+            }
         }
+    }
+    captured?.let { image ->
+        ZoomableImageViewerDialog(
+            images = listOf(image),
+            onDismiss = { captured = null },
+        )
     }
 }
 

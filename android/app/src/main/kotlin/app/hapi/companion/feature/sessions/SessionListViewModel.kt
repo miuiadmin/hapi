@@ -559,6 +559,12 @@ class SessionListViewModel(
     },
     /** Global SSE transport state (`SseEngine.connectionState(Global)`); none in tests by default. */
     connectionState: Flow<ConnectionState> = emptyFlow(),
+    /**
+     * The list's clock (A): the hub's own, learned from `GET /api/sessions`'s `serverTime` and
+     * the pipe's `heartbeat` timestamps (`HubClock`). Grouping, each row's relative time and
+     * the stale-job judgement all read it, so a phone whose wall clock is hours off still ages
+     * the hub's rows correctly. Unsampled, it falls back to a monotonic wall clock.
+     */
     private val nowMs: () -> Long = System::currentTimeMillis,
     /**
      * Sort key + Active first. Home passes the persisted prefs; the default is
@@ -610,6 +616,13 @@ class SessionListViewModel(
     private val contentSearchDebounceMs: Long = CONTENT_SEARCH_DEBOUNCE_MS,
     private val sessionForkApi: ChatSessionApi? = null,
 ) {
+    /**
+     * The clock as the page reads it: the screen's minute tick calls this rather than
+     * `System.currentTimeMillis()`, so a row's "just now" and a job's "stale" are the hub's
+     * arithmetic and not the phone's.
+     */
+    fun nowMillis(): Long = nowMs()
+
     private val machineFilter = MutableStateFlow<String?>(null)
     private val statusFilter = MutableStateFlow(SessionListStatus.All)
     private val unreadOnly = MutableStateFlow(false)

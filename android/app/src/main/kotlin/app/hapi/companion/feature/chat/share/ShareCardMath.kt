@@ -71,7 +71,9 @@ internal object ShareCardMath {
                         block.rows.forEach { row -> row.forEach { collectInline(it, out) } }
                     }
 
-                    is ShareContentBlock.Code, is ShareContentBlock.Picture -> Unit
+                    is ShareContentBlock.Code, is ShareContentBlock.Picture,
+                    is ShareContentBlock.Mermaid,
+                    -> Unit
                 }
             }
         }

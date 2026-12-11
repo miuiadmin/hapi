@@ -152,7 +152,10 @@ internal fun MachinesScreenContent(
             modelConfigStates = modelConfigStates,
             onOpenModelConfig = onOpenModelConfig,
             onlineOf = online::countFor,
-            onRestartMachine = if (isOwner && idle) onAskMachine else null,
+            // The button is there whatever the run is doing and says so with `disabled`: one that vanishes moves the
+            // row and takes the focus with it (web `restartDisabled`, 2026-12-11 audit; ported in P6t).
+            onRestartMachine = if (isOwner) onAskMachine else null,
+            restartEnabled = idle,
         )
     }
 
@@ -217,6 +220,8 @@ internal fun MachineListContent(
     onlineOf: (String) -> Int = { 0 },
     /** Asks about one machine's sessions (web `askRestart({ machineIds: [machine.id] })`); null hides the button. */
     onRestartMachine: ((String) -> Unit)? = null,
+    /** Whether that button may be pressed now: false while a run (or a confirm) of this page's own is open. */
+    restartEnabled: Boolean = true,
 ) {
     SettingsSection(title = stringResource(R.string.machines_your)) {
         if (machines.isEmpty()) {
@@ -238,6 +243,7 @@ internal fun MachineListContent(
                         onOpenModelConfig = onOpenModelConfig,
                         onlineCount = onlineOf(machine.id),
                         onRestart = onRestartMachine?.let { ask -> { ask(machine.id) } },
+                        restartEnabled = restartEnabled,
                     )
                 }
             }
@@ -264,8 +270,10 @@ internal fun MachineRow(
     onOpenModelConfig: (() -> Unit)? = null,
     /** How many of this machine's sessions are online: what its restart button would take. */
     onlineCount: Int = 0,
-    /** Asks about this machine's sessions; null hides the button (a non-owner, or a run already open). */
+    /** Asks about this machine's sessions; null hides the button (a non-owner has no such action). */
     onRestart: (() -> Unit)? = null,
+    /** False while a run of the page's own is open: the button stays where it is, and waits. */
+    restartEnabled: Boolean = true,
 ) {
     var editing by rememberSaveable(machine.id) { mutableStateOf(false) }
     var draft by rememberSaveable(machine.id) { mutableStateOf("") }
@@ -310,6 +318,9 @@ internal fun MachineRow(
 
     val title = MachinesUi.title(machine)
     val renameLabel = stringResource(R.string.machines_rename, title)
+    // The button names this machine: "Restart this machine's sessions" is the same label on every row, and a screen
+    // reader listing them has nothing to tell one from another (WCAG 2.4.6 / 2.5.3; web `machineButtonFor`).
+    val restartLabel = stringResource(R.string.restart_all_machine_button_for, title)
     Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
@@ -362,12 +373,15 @@ internal fun MachineRow(
             // One machine's sessions only: the same dialog, asked about this machine (web `MachineRow`).
             if (onRestart != null && onlineCount > 0) {
                 HapiButton(
+                    // The visible label is the short one; the row's own name travels in the button's label.
                     label = stringResource(R.string.restart_all_machine_button),
                     onClick = onRestart,
-                    enabled = !saving,
+                    enabled = !saving && restartEnabled,
                     variant = HapiButtonVariant.Outline,
                     size = HapiButtonSize.Small,
-                    modifier = Modifier.testTag("restart-machine-button"),
+                    modifier = Modifier
+                        .testTag("restart-machine-button")
+                        .semantics { contentDescription = restartLabel },
                 )
             }
         }

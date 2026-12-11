@@ -171,10 +171,12 @@ private data class ShareZoom(val images: List<ZoomableImage>, val initialIndex: 
  * text goes out instead.
  *
  * The card itself carries the message's rendering, not its source: markdown
- * emphasis becomes styled runs, fences and CLI output become code blocks,
- * tables become grids, and pictures are drawn from their bytes (A–D). The
- * preview answers taps and code (E): a tap on a picture opens it full screen,
- * and a code-carrying card gets copy-code and wrap/no-wrap actions.
+ * emphasis becomes styled runs, fences and CLI output become code blocks in the
+ * thread's own colours (A), tables become grids, pictures are drawn from their
+ * bytes (D), and a `mermaid` fence is drawn as the diagram itself (B),
+ * falling back to its source. The preview answers taps and code (E): a tap on a
+ * picture opens it full screen, and a code-carrying card gets copy-code and
+ * wrap/no-wrap actions.
  */
 @Composable
 internal fun ShareTurnDialog(
@@ -213,6 +215,9 @@ internal fun ShareTurnDialog(
     // A: every formula of the turn, keyed by the content layer, rendered
     // off-screen before layout exactly like the pictures.
     val mathRequests = remember(segments) { ShareCardMath.requestsOf(segments) }
+    // B/P6t: every `mermaid` fence of the turn, rendered through the same
+    // pipeline into the same bitmap map.
+    val mermaidRequests = remember(segments) { ShareCardMermaid.requestsOf(segments) }
     // D: picture bytes and formula bitmaps are resolved before layout — the
     // layout needs their sizes, and a key that cannot be resolved never
     // reaches it (the card falls back to the file name / the LaTeX source).
@@ -220,18 +225,19 @@ internal fun ShareTurnDialog(
     // Layout waits for both: a card drawn before they arrive would print file
     // names and LaTeX and then flash the real thing.
     var picturesReady by remember(target, blocks, info) {
-        mutableStateOf(mediaRefs.isEmpty() && mathRequests.isEmpty())
+        mutableStateOf(mediaRefs.isEmpty() && mathRequests.isEmpty() && mermaidRequests.isEmpty())
     }
-    LaunchedEffect(mediaRefs, mathRequests, media, interactions, context, metrics) {
-        if (mediaRefs.isEmpty() && mathRequests.isEmpty()) {
+    LaunchedEffect(mediaRefs, mathRequests, mermaidRequests, media, interactions, context, metrics) {
+        if (mediaRefs.isEmpty() && mathRequests.isEmpty() && mermaidRequests.isEmpty()) {
             pictures = emptyMap()
             picturesReady = true
             return@LaunchedEffect
         }
         picturesReady = false
         val box = ShareCardImages.boxFor(metrics)
-        // One pipeline, two sources: pictures decode and formulas render side by
-        // side, and both land in the same key → bitmap map the layout reads.
+        // One pipeline, three sources: pictures decode, formulas render and
+        // diagrams draw side by side, and all land in the same key → bitmap map
+        // the layout reads.
         val resolved = coroutineScope {
             val imageJob = async {
                 ShareCardImages.resolve(
@@ -259,7 +265,22 @@ internal fun ShareTurnDialog(
                     )
                 }
             }
-            imageJob.await() + mathJob.await()
+            val mermaidJob = async {
+                // Its own budget: a diagram lays out mermaid's whole grammar, so
+                // it may take longer than a formula — but never the whole card.
+                val deadline = System.currentTimeMillis() + ShareCardMermaid.BATCH_BUDGET_MS
+                ShareCardMermaid.resolve(mermaidRequests) { request ->
+                    if (System.currentTimeMillis() > deadline) return@resolve null
+                    ShareCardMermaidCapture.capture(
+                        context = context,
+                        request = request,
+                        widthPx = metrics.contentWidth.toInt().coerceAtLeast(1),
+                        heightCapPx = metrics.imageMaxHeight.toInt().coerceAtLeast(1),
+                        dark = false,
+                    )
+                }
+            }
+            imageJob.await() + mathJob.await() + mermaidJob.await()
         }
         pictures = resolved
         picturesReady = true
@@ -565,7 +586,7 @@ private fun ShareCardPreview(
  * card's text, not a photo to open.
  */
 private fun zoomTarget(card: PreparedCard, cardX: Float, cardY: Float): ShareZoom {
-    val hit = card.layout.imageAt(cardX, cardY)?.takeUnless { it.math }
+    val hit = card.layout.imageAt(cardX, cardY)?.takeUnless { it.math || it.diagram }
     val gallery = card.layout.pictures.mapNotNull { image ->
         card.pictures[image.key]?.let { bitmap -> image.key to bitmap }
     }

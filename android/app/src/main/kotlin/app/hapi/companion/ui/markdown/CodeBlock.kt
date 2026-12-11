@@ -439,6 +439,70 @@ internal fun truncateCollapsedPreview(code: String, maxLines: Int, maxChars: Int
     return if (end == code.length) code else code.substring(0, end)
 }
 
+/**
+ * One coloured slice of a code block's source, as [CodeBlock] paints it: a
+ * half-open `[start, end)` range over the code's own characters, the colour it
+ * is drawn in, and whether it is drawn bold.
+ */
+data class CodeSpan(val start: Int, val end: Int, val argb: Int, val bold: Boolean = false)
+
+/**
+ * [CodeBlock]'s own highlighter, exposed read-only (P6t): the shared card
+ * paints a fence with the very spans the thread shows, from the very same
+ * [CodeHighlighter] and under the same limits — a block past
+ * [MAX_HIGHLIGHT_LINES] lines or in a language this cannot colour comes back
+ * plain, exactly as it renders in the thread. Nothing here draws anything or
+ * changes what [CodeBlock] does; it only reads.
+ *
+ * Adjacent characters of one colour and weight are one span, in text order, and
+ * only characters that differ from the plain ink are reported — so an overlay
+ * of these spans on [textColorArgb] text is the highlighted block. A failed
+ * highlight (a scanner that cannot initialise, a pathological line) is the
+ * plain block, never an exception.
+ */
+object CodeHighlights {
+
+    fun spans(code: String, language: String?, dark: Boolean, textColorArgb: Int): List<CodeSpan> {
+        if (code.isEmpty() || language == null) return emptyList()
+        if (countLines(code) > MAX_HIGHLIGHT_LINES) return emptyList()
+        if (!CodeHighlighter.knows(language)) return emptyList()
+        val highlights = runCatching { CodeHighlighter.highlight(code, language, CodeColors(dark, textColorArgb)) }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return emptyList()
+        // The chat block lays colours and bold down as separate span styles that
+        // merge on overlap, so they are resolved per character here and re-run
+        // into the slices both layers draw.
+        val colors = IntArray(code.length)
+        val bold = BooleanArray(code.length)
+        for (highlight in highlights) {
+            val start = highlight.location.start.coerceIn(0, code.length)
+            val end = highlight.location.end.coerceIn(0, code.length)
+            if (end <= start) continue
+            when (highlight) {
+                is ColorHighlight -> colors.fill(0xFF000000.toInt() or highlight.rgb, start, end)
+                is BoldHighlight -> bold.fill(true, start, end)
+            }
+        }
+        val out = ArrayList<CodeSpan>()
+        var index = 0
+        while (index < code.length) {
+            val color = colors[index]
+            val isBold = bold[index]
+            val plain = (color == 0 || color == textColorArgb) && !isBold
+            if (plain) {
+                index++
+                continue
+            }
+            var end = index + 1
+            while (end < code.length && colors[end] == color && bold[end] == isBold) end++
+            out += CodeSpan(index, end, if (color == 0) textColorArgb else color, isBold)
+            index = end
+        }
+        return out
+    }
+}
+
 private fun applyHighlights(code: String, highlights: List<CodeHighlight>): AnnotatedString {
     if (highlights.isEmpty()) return AnnotatedString(code)
     return buildAnnotatedString {

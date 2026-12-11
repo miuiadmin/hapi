@@ -73,9 +73,24 @@ object ShareCardBitmap {
      */
     private class PaintCache {
         private val paints = mutableMapOf<Pair<ShareCardTextStyle, ShareInlineStyle>, TextPaint>()
+        private val codePaints = mutableMapOf<Boolean, TextPaint>()
 
         fun paint(style: ShareCardTextStyle, inline: ShareInlineStyle): TextPaint =
             paints.getOrPut(style to inline) { build(style, inline) }
+
+        /**
+         * A highlighted code slice's paint (P6t): monospace, plain or bold, in
+         * the code ink. The layout measures a fence's slices through this very
+         * paint ([measureSpan]) and the renderer draws them with it, so a line's
+         * wrap and its ink can never disagree.
+         */
+        fun codePaint(bold: Boolean): TextPaint = codePaints.getOrPut(bold) {
+            TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = CODE_SIZE
+                typeface = if (bold) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
+                color = CODE_INK
+            }
+        }
 
         private fun build(style: ShareCardTextStyle, inline: ShareInlineStyle): TextPaint =
             TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -135,6 +150,10 @@ object ShareCardBitmap {
 
             override fun measureRun(text: String, style: ShareCardTextStyle, inline: ShareInlineStyle): Float =
                 paints.paint(style, inline).measureText(text)
+
+            /** The same paint a highlighted slice is drawn with, so the wrap is the ink (P6t). */
+            override fun measureSpan(text: String, style: ShareCardTextStyle, span: ShareCardCodeSpan): Float =
+                paints.codePaint(span.bold).measureText(text)
         }
     }
 
@@ -155,14 +174,14 @@ object ShareCardBitmap {
                 bubble.radius, bubble.radius, bubblePaint,
             )
         }
+        val paints = PaintCache()
         layout.tables.forEach { drawTable(canvas, it) }
-        layout.codeBlocks.forEach { drawCodeBlock(canvas, it) }
+        layout.codeBlocks.forEach { drawCodeBlock(canvas, it, paints) }
         layout.images.forEach { image ->
             val picture = pictures[image.key] ?: return@forEach
             drawPicture(canvas, image, picture)
         }
 
-        val paints = PaintCache()
         layout.lines.forEach { line ->
             drawLine(canvas, line, paints, pictures)
         }
@@ -229,8 +248,17 @@ object ShareCardBitmap {
         }
     }
 
-    /** Web `pre` card: rounded background, an uppercase language band, mono lines. */
-    private fun drawCodeBlock(canvas: Canvas, block: ShareCardCodeBlock) {
+    /**
+     * Web `pre` card: rounded background, an uppercase language band, a gutter
+     * of line numbers, and mono lines in the thread's own colours (P6t).
+     *
+     * The numbers are right-aligned in the gutter the layout reserved, and every
+     * line is drawn slice by slice through [ShareCardCodeBlock.lineSpans]: the
+     * plain runs in the code ink, a highlighted token in its own colour and
+     * weight. Those are the very spans the layout measured the line with, so the
+     * wrap and the ink agree character for character.
+     */
+    private fun drawCodeBlock(canvas: Canvas, block: ShareCardCodeBlock, paints: PaintCache) {
         val rect = RectF(block.left, block.top, block.right, block.bottom)
         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = CODE_FILL }
         canvas.drawRoundRect(rect, block.radius, block.radius, fill)
@@ -263,10 +291,69 @@ object ShareCardBitmap {
                 labelPaint,
             )
         }
+        if (block.gutterWidth > 0f) {
+            // The numbers sit at the gutter's foot, the code's own air after them.
+            val gutterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = ShareCardCodeStyle.GUTTER_INK
+                textSize = CODE_SIZE
+                typeface = Typeface.MONOSPACE
+            }
+            val numbersRight = block.codeLeft - ShareCardCodeStyle.GUTTER_GAP
+            block.lines.indices.forEach { index ->
+                val number = block.numberOf(index)
+                if (number.isEmpty()) return@forEach
+                val top = block.labelBottom + index * block.lineHeight
+                canvas.drawText(
+                    number,
+                    numbersRight - gutterPaint.measureText(number),
+                    baseline(top, block.lineHeight, gutterPaint),
+                    gutterPaint,
+                )
+            }
+        }
         block.lines.forEachIndexed { index, text ->
             val top = block.labelBottom + index * block.lineHeight
-            canvas.drawText(text, block.left + block.padding, baseline(top, block.lineHeight, codePaint), codePaint)
+            val baselineY = baseline(top, block.lineHeight, codePaint)
+            drawCodeLine(canvas, text, block.spansOf(index), block.codeLeft, baselineY, codePaint, paints)
         }
+    }
+
+    /**
+     * One code line, plain runs and highlighted slices in their own paints. A
+     * slice's advance comes from its own paint, which is the advance the layout
+     * measured it with, so nothing shifts between measurement and drawing.
+     */
+    private fun drawCodeLine(
+        canvas: Canvas,
+        text: String,
+        spans: List<ShareCardCodeSpan>,
+        left: Float,
+        baselineY: Float,
+        codePaint: Paint,
+        paints: PaintCache,
+    ) {
+        if (spans.isEmpty()) {
+            canvas.drawText(text, left, baselineY, codePaint)
+            return
+        }
+        var x = left
+        var cursor = 0
+        for (span in spans) {
+            val start = span.start.coerceIn(cursor, text.length)
+            val end = span.end.coerceIn(start, text.length)
+            if (end <= start) continue
+            if (start > cursor) {
+                val plain = text.substring(cursor, start)
+                canvas.drawText(plain, x, baselineY, codePaint)
+                x += codePaint.measureText(plain)
+            }
+            val spanPaint = paints.codePaint(span.bold).apply { color = span.color }
+            val slice = text.substring(start, end)
+            canvas.drawText(slice, x, baselineY, spanPaint)
+            x += spanPaint.measureText(slice)
+            cursor = end
+        }
+        if (cursor < text.length) canvas.drawText(text.substring(cursor), x, baselineY, codePaint)
     }
 
     /** Web table: rounded light grid, a shaded header row, one line per cell. */
@@ -334,7 +421,8 @@ object ShareCardBitmap {
     /**
      * Draw one picture into its reserved rect, clipped to a rounded corner (D).
      * A formula's box carries no radius (A): it is painted straight, its own
-     * transparent background letting the card show through.
+     * transparent background letting the card show through. A diagram (P6t)
+     * carries the code box's radius, so it reads as a fence's body.
      */
     private fun drawPicture(canvas: Canvas, image: ShareCardImage, picture: Bitmap) {
         val rect = RectF(image.left, image.top, image.right, image.bottom)
