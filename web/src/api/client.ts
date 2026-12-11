@@ -1093,13 +1093,33 @@ export class ApiClient {
         return await res.json() as AuthResponse
     }
 
+    /**
+     * The identity this browser keeps session read state (and the session list's folded groups) under: one account on one
+     * hub. A web JWT names its account in `ns`. **The hub's CLI token is no JWT** — 64 hex characters, no `ns` — and
+     * reading `ns` off it threw, so every CLI-token browser got `null`: nothing was ever saved, and a refresh unfolded
+     * every group (and the read watermark never left the page). Such a token names an account too, so the scope is its
+     * fingerprint: stable for that account on that hub, and not the secret itself.
+     */
     getReadStateScope(): string | null {
-        try {
-            const token = this.getToken?.() ?? this.token
-            const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { ns?: unknown }
-            if (typeof payload.ns !== 'string') return null
-            return JSON.stringify([this.baseUrl ?? window.location.origin, payload.ns])
-        } catch { return null }
+        const token = this.getToken?.() ?? this.token
+        if (!token) return null
+        const baseUrl = this.baseUrl ?? (typeof window === 'undefined' ? '' : window.location.origin)
+        const parts = token.split('.')
+        if (parts.length === 3) {
+            try {
+                const segment = parts[1]!.replace(/-/g, '+').replace(/_/g, '/')
+                const payload = JSON.parse(atob(segment.padEnd(Math.ceil(segment.length / 4) * 4, '='))) as { ns?: unknown }
+                if (typeof payload.ns === 'string' && payload.ns.trim()) return JSON.stringify([baseUrl, payload.ns.trim()])
+                return JSON.stringify([baseUrl, 'default'])
+            } catch { return JSON.stringify([baseUrl, 'default']) }
+        }
+        // 53-bit FNV-1a, hex: short, stable, and it does not put the token itself into a storage key.
+        let hash = 0x811c9dc5
+        for (let i = 0; i < token.length; i++) {
+            hash ^= token.charCodeAt(i)
+            hash = Math.imul(hash, 0x01000193) >>> 0
+        }
+        return JSON.stringify([baseUrl, `t:${hash.toString(16).padStart(8, '0')}:${token.length}`])
     }
 
     async updateSessionReadState(sessionId: string, state: SessionReadStateRequest): Promise<{ readState: SessionReadState }> {

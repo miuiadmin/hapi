@@ -676,6 +676,15 @@ function readClosedProjects(storageKey: string | null): Set<string> {
     } catch { return new Set() }
 }
 
+function writeClosedProjects(storageKey: string, closed: Set<string>): void {
+    try {
+        localStorage.setItem(storageKey, JSON.stringify([...closed]))
+    } catch { /* in-memory override still works */ }
+}
+
+/** The list's own sections — pinned rows, and the running ones — fold like groups and stay folded across a reload. */
+type SessionListSectionKey = 'pinned' | 'running'
+
 export function expandSelectedSessionCollapseOverrides(
     overrides: Map<string, boolean>,
     group: { key: string }
@@ -2789,8 +2798,35 @@ export function SessionList(props: {
     const [filterCollapseOverrides, setFilterCollapseOverrides] = useState<Map<string, boolean>>(
         () => new Map()
     )
-    const [runningSectionCollapsed, setRunningSectionCollapsed] = useState(false)
-    const [pinnedSectionCollapsed, setPinnedSectionCollapsed] = useState(false)
+    // The sections fold like the groups do, and for the same reason: a refresh must not unfold what was folded.
+    const sectionsKey = identity ? `hapi.closed-sections.v1:${identity}` : null
+    const [sectionFoldRevision, setSectionFoldRevision] = useState(0)
+    const savedSectionFolds = useMemo(() => readClosedProjects(sectionsKey), [sectionsKey, sectionFoldRevision])
+    // A section opened on the way to a row (the click that reveals a running session) is not an opinion to keep.
+    const [sectionOverrides, setSectionOverrides] = useState<Map<string, boolean>>(
+        () => new Map()
+    )
+    const isSectionCollapsed = (key: SessionListSectionKey): boolean => {
+        if (isFiltering) return false
+        return sectionOverrides.get(key) ?? savedSectionFolds.has(key)
+    }
+    const setSectionCollapsed = (key: SessionListSectionKey, collapsed: boolean, remember: boolean) => {
+        // While filtering, every section is held open: a click there is not an opinion about the folded state, and must
+        // not overwrite the one that shows again once the search is cleared.
+        if (remember && isFiltering) return
+        if (remember && sectionsKey) {
+            const closed = readClosedProjects(sectionsKey)
+            if (collapsed) closed.add(key)
+            else closed.delete(key)
+            writeClosedProjects(sectionsKey, closed)
+            setSectionFoldRevision(n => n + 1)
+        }
+        setSectionOverrides(prev => {
+            const next = new Map(prev)
+            next.set(key, collapsed)
+            return next
+        })
+    }
     const autoExpandedSelectedSessionKeyRef = useRef<string | null>(null)
     const previousSelection = useRef(selectedSessionId)
     const groupOverrides = ephemeralFilter ? filterCollapseOverrides : collapseOverrides
@@ -3265,8 +3301,8 @@ export function SessionList(props: {
         const inRunning = [...runningSessions.jobs, ...runningSessions.working, ...runningSessions.pending]
             .some((session) => session.id === target.sessionId)
         if (inRunning) {
-            if (runningSectionCollapsed && !isFiltering) {
-                setRunningSectionCollapsed(false)
+            if (isSectionCollapsed('running')) {
+                setSectionCollapsed('running', false, false)
                 return
             }
             if (!target.pending) quickUnpinFocusRef.current = null
@@ -3319,7 +3355,7 @@ export function SessionList(props: {
         }
         quickUnpinFocusRef.current = null
     }, [
-        globalPinnedSessions, runningSessions, groups, runningSectionCollapsed,
+        globalPinnedSessions, runningSessions, groups, savedSectionFolds, sectionOverrides,
         collapseOverrides, filterCollapseOverrides, sessionVisibleCounts,
         isFiltering, ephemeralFilter, selectedSessionId, sessionPreviewLimit, previewIsUnread,
     ])
@@ -3905,17 +3941,17 @@ export function SessionList(props: {
                             className="group/pinned flex min-w-0 w-full select-none cursor-pointer items-center gap-2 rounded-lg py-1.5 pl-2 pr-2 transition-colors hover:bg-[var(--app-secondary-bg)]"
                             role="button"
                             tabIndex={0}
-                            aria-expanded={!pinnedSectionCollapsed || isFiltering}
-                            onClick={() => setPinnedSectionCollapsed((value) => !value)}
+                            aria-expanded={!isSectionCollapsed('pinned')}
+                            onClick={() => setSectionCollapsed('pinned', !isSectionCollapsed('pinned'), true)}
                             onKeyDown={(event) => {
                                 if (event.key === 'Enter' || event.key === ' ') {
                                     event.preventDefault()
-                                    setPinnedSectionCollapsed((value) => !value)
+                                    setSectionCollapsed('pinned', !isSectionCollapsed('pinned'), true)
                                 }
                             }}
                             title={t('sessions.pinnedSection')}
                         >
-                            <ChevronIcon className="h-3.5 w-3.5 text-[var(--app-hint)] shrink-0" collapsed={pinnedSectionCollapsed && !isFiltering} />
+                            <ChevronIcon className="h-3.5 w-3.5 text-[var(--app-hint)] shrink-0" collapsed={isSectionCollapsed('pinned')} />
                             <span className="inline-flex min-w-0 items-center gap-1">
                                 <span className="min-w-0 truncate text-sm font-medium">
                                     {t('sessions.pinnedSection')}
@@ -3927,7 +3963,7 @@ export function SessionList(props: {
                                 ({globalPinnedSessions.length})
                             </span>
                         </div>
-                        <CollapsiblePanel open={!pinnedSectionCollapsed || isFiltering}>
+                        <CollapsiblePanel open={!isSectionCollapsed('pinned')}>
                                 <div className="flex flex-col gap-0.5 ml-3 pl-1 py-1">
                                     {globalPinnedSessions.map((s) => (
                                         <SessionItem
@@ -3964,8 +4000,8 @@ export function SessionList(props: {
                 {renderPinnedSection({
                     sectionKey: 'running-section',
                     titleKey: 'sessions.runningSection',
-                    collapsed: runningSectionCollapsed,
-                    onToggle: () => setRunningSectionCollapsed((value) => !value),
+                    collapsed: isSectionCollapsed('running'),
+                    onToggle: () => setSectionCollapsed('running', !isSectionCollapsed('running'), true),
                     pulse: true,
                     count: runningSessionTotal,
                     bucketKeys: ['jobs', 'working', 'pending'],

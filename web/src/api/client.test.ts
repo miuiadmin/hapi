@@ -1520,3 +1520,32 @@ describe('R3-12 previewMode & getMessage API client support', () => {
         }
     })
 })
+
+describe('ApiClient read-state scope', () => {
+    it('names an opaque token (the hub CLI token is 64 hex characters, no JWT) by a fingerprint', () => {
+        // Reading `ns` off such a token threw, so the scope was null and every fold the web list saved was dropped.
+        const token = '0123456789abcdef'.repeat(4)
+        const api = new ApiClient(token)
+        const scope = api.getReadStateScope()
+        expect(scope).not.toBeNull()
+        expect(scope).toContain(token.length.toString())
+        // The token itself never becomes part of a storage key.
+        expect(scope).not.toContain(token)
+        // Stable for the same account and hub…
+        expect(api.getReadStateScope()).toBe(scope)
+        // …and apart from another token on the same hub.
+        expect(new ApiClient('fedcba9876543210'.repeat(4)).getReadStateScope()).not.toBe(scope)
+    })
+
+    it('keeps a web JWT scope in its namespace, as it always was', () => {
+        const segment = btoa(JSON.stringify({ uid: 1, ns: 'mine' })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+        const api = new ApiClient(`header.${segment}.signature`)
+        expect(JSON.parse(api.getReadStateScope()!)).toEqual([window.location.origin, 'mine'])
+        const noNamespace = btoa(JSON.stringify({ uid: 1 })).replace(/=+$/, '')
+        expect(JSON.parse(new ApiClient(`header.${noNamespace}.signature`).getReadStateScope()!)).toEqual([window.location.origin, 'default'])
+    })
+
+    it('has no scope without a token', () => {
+        expect(new ApiClient('').getReadStateScope()).toBeNull()
+    })
+})

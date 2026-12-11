@@ -48,6 +48,7 @@ const NOT_SETTINGS_KEYS = new Set([
     'hapi:send-outbox:v1', // sends that left the composer and are not the hub's yet (device-local)
     // Transient UI state and filters
     'hapi.closed-projects.v1:',
+    'hapi.closed-sections.v1:', // the list's folded Pinned / In progress sections (device-local, per account)
     'hapi-dir-scroll-',
     'hapi-dir-expanded-',
     'hapi-file-candidate',
