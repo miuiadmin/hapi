@@ -28,7 +28,16 @@ import kotlinx.coroutines.test.runTest
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModelSyncRetryTest {
 
-    private fun tailAsks(api: FakeMessagesApi): Int = api.queries.value.count { it !is MessagesQuery.Before }
+    /**
+     * Cursor catch-ups only (`MessagesQuery.After`), never the fallback poll (`Latest`).
+     *
+     * The ladder is what this file characterizes, and a fallback poll is a different question asking itself on
+     * its own timer. Counting "everything that is not `Before`" made the 120 s reset case depend on whether the
+     * poll's interval happened to fall inside the window: deterministic under `runTest`, but a poll due inside
+     * the window is a *correct* ask, and a loaded runner that reached it made a correct implementation red
+     * (2026-12-12, twice in CI, green in isolation every time).
+     */
+    private fun tailAsks(api: FakeMessagesApi): Int = api.queries.value.count { it is MessagesQuery.After }
 
     /** Opened with one row already in the window: the state a failed tail sync has rows under. */
     private suspend fun TestScope.openWithRows(h: Harness) {
