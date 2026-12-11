@@ -590,6 +590,10 @@ export function createWebApp(options: {
     app.get('/health', (c) => c.json({
         status: 'ok',
         protocolVersion: PROTOCOL_VERSION,
+        // What build this is, when the one who installed it said: a hub's binary and the page it serves are one file
+        // (the web assets are embedded), so this is also the page's version. Null when nothing set HAPI_BUILD_TAG —
+        // the answer to "which build is live" then still needs the file's hash (2026-12-11 audit, D8).
+        version: process.env.HAPI_BUILD_TAG ?? null,
         capabilities: {
             workGraph: true,
             titleSuggestion: readTitleProviderConfig() !== null,

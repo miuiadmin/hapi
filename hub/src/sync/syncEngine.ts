@@ -5564,7 +5564,8 @@ export class SyncEngine {
         const plan = this.planRestartOf(namespace, opts)
         const runId = `restart-${randomUUID()}`
         if (opts.dryRun === true) {
-            console.info(`[restart-all] run=${runId} phase=planned dry-run total=${plan.counts.total} queued=${plan.counts.queued} skipped=${plan.counts.skipped}`)
+            // A dry run is not a run: no id (a later GET of it would 404), and the word says so (2026-12-11 audit, D14).
+            console.info(`[restart-all] phase=planned dry-run total=${plan.counts.total} queued=${plan.counts.queued} skipped=${plan.counts.skipped}`)
             return { runId, plan, status: 'queued' }
         }
         const run: RestartRun = {
