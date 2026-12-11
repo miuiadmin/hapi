@@ -269,15 +269,83 @@ function settleStaleRows(db: Database, rows: DbJobRow[], now: number): StoredSes
 export type UpsertSessionJobResult =
     | { outcome: 'upserted'; job: StoredSessionJob }
     | { outcome: 'session-not-found' }
+    /** Still reporting: the terminal write was kept out of the row. */
+    | { outcome: 'live'; job: StoredSessionJob }
+
+/**
+ * What the caller said about the row it is writing, beyond the new values.
+ *
+ * A meter whose supervisor still reports is work in progress, not a record to
+ * rewrite: its owner is writing the same row (heartbeats, then one terminal
+ * status) and it cannot tell that a third party changed its mind. So a write
+ * that would *end* such a row — `status` to `completed`/`failed` — is the one
+ * act the hub refuses to take from a caller that cannot name the run it is
+ * overwriting, and `allowLive` is how a caller that means it says so
+ * (2026-12-11 audit, I-B).
+ */
+export type SessionJobWriteOptions = {
+    /**
+     * Write the live row anyway. The `PATCH`/`PUT` routes take this from
+     * `?confirm=live` — the same word the `DELETE` route uses for the same act —
+     * because an unconditional write here costs more than an erased record: the
+     * terminal status schedules `wake_on_terminal` (the hub resumes the session
+     * and posts a prompt *into* the running work), and the supervisor's next
+     * heartbeat/PATCH fights the row back or writes over it.
+     */
+    allowLive?: boolean
+}
+
+/**
+ * Whether this write would end a meter that is still reporting, from a caller
+ * that did not say which run it owns.
+ *
+ * `status === undefined` is a heartbeat / progress write and never refused:
+ * that is exactly what the supervisor does while the work runs. `running` is
+ * not refused either — it is the state the row is already in. Being told *which*
+ * generation is being written (`expectedRunId` on `PATCH`, `runId` on `PUT`) is
+ * the supervisor's own proof: the hub mints that value for one run, the
+ * supervisor stamps it on every heartbeat and on its terminal status, and a
+ * different generation is already answered by `run-mismatch`. A caller without
+ * it is somebody else, and needs `allowLive`.
+ */
+function refusesLiveStatusWrite(
+    status: string | undefined,
+    row: StoredSessionJob,
+    namesCurrentRun: boolean,
+    now: number,
+    options: SessionJobWriteOptions
+): boolean {
+    if (options.allowLive === true) return false
+    if (status === undefined || status === 'running') return false
+    if (namesCurrentRun) return false
+    return isLiveJob(row, now)
+}
 
 export function upsertSessionJob(
     db: Database,
     sessionId: string,
     jobKey: string,
     body: AttachedJobUpsert,
-    now: number = Date.now()
+    now: number = Date.now(),
+    options: SessionJobWriteOptions = {}
 ): UpsertSessionJobResult {
     const existing = getSessionJob(db, sessionId, jobKey)
+    if (
+        existing
+        && refusesLiveStatusWrite(
+            body.status,
+            existing,
+            // A PUT names the generation it is writing by sending it: `runId`
+            // equal to the row's own. Omitting it preserves the existing
+            // generation (a corrective upsert) but does not prove the caller is
+            // the run that owns it — the supervisor always sends its own.
+            body.runId !== undefined && body.runId === existing.runId,
+            now,
+            options
+        )
+    ) {
+        return { outcome: 'live', job: existing }
+    }
     // Hub clock only — never trust client heartbeatAt (skew / future-stamp stale chrome).
     const heartbeatAt = now
     // Every PUT gets a unique run generation when creating or when the client
@@ -297,9 +365,18 @@ export function upsertSessionJob(
     const wakePrompt = body.wakePrompt ?? null
     // New supervised generation clears prior wake claim so a reused key can wake again.
     const clearWakeClaim = startsNewSupervisedRun
+    // The same question the read above asked, asked by the statement that
+    // writes: a row that reported between the two (another writer holds no lock
+    // here, and the hub stamps `heartbeat_at` from several call sites) must not
+    // be ended by a caller that could not name it. `null` when the caller named
+    // no generation at all.
+    const namedGeneration = body.runId !== undefined && body.runId === existing?.runId
+        ? body.runId
+        : null
 
+    let written: { changes: number }
     try {
-        db.prepare(
+        written = db.prepare(
             `INSERT INTO session_jobs (
                 session_id, job_key, label, status, done, total, remaining, unit, detail,
                 run_id, wake_on_terminal, wake_prompt, wake_emitted_run_id,
@@ -322,7 +399,12 @@ export function upsertSessionJob(
                 END,
                 heartbeat_at = excluded.heartbeat_at,
                 started_at = excluded.started_at,
-                updated_at = excluded.updated_at`
+                updated_at = excluded.updated_at
+              WHERE ? = 1
+                 OR ? = 'running'
+                 OR session_jobs.status <> 'running'
+                 OR session_jobs.heartbeat_at < ?
+                 OR (? IS NOT NULL AND session_jobs.run_id = ?)`
         ).run(
             sessionId,
             jobKey,
@@ -339,7 +421,12 @@ export function upsertSessionJob(
             heartbeatAt,
             startedAt,
             now,
-            clearWakeClaim ? 1 : 0
+            clearWakeClaim ? 1 : 0,
+            options.allowLive === true ? 1 : 0,
+            status,
+            now - ATTACHED_JOB_STALE_MS,
+            namedGeneration,
+            namedGeneration
         )
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
@@ -349,6 +436,14 @@ export function upsertSessionJob(
         throw error
     }
 
+    // The conflict clause declined the write (`WHERE` false), so nothing in the
+    // row moved: it is a live meter this caller did not name. Hand back the row
+    // it kept, so the route can say which job it would not end. An INSERT always
+    // changes a row, so `changes = 0` here can only be that refusal.
+    if (written.changes === 0 && existing) {
+        const kept = getSessionJob(db, sessionId, jobKey)
+        if (kept) return { outcome: 'live', job: kept }
+    }
     const job = getSessionJob(db, sessionId, jobKey)
     if (!job) {
         return { outcome: 'session-not-found' }
@@ -358,6 +453,8 @@ export function upsertSessionJob(
 
 export type PatchSessionJobResult =
     | { outcome: 'patched'; job: StoredSessionJob }
+    /** Still reporting: the status write was kept out of the row. */
+    | { outcome: 'live'; job: StoredSessionJob }
     | { outcome: 'not-found' }
     | { outcome: 'run-mismatch' }
 
@@ -366,7 +463,8 @@ export function patchSessionJob(
     sessionId: string,
     jobKey: string,
     patch: AttachedJobPatch,
-    now: number = Date.now()
+    now: number = Date.now(),
+    options: SessionJobWriteOptions = {}
 ): PatchSessionJobResult {
     const existing = getSessionJob(db, sessionId, jobKey)
     if (!existing) return { outcome: 'not-found' }
@@ -376,6 +474,16 @@ export function patchSessionJob(
         && existing.runId !== patch.expectedRunId
     ) {
         return { outcome: 'run-mismatch' }
+    }
+
+    // What the supervisor does after the child exits: `{status, expectedRunId}`.
+    // That write is the one that must keep landing (it is how a meter goes
+    // terminal and how an opted-in wake fires), which is why naming the current
+    // generation lifts the guard — while the same write from a caller that does
+    // not hold the generation is the one this refuses.
+    const namesCurrentRun = patch.expectedRunId !== undefined && existing.runId === patch.expectedRunId
+    if (refusesLiveStatusWrite(patch.status, existing, namesCurrentRun, now, options)) {
+        return { outcome: 'live', job: existing }
     }
 
     const next: StoredSessionJob = {
@@ -395,14 +503,25 @@ export function patchSessionJob(
         updatedAt: now
     }
 
-    // CAS in SQL too so a concurrent PUT cannot lose the race after the JS check.
+    // CAS in SQL too so a concurrent PUT cannot lose the race after the JS check —
+    // and the liveness question is asked by the same statement, so a row that
+    // started reporting between the read and this write is not ended by a caller
+    // that could not name it (`WHERE` false → nothing written).
     const result = db.prepare(
         `UPDATE session_jobs SET
             label = ?, status = ?, done = ?, total = ?, remaining = ?, unit = ?, detail = ?,
             wake_on_terminal = ?, wake_prompt = ?,
             heartbeat_at = ?, updated_at = ?
          WHERE session_id = ? AND job_key = ?
-           AND (? IS NULL OR run_id = ?)`
+           AND (? IS NULL OR run_id = ?)
+           AND (
+                ? = 1
+             OR ? IS NULL
+             OR ? = 'running'
+             OR status <> 'running'
+             OR heartbeat_at < ?
+             OR (? IS NOT NULL AND run_id = ?)
+           )`
     ).run(
         next.label,
         next.status,
@@ -418,7 +537,13 @@ export function patchSessionJob(
         sessionId,
         jobKey,
         patch.expectedRunId ?? null,
-        patch.expectedRunId ?? null
+        patch.expectedRunId ?? null,
+        options.allowLive === true ? 1 : 0,
+        patch.status ?? null,
+        patch.status ?? null,
+        now - ATTACHED_JOB_STALE_MS,
+        namesCurrentRun ? (patch.expectedRunId ?? null) : null,
+        namesCurrentRun ? (patch.expectedRunId ?? null) : null
     )
 
     if (result.changes === 0) {
@@ -430,6 +555,12 @@ export function patchSessionJob(
             && still.runId !== patch.expectedRunId
         ) {
             return { outcome: 'run-mismatch' }
+        }
+        // Still ours and not written: it reported while this call was deciding, so
+        // the write it would have accepted a moment ago is the one the guard now
+        // refuses. Answer with that row rather than "not found".
+        if (refusesLiveStatusWrite(patch.status, still, namesCurrentRun, now, options)) {
+            return { outcome: 'live', job: still }
         }
         return { outcome: 'not-found' }
     }

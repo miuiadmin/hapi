@@ -29,6 +29,10 @@ describe('hapi job --help', () => {
             // past it is the explicit --force, which the usage line must show too.
             expect(help).toContain('attached_job_live')
             expect(help).toContain('job clear <session> <job-key> [--expected-run-id UUID] [--force]')
+            // The guard is not only about erasing: a status write over a live meter is
+            // refused too, and the help has to say so where an operator looks for --force.
+            expect(help).toContain('hapi job update <session> <job-key>')
+            expect(help).toContain('[--force]')
             expect(help).toContain('confirm=live')
             for (const code of ['2 bad arguments', '3 auth', '4 no such job', '5 ambiguous', '6 run_mismatch']) {
                 expect(help).toContain(code)
@@ -337,19 +341,22 @@ describe('parseJobArgs', () => {
         expect(parsed.total).toBe(10)
     })
 
-    it('parses --force on clear only, and never on another action', () => {
+    it('parses --force on the three commands that can touch a live meter, and no others', () => {
         // The live guard lifts only when the operator says so: `--force` is the CLI's word
-        // for the hub's `confirm=live`, and it belongs to `job clear` alone.
+        // for the hub's `confirm=live`, and it belongs to the commands the guard answers —
+        // clear (erase the record) and update/set (end it or write over it).
         expect(parseJobArgs(['clear', 'sid', 'beets', '--force']).force).toBe(true)
         expect(parseJobArgs(['clear', 'sid', 'beets']).force).toBeUndefined()
         expect(() => parseJobArgs(['clear', 'sid', 'beets', '--force', '--force'])).not.toThrow()
+        expect(parseJobArgs(['update', 'sid', 'beets', '--status', 'failed', '--force']).force).toBe(true)
+        expect(parseJobArgs([
+            'set', 'sid', 'beets', '--label', 'x', '--progress', 'unknown', '--force'
+        ]).force).toBe(true)
         for (const args of [
-            ['set', 'sid', 'beets', '--label', 'x', '--progress', 'unknown', '--force'],
-            ['update', 'sid', 'beets', '--force'],
             ['list', 'sid', '--force'],
             ['run', 'sid', 'beets', '--label', 'x', '--progress', 'unknown', '--force', '--', 'sleep', '5']
         ]) {
-            expect(() => parseJobArgs(args)).toThrow(/--force is only valid with job clear/)
+            expect(() => parseJobArgs(args)).toThrow(/--force is only valid with job clear, update or set/)
         }
     })
 

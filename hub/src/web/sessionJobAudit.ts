@@ -15,13 +15,14 @@ import { isAttachedJobStale } from '@hapi/protocol'
  * Two rules keep the trace readable ("别刷屏"):
  *
  * 1. A line is written when a row was actually removed, or when a removal of a
- *    *live* row was refused. Polls (`GET`), heartbeats and attempts that removed
- *    nothing (404, a run generation that had already moved) write nothing: a
- *    retrying client must not be able to fill the log with states that did not
- *    change.
+ *    *live* row was refused, or when a status write to a live row was refused
+ *    (`PATCH`/`PUT` — the act that would end work in progress and fire its
+ *    wake). Polls (`GET`), heartbeats and attempts that removed nothing (404, a
+ *    run generation that had already moved) write nothing: a retrying client
+ *    must not be able to fill the log with states that did not change.
  * 2. The refusal is the noisy one — an old client retries on its own schedule —
- *    so repeats for the same actor, session and key inside `quietMs` are counted
- *    and folded into the next line instead of printed.
+ *    so repeats for the same actor, route, session and key inside `quietMs` are
+ *    counted and folded into the next line instead of printed.
  */
 
 export type SessionJobAuditActor = {
@@ -30,8 +31,8 @@ export type SessionJobAuditActor = {
     namespace: string
 }
 
-/** The two routes that can remove a row. Both are operator-initiated. */
-export type SessionJobAuditVia = 'delete' | 'clear-stale'
+/** The routes that can remove or rewrite a row. All are operator/supervisor-initiated. */
+export type SessionJobAuditVia = 'delete' | 'clear-stale' | 'update' | 'set'
 
 export type SessionJobAuditEntry = {
     actor: SessionJobAuditActor
@@ -59,7 +60,7 @@ export type SessionJobAuditEntry = {
     confirmedBy?: string
 }
 
-export type SessionJobAuditAction = 'deleted' | 'refused-live'
+export type SessionJobAuditAction = 'deleted' | 'refused-live' | 'refused-live-write'
 
 /** `now`, `42s`, `3min`, `2h` — enough to see a live row from a zombie one. */
 function heartbeatAge(heartbeatAt: number, now: number): string {
@@ -110,6 +111,14 @@ export type SessionJobAudit = {
     deleted(entry: SessionJobAuditEntry, now?: number): void
     /** A live row was kept. Repeats inside `quietMs` are counted, not printed. */
     refusedLive(entry: SessionJobAuditEntry, now?: number): void
+    /**
+     * A live row was kept *and* a status write to it was dropped
+     * (`PATCH`/`PUT`, `via=update|set`). Its own action, because it is a
+     * different act with a different cost: the write did not erase a record, it
+     * tried to end work in progress — which would fire `wake_on_terminal` into
+     * the running job and be written over by the next heartbeat.
+     */
+    refusedLiveWrite(entry: SessionJobAuditEntry, now?: number): void
 }
 
 export type SessionJobAuditOptions = {
@@ -118,8 +127,19 @@ export type SessionJobAuditOptions = {
     quietMs?: number
 }
 
-function refusalKey(entry: SessionJobAuditEntry): string {
-    return `${entry.actor.userId ?? 'unknown'}\u0000${entry.actor.namespace}\u0000${entry.sessionId}\u0000${entry.job.key}`
+function refusalKey(action: SessionJobAuditAction, entry: SessionJobAuditEntry): string {
+    // The action and the route are part of the key: a client that answers a
+    // refused clear by trying to mark the same row failed must not have that
+    // folded into the clear's suppressed count — two different acts, two lines,
+    // and `via=` is what tells them apart when they are read back.
+    return [
+        action,
+        entry.via,
+        entry.actor.userId ?? 'unknown',
+        entry.actor.namespace,
+        entry.sessionId,
+        entry.job.key
+    ].join('\u0000')
 }
 
 export function createSessionJobAudit(options: SessionJobAuditOptions = {}): SessionJobAudit {
@@ -135,6 +155,18 @@ export function createSessionJobAudit(options: SessionJobAuditOptions = {}): Ses
         }
     }
 
+    function refuse(action: SessionJobAuditAction, entry: SessionJobAuditEntry, now: number): void {
+        pruneQuiet(now)
+        const key = refusalKey(action, entry)
+        const prior = lastRefusal.get(key)
+        if (prior && now - prior.at < quietMs) {
+            prior.suppressed += 1
+            return
+        }
+        lastRefusal.set(key, { at: now, suppressed: 0 })
+        log(formatSessionJobAudit(action, entry, now, prior?.suppressed ?? 0))
+    }
+
     return {
         deleted(entry, now = Date.now()) {
             // A removal is rare and irreversible; one line each is the receipt,
@@ -143,18 +175,13 @@ export function createSessionJobAudit(options: SessionJobAuditOptions = {}): Ses
             log(formatSessionJobAudit('deleted', entry, now))
         },
         refusedLive(entry, now = Date.now()) {
-            pruneQuiet(now)
-            const key = refusalKey(entry)
-            const prior = lastRefusal.get(key)
-            if (prior && now - prior.at < quietMs) {
-                prior.suppressed += 1
-                return
-            }
-            lastRefusal.set(key, { at: now, suppressed: 0 })
-            log(formatSessionJobAudit('refused-live', entry, now, prior?.suppressed ?? 0))
+            refuse('refused-live', entry, now)
+        },
+        refusedLiveWrite(entry, now = Date.now()) {
+            refuse('refused-live-write', entry, now)
         }
     }
 }
 
-/** The hub-wide log the two routes write to. */
+/** The hub-wide log the job routes write to. */
 export const sessionJobAudit: SessionJobAudit = createSessionJobAudit()

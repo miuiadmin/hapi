@@ -118,8 +118,20 @@ fixture_current_body() { # one answer, for every call
     printf '200' > "$FAKE_ROOT/GET_api_maintenance_sessions_restart-all.code"
 }
 
+# The full answer a current hub gives: `primary` is the row to draw, `primaryState` is
+# what it means (this one's heartbeat is ancient, so the row is a record, not work).
 fixture_jobs() {
+    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"stale"}'
+}
+
+# A hub that grew `jobs` but not the state that says what `primary` means.
+fixture_jobs_without_state() {
     fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}}'
+}
+
+# The field, with a value no client knows: a build half-way through the vocabulary.
+fixture_jobs_with_bad_state() {
+    fixture GET_api_sessions_s1_jobs 200 '{"jobs":[{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1}],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"probably-fine"}'
 }
 
 fixture_restart_ok() {
@@ -255,6 +267,33 @@ if [ "$(grep '^auth ' "$CALLS" | head -1)" = "auth from-stdin" ]; then
 else
     fail "the bearer was $(grep '^auth ' "$CALLS" | head -1)"
 fi
+
+echo "scenario: a hub that carries half the field — jobs, but no primaryState"
+new_case
+fixture_jobs_without_state
+run_script --token t --no-web --session s1
+expect_rc 1
+# A hub that answers `jobs` alone leaves every client deciding for itself whether a
+# running row is work or a leftover — which is the whole bug. Not a PASS, not a SKIP.
+expect_in_output "FAIL  session-jobs" "a missing primaryState fails the step"
+expect_in_output "no primaryState" "the reason names the missing field"
+expect_in_output "RESULT pass=3 fail=1 skip=2" "one failure, and the steps after it were not guessed"
+
+echo "scenario: primaryState with a value no client knows"
+new_case
+fixture_jobs_with_bad_state
+run_script --token t --no-web --session s1
+expect_rc 1
+expect_in_output "FAIL  session-jobs" "an unknown primaryState fails the step"
+expect_in_output "probably-fine" "the reason prints the value it read"
+
+echo "scenario: a body whose primaryState contradicts its primary row"
+new_case
+fixture GET_api_sessions_s1_jobs 200 '{"jobs":[],"primary":{"key":"import","label":"Import","status":"running","heartbeatAt":1,"startedAt":1,"updatedAt":1},"primaryState":"none"}'
+run_script --token t --no-web --session s1
+expect_rc 1
+expect_in_output "FAIL  session-jobs" "a self-contradicting answer fails the step"
+expect_in_output "primaryState is 'none'" "the reason says which side it does not believe"
 
 echo "scenario: the build is not the one that was asked for"
 new_case

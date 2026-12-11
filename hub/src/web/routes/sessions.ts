@@ -2465,7 +2465,7 @@ export function createSessionsRoutes(
      */
     function auditEntry(
         c: Context<WebAppEnv>,
-        via: 'delete' | 'clear-stale',
+        via: 'delete' | 'clear-stale' | 'update' | 'set',
         owner: { requestedSessionId: string; sessionId: string },
         job: { key: string; status: string; runId?: string; heartbeatAt: number; startedAt: number },
         confirmedBy?: string
@@ -2487,6 +2487,22 @@ export function createSessionsRoutes(
             confirmedLive ? 'confirm=live' : null
         ].filter((part): part is string => part !== null)
         return named.length > 0 ? named.join('+') : undefined
+    }
+
+    /**
+     * The 409 body for a write to a live meter.
+     *
+     * Deliberately the same shape as the `DELETE` route's refusal (`code`, `job`,
+     * `canClearStale`, `error`): a client that already knows how to read "the job
+     * you asked about is still running" reads this one too. `canClearStale:
+     * false` because the row is alive — there is no zombie record being offered,
+     * the operator has to stop the work (or say `confirm=live`).
+     */
+    function attachedJobLiveWriteRefusal(
+        job: import('@hapi/protocol').AttachedJob,
+        error: string
+    ): { code: 'attached_job_running'; job: import('@hapi/protocol').AttachedJob; canClearStale: false; error: string } {
+        return { code: 'attached_job_running', job, canClearStale: false, error }
     }
 
     function resolveJobOwnerSession(
@@ -2604,9 +2620,34 @@ export function createSessionsRoutes(
             c.get('namespace'),
             parsed.data.runId
         )
-        const result = engine.upsertSessionJob(sessionResult.sessionId, jobKey, parsed.data)
+        // A `PUT` is also a write to a row that may still be reporting: `job set
+        // --status failed` is how a meter gets marked terminal without its
+        // supervisor, and that terminal status is what fires `wake_on_terminal`
+        // (the hub resumes the session and posts a prompt into work that is still
+        // running) and what the next heartbeat then contradicts. Same word as the
+        // `DELETE` route, same guard underneath (`upsertSessionJob`).
+        const confirmedLive = c.req.query('confirm') === 'live'
+        const result = engine.upsertSessionJob(
+            sessionResult.sessionId,
+            jobKey,
+            parsed.data,
+            { allowLive: confirmedLive }
+        )
         if (result.outcome === 'session-not-found') {
             return c.json({ error: 'Session not found' }, 404)
+        }
+        if (result.outcome === 'live') {
+            sessionJobAudit.refusedLiveWrite(auditEntry(
+                c,
+                'set',
+                sessionResult,
+                result.job,
+                namedByCaller(undefined, confirmedLive)
+            ))
+            return c.json(attachedJobLiveWriteRefusal(
+                result.job,
+                'Cannot change the status of an attached job that is still running. Confirm with confirm=live, or stop it first.'
+            ), 409)
         }
         return c.json({ job: result.job })
     })
@@ -2630,7 +2671,19 @@ export function createSessionsRoutes(
             return sessionResult
         }
         const jobKey = resolveJobKey(c, engine, sessionResult, rawJobKey)
-        const result = engine.patchSessionJob(sessionResult.sessionId, jobKey, parsed.data)
+        // `hapi job update --status failed` used to end a live meter: the status
+        // landed, `wake_on_terminal` fired into the running job, and the
+        // supervisor's next heartbeat wrote the row back (or the two raced). The
+        // guard is the data layer's (`patchSessionJob`), the same one the
+        // heartbeat and the supervisor's own terminal write already pass: those
+        // name the run generation, `--force`/`?confirm=live` names the act.
+        const confirmedLive = c.req.query('confirm') === 'live'
+        const result = engine.patchSessionJob(
+            sessionResult.sessionId,
+            jobKey,
+            parsed.data,
+            { allowLive: confirmedLive }
+        )
         if (result.outcome === 'not-found') {
             return c.json({ error: 'Job not found' }, 404)
         }
@@ -2638,6 +2691,19 @@ export function createSessionsRoutes(
             return c.json({
                 error: 'Job run mismatch: expectedRunId does not match the current run (key was reused).'
             }, 409)
+        }
+        if (result.outcome === 'live') {
+            sessionJobAudit.refusedLiveWrite(auditEntry(
+                c,
+                'update',
+                sessionResult,
+                result.job,
+                namedByCaller(parsed.data.expectedRunId, confirmedLive)
+            ))
+            return c.json(attachedJobLiveWriteRefusal(
+                result.job,
+                'Cannot change the status of an attached job that is still running. Confirm with confirm=live, or stop it first.'
+            ), 409)
         }
         return c.json({ job: result.job })
     })

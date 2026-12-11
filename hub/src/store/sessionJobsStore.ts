@@ -85,18 +85,20 @@ export class SessionJobsStore {
         sessionId: string,
         jobKey: string,
         body: AttachedJobUpsert,
-        now?: number
+        now?: number,
+        options?: import('./sessionJobs').SessionJobWriteOptions
     ): UpsertSessionJobResult {
-        return upsertSessionJob(this.db, sessionId, jobKey, body, now)
+        return upsertSessionJob(this.db, sessionId, jobKey, body, now, options)
     }
 
     patch(
         sessionId: string,
         jobKey: string,
         patch: AttachedJobPatch,
-        now?: number
+        now?: number,
+        options?: import('./sessionJobs').SessionJobWriteOptions
     ): PatchSessionJobResult {
-        return patchSessionJob(this.db, sessionId, jobKey, patch, now)
+        return patchSessionJob(this.db, sessionId, jobKey, patch, now, options)
     }
 
     /** One-shot provisional claim for #1489 terminal wake. */

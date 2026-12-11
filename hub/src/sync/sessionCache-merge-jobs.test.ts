@@ -338,10 +338,13 @@ describe('mergeSessions job redirect through SessionCache (#1404)', () => {
         ).toBe('beets')
 
         // Terminal update via pre-merge session id + original key touches only the remapped row.
+        // It names its generation because the row is still reporting: that is the supervisor's own
+        // write, and the liveness guard (`patchSessionJob`) lets exactly that through.
+        const remappedKey = cache.resolveAttachedJobKey(oldId, newId, 'beets', 'default')
         const patched = store.sessionJobs.patch(
             newId,
-            cache.resolveAttachedJobKey(oldId, newId, 'beets', 'default'),
-            { status: 'completed' },
+            remappedKey,
+            { status: 'completed', expectedRunId: store.sessionJobs.get(newId, remappedKey)!.runId },
             3_000
         )
         expect(patched.outcome).toBe('patched')

@@ -1703,7 +1703,13 @@ describe('the hub with a machine that has dsh routes of its own', () => {
         now += 15_000
         expect(await engine.sweepIdleDshRecycles()).toBe(false)
         expect(stopped).not.toContain(busy.id)
-        store.sessionJobs.upsert(busy.id, 'hub.py', { label: 'hub.py', status: 'completed' })
+        // The supervisor's own terminal write: it names the generation the row carries, which is
+        // what lets a live meter be ended (`upsertSessionJob`'s liveness guard).
+        store.sessionJobs.upsert(busy.id, 'hub.py', {
+            label: 'hub.py',
+            status: 'completed',
+            runId: store.sessionJobs.get(busy.id, 'hub.py')!.runId,
+        })
         cache.sessionCache.refreshSession(busy.id)
         ;(engine.getSession(busy.id) as { active: boolean }).active = true
         idleSince.set(busy.id, now)

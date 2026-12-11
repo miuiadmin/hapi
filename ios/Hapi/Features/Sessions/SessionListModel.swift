@@ -20,37 +20,64 @@ struct SessionRowUI: Identifiable, Equatable {
 
     var id: String { summary.id }
     var status: SessionRowStatus? { SessionRowStatus(summary: summary) }
-    var presence: SessionPresence { SessionPresence(summary: summary) }
+    /// Presence is a *liveness* question (a meter whose supervisor went quiet is
+    /// a record, not work), so it needs the clock: the row re-reads it per
+    /// minute, exactly like its age label.
+    func presence(nowMs: Int) -> SessionPresence { SessionPresence(summary: summary, nowMs: nowMs) }
     /// Only a running job is shown; finished ones leave no trace on the row.
     var runningJob: AttachedJob? { summary.runningAttachedJob }
 }
 
 extension SessionSummary {
-    /// Work that outlives the agent (tiann/hapi#1404); web `hasRunningAttachedJob`.
+    /// A running *row* for display (tiann/hapi#1404; web `hasRunningAttachedJob`):
+    /// the meter chip and the list lenses keep it visible even after its
+    /// supervisor stopped reporting. Not the "busy" answer — that is
+    /// [`hasLiveAttachedJob(nowMs:)`], the one predicate the hub and the delete
+    /// confirmations share.
     var runningAttachedJob: AttachedJob? {
         attachedJob?.isRunning == true ? attachedJob : nil
+    }
+
+    /// Work in progress: a running job whose supervisor is still reporting
+    /// (web `hasInProgressJobSession` over `isAttachedJobLive`). A `running`
+    /// row past the stale window is a leftover the hub cascades over.
+    func hasLiveAttachedJob(nowMs: Int) -> Bool {
+        attachedJob?.isLiveForSection(nowMs: nowMs) == true
     }
 }
 
 /// The agent icon's presence badge (web `SessionRowSummary`, #2296). Every
 /// state has its own mark, so none is shown by the absence of one: solid and
 /// pulsing while working (blue when only background tasks run), a ring when
-/// connected and waiting, a power mark when stopped or archived. A running
-/// attached job counts as working even when the agent is idle or gone.
+/// connected and waiting, a power mark when stopped or archived. A **live**
+/// attached job counts as working even when the agent is idle or gone; a
+/// `running` meter nobody has heard from in 15 minutes is a record, so a
+/// disconnected row wears a still amber mark ([`stalled`]) instead of the
+/// working pulse — not "running" forever (#1404 met #2296).
 enum SessionPresence: Equatable {
     case working
     case background
     case waiting
     case stopped
+    /// A `running` attached job whose supervisor stopped reporting (web
+    /// `isAttachedJobStale`): amber and still, never "running". It promises
+    /// nothing about its own removal — the row's line says how long its
+    /// silence is, and clearing it is the hub's call.
+    case stalled
 
-    init(summary: SessionSummary) {
+    init(summary: SessionSummary, nowMs: Int) {
         // Same precedence as web: background-only before an attached job.
         if summary.active && !summary.thinking && summary.backgroundTaskCount > 0 {
             self = .background
-        } else if (summary.active && summary.thinking) || summary.runningAttachedJob != nil {
+        } else if (summary.active && summary.thinking) || summary.hasLiveAttachedJob(nowMs: nowMs) {
             self = .working
         } else if summary.active {
+            // Connected: the agent owns the mark, and a leftover meter says its
+            // own piece on the row's amber line instead of the badge.
             self = .waiting
+        } else if summary.runningAttachedJob != nil {
+            // Gone, but its meter is still on the row: a record, not work.
+            self = .stalled
         } else {
             self = .stopped
         }
@@ -65,6 +92,7 @@ enum SessionPresence: Equatable {
         case .background: return "Background tasks running"
         case .waiting: return "Connected"
         case .stopped: return "Stopped"
+        case .stalled: return "Job not reporting"
         }
     }
 }
@@ -127,7 +155,9 @@ struct MachineFilterUI: Identifiable, Equatable {
 
 /// Web "Show" filter. Archived means not connected: closed sessions and ones
 /// whose CLI went away. A running attached job keeps an idle session under
-/// Active and out of Archived (web #1404 exception).
+/// Active and out of Archived (web #1404 exception) — a running *row*, even a
+/// zombie one: hiding a record the operator may need to see is worse than
+/// showing it under the wrong lens, and the row itself says it is stale.
 enum SessionListStatus: Hashable {
     case all
     case active

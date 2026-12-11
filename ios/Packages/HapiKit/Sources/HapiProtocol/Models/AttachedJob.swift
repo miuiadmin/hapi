@@ -25,7 +25,13 @@ public struct AttachedJob: Codable, Equatable, Sendable {
     public var remaining: Double?
     public var unit: String?
     public var detail: String?
+    /// This row's own last report: what the row's progress line ages.
     public var heartbeatAt: Int
+    /// In list projections: the newest heartbeat across the session's running
+    /// jobs (`AttachedJobSchema.latestRunningHeartbeatAt`, hub
+    /// `getPrimaryLiveRunning`). Absent when the hub did not project it, so
+    /// liveness falls back to `heartbeatAt`.
+    public var latestRunningHeartbeatAt: Int?
     public var startedAt: Int
     public var updatedAt: Int
 
@@ -39,6 +45,7 @@ public struct AttachedJob: Codable, Equatable, Sendable {
         unit: String? = nil,
         detail: String? = nil,
         heartbeatAt: Int,
+        latestRunningHeartbeatAt: Int? = nil,
         startedAt: Int,
         updatedAt: Int
     ) {
@@ -51,6 +58,7 @@ public struct AttachedJob: Codable, Equatable, Sendable {
         self.unit = unit
         self.detail = detail
         self.heartbeatAt = heartbeatAt
+        self.latestRunningHeartbeatAt = latestRunningHeartbeatAt
         self.startedAt = startedAt
         self.updatedAt = updatedAt
     }
@@ -61,8 +69,39 @@ public struct AttachedJob: Codable, Equatable, Sendable {
 
     public var isRunning: Bool { status == .running }
 
+    /// This row's own silence: no report for `staleAfterMs` (web
+    /// `isAttachedJobStale`). This is what the row's progress line admits —
+    /// "no heartbeat · 20m" — and only ever about the row it is drawn on.
     public func isStale(nowMs: Int) -> Bool {
         nowMs - heartbeatAt > Self.staleAfterMs
+    }
+
+    /// The heartbeat a *list projection* stands for: the newest running
+    /// heartbeat the hub names, else the row's own (web `isAttachedJobLive`
+    /// reads `latestRunningHeartbeatAt ?? heartbeatAt`). A session keeps
+    /// reading as busy while any of its jobs reports, even when the projected
+    /// primary row is an old one.
+    public var sectionHeartbeatAt: Int { latestRunningHeartbeatAt ?? heartbeatAt }
+
+    /// `isStale` over [`sectionHeartbeatAt`].
+    public func isStaleForSection(nowMs: Int) -> Bool {
+        nowMs - sectionHeartbeatAt > Self.staleAfterMs
+    }
+
+    /// Running work whose supervisor still reports — the one "is this session
+    /// busy?" answer (web `isAttachedJobLive`), and the predicate the hub
+    /// refuses a delete on (`409 attached_job_running`). A `running` row past
+    /// the window is a *record*: it reads as leftover, not as progress.
+    ///
+    /// This is the row's own heartbeat: what erasing one record asks.
+    public func isLive(nowMs: Int) -> Bool {
+        isRunning && !isStale(nowMs: nowMs)
+    }
+
+    /// [`isLive`] for a list projection: the session's work, not this row
+    /// alone (web `isAttachedJobLive`).
+    public func isLiveForSection(nowMs: Int) -> Bool {
+        isRunning && !isStaleForSection(nowMs: nowMs)
     }
 
     /// Whole percent from `done`/`total`, capped at 100; `nil` without a

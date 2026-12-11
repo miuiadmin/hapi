@@ -48,6 +48,7 @@ export const SESSION_JOB_TOOL_DESCRIPTION = [
     'Do not call this as a routine session startup or completion check. Use {"action":"list"} only when you need to inspect an existing background meter. Do not retry identical arguments after a validation error.',
     'If list shows status=running but the process is dead / you cannot prove it is alive, action=clear or update status=failed — do not ask the operator to clean meters.',
     'Leave live jobs with fresh heartbeats alone.',
+    'A live job cannot be given a terminal status from here: the hub answers attached_job_running, because its supervisor is still writing the same row. Update progress only, or clear it once it stops reporting.',
     'To START a long job, use the Shell tool with:',
     SESSION_JOB_RUN_RECIPE,
     '(auto-heartbeats + completed/failed on exit). Idle agents cannot heartbeat.',
@@ -201,14 +202,21 @@ export async function handleSessionJobTool(
             isError: false
         }
     } catch (error) {
-        // A live meter is the hub refusing to erase work in progress (its guard added
-        // 2026-12-11). Say so plainly: an agent cannot stop a process it does not own, and
-        // the MCP surface has no force — the operator's `hapi job clear --force` does.
+        // A live meter is the hub refusing to touch work in progress (its guard added
+        // 2026-12-11, on clear and on the status write alike). Say so plainly: an agent
+        // cannot stop a process it does not own, and the MCP surface has no force —
+        // the operator's `--force` on the same command does.
         if (error instanceof SessionJobError && error.code === 'attached_job_live') {
+            const key = args.jobKey ?? '<jobKey>'
             return {
-                text: `session_job failed: the meter is live (the hub refuses to drop a job that is still reporting).`
-                    + ' Stop the process first, or ask the operator to clear it with'
-                    + ` \`hapi job clear <session> ${args.jobKey ?? '<jobKey>'}\`.`,
+                text: args.action === 'clear'
+                    ? 'session_job failed: the meter is live (the hub refuses to drop a job that is still reporting).'
+                        + ' Stop the process first, or ask the operator to clear it with'
+                        + ` \`hapi job clear <session> ${key}\`.`
+                    : 'session_job failed: the meter is live (the hub refuses to change a job that is still reporting).'
+                        + ' Its supervisor is writing the same row, so a status set here would be overwritten'
+                        + ' and could fire the job wake into running work. Report progress only, or stop the'
+                        + ` process first; an operator can force it with \`hapi job update --force\`.`,
                 isError: true
             }
         }

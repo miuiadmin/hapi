@@ -3570,13 +3570,20 @@ export class SyncEngine {
     upsertSessionJob(
         sessionId: string,
         jobKey: string,
-        body: import('@hapi/protocol').AttachedJobUpsert
+        body: import('@hapi/protocol').AttachedJobUpsert,
+        options: import('../store/sessionJobs').SessionJobWriteOptions = {}
     ):
         | { outcome: 'upserted'; job: import('@hapi/protocol').AttachedJob }
-        | { outcome: 'session-not-found' } {
-        const result = this.store.sessionJobs.upsert(sessionId, jobKey, body)
+        | { outcome: 'session-not-found' }
+        /** A live meter, kept: the terminal write needed `?confirm=live` or the row's own runId. */
+        | { outcome: 'live'; job: import('@hapi/protocol').AttachedJob } {
+        const result = this.store.sessionJobs.upsert(sessionId, jobKey, body, undefined, options)
         if (result.outcome === 'session-not-found') {
             return result
+        }
+        if (result.outcome === 'live') {
+            // Nothing was written and nothing woke: the row is work in progress.
+            return { outcome: 'live', job: toAttachedJob(result.job) }
         }
         const primary = this.store.sessionJobs.getPrimaryRunning(sessionId)
         this.sessionCache.emitAttachedJobChanged(sessionId, primary)
@@ -3590,14 +3597,22 @@ export class SyncEngine {
     patchSessionJob(
         sessionId: string,
         jobKey: string,
-        patch: import('@hapi/protocol').AttachedJobPatch
+        patch: import('@hapi/protocol').AttachedJobPatch,
+        options: import('../store/sessionJobs').SessionJobWriteOptions = {}
     ):
         | { outcome: 'patched'; job: import('@hapi/protocol').AttachedJob }
         | { outcome: 'not-found' }
-        | { outcome: 'run-mismatch' } {
-        const result = this.store.sessionJobs.patch(sessionId, jobKey, patch)
+        | { outcome: 'run-mismatch' }
+        /** A live meter, kept: the status write came from somebody who is not its run. */
+        | { outcome: 'live'; job: import('@hapi/protocol').AttachedJob } {
+        const result = this.store.sessionJobs.patch(sessionId, jobKey, patch, undefined, options)
         if (result.outcome !== 'patched') {
-            return result
+            // A refusal writes nothing: no `attachedJob` patch is emitted (the page
+            // must keep showing the meter it has) and no terminal wake is scheduled
+            // — that wake is the part that would type into the running work.
+            return result.outcome === 'live'
+                ? { outcome: 'live', job: toAttachedJob(result.job) }
+                : result
         }
         const primary = this.store.sessionJobs.getPrimaryRunning(sessionId)
         this.sessionCache.emitAttachedJobChanged(sessionId, primary)

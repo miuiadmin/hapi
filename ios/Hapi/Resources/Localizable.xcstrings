@@ -15348,6 +15348,29 @@
         }
       }
     },
+    "Job not reporting" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ジョブの報告なし"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Задача не отчитывается"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "任务未上报"
+          }
+        }
+      }
+    },
     "Storage" : {
       "extractionState" : "manual",
       "localizations" : {

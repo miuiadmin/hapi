@@ -148,3 +148,50 @@ describe('how often the audit speaks', () => {
         expect(lines).toHaveLength(2)
     })
 })
+/**
+ * The second act that can be refused: a *write* to a live meter (`PATCH`/`PUT`).
+ * It reads as its own action because it costs something else — the removal of a
+ * record loses it, while a terminal status on a live row fires the job's wake
+ * into work that is still running and is then contradicted by the next
+ * heartbeat (2026-12-11 audit, I-B).
+ */
+describe('the audit line of a refused write', () => {
+    it('says which route tried to end the work, and which row it kept', () => {
+        const line = formatSessionJobAudit('refused-live-write', entry({ via: 'update' }), NOW)
+
+        expect(line).toContain('[session-job-audit] refused-live-write')
+        expect(line).toContain('via=update')
+        expect(line).toContain('job=beets')
+        expect(line).toContain('run=run-1')
+        expect(line).toContain('status=running')
+        expect(line).toContain('state=live')
+        expect(line).toContain('heartbeat=1s-ago')
+        expect(line).not.toContain('confirmed=')
+    })
+
+    it('is not the removal\'s line: the two acts on one row are two lines', () => {
+        const { lines, log } = capture()
+        const audit = createSessionJobAudit({ log, quietMs: 60_000 })
+
+        audit.refusedLive(entry(), NOW)
+        audit.refusedLiveWrite(entry({ via: 'update' }), NOW)
+
+        expect(lines).toHaveLength(2)
+        expect(lines[0]).toContain('refused-live')
+        expect(lines[0]).not.toContain('refused-live-write')
+        expect(lines[1]).toContain('refused-live-write')
+    })
+
+    it('quiets a client that retries the same write, per route', () => {
+        const { lines, log } = capture()
+        const audit = createSessionJobAudit({ log, quietMs: 60_000 })
+
+        for (let i = 0; i < 5; i += 1) audit.refusedLiveWrite(entry({ via: 'update' }), NOW + i)
+        // A different command against the same row is a different act, and speaks.
+        audit.refusedLiveWrite(entry({ via: 'set' }), NOW + 10)
+
+        expect(lines).toHaveLength(2)
+        expect(lines[0]).toContain('via=update')
+        expect(lines[1]).toContain('via=set')
+    })
+})

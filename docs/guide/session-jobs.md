@@ -303,8 +303,8 @@ When the process exits, mark completed/failed or clear. A stuck green/amber chip
 ## CLI / API reference
 
 ```bash
-hapi job set <session> <job-key> --label <text> --progress unknown|fraction|until […]
-hapi job update <session> <job-key> [--expected-run-id UUID] [progress flags]   # no startedAt
+hapi job set <session> <job-key> --label <text> --progress unknown|fraction|until […] [--force]
+hapi job update <session> <job-key> [--expected-run-id UUID] [progress flags] [--force]   # no startedAt
 hapi job clear <session> <job-key> [--expected-run-id UUID] [--force]
 hapi job list <session>
 hapi job run <session> <job-key> --label <text> --progress unknown|fraction|until […] -- <cmd>…
@@ -319,13 +319,23 @@ and the job's terminal state / wake are lost with the row. `--expected-run-id` i
 fence against a key reused by a newer run (exit 6). Other exit codes: `2` bad arguments, `3` auth,
 `4` no such job or session, `5` ambiguous session prefix, `1` other.
 
+The same guard covers the **status write**, not just the erase: `hapi job update --status
+completed|failed` (and `hapi job set --status …`) over a live meter is refused with the same `409
+attached_job_running` / `attached_job_live` / exit 7, because a terminal status written by someone
+who is not the run would fire `wake_on_terminal` into work that is still running and be written
+over by the next heartbeat. What still passes: progress and heartbeat patches (no `--status`), a
+`running` status, a **stale** row (the zombie cleanup path), and the job's own supervisor, which
+names its generation (`expectedRunId` on `PATCH`, its own `runId` on `PUT`). `--force` on `update`
+/ `set` writes it anyway (the supervisor keeps writing the same row and wins with its next
+heartbeat).
+
 Requires HAPI 0.34.5 or newer on both the hub and the CLI. Run `hapi --version` to check, and upgrade if `hapi job` is not recognized.
 
 | Method | Path | Notes |
 |--------|------|-------|
 | `GET` | `/api/sessions/:id/jobs` | `{jobs, primary, primaryState}` — see [Live or stale](#live-or-stale) |
-| `PUT` | `/api/sessions/:id/jobs/:jobKey` | Upsert (`AttachedJobUpsert`; optional `startedAt`, `runId`) |
-| `PATCH` | `/api/sessions/:id/jobs/:jobKey` | Progress/heartbeat (`AttachedJobPatch`; **no** `startedAt`; optional `expectedRunId`) |
+| `PUT` | `/api/sessions/:id/jobs/:jobKey?confirm=live` | Upsert (`AttachedJobUpsert`; optional `startedAt`, `runId`). A **terminal** `status` over a live row is kept: 409 `attached_job_running` unless the body carries that row's own `runId` or the request adds `?confirm=live` |
+| `PATCH` | `/api/sessions/:id/jobs/:jobKey?confirm=live` | Progress/heartbeat (`AttachedJobPatch`; **no** `startedAt`; optional `expectedRunId`). A **terminal** `status` over a live row is kept the same way — naming the current `expectedRunId` is the supervisor's own write and passes |
 | `POST` | `/api/sessions/:id/jobs/:jobKey/clear-stale` | Remove one stale record. Body is the row as shown: `{startedAt, heartbeatAt, runId?}`. 409 `job_changed` when the row moved, is not `running`, or is still live |
 | `DELETE` | `/api/sessions/:id/jobs/:jobKey?expectedRunId=` | Clear (optional fence; 409 on run mismatch). A row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` (15 min) is kept: 409 `attached_job_running` with the row and `canClearStale: false`, unless you add `?confirm=live`. A zombie row (heartbeat stopped, status still `running`) is removed |
 
@@ -361,6 +371,11 @@ The same question, asked by the write routes:
   `?confirm=live` to erase it anyway), plain `{ok: true}` for a zombie row. `canClearStale: true`
   can only come from an older hub that still asked raw status; a current hub never offers to
   clear a row that is live.
+- `PATCH`/`PUT` `/api/sessions/:id/jobs/:jobKey` — the same 409 for a *status* write onto a live
+  row (`completed`/`failed`; a heartbeat or progress patch is never refused). Naming the row's own
+  generation (`expectedRunId` on `PATCH`, the same `runId` on `PUT`) is what a supervisor does, and
+  it passes; `?confirm=live` is the operator's way through. `409 run_mismatch` is the *other* 409:
+  the key was reused and the generation moved — not a live refusal.
 - `POST …/clear-stale` — the only route that removes a stale record, and only while the row still
   matches what the operator confirmed (`409 job_changed`).
 

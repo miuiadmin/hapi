@@ -65,6 +65,60 @@ struct AttachedJobTests {
         #expect(!SummaryPatching.isRenderIrrelevantPatch(current: running, next: beat), "Heartbeats drive staleness")
     }
 
+    /// The list projection names the newest running heartbeat, so a session keeps
+    /// reading as busy while any of its jobs reports even when the projected
+    /// primary row is an old one (web `isAttachedJobLive`:
+    /// `latestRunningHeartbeatAt ?? heartbeatAt`).
+    @Test func livenessReadsTheNewestRunningHeartbeatInAProjection() {
+        let window = AttachedJob.staleAfterMs
+        var job = AttachedJob(key: "k", label: "Import", heartbeatAt: 0, startedAt: 0, updatedAt: 0)
+        // This row's own silence is what the progress line admits.
+        #expect(!job.isLive(nowMs: window), "Exactly at the window is still a report")
+        #expect(!job.isLive(nowMs: window + 1))
+        #expect(job.isStale(nowMs: window + 1))
+        #expect(job.isLiveForSection(nowMs: window + 1) == false)
+
+        // A sibling job still reports: the session is busy even though the
+        // projected primary row stopped.
+        job.latestRunningHeartbeatAt = window
+        #expect(job.isLive(nowMs: window + 1) == false, "this row stopped reporting")
+        #expect(job.isStale(nowMs: window + 1), "the row's own line says so")
+        #expect(job.isLiveForSection(nowMs: window + 1), "a sibling is still reporting")
+        #expect(!job.isStaleForSection(nowMs: window + 1))
+        #expect(job.sectionHeartbeatAt == window)
+
+        // No projection field: fall back to this row's heartbeat.
+        job.latestRunningHeartbeatAt = nil
+        #expect(!job.isLiveForSection(nowMs: window + 1))
+        #expect(job.isStaleForSection(nowMs: window + 1))
+
+        // Only running work is live, however fresh the heartbeat.
+        job.status = .completed
+        job.latestRunningHeartbeatAt = window
+        #expect(!job.isLive(nowMs: window))
+        #expect(!job.isLiveForSection(nowMs: window))
+    }
+
+    @Test func listProjectionDecodesTheNewestRunningHeartbeat() throws {
+        let row = """
+            {"id":"s1","active":false,"thinking":false,"activeAt":0,"updatedAt":0,"metadataVersion":0,\
+            "agentStateVersion":0,"todosUpdatedAt":0,"pendingRequestsCount":0,"pendingRequestKinds":[],\
+            "pendingRequests":[],"backgroundTaskCount":0,"futureScheduledMessageCount":0,\
+            "attachedJob":{"key":"import","label":"Import","status":"running","heartbeatAt":1000,\
+            "latestRunningHeartbeatAt":4000,"startedAt":1000,"updatedAt":4000},"attachedJobUpdatedAt":7}
+            """
+        let decoded = try JSONDecoder().decode(SessionSummary.self, from: Data(row.utf8))
+        #expect(decoded.attachedJob?.heartbeatAt == 1000)
+        #expect(decoded.attachedJob?.latestRunningHeartbeatAt == 4000)
+        #expect(decoded.attachedJob?.isLiveForSection(nowMs: 4000) == true)
+
+        // An older hub sends no projection field at all: decode stays lean.
+        let legacy = row.replacingOccurrences(of: "\"latestRunningHeartbeatAt\":4000,", with: "")
+        let old = try JSONDecoder().decode(SessionSummary.self, from: Data(legacy.utf8))
+        #expect(old.attachedJob?.latestRunningHeartbeatAt == nil)
+        #expect(old.attachedJob?.heartbeatAt == 1000)
+    }
+
     @Test func rowHelpersMatchTheWebLabels() {
         var job = AttachedJob(key: "k", label: "Import", done: 12, total: 30, heartbeatAt: 0, startedAt: 0, updatedAt: 0)
         #expect(job.percent == 40)

@@ -731,3 +731,276 @@ describe('DELETE /sessions/:id/jobs/:key and the meters it must not erase', () =
         }
     })
 })
+
+/**
+ * Writing to a meter is not the same act as erasing one, but it is the same
+ * question: is this row work in progress? `PATCH`/`PUT` had no liveness guard at
+ * all, so `hapi job update --status failed` could end a row whose supervisor was
+ * still reporting — the terminal status fired `wake_on_terminal` (the hub
+ * resumes the session and posts a prompt *into* the running work) and the next
+ * heartbeat wrote the row back, or the two raced (2026-12-11 audit, I-B).
+ *
+ * The guard has to let the supervisor through, or the meter could never end: its
+ * terminal write is `{status, expectedRunId}` and the generation is the proof
+ * that the caller is the run that owns the row. These run against the real
+ * engine and store, because the question is which rows the hub actually writes.
+ */
+describe('PATCH/PUT /sessions/:id/jobs/:key and the meters it must not end', () => {
+    const SESSION_ID = '44444444-4444-4444-8444-444444444444'
+    const USER_ID = 7
+
+    let open: Array<{ engine: SyncEngine; store: Store }> = []
+
+    afterEach(() => {
+        for (const { engine, store } of open) {
+            engine.stop()
+            store.close()
+        }
+        open = []
+    })
+
+    function setup(): { store: Store; app: Hono<WebAppEnv>; audit: string[]; restore: () => void } {
+        const store = new Store(':memory:')
+        const engine = new SyncEngine(store, {} as never, new RpcRegistry(), { broadcast() {} } as never)
+        const cache = (engine as unknown as { sessionCache: SessionCache }).sessionCache
+        cache.getOrCreateSession(
+            'watch', { path: '/music', host: 'local', flavor: 'codex' }, null, 'default', undefined, undefined, undefined, SESSION_ID
+        )
+        open.push({ engine, store })
+
+        const app = new Hono<WebAppEnv>()
+        app.use('*', async (c, next) => {
+            c.set('userId', USER_ID)
+            c.set('namespace', 'default')
+            await next()
+        })
+        app.route('/api', createSessionsRoutes(() => engine))
+
+        const audit: string[] = []
+        const info = spyOn(console, 'info').mockImplementation((line: unknown) => { audit.push(String(line)) })
+        return { store, app, audit, restore: () => info.mockRestore() }
+    }
+
+    /** A row whose supervisor reported just now: work in progress by the predicate. */
+    function liveRow(
+        store: Store,
+        key = 'beets',
+        body: Partial<AttachedJobUpsert> = {}
+    ): void {
+        const stored = store.sessionJobs.upsert(SESSION_ID, key, {
+            label: 'beets import',
+            status: 'running',
+            remaining: 12,
+            ...body
+        })
+        // The fixture has to be a row the guard will treat as live, or every test
+        // below would pass for the wrong reason.
+        if (stored.outcome !== 'upserted') throw new Error('the fixture row was not written')
+        if (store.sessionJobs.getPrimaryLiveRunning(SESSION_ID)?.key !== key) {
+            throw new Error('the fixture row is not live')
+        }
+    }
+
+    function patch(app: Hono<WebAppEnv>, key: string, body: object, query = '') {
+        return app.request(`http://localhost/api/sessions/${SESSION_ID}/jobs/${key}${query}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        })
+    }
+
+    function put(app: Hono<WebAppEnv>, key: string, body: object, query = '') {
+        return app.request(`http://localhost/api/sessions/${SESSION_ID}/jobs/${key}${query}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+        })
+    }
+
+    it('refuses to mark a live meter failed, keeps the row, and says who tried', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            liveRow(store, 'beets', { wakeOnTerminal: true, wakePrompt: 'continue' })
+
+            const res = await patch(app, 'beets', { status: 'failed', detail: 'looks done' })
+
+            expect(res.status).toBe(409)
+            const body = await res.json() as {
+                code: string
+                error: string
+                job: AttachedJob
+                canClearStale: boolean
+            }
+            // The shape the DELETE route answers with, so one client reader covers both.
+            expect(body.code).toBe('attached_job_running')
+            expect(body.canClearStale).toBe(false)
+            expect(body.job.key).toBe('beets')
+            expect(body.error).toMatch(/still running/i)
+
+            const kept = store.sessionJobs.get(SESSION_ID, 'beets')
+            // Nothing about the row moved: not the status, not the detail.
+            expect(kept?.status).toBe('running')
+            expect(kept?.detail).toBeUndefined()
+            expect(store.sessionJobs.getPrimaryLiveRunning(SESSION_ID)?.key).toBe('beets')
+            // And nothing was queued to wake the session into the running work.
+            expect(store.sessionJobs.listPendingTerminalWakes()).toEqual([])
+
+            const refused = audit.filter((line) => line.startsWith('[session-job-audit] refused-live-write'))
+            expect(refused).toHaveLength(1)
+            expect(refused[0]).toContain(`user=${USER_ID}`)
+            expect(refused[0]).toContain('via=update')
+            expect(refused[0]).toContain(`session=${SESSION_ID}`)
+            expect(refused[0]).toContain('job=beets')
+            expect(refused[0]).toContain('status=running')
+            expect(refused[0]).toContain('state=live')
+            // It named no generation and no confirmation — the line says so by omission.
+            expect(refused[0]).not.toContain('confirmed=')
+        } finally {
+            restore()
+        }
+    })
+
+    it('lets the supervisor end its own run: the generation is the proof', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            liveRow(store, 'beets', { runId: 'run-a' })
+            // Exactly what `hapi job run` sends after the child exits.
+            const res = await patch(app, 'beets', { status: 'completed', expectedRunId: 'run-a' })
+
+            expect(res.status).toBe(200)
+            expect((await res.json() as { job: AttachedJob }).job.status).toBe('completed')
+            expect(store.sessionJobs.get(SESSION_ID, 'beets')?.status).toBe('completed')
+            // The write that ends a meter is not a refusal, so it writes no refusal line.
+            expect(audit.filter((line) => line.startsWith('[session-job-audit]'))).toEqual([])
+        } finally {
+            restore()
+        }
+    })
+
+    it('lets a heartbeat through untouched: that is what the supervisor does every 5 minutes', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            liveRow(store, 'beets', { runId: 'run-a' })
+            const before = store.sessionJobs.get(SESSION_ID, 'beets')!
+
+            // No status, no generation: progress only.
+            const res = await patch(app, 'beets', { remaining: 3 })
+
+            expect(res.status).toBe(200)
+            const after = store.sessionJobs.get(SESSION_ID, 'beets')!
+            expect(after.status).toBe('running')
+            expect(after.remaining).toBe(3)
+            expect(after.heartbeatAt).toBeGreaterThanOrEqual(before.heartbeatAt)
+            expect(audit.filter((line) => line.startsWith('[session-job-audit]'))).toEqual([])
+        } finally {
+            restore()
+        }
+    })
+
+    it('writes over the live row when the caller names the act, and leaves no refusal behind', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            liveRow(store, 'beets', { runId: 'run-a' })
+
+            const res = await patch(app, 'beets', { status: 'failed' }, '?confirm=live')
+
+            expect(res.status).toBe(200)
+            expect(store.sessionJobs.get(SESSION_ID, 'beets')?.status).toBe('failed')
+            expect(audit.filter((line) => line.startsWith('[session-job-audit]'))).toEqual([])
+        } finally {
+            restore()
+        }
+    })
+
+    it('still lets a zombie meter be marked failed: a row that stopped reporting is a record', async () => {
+        const { app, store, restore } = setup()
+        try {
+            // Written when its supervisor reported, never again (a container restart).
+            store.sessionJobs.upsert(
+                SESSION_ID,
+                'r11s',
+                { label: 'R11s VM', status: 'running', runId: 'run-zombie' },
+                Date.now() - ATTACHED_JOB_STALE_MS - 60_000
+            )
+
+            const res = await patch(app, 'r11s', { status: 'failed' })
+
+            expect(res.status).toBe(200)
+            expect(store.sessionJobs.get(SESSION_ID, 'r11s')?.status).toBe('failed')
+        } finally {
+            restore()
+        }
+    })
+
+    it('keeps a newer generation the answer it already had: 409 run_mismatch, not a live refusal', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            liveRow(store, 'beets', { runId: 'run-new' })
+
+            // A supervisor from before a key reuse: it may not touch this row, and the
+            // CLI must not read that as "the meter is alive, stop trying".
+            const res = await patch(app, 'beets', { status: 'completed', expectedRunId: 'run-old' })
+
+            expect(res.status).toBe(409)
+            expect(await res.json()).toEqual({
+                error: 'Job run mismatch: expectedRunId does not match the current run (key was reused).'
+            })
+            expect(store.sessionJobs.get(SESSION_ID, 'beets')?.status).toBe('running')
+            // A generation that already moved is not a refusal worth logging.
+            expect(audit.filter((line) => line.startsWith('[session-job-audit]'))).toEqual([])
+        } finally {
+            restore()
+        }
+    })
+
+    it('guards the PUT too: `job set --status failed` cannot end a live meter', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            liveRow(store, 'beets', { runId: 'run-a' })
+
+            const res = await put(app, 'beets', { label: 'beets import', status: 'failed' })
+
+            expect(res.status).toBe(409)
+            const body = await res.json() as { code: string; job: AttachedJob; canClearStale: boolean }
+            expect(body.code).toBe('attached_job_running')
+            expect(body.job.key).toBe('beets')
+            expect(body.canClearStale).toBe(false)
+            expect(store.sessionJobs.get(SESSION_ID, 'beets')?.status).toBe('running')
+
+            const refused = audit.filter((line) => line.startsWith('[session-job-audit] refused-live-write'))
+            expect(refused).toHaveLength(1)
+            expect(refused[0]).toContain('via=set')
+        } finally {
+            restore()
+        }
+    })
+
+    it('lets a new run take the key over: `job run` starts a generation, it does not end one', async () => {
+        const { app, store, audit, restore } = setup()
+        try {
+            liveRow(store, 'beets', { runId: 'run-old' })
+
+            const res = await put(app, 'beets', {
+                label: 'beets import',
+                status: 'running',
+                runId: 'run-fresh'
+            })
+
+            expect(res.status).toBe(200)
+            expect(store.sessionJobs.get(SESSION_ID, 'beets')?.runId).toBe('run-fresh')
+            expect(audit.filter((line) => line.startsWith('[session-job-audit]'))).toEqual([])
+        } finally {
+            restore()
+        }
+    })
+
+    it('creates a terminal meter without a word: there is no live row to protect', async () => {
+        const { app, store, restore } = setup()
+        try {
+            expect((await put(app, 'once', { label: 'one-shot', status: 'completed' })).status).toBe(200)
+            expect(store.sessionJobs.get(SESSION_ID, 'once')?.status).toBe('completed')
+        } finally {
+            restore()
+        }
+    })
+})

@@ -14,7 +14,8 @@ import SwiftUI
 /// - rows follow the persisted order (Active first and the sort key, within
 ///   the pin tiers), except while searching;
 /// - per row: a two-line-tall flavor icon whose presence badge gives every
-///   state its own mark (working / background / waiting / stopped); title with trailing
+///   state its own mark (working / background / waiting / stopped, plus a still
+///   amber mark for a job nobody has heard from in 15 minutes); title with trailing
 ///   relative `updatedAt` (unread: semibold title + accent time, no dot so
 ///   the badge stays the only dot); a quiet second line has project left and an attention symbol right
 ///   (a running attached job takes the project's place). No preview, todo progress,
@@ -427,6 +428,22 @@ private struct ListIdentity: Hashable {
     let order: SessionListOrder
 }
 
+// MARK: - Clock / palette
+
+/// Hub-clock milliseconds for a `TimelineView` tick. The job predicates
+/// (`AttachedJob.isStale` / `isLiveForSection`) take `nowMs` so tests pin the
+/// clock instead of racing it; views only read it here.
+private func epochMilliseconds(_ date: Date) -> Int {
+    Int(date.timeIntervalSince1970 * 1000)
+}
+
+/// Amber for attention marks and for a meter that stopped reporting. Darker in
+/// light mode: thin strokes stay visible on white without a filled symbol,
+/// background badge or animation competing with the session title.
+private func warningAmber(_ theme: HapiTheme) -> Color {
+    theme.isDark ? theme.warning : Color(hex: 0x9A6700)
+}
+
 struct SessionRowView: View {
     @Environment(\.hapiTheme) private var theme
     @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 30
@@ -452,13 +469,19 @@ struct SessionRowView: View {
     }
 
     /// The agent owns the leading column; its presence badge carries the
-    /// session state instead of dimming disconnected rows.
+    /// session state instead of dimming disconnected rows. Presence includes
+    /// liveness (a job's mark turns amber and still once its heartbeat stops),
+    /// so it re-reads the clock per minute like the row's age label — a row
+    /// left on screen must not keep pulsing after the meter went quiet.
     private var agentIcon: some View {
         AgentFlavorIconView(flavor: row.flavor, size: iconSize * 0.8)
             .frame(width: iconSize, height: iconSize)
             .overlay(alignment: .bottomTrailing) {
-                SessionPresenceBadge(presence: row.presence, size: iconSize * 0.3)
-                    .offset(x: 2, y: 2)
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    SessionPresenceBadge(presence: row.presence(nowMs: epochMilliseconds(context.date)),
+                                         size: iconSize * 0.3)
+                }
+                .offset(x: 2, y: 2)
             }
     }
 
@@ -517,7 +540,7 @@ struct SessionRowView: View {
     // Darker amber keeps thin strokes visible on white without a filled
     // symbol, background badge or animation competing with the session title.
     private var attentionColor: Color {
-        theme.isDark ? theme.warning : Color(hex: 0x9A6700)
+        warningAmber(theme)
     }
 
     /// Keep the exact request count available to VoiceOver without adding
@@ -535,6 +558,12 @@ struct SessionRowView: View {
 /// job line, without the bar): label, then remaining or percent, then
 /// elapsed wall time — never an ETA. After 15 minutes without a heartbeat it
 /// turns amber and says so instead of passing frozen progress off as live.
+///
+/// The amber is this row's *own* silence (`isStale`, web
+/// `isAttachedJobStale`), not the session's: the row that stopped reporting
+/// says so even when a sibling job in the same projection still beats — the
+/// liveness question reads the newest running heartbeat
+/// (`isLiveForSection`) and is answered on the presence badge instead.
 struct AttachedJobLine: View {
     @Environment(\.hapiTheme) private var theme
     let job: AttachedJob
@@ -542,7 +571,7 @@ struct AttachedJobLine: View {
     var body: some View {
         // Minute ticks: elapsed and stale age are minute-granular.
         TimelineView(.periodic(from: .now, by: 60)) { context in
-            let nowMs = Int(context.date.timeIntervalSince1970 * 1000)
+            let nowMs = epochMilliseconds(context.date)
             let stale = job.isStale(nowMs: nowMs)
             Text(verbatim: Self.text(job, nowMs: nowMs))
                 .lineLimit(1)
@@ -551,7 +580,7 @@ struct AttachedJobLine: View {
     }
 
     private var staleColor: Color {
-        theme.isDark ? theme.warning : Color(hex: 0x9A6700)
+        warningAmber(theme)
     }
 
     static func text(_ job: AttachedJob, nowMs: Int) -> String {
@@ -576,8 +605,9 @@ struct AttachedJobLine: View {
 /// Web presence badge (#2296) at native size: shape carries the state and
 /// colour keeps its old meaning. Solid green = working, solid blue =
 /// background tasks only (both pulse), green ring = connected and waiting,
-/// power mark = stopped or archived. The background-coloured halo separates
-/// it from the agent icon.
+/// amber solid = a running job that stopped reporting (still), power mark =
+/// stopped or archived. The background-coloured halo separates it from the
+/// agent icon.
 struct SessionPresenceBadge: View {
     @Environment(\.hapiTheme) private var theme
     let presence: SessionPresence
@@ -608,6 +638,13 @@ struct SessionPresenceBadge: View {
         case .waiting:
             Circle()
                 .strokeBorder(theme.success, lineWidth: max(1.5, size * 0.2))
+        case .stalled:
+            // Still amber: a `running` meter nobody has heard from in 15
+            // minutes is a record, not work, so it must not wear the working
+            // pulse (web: the job dot breathes only while the job is live).
+            Image(systemName: "circle.fill")
+                .resizable()
+                .foregroundStyle(warningAmber(theme))
         case .stopped:
             // Drawn heavier than the other symbols: it renders at ~9pt.
             Image(systemName: "power")

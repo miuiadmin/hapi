@@ -64,6 +64,23 @@ export function formatSessionJobLiveHint(jobKey: string): string {
     ].join(' ')
 }
 
+/**
+ * What a live refusal on a *write* means for the operator (`hapi job update`,
+ * `hapi job set`, exit 7): the hub keeps the row of work in progress from being
+ * ended by a caller that does not own the run. A terminal status here is not a
+ * harmless label — it fires the job's `--wake-on-terminal` (the hub resumes the
+ * session and posts a prompt into the running work) and is then contradicted by
+ * the supervisor's next heartbeat.
+ */
+export function formatSessionJobLiveWriteHint(jobKey: string, action: 'update' | 'set'): string {
+    return [
+        `job '${jobKey}' is still reporting — the hub refuses to change a live meter`,
+        '(its supervisor is writing the same row: a status written here would fire the job wake'
+        + ' into running work, and the next heartbeat would write over it).',
+        `Stop the job first, or re-run \`hapi job ${action}\` with --force to write it anyway.`
+    ].join(' ')
+}
+
 export function formatSessionJobNotFoundHint(action: 'update' | 'clear'): string {
     return [
         `job not found on this session (${action} requires an existing meter).`,
@@ -365,13 +382,23 @@ export async function listSessionJobs(
     )
 }
 
+/**
+ * `PUT /sessions/:id/jobs/:key` — create a meter, or write over one.
+ *
+ * The upsert is guarded by the same liveness rule as the `PATCH` (`hub/src/store/sessionJobs.ts`):
+ * a *terminal* status written over a row that is still reporting is refused with
+ * `409 attached_job_running` unless the caller names the run generation (a
+ * supervisor's own `runId`) or confirms the act ([confirmLive] →
+ * `?confirm=live`, i.e. `hapi job set --force`). Creating a row, keeping it
+ * `running`, and a new generation taking the key over are all unaffected.
+ */
 export async function setSessionJob(
-    options: SessionJobClientOptions & { jobKey: string; body: AttachedJobUpsert }
+    options: SessionJobClientOptions & { jobKey: string; body: AttachedJobUpsert; confirmLive?: boolean }
 ): Promise<{ sessionId: string; job: AttachedJob }> {
     return withAuthedRequest(
         options,
         ({ apiUrl, jwt, sessionId, http }) => http.put(
-            `${apiUrl}/api/sessions/${sessionId}/jobs/${encodeURIComponent(options.jobKey)}`,
+            `${apiUrl}/api/sessions/${sessionId}/jobs/${encodeURIComponent(options.jobKey)}${liveConfirmation(options.confirmLive)}`,
             options.body,
             {
                 headers: authHeaders(jwt),
@@ -383,6 +410,9 @@ export async function setSessionJob(
             if (response.status === 404) {
                 throw new SessionJobError('not_found', 'session or job not found')
             }
+            if (isLiveAttachedJobRefusal(response.status, response.data)) {
+                throw liveWriteRefusal(options.jobKey, response)
+            }
             const data = response.data as { job?: AttachedJob; error?: string } | undefined
             if (response.status < 200 || response.status >= 300 || !data?.job) {
                 throw httpStatusError('set job', response, data?.error)
@@ -392,13 +422,23 @@ export async function setSessionJob(
     )
 }
 
+/**
+ * `PATCH /sessions/:id/jobs/:key` — heartbeat, progress, terminal status.
+ *
+ * A live meter (a heartbeat inside 15m) answers `409 attached_job_running` to a
+ * *status* write, because its supervisor is still writing the same row; the
+ * supervisor itself passes by naming its generation (`expectedRunId`), and the
+ * operator passes with `--force` ([confirmLive] → `?confirm=live`). Anything
+ * else about 409 is the generation fence (`run_mismatch`) — the two must not be
+ * reported as one thing, or a script takes the wrong branch.
+ */
 export async function updateSessionJob(
-    options: SessionJobClientOptions & { jobKey: string; body: AttachedJobPatch }
+    options: SessionJobClientOptions & { jobKey: string; body: AttachedJobPatch; confirmLive?: boolean }
 ): Promise<{ sessionId: string; job: AttachedJob }> {
     return withAuthedRequest(
         options,
         ({ apiUrl, jwt, sessionId, http }) => http.patch(
-            `${apiUrl}/api/sessions/${sessionId}/jobs/${encodeURIComponent(options.jobKey)}`,
+            `${apiUrl}/api/sessions/${sessionId}/jobs/${encodeURIComponent(options.jobKey)}${liveConfirmation(options.confirmLive)}`,
             options.body,
             {
                 headers: authHeaders(jwt),
@@ -409,6 +449,9 @@ export async function updateSessionJob(
         (response, sessionId) => {
             if (response.status === 404) {
                 throw new SessionJobError('not_found', 'job not found')
+            }
+            if (isLiveAttachedJobRefusal(response.status, response.data)) {
+                throw liveWriteRefusal(options.jobKey, response)
             }
             if (response.status === 409) {
                 const data = response.data as { error?: string } | undefined
@@ -445,6 +488,21 @@ function isLiveAttachedJobRefusal(status: number, data: unknown): boolean {
     const body = (data ?? {}) as { code?: string; error?: string }
     if (typeof body.code === 'string' && LIVE_ATTACHED_JOB_CODES.has(body.code)) return true
     return typeof body.error === 'string' && LIVE_ATTACHED_JOB_PHRASE.test(body.error)
+}
+
+/** `?confirm=live`, and only when the operator said so (`--force`). */
+function liveConfirmation(confirmLive: boolean | undefined): string {
+    return confirmLive === true ? '?confirm=live' : ''
+}
+
+/** The hub's 409 for a live meter on a write, carried as its own error code (exit 7). */
+function liveWriteRefusal(jobKey: string, response: AuthedResponse): SessionJobError {
+    const detail = (response.data as { error?: string } | undefined)?.error
+    return new SessionJobError(
+        'attached_job_live',
+        detail ?? `job ${jobKey} is still running; the hub refuses to change a live meter`,
+        response.status
+    )
 }
 
 /**

@@ -164,6 +164,31 @@ describe('sessionJobMcp', () => {
         expect(result.text).toMatch(/hapi job clear <session> beets/)
     })
 
+    it('says a live meter is the hub refusing a status write, and names the operator\'s force', async () => {
+        // The same 409 the clear path reads, arriving on update: the row is work in
+        // progress, so a status set here would be overwritten by the supervisor (and
+        // could fire the job wake into it). MCP has no force; the operator does.
+        const { updateSessionJob, SessionJobError } = await import('./sessionJob')
+        vi.mocked(updateSessionJob).mockRejectedValueOnce(
+            new SessionJobError('attached_job_live', 'Cannot change the status of an attached job that is still running.', 409)
+        )
+        const result = await handleSessionJobTool(
+            { action: 'update', jobKey: 'beets', status: 'failed' },
+            'sid-1'
+        )
+        expect(result.isError).toBe(true)
+        expect(result.text).toMatch(/meter is live/)
+        expect(result.text).toMatch(/still reporting/)
+        expect(result.text).toMatch(/hapi job update --force/)
+        // It must not send the agent to `job clear`: nothing is being erased.
+        expect(result.text).not.toMatch(/hapi job clear/)
+    })
+
+    it('tells an agent a live job cannot be given a terminal status', () => {
+        expect(SESSION_JOB_TOOL_DESCRIPTION).toMatch(/attached_job_running/)
+        expect(SESSION_JOB_TOOL_DESCRIPTION).toMatch(/Update progress only/)
+    })
+
     it('steers when not_found loses instanceof across MCP bundle boundaries', async () => {
         const { updateSessionJob } = await import('./sessionJob')
         vi.mocked(updateSessionJob).mockRejectedValueOnce(

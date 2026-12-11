@@ -10,7 +10,8 @@
 #   page               the page served with it carries the one status column (and the toasts inside it)
 #   plan-dry-run       the batch plan is answerable, its counts add up, and it says what it would do
 #   dry-run-starts     a dry run starts nothing — the run of the moment is the one it was before
-#   session-jobs       one session's job meters answer in the shape the page reads (only with --session)
+#   session-jobs       one session's job meters answer in the shape the page reads — `jobs` a list,
+#                      and `primaryState` one of live|stale|none (only with --session)
 #   restart-session    one session can actually be restarted, and comes back (only with --restart-session)
 #
 # Read-only, except for the one step that was asked for: `POST /sessions/:id/restart` for the session named with
@@ -367,7 +368,7 @@ step_plan_dry_run() {
 }
 
 step_session_jobs() {
-    local body="$WORK/jobs.json" code count running
+    local body="$WORK/jobs.json" code count running state
     if [ -z "$SESSION" ]; then
         skip "session-jobs" "no --session"
         return
@@ -385,9 +386,33 @@ step_session_jobs() {
         fail "session-jobs" "the answer carries no jobs list: $(why "$code" "$body")"
         return
     fi
+    # `primaryState` is the field that answers the question the page asks: is this
+    # session busy, or is `primary` a record whose supervisor stopped reporting? A
+    # hub that carries `jobs` and not this one leaves every client computing
+    # liveness itself — which is how the same meter read as work on one client and
+    # as a leftover on another. Absent or out of vocabulary is a FAIL, not a skip.
+    state="$(json_eval "$body" 'd.get("primaryState", "<missing>")' 2>/dev/null)"
+    case "$state" in
+        live | stale | none) ;;
+        "<missing>" | "")
+            fail "session-jobs" "the answer carries no primaryState (jobs + primary only) — this hub cannot say whether the meter is live work or a leftover: $(why "$code" "$body")"
+            return
+            ;;
+        *)
+            fail "session-jobs" "primaryState is '${state}', not one of live|stale|none: $(why "$code" "$body")"
+            return
+            ;;
+    esac
+    # The two must agree: `none` is "no running row at all", so a row in `primary`
+    # beside it is a body that contradicts itself.
+    if [ "$state" = "none" ] \
+        && [ "$(json_eval "$body" 'd.get("primary") is None' 2>/dev/null)" != "true" ]; then
+        fail "session-jobs" "primaryState is 'none' but primary names a row: $(why "$code" "$body")"
+        return
+    fi
     count="$(json_eval "$body" 'len(d["jobs"])' 2>/dev/null)"
     running="$(json_eval "$body" 'sum(1 for j in d["jobs"] if j.get("status") == "running")' 2>/dev/null)"
-    pass "session-jobs" "$count meter(s), ${running:-0} running"
+    pass "session-jobs" "$count meter(s), ${running:-0} running, primaryState=$state"
 }
 
 step_restart_session() {
