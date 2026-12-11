@@ -84,7 +84,13 @@ class SessionBotHomeChatUiTest {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
     private val calls = CopyOnWriteArrayList<String>()
     private val deleteConfirmations = CopyOnWriteArrayList<Boolean>()
-    private val runningJob = AttachedJob(key = "import", label = "Nightly import", heartbeatAt = 1, startedAt = 1, updatedAt = 1)
+    /**
+     * A job whose supervisor still reports: the copy warns about this one (the hub refuses the
+     * delete for a live meter, 2026-12-11 audit). A `running` row past the stale window is a
+     * leftover the hub cascades over, so it earns no warning — see [staleJob].
+     */
+    private val runningJob = AttachedJob(key = "import", label = "Nightly import", heartbeatAt = System.currentTimeMillis(), startedAt = System.currentTimeMillis() - 60_000, updatedAt = System.currentTimeMillis())
+    private val staleJob = AttachedJob(key = "import", label = "Nightly import", heartbeatAt = 1, startedAt = 1, updatedAt = 1)
     private val backCount = AtomicInteger()
     private val toasts = HapiToastHostState(HapiToastTimer { _, _ -> {} })
     private val failures = SessionActionFailures()
@@ -184,6 +190,21 @@ class SessionBotHomeChatUiTest {
         waitForDialogToClose()
         assertEquals(listOf(false, true), deleteConfirmations.toList())
         assertEquals(listOf("delete:$SESSION_ID", "delete:$SESSION_ID", "archive-bot:$BOT_ID"), calls.toList())
+    }
+
+    @Test
+    fun `list delete keeps the plain copy for a job that stopped reporting`() {
+        // 2026-12-11 audit: a `running` row past the stale window blocks nothing on the hub, so the
+        // prompt must not promise a refusal that will not come — and the record is still clearable.
+        mount(active = false, attachedJob = staleJob)
+        openListMenu()
+        button(R.string.sessions_action_delete).performClick()
+        jobWarning().assertDoesNotExist()
+        warning(R.string.sessions_bot_home_delete_warning).assertIsDisplayed()
+        button(R.string.sessions_action_delete).performClick()
+        waitForDialogToClose()
+        assertEquals(listOf(true), deleteConfirmations.toList(), "a running row asks the store to clear what it may")
+        assertEquals(listOf("delete:$SESSION_ID", "archive-bot:$BOT_ID"), calls.toList())
     }
 
     @Test

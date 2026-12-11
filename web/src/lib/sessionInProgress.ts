@@ -1,7 +1,13 @@
 import type { SessionSummary } from '@hapi/protocol'
 
-import { isAttachedJobStale } from './attachedJob'
+import { isAttachedJobLive } from './attachedJob'
 
+/**
+ * A running *row* exists, for display: the meter chip and the list lenses keep
+ * it visible even after its supervisor stopped reporting. This is not the
+ * "busy" answer — that is `isAttachedJobLive`, the one predicate the hub and
+ * the delete confirmations share.
+ */
 export function hasRunningAttachedJob(session: SessionSummary): boolean {
     return session.attachedJob?.status === 'running'
 }
@@ -12,9 +18,9 @@ export function hasUnarchivedJob(session: SessionSummary): boolean {
     return session.metadata?.lifecycleState !== 'archived' && hasRunningAttachedJob(session)
 }
 
+/** Work in progress: a running job whose supervisor is still reporting. */
 export function hasInProgressJobSession(session: SessionSummary, now = Date.now()): boolean {
-    const job = session.attachedJob
-    return hasUnarchivedJob(session) && !!job && !isAttachedJobStale({ heartbeatAt: job.latestRunningHeartbeatAt ?? job.heartbeatAt }, now)
+    return hasUnarchivedJob(session) && isAttachedJobLive(session.attachedJob, now)
 }
 
 /**

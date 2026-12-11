@@ -5,6 +5,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import app.hapi.companion.R
 import app.hapi.data.api.ApiError
+import app.hapi.data.api.isLiveAttachedJobRefusal
 import app.hapi.protocol.wire.objOrNull
 import app.hapi.protocol.wire.stringOrNull
 import java.io.IOException
@@ -93,9 +94,11 @@ fun configChangeRefusal(error: Exception): DialogRefusal =
     modelUnavailableRefusal(error) ?: dialogRefusal(error)
 
 /**
- * Of a delete the hub refused (`DELETE /sessions/:id`): distinguishes the
- * hub's two 409 conflicts — `attached_job_running` (with optional `job.label`)
- * vs `session_active` — before falling back to [dialogRefusal].
+ * Of a delete the hub refused (`DELETE /sessions/:id`, or the erase of a job
+ * record on the way to it): distinguishes the hub's two 409 conflicts —
+ * a live attached job (`attached_job_running` / `attached_job_live`, with
+ * optional `job.label`) vs `session_active` — before falling back to
+ * [dialogRefusal].
  */
 fun deleteRefusal(error: Exception): DialogRefusal {
     if (error is IOException) return DialogRefusal.HubUnreachable
@@ -107,7 +110,7 @@ fun deleteRefusal(error: Exception): DialogRefusal {
                 null
             }
         }
-        if (error.code == "attached_job_running") {
+        if (isLiveAttachedJobRefusal(error)) {
             val label = parsed?.get("job")?.objOrNull?.get("label").stringOrNull?.trim()?.takeIf { it.isNotEmpty() }
             return if (label != null) DialogRefusal.LiveJob(label) else DialogRefusal.AttachedJobConflict
         }

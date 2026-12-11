@@ -95,6 +95,21 @@ class SessionBucketsTest {
         assertFalse(SessionBuckets.isPinnedInProgressSession(summary("archived", job = job(1), lifecycleState = "archived"), now))
     }
 
+    @Test
+    fun `hasLiveAttachedJob splits the job the hub refuses over from the leftover it passes on`() {
+        // The delete prompt warns with this one (2026-12-11 audit): only a job that is still
+        // reporting keeps the session on the hub, so only that one earns the copy — and the
+        // clearing the confirm may ask for is a separate question (`hasRunningAttachedJob`).
+        assertTrue(SessionBuckets.hasLiveAttachedJob(summary("live", job = job(1)), now))
+        assertTrue(SessionBuckets.hasLiveAttachedJob(summary("edge", job = job(15)), now), "15 minutes is still live")
+        assertFalse(SessionBuckets.hasLiveAttachedJob(summary("stale", job = job(16)), now), "a zombie row blocks nothing")
+        assertFalse(SessionBuckets.hasLiveAttachedJob(summary("done", job = job(1).copy(status = "completed")), now))
+        assertFalse(SessionBuckets.hasLiveAttachedJob(summary("none"), now))
+        // The leftover still counts as a running job: the store may erase its record.
+        assertTrue(SessionBuckets.hasRunningAttachedJob(summary("stale", job = job(16))))
+        assertFalse(SessionBuckets.hasRunningAttachedJob(summary("done", job = job(1).copy(status = "completed"))))
+    }
+
     // --------------------------------------------------------- splitting --
 
     @Test

@@ -19,6 +19,24 @@ describe('hapi job --help', () => {
             log.mockRestore()
         }
     })
+
+    it('documents the live-meter refusal, --force, and every exit code it can return', async () => {
+        const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+        try {
+            await jobCommand.run({ args: ['job', '--help'], subcommand: 'job', commandArgs: ['--help'] })
+            const help = log.mock.calls.flat().join(' ').replace(/\s+/g, ' ')
+            // Exit 7 is new: a live meter is a refusal, not a run mismatch — and the only way
+            // past it is the explicit --force, which the usage line must show too.
+            expect(help).toContain('attached_job_live')
+            expect(help).toContain('job clear <session> <job-key> [--expected-run-id UUID] [--force]')
+            expect(help).toContain('confirm=live')
+            for (const code of ['2 bad arguments', '3 auth', '4 no such job', '5 ambiguous', '6 run_mismatch']) {
+                expect(help).toContain(code)
+            }
+        } finally {
+            log.mockRestore()
+        }
+    })
 })
 
 describe('parseJobArgs', () => {
@@ -319,6 +337,22 @@ describe('parseJobArgs', () => {
         expect(parsed.total).toBe(10)
     })
 
+    it('parses --force on clear only, and never on another action', () => {
+        // The live guard lifts only when the operator says so: `--force` is the CLI's word
+        // for the hub's `confirm=live`, and it belongs to `job clear` alone.
+        expect(parseJobArgs(['clear', 'sid', 'beets', '--force']).force).toBe(true)
+        expect(parseJobArgs(['clear', 'sid', 'beets']).force).toBeUndefined()
+        expect(() => parseJobArgs(['clear', 'sid', 'beets', '--force', '--force'])).not.toThrow()
+        for (const args of [
+            ['set', 'sid', 'beets', '--label', 'x', '--progress', 'unknown', '--force'],
+            ['update', 'sid', 'beets', '--force'],
+            ['list', 'sid', '--force'],
+            ['run', 'sid', 'beets', '--label', 'x', '--progress', 'unknown', '--force', '--', 'sleep', '5']
+        ]) {
+            expect(() => parseJobArgs(args)).toThrow(/--force is only valid with job clear/)
+        }
+    })
+
     it('parses --run-id on set and --expected-run-id on update/clear', () => {
         const setParsed = parseJobArgs([
             'set',
@@ -407,6 +441,10 @@ describe('exitCodeForSessionJobError', () => {
         expect(exitCodeForSessionJobError(new SessionJobError('auth_failed', 'x'))).toBe(3)
         expect(exitCodeForSessionJobError(new SessionJobError('not_found', 'x'))).toBe(4)
         expect(exitCodeForSessionJobError(new SessionJobError('ambiguous', 'x'))).toBe(5)
+        expect(exitCodeForSessionJobError(new SessionJobError('run_mismatch', 'x'))).toBe(6)
+        // A live meter: distinct from run_mismatch so a script can tell "stop the job" from
+        // "another generation owns this key".
+        expect(exitCodeForSessionJobError(new SessionJobError('attached_job_live', 'x'))).toBe(7)
         expect(exitCodeForSessionJobError(new SessionJobError('request_failed', 'x'))).toBe(1)
     })
 })

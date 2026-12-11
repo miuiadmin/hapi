@@ -948,7 +948,7 @@
     <string name="sessions_rename_error">名前を変更できませんでした。もう一度お試しください。</string>
     <string name="sessions_rename_saving">保存中…</string>
     <string name="sessions_delete_pending">削除中…</string>
-    <string name="sessions_delete_conflict">削除できませんでした：このセッションには実行中のジョブが残っています。セッション一覧が更新されると削除確認にジョブの警告が表示されるので、もう一度確認するとジョブごと削除されます。</string>
+    <string name="sessions_delete_conflict">削除できませんでした：このセッションのバックグラウンドジョブがまだ進行を送信しています。終了を待ってから、もう一度セッションを削除してください。</string>
     <string name="sessions_delete_live_meter">「%1$s」はまだ進捗を送信しています。終了してからセッションを削除してください。再アーカイブは不要です。</string>
     <string name="sessions_delete_title">セッションを削除</string>
     <string name="sessions_delete_message">「%1$s」を削除してもよろしいですか？この操作は元に戻せません。</string>
@@ -990,7 +990,7 @@
     <string name="fork_preview_error_dismiss">閉じる</string>
     <string name="sessions_delete_scratchlist_one">スクラッチリストの項目 1 件も削除されます。</string>
     <string name="sessions_delete_scratchlist_other">スクラッチリストの項目 %1$s 件も削除されます。</string>
-    <string name="sessions_delete_attached_job">このセッションには実行中の長時間ジョブが残っています。セッションを削除すると、そのジョブもクリアされます。</string>
+    <string name="sessions_delete_attached_job">このセッションには進行を送信し続けている長時間ジョブがあります。送信が続く間ハブはセッションを削除しません。終了を待ってから削除してください。</string>
     <string name="sessions_cancel">キャンセル</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->

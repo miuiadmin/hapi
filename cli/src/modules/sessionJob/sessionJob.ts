@@ -15,6 +15,8 @@ export type SessionJobErrorCode =
     | 'not_found'
     | 'ambiguous'
     | 'run_mismatch'
+    /** The meter is still reporting: the hub refuses to erase live work (`409 attached_job_running`). */
+    | 'attached_job_live'
     | 'request_failed'
 
 export class SessionJobError extends Error {
@@ -45,6 +47,22 @@ export const SESSION_JOB_RUN_RECIPE =
     + ' Fraction without a continuous updater freezes — keep updating done/remaining.'
     + ' (use "$HAPI_SESSION_ID" only when it matches the operator /sessions/<id> chat row;'
     + ' remote Cursor: pass the URL uuid explicitly)'
+
+/**
+ * What a live refusal means for the operator (`hapi job clear`, exit 7): the
+ * hub guards live meters because their owner cannot tell its row is gone — it
+ * keeps PATCHing a 404, and the terminal state / `wakeOnTerminal` are swallowed
+ * with the record. Erasing one anyway is the CLI's explicit `--force`, and even
+ * then the process keeps running, unwatched.
+ */
+export function formatSessionJobLiveHint(jobKey: string): string {
+    return [
+        `job '${jobKey}' is still reporting — the hub refuses to drop a live meter`,
+        '(its supervisor would keep PATCHing a 404, and its terminal state / wake would be lost).',
+        'Stop the job first, or re-run with --force to erase the record anyway',
+        '(the process keeps running, unwatched).'
+    ].join(' ')
+}
 
 export function formatSessionJobNotFoundHint(action: 'update' | 'clear'): string {
     return [
@@ -409,17 +427,53 @@ export async function updateSessionJob(
     )
 }
 
+/**
+ * The hub's codes for "this meter is live work" on the job routes: the
+ * endpoint that refuses it (`attached_job_running`, `hub/src/web/routes/sessions.ts`)
+ * and the same refusal under the name the live-guard write-up uses
+ * (`attached_job_live`). Whichever arrives, the CLI must not call it a
+ * generation mismatch: one is a record left behind, the other is a job that is
+ * still running.
+ */
+const LIVE_ATTACHED_JOB_CODES = new Set(['attached_job_running', 'attached_job_live'])
+
+/** The hub sentence a live refusal carries, for hubs that omit `code`. */
+const LIVE_ATTACHED_JOB_PHRASE = /still running|still reporting|attached job is live|confirm with confirm=live/i
+
+function isLiveAttachedJobRefusal(status: number, data: unknown): boolean {
+    if (status !== 409) return false
+    const body = (data ?? {}) as { code?: string; error?: string }
+    if (typeof body.code === 'string' && LIVE_ATTACHED_JOB_CODES.has(body.code)) return true
+    return typeof body.error === 'string' && LIVE_ATTACHED_JOB_PHRASE.test(body.error)
+}
+
+/**
+ * `DELETE /sessions/:id/jobs/:key` — drop a job's meter.
+ *
+ * The endpoint has a liveness guard: a row whose supervisor still reports is
+ * refused with `409` (`attached_job_running`), because the owner cannot tell
+ * its record is gone (it keeps PATCHing a 404) and its terminal state and
+ * `wakeOnTerminal` would be swallowed. That 409 is a *refusal*, not a
+ * mismatch: it is reported as [SessionJobError] `attached_job_live` (exit 7)
+ * with the hub's own sentence, and erasing it anyway takes the explicit
+ * [force] — the only time the client adds the confirmation the hub asks for
+ * (`confirm=live`). `expectedRunId` stays the separate fence against a key
+ * reused by a newer run (`run_mismatch`).
+ */
 export async function clearSessionJob(
-    options: SessionJobClientOptions & { jobKey: string; expectedRunId?: string }
+    options: SessionJobClientOptions & { jobKey: string; expectedRunId?: string; force?: boolean }
 ): Promise<{ sessionId: string }> {
     return withAuthedRequest(
         options,
         ({ apiUrl, jwt, sessionId, http }) => {
-            const qs = options.expectedRunId
-                ? `?expectedRunId=${encodeURIComponent(options.expectedRunId)}`
-                : ''
+            const params = new URLSearchParams()
+            if (options.expectedRunId) params.set('expectedRunId', options.expectedRunId)
+            // Only an explicit `--force` names the live record: never on the
+            // ordinary path, or the guard would be pointless.
+            if (options.force) params.set('confirm', 'live')
+            const qs = params.toString()
             return http.delete(
-                `${apiUrl}/api/sessions/${sessionId}/jobs/${encodeURIComponent(options.jobKey)}${qs}`,
+                `${apiUrl}/api/sessions/${sessionId}/jobs/${encodeURIComponent(options.jobKey)}${qs ? `?${qs}` : ''}`,
                 {
                     headers: authHeaders(jwt),
                     timeout: 15_000,
@@ -431,12 +485,21 @@ export async function clearSessionJob(
             if (response.status === 404) {
                 throw new SessionJobError('not_found', 'job not found')
             }
+            if (isLiveAttachedJobRefusal(response.status, response.data)) {
+                const detail = (response.data as { error?: string } | undefined)?.error
+                throw new SessionJobError(
+                    'attached_job_live',
+                    detail ?? `job ${options.jobKey} is still running on ${sessionId}`,
+                    response.status
+                )
+            }
             if (response.status === 409) {
                 const detail = (response.data as { error?: string } | undefined)?.error
                 throw new SessionJobError(
                     'run_mismatch',
                     detail
-                        ?? 'job run mismatch (expectedRunId); another run reused this key'
+                        ?? 'job run mismatch (expectedRunId); another run reused this key',
+                    response.status
                 )
             }
             if (response.status < 200 || response.status >= 300) {
@@ -459,6 +522,8 @@ export function exitCodeForSessionJobError(error: SessionJobError): number {
             return 5
         case 'run_mismatch':
             return 6
+        case 'attached_job_live':
+            return 7
         default:
             return 1
     }

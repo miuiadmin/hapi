@@ -96,6 +96,15 @@ describe('DeleteSessionDialog shared archive progress', () => {
         expect(clear).toHaveBeenCalledTimes(1)
     })
 
+    it('answers a conflict body it cannot read with the readable copy instead of a parse error', async () => {
+        const state = setup()
+        const remove = vi.fn().mockRejectedValueOnce(new ApiError('conflict', 409, 'attached_job_running', '{not json'))
+        render(<DeleteSessionDialog isOpen sessionId="A" api={{ clearStaleSessionJob: vi.fn() } as unknown as ApiClient}
+            description="Delete?" onClose={state.onClose} isPending={false} onConfirm={remove} />, { wrapper: state.wrapper })
+        fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+        expect(await screen.findByText(/Not deleted/i)).toBeInTheDocument()
+    })
+
     it('updates an already-open dialog when another view starts archiving', async () => {
         const state = setup()
         render(state.dialog(), { wrapper: state.wrapper })

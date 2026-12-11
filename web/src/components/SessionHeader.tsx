@@ -16,10 +16,9 @@ import { ArchiveSessionDialog } from '@/components/ArchiveSessionDialog'
 import { DeleteSessionDialog } from '@/components/DeleteSessionDialog'
 import { RestartSessionDialog } from '@/components/RestartSessionDialog'
 import { useScratchlistCount } from '@/lib/use-scratchlist-count'
-import { formatDeleteSessionError } from '@/lib/deleteSessionError'
 import { useSessionListAttachedJob } from '@/hooks/queries/useSessionListAttachedJob'
 import { useHubClock } from '@/lib/app-context'
-import { isAttachedJobStale } from '@/lib/attachedJob'
+import { isAttachedJobLive } from '@/lib/attachedJob'
 import { useBotHomeChatGuard } from '@/hooks/queries/useBots'
 import { formatReasoningLabel, getReasoningEffortForFlavor } from '@/lib/codexStatusLabels'
 import { retargetSharePendingTransfer } from '@/lib/sharePendingState'
@@ -377,13 +376,14 @@ export function SessionHeader(props: {
     // The detail `session` carries no attached job; the list row does, and the hub refuses to delete
     // while a *live* one outlives the session (heartbeat inside `ATTACHED_JOB_STALE_MS` — the same
     // criterion the hub's delete asks by since v29.248). A zombie row is named by nobody and blocks
-    // nothing: the hub cascades it. Nothing is cleared before the delete either, because
-    // `DELETE /sessions/:id/jobs/:key` has no liveness guard and would end a live job's meter behind
-    // the operator's back (2026-12-11 audit, A).
+    // nothing: the hub cascades it. Nothing is cleared before the delete either: the job route's own
+    // live guard (409 `attached_job_running`, `?confirm=live` to override) is the only thing that may
+    // end a meter (2026-12-11 audit, A).
     const hubClock = useHubClock()
     const attachedJob = useSessionListAttachedJob(session.id)
-    const hasRunningAttachedJob = attachedJob?.status === 'running'
-        && !isAttachedJobStale(attachedJob, hubClock?.now() ?? Date.now())
+    // One predicate for "busy": a `running` row whose supervisor still reports.
+    // A zombie record is not work in progress and does not block the delete.
+    const hasRunningAttachedJob = isAttachedJobLive(attachedJob, hubClock?.now() ?? Date.now())
     // A bot lives in its home chat: archiving or deleting that conversation archives the bot too, and both confirmations say so.
     const botHomeChat = useBotHomeChatGuard(api, session.id)
     const deleteDescription = `${scratchlistCount > 0
@@ -400,11 +400,11 @@ export function SessionHeader(props: {
         : ''}`
 
     const handleDelete = async () => {
-        try {
-            await deleteSession()
-        } catch (error) {
-            throw new Error(formatDeleteSessionError(error, t))
-        }
+        // Let the dialog see the error it knows how to answer: a 409
+        // `attached_job_running` carries the job and `canClearStale`, and
+        // flattening it into a plain `Error` here made the clear path
+        // unreachable and the copy generic (2026-12-11 audit).
+        await deleteSession()
         // The conversation first; only once it is gone does the bot that lived in it go with it.
         await botHomeChat.archiveBotAfterRemoval()
         onSessionDeleted?.()

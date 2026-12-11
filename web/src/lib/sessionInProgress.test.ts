@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { SessionSummary } from '@hapi/protocol'
 import {
     hasAgentForegroundWork,
+    hasInProgressJobSession,
     hasRunningAttachedJob,
     isAgentForegroundThinking,
 } from './sessionInProgress'
@@ -36,9 +37,29 @@ const runningJob = {
 }
 
 describe('sessionInProgress', () => {
-    it('detects running attached jobs', () => {
+    it('detects running attached jobs for display', () => {
         expect(hasRunningAttachedJob(makeSession({ attachedJob: runningJob }))).toBe(true)
         expect(hasRunningAttachedJob(makeSession({ attachedJob: { ...runningJob, status: 'completed' } }))).toBe(false)
+    })
+
+    it('answers "in progress" only while a running job keeps reporting', () => {
+        const now = 10 * 60 * 60 * 1000
+        const fresh = { ...runningJob, heartbeatAt: now - 60_000 }
+        const zombie = { ...runningJob, heartbeatAt: now - 16 * 60_000 }
+        expect(hasInProgressJobSession(makeSession({ attachedJob: fresh }), now)).toBe(true)
+        expect(hasInProgressJobSession(makeSession({ attachedJob: zombie }), now)).toBe(false)
+        expect(hasInProgressJobSession(makeSession({ attachedJob: { ...fresh, status: 'completed' } }), now)).toBe(false)
+        // An archived row keeps its meter but is not in progress.
+        expect(hasInProgressJobSession(makeSession({
+            attachedJob: fresh,
+            metadata: { path: '/p', lifecycleState: 'archived' },
+        }), now)).toBe(false)
+    })
+
+    it('keeps a reporting sibling in progress when the projected primary row is old', () => {
+        const now = 10 * 60 * 60 * 1000
+        const mixed = { ...runningJob, heartbeatAt: 1, latestRunningHeartbeatAt: now - 60_000 }
+        expect(hasInProgressJobSession(makeSession({ attachedJob: mixed }), now)).toBe(true)
     })
 
     it('keeps real foreground thinking when a job is also attached (#1553)', () => {

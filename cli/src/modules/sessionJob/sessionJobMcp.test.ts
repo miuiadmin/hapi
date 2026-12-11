@@ -147,6 +147,23 @@ describe('sessionJobMcp', () => {
         expect(result.text).not.toMatch(/hapi job run/)
     })
 
+    it('says a live meter is the hub refusing to erase work in progress', async () => {
+        const { clearSessionJob, SessionJobError } = await import('./sessionJob')
+        vi.mocked(clearSessionJob).mockRejectedValueOnce(
+            new SessionJobError('attached_job_live', 'job beets is still running on sid-1', 409)
+        )
+        const result = await handleSessionJobTool(
+            { action: 'clear', jobKey: 'beets' },
+            'sid-1'
+        )
+        expect(result.isError).toBe(true)
+        expect(result.text).toMatch(/meter is live/)
+        expect(result.text).toMatch(/Stop the process first/)
+        // MCP has no force: the operator's clear does, and the text names it rather than
+        // inviting an agent to try a flag this surface does not have.
+        expect(result.text).toMatch(/hapi job clear <session> beets/)
+    })
+
     it('steers when not_found loses instanceof across MCP bundle boundaries', async () => {
         const { updateSessionJob } = await import('./sessionJob')
         vi.mocked(updateSessionJob).mockRejectedValueOnce(

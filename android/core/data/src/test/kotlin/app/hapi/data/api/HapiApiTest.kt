@@ -186,6 +186,15 @@ class HapiApiTest {
         assertFalse(isAttachedJobDeleteConflict(ApiError.from(500, """{"error":"attached job blew up"}""")))
         assertFalse(isAttachedJobDeleteConflict(java.io.IOException("reset")))
         assertFalse(isAttachedJobDeleteConflict(IllegalStateException("attached job")))
+
+        // The job route's own name for the same refusal (`DELETE /sessions/:id/jobs/:key`): a live
+        // meter, not a run-generation mismatch — one answer whichever code the hub sends.
+        val jobRouteLive = ApiError.from(409, """{"code":"attached_job_live","job":{"key":"import","label":"Import"},"error":"attached job is still running"}""")
+        assertTrue(isAttachedJobDeleteConflict(jobRouteLive))
+        assertTrue(isLiveAttachedJobRefusal(jobRouteLive))
+        assertTrue(isLiveAttachedJobRefusal(ApiError(409, code = "attached_job_running")))
+        assertFalse(isLiveAttachedJobRefusal(ApiError.from(409, """{"error":"Job run mismatch: expectedRunId does not match the current run (key was reused)."}""")))
+        assertFalse(isLiveAttachedJobRefusal(ApiError.from(500, """{"code":"attached_job_live"}""")))
     }
 
     @Test

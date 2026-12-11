@@ -964,14 +964,14 @@
     <string name="sessions_rename_error">Failed to rename. Please try again.</string>
     <string name="sessions_rename_saving">Saving…</string>
     <string name="sessions_delete_pending">Deleting…</string>
-    <string name="sessions_delete_conflict">Not deleted: this session still has a running job. Once the session list refreshes, the delete prompt will mention the job — confirm again to clear it along with the session.</string>
+    <string name="sessions_delete_conflict">Not deleted: a background job of this session is still reporting. Wait for it to finish, then delete the session again.</string>
     <string name="sessions_delete_live_meter">“%1$s” is still reporting. Wait for it to finish before deleting the session; no further archive is needed.</string>
     <string name="sessions_rename_placeholder">Session name</string>
     <string name="sessions_delete_title">Delete Session</string>
     <string name="sessions_delete_message">Are you sure you want to delete \"%1$s\"? This action cannot be undone.</string>
     <string name="sessions_delete_scratchlist_one">This will also delete 1 scratchlist entry.</string>
     <string name="sessions_delete_scratchlist_other">This will also delete %1$s scratchlist entries.</string>
-    <string name="sessions_delete_attached_job">This session still has a long-running job running. Deleting the session will also clear that job.</string>
+    <string name="sessions_delete_attached_job">This session still has a live long-running job. The hub will not delete the session while it reports — wait for it to finish.</string>
     <string name="sessions_cancel">Cancel</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->

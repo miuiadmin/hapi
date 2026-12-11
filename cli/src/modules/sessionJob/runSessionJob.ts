@@ -96,7 +96,7 @@ export function commandLooksLikeHubStackControl(command: string[]): boolean {
 /** Connection / gateway failures where retrying after hub restart can succeed. */
 export function isHubUnreachableError(error: unknown): boolean {
     if (error instanceof SessionJobError) {
-        if (error.code === 'run_mismatch' || error.code === 'not_found') return false
+        if (error.code === 'run_mismatch' || error.code === 'not_found' || error.code === 'attached_job_live') return false
         // Prefer numeric status: httpStatusError may replace "HTTP 503" with hub JSON text
         // like "Not connected", which must still use the hub-down retry window.
         if (error.httpStatus !== undefined && error.httpStatus >= 502 && error.httpStatus <= 504) {

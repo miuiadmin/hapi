@@ -6,6 +6,7 @@ import {
     formatAttachedJobElapsed,
     formatAttachedJobProgress,
     formatCompactElapsed,
+    isAttachedJobLive,
     isAttachedJobStale
 } from './attachedJob'
 
@@ -68,6 +69,23 @@ describe('attachedJob helpers', () => {
         const now = 1_000 + ATTACHED_JOB_STALE_MS + 1
         expect(isAttachedJobStale(job({ heartbeatAt: 1_000 }), now)).toBe(true)
         expect(isAttachedJobStale(job({ heartbeatAt: now - 60_000 }), now)).toBe(false)
+    })
+
+    it('treats only a running row with a fresh heartbeat as live work', () => {
+        const now = 1_000 + ATTACHED_JOB_STALE_MS + 1
+        expect(isAttachedJobLive(job({ heartbeatAt: now - 60_000 }), now)).toBe(true)
+        expect(isAttachedJobLive(job({ heartbeatAt: 1_000 }), now)).toBe(false)
+        expect(isAttachedJobLive(job({ heartbeatAt: now - 60_000, status: 'completed' }), now)).toBe(false)
+        expect(isAttachedJobLive(job({ heartbeatAt: now - 60_000, status: 'failed' }), now)).toBe(false)
+        expect(isAttachedJobLive(null, now)).toBe(false)
+        expect(isAttachedJobLive(undefined, now)).toBe(false)
+    })
+
+    it('reads a reporting sibling as live even when the projected primary row is old', () => {
+        // The list projection carries the newest heartbeat across running jobs.
+        const now = 1_000 + ATTACHED_JOB_STALE_MS + 1
+        expect(isAttachedJobLive(job({ heartbeatAt: 1_000, latestRunningHeartbeatAt: now }), now)).toBe(true)
+        expect(isAttachedJobLive(job({ heartbeatAt: 1_000, latestRunningHeartbeatAt: 1_000 }), now)).toBe(false)
     })
 
     it('appends no-heartbeat age when stale so frozen counts are obvious', () => {

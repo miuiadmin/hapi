@@ -1782,6 +1782,15 @@ internal fun SessionActionsDialogs(
         // Web SessionHeader reads the list row, not the conversation detail, for attached jobs.
         val runningJob by viewModel.runningAttachedJob.collectAsState()
         val hasRunningAttachedJob = runningJob?.isRunning == true
+        // A minute tick keeps the answer honest: a meter that stops reporting while the prompt is
+        // open stops being the job the hub refuses over (and one that starts again becomes it).
+        val jobNowMs by produceState(System.currentTimeMillis()) {
+            while (true) {
+                delay(60_000)
+                value = System.currentTimeMillis()
+            }
+        }
+        val hasLiveAttachedJob = runningJob?.isLiveForSection(jobNowMs) == true
         // Web `isArchiving` over `sessionArchiveMutationKey(sessionId)`: the
         // prompt of a session whose archive is still on its way cannot confirm
         // the delete until that archive has an answer.
@@ -1790,7 +1799,7 @@ internal fun SessionActionsDialogs(
             sessionTitle = title,
             scratchlistCount = scratchlistCount,
             botName = homeBot?.name,
-            hasRunningAttachedJob = hasRunningAttachedJob,
+            hasLiveAttachedJob = hasLiveAttachedJob,
             onConfirm = { viewModel.deleteSession(homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { actions.deleteTitle = null },
             onClearStaleJob = { job -> viewModel.clearStaleSessionJob(job) },

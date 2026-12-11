@@ -492,7 +492,15 @@ fun DeleteSessionDialog(
     onDismiss: () -> Unit,
     scratchlistCount: Int = 0,
     botName: String? = null,
-    hasRunningAttachedJob: Boolean = false,
+    /**
+     * The row's job is **still reporting** (`AttachedJob.isLiveForSection`, the
+     * newest running heartbeat the list projection names): the hub refuses
+     * `DELETE /sessions/:id` for it, so the copy warns instead of promising to clear
+     * it (web `dialog.delete.attachedJob`). A `running` row past the stale window is
+     * work the hub treats as a leftover and passes on — the copy stays plain, as on
+     * the web.
+     */
+    hasLiveAttachedJob: Boolean = false,
     onClearStaleJob: (suspend (AttachedJob) -> Unit)? = null,
     sessionId: String = "",
     archiveInFlight: Set<String> = emptySet(),
@@ -576,7 +584,7 @@ fun DeleteSessionDialog(
                 scratchlistCount > 1 -> stringResource(R.string.sessions_delete_scratchlist_other, scratchlistCount.toString())
                 else -> null
             }
-            val jobWarning = if (hasRunningAttachedJob) stringResource(R.string.sessions_delete_attached_job) else null
+            val jobWarning = if (hasLiveAttachedJob) stringResource(R.string.sessions_delete_attached_job) else null
             val botWarning = botName?.let { stringResource(R.string.sessions_bot_home_delete_warning, it) }
             // Web: `isArchiving ? t('dialog.delete.waitingForArchiveDescription')
             // : jobChanged ? t('dialog.delete.jobChanged') : props.description`.

@@ -103,6 +103,15 @@ class DialogFailuresTest {
         )
         assertEquals(DialogRefusal.AttachedJobConflict, deleteRefusal(unnamedJob))
 
+        // The job route's own name for the same refusal (`DELETE .../jobs/:key`): one vocabulary,
+        // so the dialog says the live meter rather than a run-generation mismatch.
+        val liveMeterJobRoute = ApiError(
+            status = 409,
+            code = "attached_job_live",
+            body = """{"code":"attached_job_live","job":{"label":"Nightly import"},"error":"attached job is live"}""",
+        )
+        assertEquals(DialogRefusal.LiveJob("Nightly import"), deleteRefusal(liveMeterJobRoute))
+
         val uncodedJobConflict = ApiError(
             status = 409,
             body = """{"error":"Cannot delete a session while an attached job is running"}""",

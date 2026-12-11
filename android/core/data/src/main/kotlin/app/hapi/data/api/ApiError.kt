@@ -61,6 +61,18 @@ class RequestTimedOutException(val seconds: Long) :
 /** The hub's stable code for "a running attached job outlives the session" (`DELETE /sessions/:id` 409). */
 private const val ATTACHED_JOB_RUNNING_CODE = "attached_job_running"
 
+/**
+ * The same refusal as `DELETE /sessions/:id/jobs/:jobKey` words it — a **live
+ * meter** the hub will not let go of (`DeleteSessionJobOutcome = 'live'`,
+ * `hub/src/store/sessionJobs.ts`). Read here as well so one vocabulary covers
+ * both routes: whichever code a hub sends, the client treats the 409 as a
+ * live attached job rather than as a run-generation mismatch.
+ */
+private const val ATTACHED_JOB_LIVE_CODE = "attached_job_live"
+
+/** Both codes of a hub refusing to let go of a **live** meter. */
+private val LIVE_ATTACHED_JOB_CODES = setOf(ATTACHED_JOB_RUNNING_CODE, ATTACHED_JOB_LIVE_CODE)
+
 /** "attached job", the phrase the hub's conflict sentences carry (web `/attached job/i`). */
 private const val ATTACHED_JOB_PHRASE = "attached job"
 
@@ -92,9 +104,23 @@ private fun hubErrorSentence(body: String?): String? {
 fun isAttachedJobDeleteConflict(error: Throwable): Boolean {
     if (error !is ApiError || error.status != 409) return false
     val code = error.code ?: error.body?.let(ApiError::parseErrorCode)
-    if (code == ATTACHED_JOB_RUNNING_CODE) return true
+    if (code in LIVE_ATTACHED_JOB_CODES) return true
     val said = hubErrorSentence(error.body) ?: code
     return said?.contains(ATTACHED_JOB_PHRASE, ignoreCase = true) == true
+}
+
+/**
+ * The 409 of `DELETE /sessions/:id/jobs/:jobKey` when the row is still
+ * reporting (`attached_job_running` — or `attached_job_live`, the same refusal
+ * under its job-route name). The client never names a live meter on purpose;
+ * this is the race where a row that looked stale started reporting again
+ * between the list and the erase, and it must stop the session delete rather
+ * than be swallowed as a generation mismatch.
+ */
+fun isLiveAttachedJobRefusal(error: Throwable): Boolean {
+    if (error !is ApiError || error.status != 409) return false
+    val code = error.code ?: error.body?.let(ApiError::parseErrorCode)
+    return code in LIVE_ATTACHED_JOB_CODES
 }
 
 /**

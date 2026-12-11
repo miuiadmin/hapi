@@ -956,14 +956,14 @@
     <string name="sessions_rename_error">Не удалось переименовать. Попробуйте ещё раз.</string>
     <string name="sessions_rename_saving">Сохранение…</string>
     <string name="sessions_delete_pending">Удаление…</string>
-    <string name="sessions_delete_conflict">Не удалено: в этой сессии всё ещё есть выполняющаяся задача. После обновления списка сессий в подтверждении удаления появится предупреждение о задаче — подтвердите ещё раз, чтобы удалить её вместе с сессией.</string>
+    <string name="sessions_delete_conflict">Не удалено: фоновая задача этой сессии всё ещё передаёт данные. Дождитесь её завершения, затем удалите сессию ещё раз.</string>
     <string name="sessions_delete_live_meter">«%1$s» ещё передаёт данные. Дождитесь завершения, затем удалите сессию. Повторная архивация не нужна.</string>
     <string name="sessions_rename_placeholder">Название сессии</string>
     <string name="sessions_delete_title">Удалить сессию</string>
     <string name="sessions_delete_message">Вы уверены, что хотите удалить «%1$s»? Это действие необратимо.</string>
     <string name="sessions_delete_scratchlist_one">Также будет удалена 1 запись блокнота.</string>
     <string name="sessions_delete_scratchlist_other">Также будут удалены записи блокнота: %1$s.</string>
-    <string name="sessions_delete_attached_job">В этой сессии всё ещё выполняется долгосрочная задача. При удалении сессии она тоже будет очищена.</string>
+    <string name="sessions_delete_attached_job">В этой сессии всё ещё есть долгосрочная задача, которая передаёт данные. Пока она это делает, хаб не удалит сессию — дождитесь её завершения.</string>
     <string name="sessions_cancel">Отмена</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->

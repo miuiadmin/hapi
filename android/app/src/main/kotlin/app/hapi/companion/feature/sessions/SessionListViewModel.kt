@@ -2291,12 +2291,11 @@ class SessionListViewModel(
     }
 
     /**
-     * As [deleteSession], with the job-clearing the confirmation actually
-     * showed (tiann/hapi#1404): the hub refuses the delete with 409 while a
-     * running attached job outlives the session, so `clearAttachedJobs` is
-     * only true once the dialog's copy named the job (web
-     * `deleteSession({clearAttachedJobs})`). False — the web's "just delete" —
-     * leaves the jobs alone and lets the 409 flow say so.
+     * As [deleteSession], with the job-record clearing the row asked for
+     * (tiann/hapi#1404): `clearAttachedJobs` is true when the row still holds
+     * a `running` attached job. The store erases only the records that stopped
+     * reporting (a live meter is the hub's to refuse, 2026-12-11 audit); false
+     * — the web's "just delete" — lists nothing and lets the 409 flow say so.
      */
     suspend fun deleteSession(sessionId: String, linkedBot: BotSummary?, clearAttachedJobs: Boolean) {
         runOnScope(scope) {

@@ -105,6 +105,20 @@ class AttachedJobTest {
         assertNull(job.copy(total = null).fraction, "No honest fraction: indeterminate bar")
         assertFalse(job.isStale(AttachedJob.STALE_AFTER_MS))
         assertTrue(job.isStale(AttachedJob.STALE_AFTER_MS + 1))
+        // `isLive`: running work its supervisor still reports — the only meter a
+        // delete may not touch (web `isLiveJob`). A stale row is a leftover.
+        assertTrue(job.isLive(AttachedJob.STALE_AFTER_MS))
+        assertFalse(job.isLive(AttachedJob.STALE_AFTER_MS + 1))
+        assertFalse(
+            job.copy(status = "succeeded").isLive(AttachedJob.STALE_AFTER_MS),
+            "Only running work is live",
+        )
+        // A list projection trusts the newest running heartbeat the hub names (web
+        // `isAttachedJobLive`: `latestRunningHeartbeatAt ?? heartbeatAt`), so a session
+        // whose projected primary row is old still reads as live while any job reports.
+        val projected = job.copy(heartbeatAt = 0, latestRunningHeartbeatAt = AttachedJob.STALE_AFTER_MS)
+        assertFalse(projected.isLive(AttachedJob.STALE_AFTER_MS + 1), "this row stopped reporting")
+        assertTrue(projected.isLiveForSection(AttachedJob.STALE_AFTER_MS + 1), "a sibling is still reporting")
 
         // The web's own: seconds under a minute, not a floor of one minute.
         assertEquals("0s", formatCompactElapsed(0))

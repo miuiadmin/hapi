@@ -1629,8 +1629,9 @@ class ChatViewModel(
     /**
      * The list row's primary attached job for this session, read live (web
      * `useSessionListAttachedJob`): the detail the header renders carries no
-     * attached job, so the delete-confirm copy names it from the list row
-     * instead, and the delete clears what it named. Null when the list has no
+     * attached job, so the delete-confirm copy reads the liveness of this row
+     * instead (`isLive`) — a meter that still reports is the hub's to refuse,
+     * a leftover is the record the store may erase. Null when the list has no
      * row for the session or the hub reports no job — the hub's 409 fallback
      * covers that case.
      */
@@ -7061,12 +7062,11 @@ class ChatViewModel(
     }
 
     /**
-     * As [deleteSession], with the job-clearing the confirmation actually
-     * showed (tiann/hapi#1404): the hub refuses the delete with 409 while a
-     * running attached job outlives the session, so `clearAttachedJobs` is
-     * only true once the dialog's copy named the job (web
-     * `deleteSession({clearAttachedJobs})`). False — the web's "just delete" —
-     * leaves the jobs alone and lets the 409 flow say so.
+     * As [deleteSession], with the job-record clearing the row asked for
+     * (tiann/hapi#1404): `clearAttachedJobs` is true when the row still holds
+     * a `running` attached job. The store erases only the records that stopped
+     * reporting (a live meter is the hub's to refuse, 2026-12-11 audit); false
+     * — the web's "just delete" — lists nothing and lets the 409 flow say so.
      */
     suspend fun deleteSession(linkedBot: BotSummary?, clearAttachedJobs: Boolean) {
         runOnScope(scope) {

@@ -3,6 +3,7 @@ import {
     AcknowledgeModelErrorRequestSchema,
     AttachedJobPatchSchema,
     AttachedJobSchema,
+    attachedJobPrimaryState,
     isAttachedJobStale,
     AttachedJobUpsertSchema,
     BridgeModelErrorRequestSchema,
@@ -2560,9 +2561,19 @@ export function createSessionsRoutes(
         if (sessionResult instanceof Response) {
             return sessionResult
         }
+        // `primary` is the raw projection, kept byte-for-byte for the clients
+        // that render it (tiann/hapi#1404) — a `running` row may be a zombie
+        // whose supervisor stopped reporting. `primaryState` is the answer those
+        // clients should not have to guess: `live` is work in progress (the
+        // session delete answers 409 `attached_job_running`), `stale` is a
+        // record whose heartbeat stopped (it can be removed with
+        // `clear-stale`), `none` is no running row at all. Additive: readers
+        // that only know `jobs`/`primary` see exactly what they saw before.
+        const primary = engine.getPrimaryAttachedJob(sessionResult.sessionId)
         return c.json({
             jobs: engine.listSessionJobs(sessionResult.sessionId),
-            primary: engine.getPrimaryAttachedJob(sessionResult.sessionId)
+            primary,
+            primaryState: attachedJobPrimaryState(primary)
         })
     })
 

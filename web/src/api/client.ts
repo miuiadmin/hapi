@@ -142,7 +142,7 @@ import type {
 } from '@hapi/protocol/apiTypes'
 import { fetchThroughAuthProxy } from '@/api/authProxy'
 import { FOLLOW_SESSION_REDIRECTS_HEADER } from '@hapi/protocol'
-import type { SessionReadState, SessionReadStateRequest, AgentFlavor, MessageDeliveryMode } from '@hapi/protocol'
+import type { AttachedJobPrimaryState, SessionReadState, SessionReadStateRequest, AgentFlavor, MessageDeliveryMode } from '@hapi/protocol'
 import type { PasskeyListResponse, PasskeyBrowserStartRequest, PasskeyBrowserStartResponse, PasskeyBrowserExchangeResponse } from '@hapi/protocol'
 
 import type { CancelMessageResponse, ForceStopResponse, SteerQueuedMessageResponse, DeliverQueuedMessageNowResponse } from '@hapi/protocol/schemas'
@@ -3239,11 +3239,19 @@ export class ApiClient {
      * Session-attached long-running jobs (tiann/hapi#1404).
      *
      * `attachedJob` on a SessionSummary is only the primary (earliest-started)
-     * running job; the full list is needed to clear every running job before
-     * a delete — the hub refuses DELETE /sessions/:id with 409 while any
-     * running job outlives the session.
+     * running job. `primary` here is the same display projection; `primaryState`
+     * is the liveness verdict a caller must use instead of reading
+     * `primary.status` — `live` work, a `stale` record to clear, or `none`.
+     * Nothing is swept before DELETE /sessions/:id: that route asks the live
+     * question itself and answers 409 `attached_job_running`.
      */
-    async listSessionJobs(sessionId: string, options?: { signal?: AbortSignal }): Promise<{ jobs: AttachedJob[]; primary: AttachedJob | null }> {
+    async listSessionJobs(sessionId: string, options?: { signal?: AbortSignal }): Promise<{
+        jobs: AttachedJob[]
+        /** Display only: the raw earliest-started `running` row, which may be a zombie. */
+        primary: AttachedJob | null
+        /** The criterion: `live` is work in progress, `stale` is a record to clear, `none` is nothing running. */
+        primaryState: AttachedJobPrimaryState
+    }> {
         return await this.request(`/api/sessions/${encodeURIComponent(sessionId)}/jobs`, options)
     }
 

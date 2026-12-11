@@ -5,6 +5,7 @@ import { ApiError, apiErrorMessage, type ApiClient } from '@/api/client'
 import { useIsMutating } from '@tanstack/react-query'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { sessionArchiveMutationKey } from '@/hooks/mutations/useSessionActions'
+import { isAttachedJobDeleteConflict } from '@/lib/deleteSessionError'
 import { useTranslation } from '@/lib/use-translation'
 
 type DeleteSessionDialogProps = {
@@ -15,6 +16,16 @@ type DeleteSessionDialogProps = {
     description: string
     onConfirm: () => Promise<void>
     isPending: boolean
+}
+
+/** The 409 body as far as it can be read; a malformed one is treated as empty. */
+function conflictBody(error: ApiError): Record<string, unknown> {
+    try {
+        const parsed: unknown = JSON.parse(error.body ?? '{}')
+        return parsed !== null && typeof parsed === 'object' ? parsed as Record<string, unknown> : {}
+    } catch {
+        return {}
+    }
 }
 
 export function DeleteSessionDialog(props: DeleteSessionDialogProps) {
@@ -54,13 +65,19 @@ function OpenDeleteSessionDialog(props: DeleteSessionDialogProps) {
             await props.onConfirm()
             props.onClose()
         } catch (error) {
-            if (error instanceof ApiError && error.status === 409 && error.code === 'attached_job_running') {
-                const conflict = JSON.parse(error.body ?? '{}')
+            // The hub names what got in the way: `attached_job_running` with the
+            // job and whether its record is a zombie that can be removed. Clear
+            // what can be cleared; for a live meter, say which job it is.
+            const conflictError = error instanceof ApiError && error.status === 409
+                && (error.code === 'attached_job_running' || isAttachedJobDeleteConflict(error))
+            if (conflictError) {
+                const conflict = conflictBody(error)
                 const job = parseAttachedJob(conflict.job)
                 if (job) {
                     if (conflict.canClearStale === true && props.api) { setBlockedJob(job); return }
                     throw new Error(t('dialog.delete.liveMeter', { job: job.label }))
                 }
+                throw new Error(t('dialog.delete.attachedJobConflict'))
             }
             throw new Error(apiErrorMessage(error, t('dialog.error.default')))
         }

@@ -569,18 +569,32 @@ class SessionStoreTest {
 
     // --------------------------------------------- delete vs attached jobs --
 
-    private val runningJobJson =
-        """{"key":"import","label":"Import","status":"running","heartbeatAt":5,"startedAt":4,"updatedAt":5}"""
-    private val secondRunningJobJson =
+    /**
+     * A `running` row whose supervisor stopped reporting long ago: a leftover the client may
+     * erase, and one that carries a `runId` — the erase names that generation.
+     */
+    private val staleJobJson =
+        """{"key":"import","label":"Import","status":"running","runId":"run-7","heartbeatAt":5,"startedAt":4,"updatedAt":5}"""
+    /** A second leftover, without a generation: the erase has nothing to name (`?expectedRunId=` stays off). */
+    private val staleJobWithoutRunIdJson =
         """{"key":"sweep","label":"Sweep","status":"running","heartbeatAt":15,"startedAt":14,"updatedAt":15}"""
+    /** The first leftover as an older hub would report it: `running`, stale, no `runId`. */
+    private val staleJobImportWithoutRunIdJson =
+        """{"key":"import","label":"Import","status":"running","heartbeatAt":5,"startedAt":4,"updatedAt":5}"""
+    /**
+     * A `running` row that is **still reporting** (`isLive`): work in progress, and never the
+     * client's to erase (2026-12-11 audit). Its heartbeat is fresh, so the stale window is open.
+     */
+    private fun liveJobJson(key: String = "drain") = """{"key":"$key","label":"Drain","status":"running","runId":"run-9","heartbeatAt":${System.currentTimeMillis()},"startedAt":${System.currentTimeMillis() - 60_000},"updatedAt":${System.currentTimeMillis()}}"""
     private val terminalJobJson =
         """{"key":"export","label":"Export","status":"succeeded","heartbeatAt":50,"startedAt":49,"updatedAt":50}"""
 
     @Test
-    fun `a delete that clears jobs lists them, deletes only the running ones, then the session`() = runStoreTest { store, server ->
+    fun `a delete clears only the records that stopped reporting, naming their run, then the session`() = runStoreTest { store, server ->
+        val live = liveJobJson()
         server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
         store.refresh()
-        server.enqueueJson("""{"jobs":[$runningJobJson,$terminalJobJson],"primary":$runningJobJson}""")
+        server.enqueueJson("""{"jobs":[$staleJobJson,$live,$terminalJobJson],"primary":$staleJobJson}""")
         server.enqueueJson("""{"ok":true}""") // DELETE job import
         server.enqueueJson("""{"ok":true}""") // DELETE session
 
@@ -588,43 +602,104 @@ class SessionStoreTest {
 
         server.takeRequest() // GET /sessions
         assertEquals("GET /api/sessions/s1/jobs", server.takeRequest().let { "${it.method} ${it.path}" })
-        assertEquals("DELETE /api/sessions/s1/jobs/import", server.takeRequest().let { "${it.method} ${it.path}" })
+        // The leftover is erased by the generation the client saw; the live meter is never named,
+        // and the terminal job is none of this path's business.
+        assertEquals(
+            "DELETE /api/sessions/s1/jobs/import?expectedRunId=run-7",
+            server.takeRequest().let { "${it.method} ${it.path}" },
+        )
         assertEquals("DELETE /api/sessions/s1", server.takeRequest().let { "${it.method} ${it.path}" })
-        assertEquals(4, server.requestCount, "the terminal job is left alone — the hub only blocks on running ones")
+        assertEquals(4, server.requestCount, "the live and terminal jobs see no request of their own")
         assertTrue(store.sessions.value.isEmpty(), "the delete succeeded")
+    }
+
+    @Test
+    fun `a live meter makes no request at all and the hub's answer decides the session`() = runStoreTest { store, server ->
+        // 2026-12-11 audit: the delete used to erase every `running` row, so a supervisor that was
+        // still heartbeating lost its meter to a client that had no business deciding it was dead.
+        val live = liveJobJson()
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson("""{"jobs":[$live],"primary":$live}""")
+        server.enqueueJson(
+            """{"code":"attached_job_running","canClearStale":false,"job":$live,"error":"Cannot delete a session while an attached job is running. Complete or clear it first."}""",
+            code = 409,
+        )
+
+        val refused = assertFailsWith<app.hapi.data.api.ApiError> { store.deleteSession("s1", clearAttachedJobs = true) }
+
+        server.takeRequest() // GET /sessions
+        assertEquals("GET /api/sessions/s1/jobs", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals("DELETE /api/sessions/s1", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals(3, server.requestCount, "the live meter was never handed to the job DELETE")
+        assertEquals(409, refused.status)
+        assertTrue(app.hapi.data.api.isAttachedJobDeleteConflict(refused), "the refusal names a live attached job")
+        assertEquals(listOf("s1"), store.sessions.value.map { it.id }, "the refused delete restores the row")
     }
 
     @Test
     fun `a job that vanished between list and delete already reached its goal`() = runStoreTest { store, server ->
         server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
         store.refresh()
-        server.enqueueJson("""{"jobs":[$runningJobJson,$secondRunningJobJson],"primary":$runningJobJson}""")
-        server.enqueueJson("""{"error":"Job not found"}""", code = 404) // import vanished
-        server.enqueueJson("""{"ok":true}""") // DELETE job sweep
+        server.enqueueJson(
+            """{"jobs":[$staleJobWithoutRunIdJson,$staleJobImportWithoutRunIdJson],"primary":$staleJobWithoutRunIdJson}""",
+        )
+        server.enqueueJson("""{"error":"Job not found"}""", code = 404) // sweep vanished
+        server.enqueueJson("""{"ok":true}""") // DELETE job import
         server.enqueueJson("""{"ok":true}""") // DELETE session
 
         store.deleteSession("s1", clearAttachedJobs = true)
 
         server.takeRequest() // GET /sessions
         server.takeRequest() // GET /api/sessions/s1/jobs
-        assertEquals("DELETE /api/sessions/s1/jobs/import", server.takeRequest().let { "${it.method} ${it.path}" })
+        // Neither row carries a runId: the erase has nothing to fence on.
         assertEquals("DELETE /api/sessions/s1/jobs/sweep", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals("DELETE /api/sessions/s1/jobs/import", server.takeRequest().let { "${it.method} ${it.path}" })
         assertEquals("DELETE /api/sessions/s1", server.takeRequest().let { "${it.method} ${it.path}" })
         assertTrue(store.sessions.value.isEmpty())
+    }
+
+    @Test
+    fun `a record that started reporting again stops the delete before it is attempted`() = runStoreTest { store, server ->
+        // The row looked stale when it was listed and its supervisor came back before the erase:
+        // the hub refuses it as a live meter, and no session DELETE follows (2026-12-11 audit).
+        server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
+        store.refresh()
+        server.enqueueJson("""{"jobs":[$staleJobJson],"primary":$staleJobJson}""")
+        server.enqueueJson(
+            """{"code":"attached_job_running","canClearStale":false,"job":$staleJobJson,"error":"Cannot delete an attached job that is still running. Confirm with confirm=live, or stop it first."}""",
+            code = 409,
+        )
+
+        val refused = assertFailsWith<app.hapi.data.api.ApiError> { store.deleteSession("s1", clearAttachedJobs = true) }
+
+        server.takeRequest() // GET /sessions
+        server.takeRequest() // GET /api/sessions/s1/jobs
+        assertEquals(
+            "DELETE /api/sessions/s1/jobs/import?expectedRunId=run-7",
+            server.takeRequest().let { "${it.method} ${it.path}" },
+        )
+        assertEquals(3, server.requestCount, "the session's own DELETE was never attempted")
+        assertTrue(app.hapi.data.api.isLiveAttachedJobRefusal(refused))
+        assertTrue(app.hapi.data.api.isAttachedJobDeleteConflict(refused))
+        assertEquals(listOf("s1"), store.sessions.value.map { it.id }, "the optimistic removal never ran")
     }
 
     @Test
     fun `a job the hub would not clear aborts the delete before it is attempted`() = runStoreTest { store, server ->
         server.enqueueJson(sessionsResponseJson(namedSummary("s1")))
         store.refresh()
-        server.enqueueJson("""{"jobs":[$runningJobJson],"primary":$runningJobJson}""")
+        server.enqueueJson("""{"jobs":[$staleJobJson],"primary":$staleJobJson}""")
         server.enqueueJson("""{"error":"runner offline"}""", code = 500)
 
         assertFailsWith<Exception> { store.deleteSession("s1", clearAttachedJobs = true) }
 
         server.takeRequest() // GET /sessions
         server.takeRequest() // GET /api/sessions/s1/jobs
-        assertEquals("DELETE /api/sessions/s1/jobs/import", server.takeRequest().let { "${it.method} ${it.path}" })
+        assertEquals(
+            "DELETE /api/sessions/s1/jobs/import?expectedRunId=run-7",
+            server.takeRequest().let { "${it.method} ${it.path}" },
+        )
         assertEquals(3, server.requestCount, "the session's own DELETE was never attempted")
         assertEquals(listOf("s1"), store.sessions.value.map { it.id }, "the optimistic removal never ran")
     }

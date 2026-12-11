@@ -1,7 +1,7 @@
 import type { AttachedJob } from '@hapi/protocol'
 
 import { isAttachedJobStale } from '@hapi/protocol'
-export { ATTACHED_JOB_STALE_MS, isAttachedJobStale } from '@hapi/protocol'
+export { ATTACHED_JOB_STALE_MS, isAttachedJobLive, isAttachedJobStale } from '@hapi/protocol'
 
 /**
  * Compact lettered elapsed duration for list chrome.

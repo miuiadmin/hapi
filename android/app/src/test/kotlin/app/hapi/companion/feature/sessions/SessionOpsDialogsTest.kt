@@ -424,9 +424,11 @@ class SessionOpsDialogsTest {
             body = """{"code":"attached_job_running","job":{"label":"Nightly import"},"error":"$attachedJobError"}""",
         )
         compose.onNodeWithText("Delete").performClick()
+        // 2026-12-11 audit: the client no longer promises to clear a live job along with the
+        // session — the hub refuses, so the copy says the job is still reporting and to wait.
         compose.settled(
-            "Not deleted: this session still has a running job. Once the session list refreshes, " +
-                "the delete prompt will mention the job — confirm again to clear it along with the session.",
+            "Not deleted: a background job of this session is still reporting. " +
+                "Wait for it to finish, then delete the session again.",
         )
         compose.onNodeWithText(attachedJobError, substring = true).assertDoesNotExist()
         compose.onNodeWithText("Nightly import", substring = true).assertDoesNotExist()
@@ -599,8 +601,8 @@ class SessionOpsDialogsTest {
         compose.waitForIdle()
         compose.onNodeWithText("Delete").performClick()
         compose.settled(
-            "Not deleted: this session still has a running job. Once the session list refreshes, " +
-                "the delete prompt will mention the job — confirm again to clear it along with the session.",
+            "Not deleted: a background job of this session is still reporting. " +
+                "Wait for it to finish, then delete the session again.",
         )
         compose.onNodeWithText("Remove stale job record").assertDoesNotExist()
         assertEquals(0, dismissed)
@@ -619,12 +621,13 @@ class SessionOpsDialogsTest {
                     onDismiss = {},
                     scratchlistCount = count.intValue,
                     botName = "Bot One",
-                    hasRunningAttachedJob = true,
+                    hasLiveAttachedJob = true,
                 )
             }
         }
         val base = "Вы уверены, что хотите удалить «Nightly import»? Это действие необратимо."
-        val job = "В этой сессии всё ещё выполняется долгосрочная задача. При удалении сессии она тоже будет очищена."
+        val job = "В этой сессии всё ещё есть долгосрочная задача, которая передаёт данные. " +
+            "Пока она это делает, хаб не удалит сессию — дождитесь её завершения."
         val bot = "Это главный диалог бота «Bot One». Его удаление архивирует и самого бота: " +
             "он перестаёт работать и исчезает из списка ботов. Отменить это нельзя."
         compose.settled("$base Также будет удалена 1 запись блокнота. $job $bot")

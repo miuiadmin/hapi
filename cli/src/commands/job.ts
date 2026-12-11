@@ -7,6 +7,7 @@ import {
     SESSION_JOB_REMAINING_ZERO_HINT,
     clearSessionJob,
     exitCodeForSessionJobError,
+    formatSessionJobLiveHint,
     formatSessionJobNotFoundHint,
     listSessionJobs,
     setSessionJob,
@@ -46,6 +47,8 @@ export type ParsedJobArgs = {
     heartbeatSec?: number
     runId?: string
     expectedRunId?: string
+    /** `clear` only: name a *live* meter on purpose (`?confirm=live`). */
+    force?: boolean
     wakeOnTerminal?: boolean
     wakePrompt?: string
     command?: string[]
@@ -76,8 +79,24 @@ ${chalk.bold('Usage:')}
   hapi job set <session> <job-key> --label <text> --progress unknown|fraction|until […]
   hapi job update <session> <job-key> [--expected-run-id UUID] [--remaining N] [--done N] [--total N] [--status running|completed|failed] [--wake-on-terminal] [--wake-prompt <text>] [--detail ...]
                        [--clear-remaining|--clear-done|--clear-total|--clear-unit|--clear-detail]
-  hapi job clear <session> <job-key> [--expected-run-id UUID]
+  hapi job clear <session> <job-key> [--expected-run-id UUID] [--force]
   hapi job list <session>
+
+${chalk.bold('Clearing a meter (job clear):')}
+  A meter whose supervisor still reports (a heartbeat inside 15m) is ${chalk.bold('live work')}:
+  the hub refuses the DELETE with 409 ${chalk.bold('attached_job_running')} and this command says
+  so (exit 7) instead of pretending the run generation changed. Wait for the job to
+  finish, or stop it first. ${chalk.bold('--force')} erases the live record anyway — it is the only
+  path that sends the hub's confirmation (${chalk.bold('?confirm=live')}); the job's process is not
+  stopped by it, and its terminal state / wake are lost with the row.
+  ${chalk.bold('--expected-run-id')} is the separate fence: it names the generation to erase, and
+  a key reused by a newer run answers 409 run_mismatch (exit 6).
+
+${chalk.bold('Exit codes:')}
+  2 bad arguments · 3 auth (no token / refused) · 4 no such job or session
+  5 ambiguous session prefix · 6 run_mismatch (key reused; another generation owns it)
+  7 attached_job_live (the hub's 409 attached_job_running: the meter is still reporting —
+    stop the job, or re-run with --force to erase its record anyway) · 1 other
 
 ${chalk.bold('Wake on terminal (tiann/hapi#1489, default off):')}
   --wake-on-terminal   When the job hits completed/failed, hub resumes the owning
@@ -269,6 +288,10 @@ export function parseJobArgs(args: string[]): ParsedJobArgs {
             }
             continue
         }
+        if (arg === '--force') {
+            result.force = true
+            continue
+        }
         if (arg === '--wake-on-terminal') {
             result.wakeOnTerminal = true
             continue
@@ -401,7 +424,10 @@ export function parseJobArgs(args: string[]): ParsedJobArgs {
         throw new SessionJobError('bad_args', 'job list does not accept mutation flags')
     }
     if (result.action === 'clear' && mutationFieldsUsed) {
-        throw new SessionJobError('bad_args', 'job clear only accepts --expected-run-id')
+        throw new SessionJobError('bad_args', 'job clear only accepts --expected-run-id and --force')
+    }
+    if (result.force !== undefined && result.action !== undefined && result.action !== 'clear') {
+        throw new SessionJobError('bad_args', '--force is only valid with job clear')
     }
     if (result.action === 'run' && result.status !== undefined) {
         throw new SessionJobError('bad_args', '--status is not valid with job run')
@@ -516,14 +542,34 @@ export async function handleJobCommand(args: string[]): Promise<void> {
     }
 
     if (parsed.action === 'clear') {
-        const result = await clearSessionJob({
-            sessionIdPrefix: parsed.sessionIdPrefix,
-            jobKey: parsed.jobKey,
-            ...(parsed.expectedRunId !== undefined
-                ? { expectedRunId: parsed.expectedRunId }
-                : {})
-        })
+        let result
+        try {
+            result = await clearSessionJob({
+                sessionIdPrefix: parsed.sessionIdPrefix,
+                jobKey: parsed.jobKey,
+                ...(parsed.expectedRunId !== undefined
+                    ? { expectedRunId: parsed.expectedRunId }
+                    : {}),
+                ...(parsed.force === true ? { force: true } : {})
+            })
+        } catch (error) {
+            // A live meter is a refusal, not a generation mismatch: say what it is
+            // and what the operator can do (exit 7 via exitCodeForSessionJobError).
+            if (error instanceof SessionJobError && error.code === 'attached_job_live') {
+                throw new SessionJobError('attached_job_live', formatSessionJobLiveHint(parsed.jobKey))
+            }
+            throw error
+        }
         console.log(`cleared ${parsed.jobKey} on ${result.sessionId}`)
+        if (parsed.force === true) {
+            // The one thing --force buys is the ability to erase work in progress: say
+            // what that cost, so nobody reads a plain "cleared" as "the job stopped".
+            console.error(
+                chalk.yellow('hapi job hint:'),
+                'erased with --force. If that job was still running, its process keeps going'
+                + ' and nothing records its end: no heartbeat, no terminal state, no wake.'
+            )
+        }
         return
     }
 

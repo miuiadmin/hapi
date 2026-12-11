@@ -1065,7 +1065,17 @@ fun SessionListScreen(
         // Like the web sidebar, keep the target if its row leaves the list, but read fresh job state while it is present.
         val summaries by viewModel.sessionSummaries.collectAsState()
         val summary = summaries.firstOrNull { it.id == target.id } ?: target.summary
+        // Two questions, two answers (2026-12-11 audit): the copy warns about the job the hub will
+        // refuse over (still reporting, `isLiveForSection`), while the clearing the confirm may ask for touches
+        // only the records that stopped reporting (the store filters again at the moment it clears).
         val hasRunningAttachedJob = summary.attachedJob?.isRunning == true
+        val jobNowMs by produceState(System.currentTimeMillis(), target.id) {
+            while (true) {
+                delay(60_000)
+                value = System.currentTimeMillis()
+            }
+        }
+        val hasLiveAttachedJob = summary.attachedJob?.isLiveForSection(jobNowMs) == true
         val homeBot = botOwningSession(bots, target.id)
         // Web `useIsMutating` over this session's archive key: a delete cannot be
         // confirmed while the row's own archive is still on its way.
@@ -1073,7 +1083,7 @@ fun SessionListScreen(
         DeleteSessionDialog(
             sessionTitle = SessionListViewModel.sessionTitle(summary),
             botName = homeBot?.name,
-            hasRunningAttachedJob = hasRunningAttachedJob,
+            hasLiveAttachedJob = hasLiveAttachedJob,
             onConfirm = { viewModel.deleteSession(target.id, homeBot, clearAttachedJobs = hasRunningAttachedJob) },
             onDismiss = { deleteRow = null },
             onClearStaleJob = { job -> viewModel.clearStaleSessionJob(target.id, job) },

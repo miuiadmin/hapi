@@ -155,7 +155,7 @@ If the hub is briefly unreachable for other reasons after the child exits, `job 
 
 ### Hygiene (list on resume / before done)
 
-Agents must inventory their own jobs — do not wait for the operator to notice a sticky `running` meter before archive (delete returns 409 while a job is running).
+Agents must inventory their own jobs — do not wait for the operator to notice a sticky `running` meter before archive (delete returns 409 while a live job is reporting; a `running` row whose heartbeat stopped is cascaded).
 
 1. Call `session_job` `action=list` (or `hapi job list <session>`) on **start/resume** and again **before claiming done / inviting archive**.
 2. If a job is `running` but the process is dead (or you cannot prove it is alive): `clear` or `update` with `status: failed`. Prefer `clear` when progress is meaningless. **Never ask the operator to clean meters.**
@@ -305,22 +305,69 @@ When the process exits, mark completed/failed or clear. A stuck green/amber chip
 ```bash
 hapi job set <session> <job-key> --label <text> --progress unknown|fraction|until […]
 hapi job update <session> <job-key> [--expected-run-id UUID] [progress flags]   # no startedAt
-hapi job clear <session> <job-key> [--expected-run-id UUID]
+hapi job clear <session> <job-key> [--expected-run-id UUID] [--force]
 hapi job list <session>
 hapi job run <session> <job-key> --label <text> --progress unknown|fraction|until […] -- <cmd>…
 hapi job --help
 ```
 
+`hapi job clear` on a **live** meter (heartbeat inside 15 min) is refused by the hub — `409`
+`attached_job_running` — and the CLI reports it as `attached_job_live` with **exit 7**, the hub's
+own sentence and what to do (stop the job, or erase the record anyway). `--force` is the only
+thing that adds `?confirm=live`: it drops the record while the process keeps running, unwatched,
+and the job's terminal state / wake are lost with the row. `--expected-run-id` is the separate
+fence against a key reused by a newer run (exit 6). Other exit codes: `2` bad arguments, `3` auth,
+`4` no such job or session, `5` ambiguous session prefix, `1` other.
+
 Requires HAPI 0.34.5 or newer on both the hub and the CLI. Run `hapi --version` to check, and upgrade if `hapi job` is not recognized.
 
 | Method | Path | Notes |
 |--------|------|-------|
-| `GET` | `/api/sessions/:id/jobs` | List jobs |
+| `GET` | `/api/sessions/:id/jobs` | `{jobs, primary, primaryState}` — see [Live or stale](#live-or-stale) |
 | `PUT` | `/api/sessions/:id/jobs/:jobKey` | Upsert (`AttachedJobUpsert`; optional `startedAt`, `runId`) |
 | `PATCH` | `/api/sessions/:id/jobs/:jobKey` | Progress/heartbeat (`AttachedJobPatch`; **no** `startedAt`; optional `expectedRunId`) |
-| `DELETE` | `/api/sessions/:id/jobs/:jobKey?expectedRunId=` | Clear (optional fence; 409 on run mismatch). A row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` (15 min) is kept: 409 `attached_job_running` with the row, unless you add `?confirm=live`. A zombie row (heartbeat stopped, status still `running`) is removed |
+| `POST` | `/api/sessions/:id/jobs/:jobKey/clear-stale` | Remove one stale record. Body is the row as shown: `{startedAt, heartbeatAt, runId?}`. 409 `job_changed` when the row moved, is not `running`, or is still live |
+| `DELETE` | `/api/sessions/:id/jobs/:jobKey?expectedRunId=` | Clear (optional fence; 409 on run mismatch). A row whose heartbeat is still inside `ATTACHED_JOB_STALE_MS` (15 min) is kept: 409 `attached_job_running` with the row and `canClearStale: false`, unless you add `?confirm=live`. A zombie row (heartbeat stopped, status still `running`) is removed |
 
-Primary running job is enriched onto `GET /api/sessions` as `attachedJob` and pushed on `session-updated` SSE patches.
+### Live or stale
+
+`status: 'running'` is a *stored* fact, not proof that anything is still reporting. The supervisor
+(`hapi job run`, a cron companion, an operator script) heartbeats with `PATCH`; when the process
+dies, sleeps or its container restarts, the row keeps saying `running` for ever. So the hub asks two
+questions, and so must a client:
+
+| Question | Answer |
+|----------|--------|
+| Is this session busy? | `primaryState === 'live'` (or `isAttachedJobLive(job, now)` from `@hapi/protocol`) — a `running` row whose heartbeat is inside `ATTACHED_JOB_STALE_MS` (15 min) |
+| Is there a record to clear? | `primaryState === 'stale'` — a `running` row whose heartbeat stopped. Remove it with `POST …/clear-stale`, naming the exact `startedAt`/`heartbeatAt`/`runId` you were shown |
+
+`GET /api/sessions/:id/jobs` answers `{jobs, primary, primaryState}`:
+
+- `jobs` — every row, terminal ones included.
+- `primary` — **display only**: the earliest-started `running` row (a live row wins over a zombie
+  when the session has both). It is the same projection the session row renders, and it is kept
+  byte-for-byte for older clients. Do not read `primary.status` as "busy".
+- `primaryState` — `'live'` | `'stale'` | `'none'`. This is the criterion, and it is additive: a
+  client that only knows `jobs`/`primary` is unaffected.
+
+The same question, asked by the write routes:
+
+- `DELETE /api/sessions/:id` — while a **live** job holds the session: `409 {code:
+  'attached_job_running', job, canClearStale: false, error}`. A zombie row does not hold it: the
+  delete cascades the record. (The CLI reports the same refusal as `attached_job_live`, and the
+  audit notes use that name; the wire code is and stays `attached_job_running` — Android and web
+  match on it, so it is not renamed.)
+- `DELETE /api/sessions/:id/jobs/:jobKey` — same 409 for a live row (`canClearStale: false`,
+  `?confirm=live` to erase it anyway), plain `{ok: true}` for a zombie row. `canClearStale: true`
+  can only come from an older hub that still asked raw status; a current hub never offers to
+  clear a row that is live.
+- `POST …/clear-stale` — the only route that removes a stale record, and only while the row still
+  matches what the operator confirmed (`409 job_changed`).
+
+The primary running job is also enriched onto `GET /api/sessions` as `attachedJob` and pushed on
+`session-updated` SSE patches. That projection carries `latestRunningHeartbeatAt` (the newest
+heartbeat across the session's running jobs), so a session with one reporting job reads as live
+even when the projected row is an old one.
 
 ## Sidebar pin (Settings → Display)
 

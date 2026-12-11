@@ -37,6 +37,19 @@ object SessionBuckets {
     fun hasRunningAttachedJob(summary: SessionSummary): Boolean = summary.attachedJob?.isRunning == true
 
     /**
+     * `hasLiveAttachedJob` — the row's job is **still reporting** (`isLiveForSection`:
+     * the newest running heartbeat the projection names, as the web's
+     * `isAttachedJobLive` reads it):
+     * work in progress the hub will not let go of. The delete prompt warns
+     * with this, not with [hasRunningAttachedJob]: a `running` row past the
+     * stale window is a leftover the hub cascades over, and a copy promising a
+     * refusal that will not come is worse than none (web `dialog.delete.attachedJob`,
+     * whose `canClearStale: false` marks the same split).
+     */
+    fun hasLiveAttachedJob(summary: SessionSummary, nowMs: Long): Boolean =
+        summary.attachedJob?.isLiveForSection(nowMs) == true
+
+    /**
      * `hasUnarchivedJob`: a process can outlive its session. Its meter stays
      * on the project row, but it does not move an archived conversation back
      * among the active ones.

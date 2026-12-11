@@ -468,6 +468,91 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
 })
 
 /**
+ * `primary` is a display projection: the earliest-started `running` row, which
+ * may be a zombie whose supervisor stopped reporting. `primaryState` is the
+ * same fact stated instead of left to be inferred from `status` — a page or a
+ * script must not have to read a timestamp and a 15-minute constant to know
+ * whether the session is busy (2026-12-11 audit).
+ *
+ * Additive on purpose: the `jobs`/`primary` shape is untouched, so clients that
+ * only know those two read exactly what they read before.
+ */
+describe('GET /sessions/:id/jobs primaryState', () => {
+    function appFor(primary: AttachedJob | null) {
+        const session = createSession()
+        const jobs = primary === null ? [] : [primary]
+        const engine = {
+            resolveSessionAccess: () => ({ ok: true as const, sessionId: session.id, session }),
+            resolveAttachedJobSessionId: (id: string) => id,
+            listSessionJobs: () => jobs,
+            getPrimaryAttachedJob: () => primary
+        } as unknown as SyncEngine
+        const app = new Hono<WebAppEnv>()
+        app.use('*', async (c, next) => {
+            c.set('namespace', 'default')
+            await next()
+        })
+        app.route('/api', createSessionsRoutes(() => engine))
+        return { app, session }
+    }
+
+    async function read(app: Hono<WebAppEnv>, sessionId: string) {
+        const res = await app.request(`http://localhost/api/sessions/${sessionId}/jobs`)
+        expect(res.status).toBe(200)
+        return await res.json() as {
+            jobs: AttachedJob[]
+            primary: AttachedJob | null
+            primaryState: string
+        }
+    }
+
+    it('says `live` for a row whose heartbeat is inside ATTACHED_JOB_STALE_MS', async () => {
+        const job: AttachedJob = {
+            key: 'beets', label: 'beets import', status: 'running',
+            heartbeatAt: Date.now() - 60_000, startedAt: 1, updatedAt: 1
+        }
+        const { app, session } = appFor(job)
+        const body = await read(app, session.id)
+        expect(body.primaryState).toBe('live')
+        // The raw projection is untouched: old readers still see the row.
+        expect(body.primary).toEqual(job)
+        expect(body.jobs).toEqual([job])
+    })
+
+    it('says `stale` for a running record whose supervisor stopped reporting', async () => {
+        const job: AttachedJob = {
+            key: 'r11s', label: 'R11s VM', status: 'running',
+            heartbeatAt: Date.now() - ATTACHED_JOB_STALE_MS - 60_000, startedAt: 1, updatedAt: 1
+        }
+        const { app, session } = appFor(job)
+        const body = await read(app, session.id)
+        expect(body.primaryState).toBe('stale')
+        // Still the same row: `primary` is display, and the record is still shown.
+        expect(body.primary).toEqual(job)
+        expect(body.jobs).toEqual([job])
+    })
+
+    it('says `none` when no job runs, and still answers the two fields old clients read', async () => {
+        const { app, session } = appFor(null)
+        const body = await read(app, session.id)
+        expect(body.primaryState).toBe('none')
+        expect(body.primary).toBeNull()
+        expect(body.jobs).toEqual([])
+    })
+
+    it('counts a reporting sibling as live even when the projected primary row is old', async () => {
+        // The list projection carries the newest heartbeat across running jobs;
+        // a session with one reporting job is busy whatever the primary row says.
+        const job: AttachedJob = {
+            key: 'beets', label: 'beets import', status: 'running',
+            heartbeatAt: 1, latestRunningHeartbeatAt: Date.now(), startedAt: 1, updatedAt: 1
+        }
+        const { app, session } = appFor(job)
+        expect((await read(app, session.id)).primaryState).toBe('live')
+    })
+})
+
+/**
  * Before v29.248 the client's `clearRunningAttachedJobs` deleted every `running`
  * meter unconditionally, and the route let it: the session `DELETE` used to
  * refuse zombie rows, so the meters the flow met were the ones it could not get

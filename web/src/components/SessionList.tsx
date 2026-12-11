@@ -37,7 +37,7 @@ import { useFue } from '@/lib/use-fue'
 import { FueCallout, FueDot } from '@/components/Fue'
 import { safeCopyToClipboard } from '@/lib/clipboard'
 import { useHubClock } from '@/lib/app-context'
-import { isAttachedJobStale } from '@/lib/attachedJob'
+import { isAttachedJobLive } from '@/lib/attachedJob'
 
 function PinnedSectionIcon(props: { className?: string }) {
     return (
@@ -141,7 +141,6 @@ import {
     useSessionLastSeenVersion
 } from '@/lib/sessionLastSeen'
 import { useSessionRowTooltipIds } from '@/components/HoverTooltip'
-import { formatDeleteSessionError } from '@/lib/deleteSessionError'
 import { resolveCursorReopenGate } from '@/lib/sessionResume'
 import { getSessionTitle, hasSessionTitleSignal } from '@/lib/sessionTitle'
 import { getWorktreeSessionLabel } from '@/lib/sessionWorktreeLabel'
@@ -2014,17 +2013,17 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     // tiann/hapi#1404, then 2026-12-11 audit (A): the sentence is only true of a *live* meter. Since v29.248 the
     // session delete asks by the same criterion (a heartbeat inside `ATTACHED_JOB_STALE_MS`), so a `running` row
     // whose supervisor is gone no longer blocks anything — the hub cascades it, and naming it here would warn
-    // about a refusal that will not come. Nothing is cleared first either way: `DELETE /sessions/:id/jobs/:key`
-    // has no liveness guard, so a sweep before the delete would end a live job's meter behind the operator.
+    // about a refusal that will not come. Nothing is cleared first either way: the hub's live guard (409
+    // `attached_job_running`, `?confirm=live` to override) is the only thing that may end a meter, and a sweep here
+    // would do it behind the operator.
     const hubClock = useHubClock()
-    const attachedJob = session.attachedJob?.status === 'running' ? session.attachedJob : null
-    const liveAttachedJob = attachedJob !== null && !isAttachedJobStale(attachedJob, hubClock?.now() ?? Date.now())
+    // One predicate for "busy": a `running` row whose supervisor still reports.
+    // A zombie record is not work in progress; the hub cascades it on delete.
+    const liveAttachedJob = isAttachedJobLive(session.attachedJob, hubClock?.now() ?? Date.now())
     const handleDelete = async () => {
-        try {
-            await deleteSession()
-        } catch (error) {
-            throw new Error(formatDeleteSessionError(error, t))
-        }
+        // The dialog answers a 409 `attached_job_running` by name; a plain
+        // `Error` here would hide the job and its `canClearStale`.
+        await deleteSession()
         await botHomeChat.archiveBotAfterRemoval()
     }
     return (

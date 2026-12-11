@@ -40,6 +40,23 @@ data class AttachedJob(
     /** No heartbeat for [STALE_AFTER_MS]: the row turns amber but keeps its progress. */
     fun isStale(nowMs: Long): Boolean = isStaleAt(heartbeatAt, nowMs)
 
+    /**
+     * Running work whose supervisor still reports — a *live* meter, web
+     * `isLiveJob` / `!isAttachedJobStale`: the hub refuses to delete its record
+     * (`DELETE .../jobs/:key` 409, and `DELETE /sessions/:id` 409 while it
+     * outlives the session). A `running` row past the stale window is a
+     * leftover the hub cascades over, not work in progress.
+     *
+     * This is *this row's own* heartbeat: what the erase of one record asks.
+     * For a list projection read [isLiveForSection], whose newest running
+     * heartbeat stands for the session's work (web `isAttachedJobLive` reads
+     * `latestRunningHeartbeatAt ?? heartbeatAt` the same way).
+     */
+    fun isLive(nowMs: Long): Boolean = isRunning && !isStale(nowMs)
+
+    /** [isLive] for a list projection: the newest running heartbeat when the hub names it (`isStaleForSection`). */
+    fun isLiveForSection(nowMs: Long): Boolean = isRunning && !isStaleForSection(nowMs)
+
     /** The heartbeat the "in progress" section trusts: the newest running one when the hub names it (`hasInProgressJobSession`). */
     fun isStaleForSection(nowMs: Long): Boolean = isStaleAt(latestRunningHeartbeatAt ?: heartbeatAt, nowMs)
 

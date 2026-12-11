@@ -128,12 +128,18 @@ interface SessionListStore {
 
     /**
      * `DELETE /sessions/:id`, optimistic removal; 409 while active (restore +
-     * rethrow). With [clearAttachedJobs] the running attached jobs are cleared
-     * first (tiann/hapi#1404): the hub refuses the delete while any of them
-     * outlives the session, so the caller only sets this once its copy told
-     * the operator about the job. A job that vanished between list and delete
-     * (404) already reached the goal state; any other failure of the clearing
-     * aborts before the session delete is attempted.
+     * rethrow). With [clearAttachedJobs] the attached job records that have
+     * **stopped reporting** are cleared first (tiann/hapi#1404): a `running`
+     * row whose heartbeat is older than [AttachedJob.STALE_AFTER_MS] is a
+     * leftover, and its erase names the generation the client saw
+     * (`?expectedRunId=`). A meter that is still reporting is live work and is
+     * never pre-cleared — the hub answers the session's DELETE with 409
+     * `attached_job_running`, which restores the row and reaches the dialog as
+     * a refusal that names the job (web `deleteSession(sessionId)` without
+     * `clearAttachedJobs`, 2026-12-11 audit). A job that vanished between list
+     * and delete (404) already reached the goal state; any other failure of the
+     * clearing — including a row that reported again (409) — aborts before the
+     * session delete is attempted.
      */
     suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean)
 
@@ -601,7 +607,7 @@ class SessionStore(
     }
 
     override suspend fun deleteSession(sessionId: String, clearAttachedJobs: Boolean) {
-        if (clearAttachedJobs) clearRunningAttachedJobs(sessionId)
+        if (clearAttachedJobs) clearStaleAttachedJobs(sessionId)
         val removed = _sessions.value.firstOrNull { it.id == sessionId }
         val removedDetail = _details.value[sessionId]
         updateSummaries { list -> list.filter { it.id != sessionId } }
@@ -632,18 +638,28 @@ class SessionStore(
     }
 
     /**
-     * List the session's attached jobs and delete the `running` ones (web
-     * `clearRunningAttachedJobs`, tiann/hapi#1404). Terminal jobs are left
-     * alone — the hub only blocks on running ones. A job that vanished
-     * between list and delete (404) already reached the goal state; any
-     * other failure aborts before the session delete is attempted.
+     * List the session's attached jobs and delete the records that stopped
+     * reporting (web `clearStaleAttachedJobs`; tiann/hapi#1404, 2026-12-11
+     * audit). Only a `running` row past [AttachedJob.STALE_AFTER_MS] is a
+     * leftover this client may erase; a row that still reports is live work and
+     * is **never** named here — the hub's 409 says so instead, and nothing of
+     * its heartbeat, terminal PATCH or `wakeOnTerminal` is lost. Terminal jobs
+     * are left alone (the hub only blocks on running ones).
+     *
+     * Each erase carries the row's `runId` when the hub gave one, so a key
+     * reused by a newer run cannot lose the newer run's record. A job that
+     * vanished between list and delete (404) already reached the goal state;
+     * any other failure — a row that started reporting again (409
+     * `attached_job_running`) included — aborts before the session delete is
+     * attempted, and the caller's dialog says what the hub refused.
      */
-    private suspend fun clearRunningAttachedJobs(sessionId: String) {
+    private suspend fun clearStaleAttachedJobs(sessionId: String) {
+        val now = System.currentTimeMillis()
         val jobs = api.listSessionJobs(sessionId).jobs
         for (job in jobs) {
-            if (!job.isRunning) continue
+            if (!job.isRunning || !job.isStale(now)) continue
             try {
-                api.deleteSessionJob(sessionId, job.key)
+                api.deleteSessionJob(sessionId, job.key, job.runId)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (error: ApiError) {

@@ -201,6 +201,17 @@ export async function handleSessionJobTool(
             isError: false
         }
     } catch (error) {
+        // A live meter is the hub refusing to erase work in progress (its guard added
+        // 2026-12-11). Say so plainly: an agent cannot stop a process it does not own, and
+        // the MCP surface has no force — the operator's `hapi job clear --force` does.
+        if (error instanceof SessionJobError && error.code === 'attached_job_live') {
+            return {
+                text: `session_job failed: the meter is live (the hub refuses to drop a job that is still reporting).`
+                    + ' Stop the process first, or ask the operator to clear it with'
+                    + ` \`hapi job clear <session> ${args.jobKey ?? '<jobKey>'}\`.`,
+                isError: true
+            }
+        }
         if (isSessionJobNotFoundError(error)) {
             if (args.action === 'clear') {
                 return { text: 'job is already absent; nothing to clear', isError: false }

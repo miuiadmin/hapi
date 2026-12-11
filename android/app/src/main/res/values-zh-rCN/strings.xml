@@ -959,14 +959,14 @@
     <string name="sessions_rename_error">重命名失败，请重试。</string>
     <string name="sessions_rename_saving">保存中…</string>
     <string name="sessions_delete_pending">删除中…</string>
-    <string name="sessions_delete_conflict">未删除：该会话仍有运行中的长时间任务。会话列表刷新后，删除提示中会出现任务警告，再次确认即可连同任务一并删除。</string>
+    <string name="sessions_delete_conflict">未删除：该会话有一个后台任务仍在心跳。请等待任务结束后再删除会话。</string>
     <string name="sessions_delete_live_meter">后台任务“%1$s”仍有心跳。请等待任务结束后再删除会话，无需再次归档。</string>
     <string name="sessions_rename_placeholder">会话名称</string>
     <string name="sessions_delete_title">删除会话</string>
     <string name="sessions_delete_message">确定要删除 \"%1$s\" 吗？此操作无法撤销。</string>
     <string name="sessions_delete_scratchlist_one">这也将删除 1 条草稿清单条目。</string>
     <string name="sessions_delete_scratchlist_other">这也将删除 %1$s 条草稿清单条目。</string>
-    <string name="sessions_delete_attached_job">该会话仍有一个运行中的长时间任务，删除会话将一并清除该任务。</string>
+    <string name="sessions_delete_attached_job">该会话仍有一个仍在心跳的长时间任务。任务持续上报期间 hub 不会删除会话，请等它结束后再删。</string>
     <string name="sessions_cancel">取消</string>
 
     <!-- Chat screen chrome (B-M2c/B-M3, extracted in B-M5a) -->

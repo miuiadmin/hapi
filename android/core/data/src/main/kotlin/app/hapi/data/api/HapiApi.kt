@@ -1078,18 +1078,27 @@ class HapiApi internal constructor(
     /*
      * Session-attached long-running jobs (tiann/hapi#1404). The row's
      * `attachedJob` is only the primary running one; the delete flow lists
-     * the whole set to clear every running job before `deleteSession` —
-     * the hub refuses the session's DELETE with 409 while any of them
-     * still outlives it.
+     * the whole set so it can drop the records that are *stale* before
+     * `deleteSession`. A meter whose supervisor still reports belongs to the
+     * hub: `DELETE .../jobs/:key` refuses it with 409 `attached_job_running`
+     * unless the caller names the record it is erasing.
      */
 
     /** `GET /api/sessions/:id/jobs` — every job of the session plus the row's primary. */
     suspend fun listSessionJobs(sessionId: String): SessionJobsResponse =
         request("GET", url("api", "sessions", sessionId, "jobs").build())
 
-    /** `DELETE /api/sessions/:id/jobs/:jobKey` — `{ok:true}`; 404 when the job already reached its terminal state. */
-    suspend fun deleteSessionJob(sessionId: String, jobKey: String) {
-        request<Unit>("DELETE", url("api", "sessions", sessionId, "jobs", jobKey).build())
+    /**
+     * `DELETE /api/sessions/:id/jobs/:jobKey` — `{ok:true}`; 404 when the job
+     * already reached its terminal state. [expectedRunId] fences the erase to
+     * one generation of the key (`409` when another run reused it); 409
+     * `attached_job_running` when the meter is still reporting (web
+     * `deleteSessionJob`, whose `expectedRunId` is the same query parameter).
+     */
+    suspend fun deleteSessionJob(sessionId: String, jobKey: String, expectedRunId: String? = null) {
+        val target = url("api", "sessions", sessionId, "jobs", jobKey)
+        expectedRunId?.let { target.addQueryParameter("expectedRunId", it) }
+        request<Unit>("DELETE", target.build())
     }
 
     /**
