@@ -267,4 +267,34 @@ describe('SessionWakeGate', () => {
         // The slot s held is free again.
         await expect(h.gate.wake('t')).resolves.toEqual({ type: 'active' })
     })
+
+    it('counts the resumes another path is running against the same budget', async () => {
+        // A run of session restarts is ending a process and starting another on the same runners this gate resumes on:
+        // 2 restarts on a machine + 3 wakes at once is five processes where one 29-second budget fits one
+        // (2026-12-11 audit, R10). The run's in-flight count is read on every attempt, so a run that starts after the
+        // gate is built is seen too.
+        let runningElsewhere = 0
+        const sessions = new Map<string, WakeableSession>([
+            ['s', { id: 's', namespace: 'default', active: false, archived: false }]
+        ])
+        const resumeCalls: string[] = []
+        const gate = new SessionWakeGate({
+            getSession: (sessionId) => sessions.get(sessionId) ?? null,
+            resumeSession: async (sessionId) => {
+                resumeCalls.push(sessionId)
+                sessions.get(sessionId)!.active = true
+                return { type: 'success', sessionId }
+            },
+            reservedResumes: () => runningElsewhere
+        })
+
+        runningElsewhere = SESSION_WAKE_MAX_CONCURRENT_RESUMES
+        await expect(gate.wake('s')).resolves.toEqual({ type: 'deferred' })
+        expect(resumeCalls).toEqual([])
+
+        // One slot left by the other path is one a wake may take.
+        runningElsewhere = SESSION_WAKE_MAX_CONCURRENT_RESUMES - 1
+        await expect(gate.wake('s')).resolves.toEqual({ type: 'active' })
+        expect(resumeCalls).toEqual(['s'])
+    })
 })

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import type { ApiClient, SessionRestartResponse } from '@/api/client'
 import { queryKeys } from '@/lib/query-keys'
+import { restartReceiptOf } from '@/lib/restartWords'
 
 /**
  * Where the page is with one session's restart: nothing open (`idle`), asking
@@ -17,15 +18,39 @@ export type SingleSessionRestart = {
     /** Why the page could not ask, in the hub's words: mapped by `restartErrorText` where it has words of its own. */
     error: unknown
     /**
-     * A run of "restart every session" is under way in this namespace. The hub
+     * A run of "restart every session" is going in this namespace. The hub
      * refuses a second run (`run_in_progress`) and would make a single restart
      * race the run's own end→resume of this session, so the page does not ask
      * while one is going.
      */
     busy: boolean
     ask: () => void
-    start: () => Promise<void>
+    /** `includeBusy` takes the interruption: a turn in flight is ended first (`POST …/restart` `{includeBusy: true}`). */
+    start: (includeBusy?: boolean) => Promise<void>
     dismiss: () => void
+}
+
+/**
+ * Whether a run of "restart every session" is going in this namespace — or
+ * null when this page cannot tell.
+ *
+ * The question is a courtesy, not a gate. `GET
+ * /api/maintenance/sessions/restart-all` is the hub owner's alone (403 for any
+ * other namespace) and a hub from before the feature answers 404, and the first
+ * cut let either answer end the restart before it was ever asked: the one
+ * endpoint that a namespace may use for one session was silently disabled by a
+ * probe for a different one (2026-12-11 audit, C1/C2). Two paths off one
+ * process is the hub's own business anyway — `restartInFlight` and
+ * `restartRunByNamespace` keep them apart — so all this does is avoid asking
+ * when the answer is certainly yes.
+ */
+async function aRunIsGoing(api: ApiClient, signal: AbortSignal): Promise<boolean> {
+    try {
+        const current = await api.getCurrentSessionRestartRun({ signal })
+        return current !== null && current.state === 'running'
+    } catch {
+        return false
+    }
 }
 
 /**
@@ -39,9 +64,13 @@ export type SingleSessionRestart = {
  * was to restart every online session and then deal with the rest.
  *
  * A restart answers with what came of it rather than with a request that
- * failed: `skipped` carries the gate that left the session alone (`busy`,
+ * failed: `skipped` carries the gate that left the session alone (`busy_turn`,
  * `permission_needed`, `not_dsh`, …), which is not a failure and is not said as
- * one. Only a refusal the hub threw (403/404/409/429/502/503) reaches `error`.
+ * one — and the hub sends it with the status of the gate (409, 429, 503), so the
+ * receipt in the body is read back out of the thrown `ApiError` rather than the
+ * status being taken for the answer (2026-12-11 audit, C3/C8: every gate was
+ * explained as "a run is already under way"). Only an answer that carries no
+ * receipt reaches `error`.
  */
 export function useSessionRestart(api: ApiClient | null, sessionId: string): SingleSessionRestart {
     const queryClient = useQueryClient()
@@ -71,7 +100,7 @@ export function useSessionRestart(api: ApiClient | null, sessionId: string): Sin
         setStage('confirm')
     }, [])
 
-    const start = useCallback(async () => {
+    const start = useCallback(async (includeBusy = false) => {
         if (!api) return
         const generation = generationRef.current
         const stale = () => !mountedRef.current || generationRef.current !== generation
@@ -81,29 +110,43 @@ export function useSessionRestart(api: ApiClient | null, sessionId: string): Sin
         setError(null)
         setBusy(false)
         try {
-            // One run at a time, and the run's own end→resume of this session is the one a single restart would race.
-            // A page cannot know about the run any other way (`GET …/restart-all` answers the namespace's current
-            // one), so it is asked here rather than guessed at from a poll.
-            const current = await api.getCurrentSessionRestartRun({ signal: controller.signal })
-            if (stale()) return
-            if (current !== null && current.state === 'running') {
+            // The run's own end→resume of this session is what a single restart would race; a probe that cannot answer
+            // (another namespace, an older hub) is not an answer, and the restart goes ahead (see `aRunIsGoing`).
+            if (await aRunIsGoing(api, controller.signal)) {
+                if (stale()) return
                 setBusy(true)
                 setStage('confirm')
                 return
             }
-            const answer = await api.restartSession(sessionId, {}, { signal: controller.signal })
+            if (stale()) return
+            const answer = await api.restartSession(
+                sessionId,
+                includeBusy ? { includeBusy: true } : {},
+                { signal: controller.signal }
+            )
             if (stale()) return
             setOutcome(answer)
             setStage('settled')
-            // The session's row (and the list it is on) now say a different process: ask for them again rather than
-            // waiting for the next poll to notice.
-            void queryClient.invalidateQueries({ queryKey: queryKeys.session(sessionId) })
-            void queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+            if (answer.outcome === 'restarted') {
+                // The session's row (and the list it is on) now say a different process: ask for them again rather
+                // than waiting for the next poll to notice.
+                void queryClient.invalidateQueries({ queryKey: queryKeys.session(sessionId) })
+                void queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+            }
         } catch (thrown) {
             if (stale()) return
-            // Said under the question that asked, which stays open (`keepOpenAfterConfirm`) so the reader can try again
-            // or close it. Nothing is thrown: `ConfirmDialog` would show the hub's English sentence for a code the page
-            // has words for (2026-12-11 audit).
+            // A gate answers with the status of the gate and its receipt in the body; that receipt is the answer, said
+            // under the question that asked (`keepOpenAfterConfirm`), not an error.
+            const receipt = restartReceiptOf(thrown)
+            if (receipt !== null) {
+                setOutcome(receipt)
+                setStage('settled')
+                if (receipt.outcome === 'restarted') {
+                    void queryClient.invalidateQueries({ queryKey: queryKeys.session(sessionId) })
+                    void queryClient.invalidateQueries({ queryKey: queryKeys.sessions })
+                }
+                return
+            }
             setError(thrown)
             setStage('confirm')
         } finally {

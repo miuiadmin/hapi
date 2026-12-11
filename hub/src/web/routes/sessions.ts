@@ -98,11 +98,23 @@ const SessionRestartRequestSchema = z.object({
  * or let the session finish what holds it (409) — so the client does not read
  * a bare 500 and retry blindly. Both the refusal's `code` and the outcome's
  * `reason` are looked up: the engine says a gate's name either way.
+ *
+ * A session the engine would not touch at all is not a 200: `archived`,
+ * `not_running` and `no_machine` are gates a caller can act on, and
+ * `session_not_found` is a row that is gone (2026-12-11 audit, C7: the four
+ * fell through to `200 {ok: true, outcome: 'skipped'}`, so anything reading the
+ * status — or `ok` — recorded "did it" for something that did not happen).
  */
-const RESTART_REFUSED_STATUS: Record<string, 409 | 429 | 503> = {
+const RESTART_REFUSED_STATUS: Record<string, 404 | 409 | 429 | 503> = {
     restart_too_soon: 429,
     restart_disabled: 503,
     machine_offline: 503,
+    // The row was there when the route looked and is not any more (`restartSessionOnce` answers it, not the guard).
+    session_not_found: 404,
+    // Nothing to end and nothing to open again: a row that says it is not running, one put away, one on no machine.
+    not_running: 409,
+    archived: 409,
+    no_machine: 409,
     // The runner has not taken the build on disk yet: the session would come back on the same one.
     runner_not_on_installed_build: 409,
     opencode_rewind_pending: 409,
@@ -1245,7 +1257,9 @@ export function createSessionsRoutes(
             if (refused !== undefined) {
                 return c.json({ ok: false, outcome: result.outcome, ...receipt }, refused)
             }
-            return c.json({ ok: true, outcome: result.outcome, ...receipt }, 200)
+            // `ok` says whether the session was restarted, nothing else: a run of "left as it was" answered `ok: true`
+            // for a request that did nothing, and a caller counting successes off it counted them (2026-12-11 audit, C7).
+            return c.json({ ok: result.outcome === 'restarted', outcome: result.outcome, ...receipt }, 200)
         } catch (error) {
             if (error instanceof SessionRestartRefused) {
                 return c.json({ ok: false, code: error.code, error: error.message }, RESTART_REFUSED_STATUS[error.code] ?? 409)

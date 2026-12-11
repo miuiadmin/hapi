@@ -45,7 +45,14 @@ type Internals = {
     resumeInterruptedRestarts(): Promise<void>
     settleRestartResult(run: RestartRun, result: unknown, outcome: RestartSessionOutcome): void
     forgetRestartStateOfGoneSessions(): void
+    /** Cleanup from a path that runs whether or not the sweep does (see `forgetRestartStateFromTick`). */
+    forgetRestartStateFromTick(): void
+    sweepIdleDshRecycleFromTick(): void
     planRestartOf(namespace: string, opts: { includeBusy?: boolean }): { decisions: Array<{ sessionId: string; status: string; reason?: string }> }
+    restartRunActive: Map<string, number>
+    stops: { stopping: Map<string, unknown>; requests: Map<string, unknown> }
+    resolveLocalResumeTarget(sessionId: string, namespace: string, opts?: { persist?: boolean }): { type: string }
+    stopped: boolean
 }
 
 function make() {
@@ -423,7 +430,9 @@ describe('a restart that would go wrong is not taken', () => {
 
         const outcome = await engine.restartSessionNow(session.id, 'default', { includeBusy: true })
 
-        expect(outcome).toMatchObject({ outcome: 'skipped', reason: 'busy' })
+        // The plan's own word for it: the job is what holds the session, not "something of its own" (2026-12-11 audit,
+        // R-05 — the page has a sentence per gate).
+        expect(outcome).toMatchObject({ outcome: 'skipped', reason: 'session_job_running' })
         expect(aborts).toEqual([])
         expect(stopped).toEqual([])
     })
@@ -716,3 +725,207 @@ async function untilDone(engine: SyncEngine, runId: string): Promise<RestartRun>
         await delay(10)
     }
 }
+
+/**
+ * The gaps five clearances of v29.241 left open, one test each: the work a
+ * session's tools left running, a recycle undoing an archive, a run that ran out
+ * of time holding its slot, cancelling one of those, a run hook that throws, the
+ * messages read for sessions nothing would ever queue, and the per-session state
+ * of sessions that are gone.
+ */
+describe('what the restart paths must not do', () => {
+    afterEach(() => {
+        delete process.env.HAPI_SESSION_RESTART
+        delete process.env.HAPI_DSH_IDLE_RECYCLE
+    })
+
+    it('leaves a session whose tools left work running alone, and says which work it was', async () => {
+        // The plan read `derived_tool_work` as a gate and skipped the session; the action side read the same session as
+        // idle and ended the process, cutting the work the agent's tools were doing (2026-12-11 audit, R-05).
+        const { engine, internals, stopped, spawns, dshSession } = make()
+        const session = dshSession('restart-derived-work', { hostPid: 4242 })
+        ;(engine.getSession(session.id) as { derivedToolWork?: boolean }).derivedToolWork = true
+
+        const outcome = await engine.restartSessionNow(session.id, 'default')
+
+        // The plan's own word for it, not one broad `busy`: the page has a sentence per gate.
+        expect(outcome).toMatchObject({ outcome: 'skipped', reason: 'derived_tool_work' })
+        expect(stopped).toEqual([])
+        expect(spawns).toEqual([])
+        // `includeBusy` ends a turn; it does not end the work an agent's tools left behind, and the plan says so.
+        const withBusy = await engine.restartSessionNow(session.id, 'default', { includeBusy: true })
+        expect(withBusy).toMatchObject({ outcome: 'skipped', reason: 'derived_tool_work' })
+        expect(stopped).toEqual([])
+
+        // The list and the action are one verdict: the plan gives the same session the same reason.
+        const dry = await engine.startSessionRestartRun('default', { dryRun: true })
+        expect(dry.plan.decisions.find((decision) => decision.sessionId === session.id))
+            .toMatchObject({ status: 'skipped', reason: 'derived_tool_work' })
+        expect(internals.endsInFlight.size).toBe(0)
+    })
+
+    it('does not open a session again that was archived between the end and the resume, on the recycle path too', async () => {
+        // `resumeSession` clears an archive mark before it spawns, and the archive route accepts the inactive row the
+        // end of a recycle leaves behind: the restart path re-checked the archive and the three recycle paths — sweep,
+        // message, pick — did not, so the session came back alive and went on spending tokens (2026-12-11 audit, R1).
+        const { engine, internals, spawns, store, dshSession } = make()
+        const session = dshSession('recycle-archived-window', { hostPid: 4242 })
+        internals.rpcGateway.stopRunnerSession = (async () => {
+            const row = engine.getSession(session.id)!
+            store.sessions.updateSessionMetadata(session.id, { ...row.metadata!, lifecycleState: 'archived' }, row.metadataVersion, 'default')
+            internals.sessionCache.refreshSession(session.id)
+            return 'stopped' as const
+        }) as never
+
+        expect(await internals.reopenEarlierDshProcess(session)).toBe(false)
+        expect(spawns).toEqual([])
+    })
+
+    it('does not let a second run in while a run that ran out of time still has restarts in flight', async () => {
+        // The timeout gave the namespace slot up while three restarts were still ending and opening processes, so the
+        // next run ended the processes the first one had just opened (2026-12-11 audit, R-08).
+        const { engine, internals, dshSession } = make()
+        dshSession('timeout-one', { hostPid: 4242, build: BUILD })
+        dshSession('timeout-two', { hostPid: 4343, build: BUILD })
+        // A run whose whole budget is shorter than one restart: it runs out of time with both in flight.
+        engine.restartConfig.perSessionBudgetMs = 20
+        engine.restartConfig.runHeadroomMs = 0
+        internals.rpcGateway.stopRunnerSession = (async () => {
+            await delay(200)
+            return 'stopped' as const
+        }) as never
+
+        const started = await engine.startSessionRestartRun('default')
+        await delay(60)
+        const timedOut = engine.getSessionRestartRun(started.runId, 'default')!
+        expect(timedOut.state).toBe('timed_out')
+        expect(internals.restartRunActive.get(started.runId)).toBe(2)
+        // The slot is the run's until its last restart is done: a second run would end what this one is opening.
+        const refused = await engine.startSessionRestartRun('default').catch((error: unknown) => error)
+        expect((refused as { code?: string }).code).toBe('run_in_progress')
+
+        // Once nothing of it is in flight the slot goes, and the next run is taken.
+        await untilFinished(engine, started.runId)
+        dshSession('timeout-three', { hostPid: 4444, build: BUILD })
+        const next = await engine.startSessionRestartRun('default')
+        expect(next.status).toBe('running')
+        await untilFinished(engine, next.runId)
+    }, 20_000)
+
+    it('stops a run that has already run out of time, rather than answering that it is not running', async () => {
+        // The commit message said a timed-out run could be cancelled and the endpoint answered 409 `run_not_running`
+        // (2026-12-11 audit, R-12): the page had nothing to say about it, and an operator who wanted the receipt to
+        // read "stopped" rather than "ran out of time" had no way to say so.
+        const { engine, internals, dshSession } = make()
+        dshSession('late-one', { hostPid: 4242, build: BUILD })
+        dshSession('late-two', { hostPid: 4343, build: BUILD })
+        engine.restartConfig.perSessionBudgetMs = 20
+        engine.restartConfig.runHeadroomMs = 0
+        internals.rpcGateway.stopRunnerSession = (async () => {
+            await delay(120)
+            return 'stopped' as const
+        }) as never
+
+        const started = await engine.startSessionRestartRun('default')
+        await delay(60)
+        expect(engine.getSessionRestartRun(started.runId, 'default')?.state).toBe('timed_out')
+
+        expect(engine.cancelSessionRestartRun(started.runId, 'default')).toBe(true)
+        expect(engine.getSessionRestartRun(started.runId, 'default')?.state).toBe('cancelled')
+        // A run that ended on its own is still nothing to stop.
+        await untilFinished(engine, started.runId)
+        expect(engine.cancelSessionRestartRun(started.runId, 'default')).toBe(false)
+    }, 20_000)
+
+    it('goes on when the run hook throws, instead of dropping the session it was about to start', async () => {
+        // `beforeCandidate` runs between taking a session out of the queue and counting it in flight: a throw there
+        // left one candidate unaccounted for and the run waiting on a promise nobody rejected (2026-12-11 audit, R-18).
+        const { engine, internals, dshSession, processCame } = make()
+        const session = dshSession('hook-throws', { hostPid: 4242, build: BUILD })
+        engine.restartConfig.beforeCandidate = () => {
+            throw new Error('the hook threw')
+        }
+        ;(internals.rpcGateway as unknown as { rpcCall: (method: string, params: unknown) => Promise<unknown> }).rpcCall = (async (method: string, params: unknown) => {
+            if (method !== 'm-work:spawn-happy-session') return { type: 'error', message: method }
+            processCame(session.id, 8800)
+            return { type: 'success', sessionId: (params as { sessionId?: string }).sessionId ?? 'spawned' }
+        }) as never
+        const warnings: string[] = []
+        const warn = spyOn(console, 'warn').mockImplementation((line: unknown) => { warnings.push(String(line)) })
+        try {
+            const started = await engine.startSessionRestartRun('default')
+            const run = await untilFinished(engine, started.runId)
+            expect(run.results.find((row) => row.sessionId === session.id)).toMatchObject({ status: 'restarted' })
+            expect(run.done).toBe(run.total)
+            expect(warnings.some((line) => line.includes('the run\'s own hook threw'))).toBe(true)
+        } finally {
+            warn.mockRestore()
+        }
+    })
+
+    it('asks for a resume target only of the sessions a restart could queue', async () => {
+        // The plan asked every session of the namespace — including old claude/codex rows that are `not_dsh` before the
+        // gate is ever reached — and each answer read up to two hundred messages on the hub's own thread, for a verdict
+        // nothing used (2026-12-11 audit, R-19).
+        const { engine, internals, dshSession } = make()
+        const dsh = dshSession('resume-target-dsh', { hostPid: 4242 })
+        const claude = dshSession('resume-target-claude', { hostPid: 4343, flavor: 'claude' })
+        const asked: string[] = []
+        const original = internals.resolveLocalResumeTarget.bind(engine)
+        internals.resolveLocalResumeTarget = ((sessionId: string, namespace: string, opts?: { persist?: boolean }) => {
+            asked.push(sessionId)
+            return original(sessionId, namespace, opts)
+        }) as never
+
+        const dry = await engine.startSessionRestartRun('default', { dryRun: true })
+
+        expect(asked).toEqual([dsh.id])
+        // The claude row is still reported, with the reason it is not restarted in place.
+        expect(dry.plan.decisions.find((decision) => decision.sessionId === claude.id))
+            .toMatchObject({ status: 'skipped', reason: 'not_dsh' })
+    })
+
+    it('counts a stop that was asked for but not yet under way as a stop in flight, in the plan as on the action side', async () => {
+        // The plan read `stops.stopping` only; the action side (`restartBlockedBy`, `dshProcessMayBeEndedNow`) reads
+        // `requests` as well — so a session with a stop on its way was listed as queued and skipped by the run
+        // (2026-12-11 audit, C9).
+        const { engine, internals, dshSession } = make()
+        const session = dshSession('stop-requested', { hostPid: 4242, build: BUILD })
+        internals.stops.requests.set(session.id, Promise.resolve())
+
+        const dry = await engine.startSessionRestartRun('default', { dryRun: true })
+        expect(dry.plan.decisions.find((decision) => decision.sessionId === session.id))
+            .toMatchObject({ status: 'skipped', reason: 'stop_in_flight' })
+        expect(dry.plan.counts.queued).toBe(0)
+    })
+
+    it('forgets the per-session state of sessions that are gone even when the sweep of idle sessions is switched off', () => {
+        // The only caller was inside the sweep, and `HAPI_DSH_IDLE_RECYCLE=off` returns before it: a hub run that way
+        // kept an entry for every session it ever restarted, and a stale `endedProcesses` entry judges the next end of
+        // a row with nothing to compare against (2026-12-11 audit, R-14).
+        const { engine, internals } = make()
+        internals.lastRestartAt.set('gone-session', 1)
+        internals.dshRecycleAttempts.set('gone-session', 1)
+        internals.dshRecycleRetryAt.set('gone-session', 1)
+        internals.dshProcessesReplaced.set('gone-session', '100')
+        internals.endedProcesses.set('gone-session', { hostPid: 1, at: 1 })
+
+        process.env.HAPI_DSH_IDLE_RECYCLE = 'off'
+        // The fixture stops its engine; the tick is what is under test here.
+        internals.stopped = false
+        internals.sweepIdleDshRecycleFromTick()
+
+        expect(internals.lastRestartAt.has('gone-session')).toBe(false)
+        expect(internals.dshRecycleAttempts.has('gone-session')).toBe(false)
+        expect(internals.dshRecycleRetryAt.has('gone-session')).toBe(false)
+        expect(internals.dshProcessesReplaced.has('gone-session')).toBe(false)
+        expect(internals.endedProcesses.has('gone-session')).toBe(false)
+
+        // And on the path a page reaches without waiting for any tick: the plan of a restart.
+        const session = internals as unknown as { sessionCache: { getSessions(): Array<{ id: string }> } }
+        void session
+        internals.lastRestartAt.set('gone-session', 1)
+        internals.planRestartOf('default', {})
+        expect(internals.lastRestartAt.has('gone-session')).toBe(false)
+    })
+})

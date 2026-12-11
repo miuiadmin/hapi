@@ -107,6 +107,20 @@ See [Notifications](./notifications.md) for setup.
 | `HAPI_NOTIFY_DEBUG` | – | – | `1` logs push delivery decisions. |
 | `HAPI_MODEL_RELAY_ALERTS` | – | on | `0`, `off`, `false` or `no` stops the hub from sending alerts about calls through its model-call entry (many failing at once; a machine online without its connection for relaying). The summary line on its console stays. See [Model catalog](#model-catalog). |
 
+### Session restarts and idle recycles
+
+Both are switches a hub can be restarted with; neither has a `settings.json`
+counterpart, because what they stop is a process being ended.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HAPI_SESSION_RESTART` | on | `off` refuses both a single session's restart (`POST /api/sessions/:id/restart`, 503 `restart_disabled`) and a run of many (`POST /api/maintenance/sessions/restart-all`). Any other value leaves it on. A change is read when the hub process starts. Drop-in: [`deploy/systemd/hapi-hub.service.d/30-session-restart.conf`](../../deploy/systemd/hapi-hub.service.d/30-session-restart.conf). |
+| `HAPI_DSH_IDLE_RECYCLE` | on | `off` stops the background sweep that opens a long-idle `dsh` session again in a process of the build installed now. Separate from the switch above on purpose: an incident usually wants both, and the sweep runs without anyone asking. |
+
+Neither switch stops a restart that is already under way: what is in flight
+finishes, and nothing new starts. The endpoints themselves, and what a restart
+answers, are in [Sessions — lifecycle](../api/client-contract/rest.md#sessions--lifecycle).
+
 ### Voice and dictation
 
 Provider keys can also be entered in the web app under **Settings → Voice**,

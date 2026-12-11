@@ -137,11 +137,14 @@ describe('Russian locale coverage', () => {
         }
     })
 
-    it('defines the aborted-turn copy even without an English fallback', () => {
+    it('defines the aborted-turn copy in every locale, not only in Russian', () => {
+        // It was Russian's alone: `SessionPage` asks for it, `dict[key] ?? en[key] ?? key` found no English key, and
+        // every other reader was shown the raw key (2026-12-11 audit, C14).
         const key = 'chat.sendError.aborted'
-        expect(Object.hasOwn(russian, key), key).toBe(true)
-        expect(russian[key].trim(), key).toBeTruthy()
-        expect(placeholderNames(russian[key]), key).toEqual([])
+        for (const [locale, dict] of locales) {
+            expect(dict[key], `${locale} ${key}`).toBeTruthy()
+            expect(placeholderNames(dict[key] ?? ''), `${locale} ${key}`).toEqual([])
+        }
     })
 
     it('ships the OpenCode import copy in Russian rather than English', () => {
@@ -754,6 +757,16 @@ describe('dictionary parity with English', () => {
             expect(keys.filter((key) => !Object.hasOwn(dict, key)), `${locale} is missing keys`).toEqual([])
             const mismatched = keys.filter((key) => placeholderNames(dict[key] ?? '').join(',') !== placeholderNames(english[key]).join(','))
             expect(mismatched, `${locale} changes interpolation arguments`).toEqual([])
+        }
+    })
+
+    it('ships no key of its own that English does not have', () => {
+        // The other direction was never checked: a key only one locale has is a key no reader of the others can
+        // reach, and it is dead the day it is written — `session.modelChange.cursorAutoRestart` sat in `ru` alone
+        // until 2026-12-11. A page that did use such a key would show the raw key to everyone else.
+        const keys = new Set(Object.keys(english))
+        for (const [locale, dict] of shippedLocales) {
+            expect(Object.keys(dict).filter((key) => !keys.has(key)), `${locale} has keys English does not`).toEqual([])
         }
     })
 })

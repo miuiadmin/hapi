@@ -39,6 +39,13 @@ type ConfirmDialogProps = {
     /** Stay open after a successful confirm (the caller unmounts or swaps the
      * dialog when the follow-up work completes). */
     keepOpenAfterConfirm?: boolean
+    /**
+     * What the secondary button says instead of "Cancel", once the work it asked
+     * for is done: a dialog kept open after its confirm has nothing left to
+     * cancel, and a button that still reads "Cancel" says it has (2026-12-11
+     * audit, C12).
+     */
+    cancelLabel?: string
     onBackgroundError?: (message: string) => void
     destructive?: boolean
     centerTitle?: boolean
@@ -154,7 +161,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
                             onClick={onClose}
                             disabled={isPending && !allowDismissWhilePending}
                         >
-                            {t(isPending && allowDismissWhilePending ? 'button.close' : 'button.cancel')}
+                            {props.cancelLabel ?? t(isPending && allowDismissWhilePending ? 'button.close' : 'button.cancel')}
                         </Button>
                     )}
                     <Button

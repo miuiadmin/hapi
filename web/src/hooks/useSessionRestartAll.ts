@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, type ApiClient, type SessionRestartRun, type SessionRestartRunResult } from '@/api/client'
+import {
+    ApiError,
+    type ApiClient,
+    type SessionRestartPlanCounts,
+    type SessionRestartRun,
+    type SessionRestartRunResult
+} from '@/api/client'
 
 /** How long the page waits before the first question, and the base of the backoff after a failed one. */
 export const SESSION_RESTART_POLL_MS = 1000
@@ -61,6 +67,18 @@ export type SessionRestartAll = {
     failed: SessionRestartRunResult[]
     /** Whether a question about the run is still being asked; false once it has ended or the page gave up. */
     watching: boolean
+    /**
+     * What the hub's own plan says this ask would do (`dryRun`), or null while
+     * it is being asked and when it could not be answered. The confirm reads
+     * its numbers from here: the count of *online* sessions the page happens to
+     * hold is not the count a run restarts (2026-12-11 audit, R-14/C5: the page
+     * promised 82 and the plan would restart 11).
+     */
+    preview: SessionRestartPlanCounts | null
+    /** Whether the plan is being asked for right now. */
+    previewing: boolean
+    /** Asks for the plan again — `includeBusy` is the confirm's box, which changes what would be queued. */
+    previewPlan: (includeBusy?: boolean) => Promise<void>
     /** Opens the confirm, and picks up a run another page left going in this namespace. */
     ask: (target?: SessionRestartTarget) => void
     /** Starts the run; a refusal is thrown for the caller's dialog to say, except "one is already running". */
@@ -151,9 +169,12 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
     const [run, setRun] = useState<SessionRestartRun | null>(null)
     const [error, setError] = useState<unknown>(null)
     const [watching, setWatching] = useState(false)
+    const [preview, setPreview] = useState<SessionRestartPlanCounts | null>(null)
+    const [previewing, setPreviewing] = useState(false)
     const targetRef = useRef<SessionRestartTarget>({})
     const watchRef = useRef<{ stop: () => void } | null>(null)
     const askAbortRef = useRef<AbortController | null>(null)
+    const previewAbortRef = useRef<AbortController | null>(null)
     /** The stage the run last came to: where a refused retry goes back to, so the progress dialog keeps its rows. */
     const settledStageRef = useRef<SessionRestartStage>('done')
     /**
@@ -170,10 +191,14 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         watchRef.current?.stop()
         watchRef.current = null
         // The current-run probe is the one request that is not part of a watcher: it is aborted here so that closing
-        // the dialog does not leave it to run out its 25 s read wait with nobody listening.
+        // the dialog does not leave it to run out its 25 s read wait with nobody listening. The plan is one more of
+        // those (a dry run is read, not watched).
         askAbortRef.current?.abort()
         askAbortRef.current = null
+        previewAbortRef.current?.abort()
+        previewAbortRef.current = null
         setWatching(false)
+        setPreviewing(false)
     }, [])
 
     // Closing the page (or the dialog) ends the watching here; the hub's run is its own and goes on. The generation is
@@ -292,11 +317,50 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         }
     }, [api, watch])
 
+    /**
+     * The plan behind the confirm: what a run would restart, and why the rest are left alone. Not the count of online
+     * sessions the page holds — those two numbers differ by however many sessions a restart would not touch (a turn in
+     * flight, a machine without permission given by hand, a session that is not a dsh one), and the confirm promised
+     * every one of them (2026-12-11 audit, R-14/C5).
+     *
+     * A hub that cannot answer leaves the page with no plan, and the confirm says it is estimating.
+     */
+    const previewPlan = useCallback(async (includeBusy = false) => {
+        if (!api) {
+            setPreview(null)
+            return
+        }
+        previewAbortRef.current?.abort()
+        const controller = new AbortController()
+        previewAbortRef.current = controller
+        setPreviewing(true)
+        try {
+            const counts = await api.previewSessionRestartAll(
+                { ...targetRef.current, includeBusy: includeBusy || targetRef.current.includeBusy === true },
+                { signal: controller.signal }
+            )
+            if (previewAbortRef.current !== controller) return
+            previewAbortRef.current = null
+            setPreview(counts)
+        } catch {
+            if (previewAbortRef.current !== controller) return
+            previewAbortRef.current = null
+            // No plan: the confirm falls back to the count of online sessions and says it is an estimate.
+            setPreview(null)
+        } finally {
+            if (previewAbortRef.current === null) setPreviewing(false)
+        }
+    }, [api])
+
     const ask = useCallback((target: SessionRestartTarget = {}) => {
         targetRef.current = target
         setError(null)
         setRun(null)
+        setPreview(null)
         setStage('confirm')
+        // The plan is asked for whatever the current-run probe says: a run already going means this confirm is not
+        // shown at all, and a probe that cannot answer must not leave the confirm without its numbers.
+        void previewPlan(target.includeBusy === true)
         if (!api) return
         const generation = generationRef.current
         const controller = new AbortController()
@@ -316,7 +380,7 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
                 if (askAbortRef.current === controller) askAbortRef.current = null
             }
         })()
-    }, [api, watch])
+    }, [api, previewPlan, watch])
 
     const start = useCallback(async (options?: { includeBusy?: boolean }) => {
         await begin(options === undefined ? {} : { includeBusy: options.includeBusy === true })
@@ -336,14 +400,32 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
     }, [begin, run])
 
     const cancel = useCallback(async () => {
-        const runId = run?.runId ?? null
         const generation = generationRef.current
-        // The watching ends with the click: what is left is one answer from the hub, not another second of polls.
-        stopWatching()
-        if (!api || !runId) {
+        if (!api) {
+            stopWatching()
             setStage('cancelled')
             return
         }
+        // The run being watched: `run.runId` needs the first answer to have landed, the watcher's own id does not.
+        // A click that landed before that first answer used to say "cancelled — what was in flight was not
+        // interrupted" while the hub's run went on untouched: the page is the only place the run is visible, and it
+        // said it had stopped something it never asked to stop (2026-12-11 audit, C11).
+        let runId = run?.runId ?? watchedRunIdRef.current
+        if (runId === null) {
+            try {
+                runId = (await api.getCurrentSessionRestartRun())?.runId ?? null
+            } catch {
+                runId = null
+            }
+            if (!mountedRef.current || generationRef.current !== generation) return
+            if (runId === null) {
+                // Still nothing the hub would recognise: the page keeps watching, and the click can be made again once
+                // there is a run to stop.
+                return
+            }
+        }
+        // The watching ends with the click: what is left is one answer from the hub, not another second of polls.
+        stopWatching()
         try {
             await api.cancelSessionRestartRun(runId)
             if (!mountedRef.current || generationRef.current !== generation) return
@@ -400,6 +482,7 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         setStage('idle')
         setRun(null)
         setError(null)
+        setPreview(null)
     }, [stopWatching])
 
     return {
@@ -408,6 +491,9 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
         error,
         failed: failedOf(run),
         watching,
+        preview,
+        previewing,
+        previewPlan,
         ask,
         start,
         retryFailed,

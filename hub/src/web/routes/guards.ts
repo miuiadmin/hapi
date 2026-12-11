@@ -9,7 +9,10 @@ export function requireSyncEngine(
 ): SyncEngine | Response {
     const engine = getSyncEngine()
     if (!engine) {
-        return c.json({ error: 'Not connected' }, 503)
+        // The `code` is what a client can tell this apart by: "the hub is not connected to its CLI" is not "the hub
+        // says no" and not "the feature is switched off", and a page that only had the sentence showed one for the
+        // other (2026-12-11 audit, C3: a restart answered 503 here and was explained as `HAPI_SESSION_RESTART=off`).
+        return c.json({ error: 'Not connected', code: 'hub_not_connected' }, 503)
     }
     return engine
 }
@@ -26,8 +29,11 @@ export function requireSession(
     const access = engine.resolveSessionAccess(sessionId, namespace, { followRedirects })
     if (!access.ok) {
         const status = access.reason === 'access-denied' ? 403 : 404
+        // `access_denied` is not "for the hub's owner only": the caller may use the route and may not use this row,
+        // and a page that had only the status said the first for the second (2026-12-11 audit, C3).
+        const code = access.reason === 'access-denied' ? 'access_denied' : 'session_not_found'
         const error = access.reason === 'access-denied' ? 'Session access denied' : 'Session not found'
-        return c.json({ error }, status)
+        return c.json({ error, code }, status)
     }
     if (options?.requireActive && !access.session.active) {
         // `code` lets the web client discriminate the inactive-session 409 from

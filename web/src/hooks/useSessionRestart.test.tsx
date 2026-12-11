@@ -157,3 +157,59 @@ describe('useSessionRestart', () => {
         expect(hook.current.stage).toBe('idle')
     })
 })
+
+describe('the probe for a run, and what the ask carries', () => {
+    it('restarts the session even when it cannot tell whether a run is going', async () => {
+        // The probe is the hub owner's alone (403 for another namespace) and a hub from before the feature answers 404.
+        // Both answers used to end the restart before it was asked — the one endpoint a namespace may use for one
+        // session, disabled by a probe for a different one (2026-12-11 audit, C1/C2).
+        for (const failure of [
+            new ApiError('HTTP 403', 403, 'namespace_forbidden', JSON.stringify({ error: 'owner only', code: 'namespace_forbidden' })),
+            new ApiError('HTTP 404', 404, 'run_not_found', JSON.stringify({ error: 'Not found' }))
+        ]) {
+            const restartSession = vi.fn(async () => ({ ok: true, outcome: 'restarted' as const, ms: 5 }))
+            const api = createApi({
+                getCurrentSessionRestartRun: vi.fn(async () => { throw failure }),
+                restartSession
+            })
+            const { result: hook } = renderHook(() => useSessionRestart(api, 'session-a'), { wrapper: wrapper() })
+
+            act(() => { hook.current.ask() })
+            await act(async () => { await hook.current.start() })
+
+            expect(restartSession).toHaveBeenCalledTimes(1)
+            expect(hook.current.stage).toBe('settled')
+            expect(hook.current.outcome?.outcome).toBe('restarted')
+            expect(hook.current.error).toBeNull()
+        }
+    })
+
+    it('takes a gate out of the answer as the answer, not as an error', async () => {
+        // A gate answers with the status of the gate (409 `busy_turn`) and its receipt in the body; the receipt is what
+        // the session came to, said with the words a run's row uses (2026-12-11 audit, C3).
+        const body = JSON.stringify({ ok: false, outcome: 'skipped', reason: 'derived_tool_work', ms: 2 })
+        const api = createApi({
+            restartSession: vi.fn(async () => { throw new ApiError('HTTP 409', 409, undefined, body) })
+        })
+        const { result: hook } = renderHook(() => useSessionRestart(api, 'session-a'), { wrapper: wrapper() })
+
+        act(() => { hook.current.ask() })
+        await act(async () => { await hook.current.start() })
+
+        expect(hook.current.stage).toBe('settled')
+        expect(hook.current.outcome).toMatchObject({ outcome: 'skipped', reason: 'derived_tool_work' })
+        expect(hook.current.error).toBeNull()
+    })
+
+    it('carries `includeBusy` only when the box was ticked', async () => {
+        const api = createApi({})
+        const { result: hook } = renderHook(() => useSessionRestart(api, 'session-a'), { wrapper: wrapper() })
+
+        act(() => { hook.current.ask() })
+        await act(async () => { await hook.current.start(false) })
+        expect(api.restartSession).toHaveBeenLastCalledWith('session-a', {}, expect.anything())
+
+        await act(async () => { await hook.current.start(true) })
+        expect(api.restartSession).toHaveBeenLastCalledWith('session-a', { includeBusy: true }, expect.anything())
+    })
+})

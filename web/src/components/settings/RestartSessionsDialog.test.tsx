@@ -13,6 +13,9 @@ function restartState(over: Partial<SessionRestartAll>): SessionRestartAll {
         error: null,
         failed: [],
         watching: false,
+        preview: null,
+        previewing: false,
+        previewPlan: vi.fn(async () => {}),
         ask: vi.fn(),
         start: vi.fn(async () => {}),
         retryFailed: vi.fn(async () => {}),
@@ -39,6 +42,48 @@ function renderDialog(restart: SessionRestartAll, onlineCount = 3) {
 }
 
 describe('RestartSessionsDialog', () => {
+    it('says what the hub\'s plan would restart, not how many sessions are online', () => {
+        // 82 online, 11 the plan would actually touch: the confirm used to promise all 82 (2026-12-11 audit, R-14/C5).
+        const restart = restartState({
+            stage: 'confirm',
+            preview: { total: 82, queued: 11, skipped: 71, byReason: { permission_needed: 20, busy_turn: 7, not_running: 44, not_dsh: 1 } }
+        })
+        renderDialog(restart, 82)
+
+        expect(screen.getByText(/This restarts 11 of the 82 online sessions; the other 71 are left alone/)).toBeInTheDocument()
+        // And why the rest are left alone, so the gap does not read as a bug: the two biggest reasons, and no more.
+        const reasons = screen.getByText(/Left alone:/)
+        expect(reasons.textContent).toContain('44')
+        expect(reasons.textContent).toContain(en['settings.machines.restartAll.skip.not_running'])
+        // Three at most, biggest first: a run of ninety sessions would otherwise print a paragraph of gates.
+        expect(reasons.textContent).not.toContain(en['settings.machines.restartAll.skip.not_dsh'])
+        // The gate that needs a person says what to do about it, and does not name a session's machine here.
+        expect(reasons.textContent).toContain(en['settings.machines.restartAll.skip.permission_needed'].split('{machine}')[0].trim())
+    })
+
+    it('asks the hub for a fresh plan when the box that changes it is ticked', () => {
+        const previewPlan = vi.fn(async () => {})
+        const restart = restartState({ stage: 'confirm', previewPlan })
+        renderDialog(restart, 4)
+
+        fireEvent.click(screen.getByRole('checkbox'))
+        expect(previewPlan).toHaveBeenCalledWith(true)
+    })
+
+    it('says a refusal in the page\'s language, under the confirm that asked', async () => {
+        // The confirm owns the sentence; it was the hub's English one (`… only available to the hub owner`) under a
+        // Chinese dialog, while the words for the code sat unreachable (2026-12-11 audit, C6).
+        const start = vi.fn(async () => {
+            throw new ApiError('HTTP 403: nope', 403, 'namespace_forbidden', JSON.stringify({ error: 'nope', code: 'namespace_forbidden' }))
+        })
+        const restart = restartState({ stage: 'confirm', start })
+        renderDialog(restart, 4)
+
+        fireEvent.click(screen.getByRole('button', { name: 'Restart' }))
+
+        expect(await screen.findByText(en['settings.machines.restartAll.error.namespaceForbidden'])).toBeInTheDocument()
+    })
+
     it('says how many sessions the confirm takes, and that a turn in flight goes with them', () => {
         const restart = restartState({ stage: 'confirm' })
         renderDialog(restart, 4)

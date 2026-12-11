@@ -2433,9 +2433,22 @@ export class SyncEngine {
         this.wakeGate ??= new SessionWakeGate({
             getSession: (sessionId) => this.wakeableSession(sessionId),
             resumeSession: (sessionId, namespace) => this.resumeSession(sessionId, namespace),
+            // The hub's processes are one budget, not one per caller: a run of session restarts is ending and opening
+            // processes on the same runners this gate resumes on, so what it has in flight counts here. Without this the
+            // two limits added up (2 restarts on a machine + 3 wakes + a job wake) and a runner was asked for far more
+            // spawns than the 29-second budget per session is sized for — the overload behind "half a batch failing"
+            // (2026-12-11 audit, R10).
+            reservedResumes: () => this.restartsInFlight(),
             log: (message, detail) => console.warn(message, detail)
         })
         return this.wakeGate
+    }
+
+    /** How many restarts of runs are in flight right now (see `restartRunActive`): they spawn where a wake resumes. */
+    private restartsInFlight(): number {
+        let total = 0
+        for (const active of this.restartRunActive?.values() ?? []) total += active
+        return total
     }
 
     private get sessionTaskRunner(): SessionTaskRunner {
@@ -4039,6 +4052,12 @@ export class SyncEngine {
         // An engine built without its constructor (a test that seeds what the tick reaches for) has none of this,
         // and one that was stopped is not looked at any more.
         if (this.idleDshRecycleConfig === undefined || this.stopped) return
+        // What restarts and recycles of sessions that are gone left behind is dropped on this tick as well, before
+        // either switch is read: the sweep of idle dsh sessions used to be the only place that did it, and both
+        // `HAPI_DSH_IDLE_RECYCLE=off` and the sweep standing back for a run return before it — a hub run either way kept
+        // an entry for every session ever restarted, and a stale `endedProcesses` entry judges the next end of a row
+        // with nothing to compare against (2026-12-11 audit, R-14).
+        this.forgetRestartStateFromTick()
         // Off by the hub's environment (`HAPI_DSH_IDLE_RECYCLE=off`): the way to stop this without a build — the
         // sessions then move to the installed build as before this sweep, before the message they are given.
         if (process.env.HAPI_DSH_IDLE_RECYCLE === 'off') return
@@ -4718,19 +4737,48 @@ export class SyncEngine {
 
     /**
      * Nothing under way in the session that ending its process would cut: no
-     * turn, no request to answer, no job of its own *running*. A `running` job
-     * row whose heartbeat stopped is a zombie (its supervisor died, its container
-     * was restarted, the machine slept) and is not work: three paths read that
-     * row as "the session is busy" forever, while the UI read staleness and
-     * showed the session idle — the list promising the opposite of the action
-     * (2026-12-11 audit). `releaseTurn` is for a caller that ends the turn itself
-     * first: a turn and a waiting request are then what it takes, not a reason
-     * to leave the session alone.
+     * turn, no request to answer, no work its tools left running, no job of its
+     * own *running*. A `running` job row whose heartbeat stopped is a zombie (its
+     * supervisor died, its container was restarted, the machine slept) and is
+     * not work: three paths read that row as "the session is busy" forever,
+     * while the UI read staleness and showed the session idle — the list
+     * promising the opposite of the action (2026-12-11 audit). `releaseTurn` is
+     * for a caller that ends the turn itself first: a turn and a waiting request
+     * are then what it takes, not a reason to leave the session alone.
+     *
+     * The work of the session's tools (`derivedToolWork`) is not released by
+     * `releaseTurn`: an Abort ends a turn, not the background work an agent's
+     * tools left behind, which is the one thing a restart would cut in half —
+     * and the plan has always said so (`restartPlan.releasedByIncludeBusy`).
+     * This side said the session was idle and ended the process anyway: the list
+     * promising a gate the action did not ask about (2026-12-11 audit, R-05).
      */
     private dshProcessIsIdle(session: Session, releaseTurn = false): boolean {
-        const turnRuns = session.thinking || Object.keys(session.agentState?.requests ?? {}).length > 0
-        if (turnRuns && !releaseTurn) return false
-        return this.store.sessionJobs.getPrimaryLiveRunning(session.id) === null
+        return this.busyReasonOf(session, releaseTurn) === null
+    }
+
+    /**
+     * What of the session's own is under way, as the plan names it
+     * (`busyByOf` → `RestartSkipReason`, `restartPlan.ts`), in the plan's own
+     * order: the first one is the one a caller can act on. `releaseTurn` drops
+     * the two a turn's end frees (`thinking`, `requests`) and keeps the two it
+     * does not (`derived_tool_work`, `session_job_running`).
+     *
+     * The words are the plan's, not one broad `busy`: the page has its own
+     * sentence for each (`restartAll.skip.*`), and a row that said only "busy"
+     * told a reader nothing about what to wait for (2026-12-11 audit, R-05).
+     */
+    private busyReasonOf(
+        session: Session,
+        releaseTurn = false
+    ): 'busy_turn' | 'agent_request_pending' | 'derived_tool_work' | 'session_job_running' | null {
+        if (!releaseTurn) {
+            if (session.thinking === true) return 'busy_turn'
+            if (Object.keys(session.agentState?.requests ?? {}).length > 0) return 'agent_request_pending'
+        }
+        if (session.derivedToolWork === true) return 'derived_tool_work'
+        if (this.store.sessionJobs.getPrimaryLiveRunning(session.id) !== null) return 'session_job_running'
+        return null
     }
 
     /**
@@ -4787,7 +4835,12 @@ export class SyncEngine {
         if (session.metadata.capabilities?.concurrentClients === true) return 'shared_process'
         if (this.resolveLocalResumeTarget(session.id, session.namespace).type !== 'success') return 'no_resume_target'
         if (this.stops.stopping.has(session.id) || this.stops.requests.has(session.id)) return 'stop_in_flight'
-        if (opts.busy !== 'none' && !this.dshProcessIsIdle(session, opts.busy === 'turn')) return 'busy'
+        if (opts.busy !== 'none') {
+            // The plan's word for what holds it, not one broad `busy`: the page has a sentence per gate, and the two
+            // `includeBusy` does not release are the two it must not be told are released (2026-12-11 audit, R-05).
+            const busy = this.busyReasonOf(session, opts.busy === 'turn')
+            if (busy !== null) return busy
+        }
         if (this.historyActionsInFlight.has(session.id)) return 'history_action_in_flight'
         if (this.archivedForkPending(session.id, session.namespace)) return 'archived_fork_pending'
         if (this.openCodeRewindPending(session.id)) return 'opencode_rewind_pending'
@@ -4920,8 +4973,13 @@ export class SyncEngine {
     private noteDshRecycleFailure(sessionId: string): void {
         const attempts = (this.dshRecycleAttempts.get(sessionId) ?? 0) + 1
         const now = this.idleDshRecycleConfig?.now() ?? Date.now()
+        const retryAt = now + Math.min(3_600_000, 300_000 * 2 ** (attempts - 1))
         this.dshRecycleAttempts.set(sessionId, attempts)
-        this.dshRecycleRetryAt.set(sessionId, now + Math.min(3_600_000, 300_000 * 2 ** (attempts - 1)))
+        this.dshRecycleRetryAt.set(sessionId, retryAt)
+        // Said out loud, at the prefix this state has always been written under: the wait is otherwise invisible, and
+        // "who is in a five-to-sixty-minute backoff, and why" was a question the log could not answer at all — the
+        // audit of v29.241 could only see the successes (2026-12-11 audit, D6).
+        console.warn(`[dsh-recycle] session ${sessionId}: it did not come back on the installed build ${attempts} time(s); not looked at again for ${Math.round((retryAt - now) / 1000)} s`)
     }
 
     /**
@@ -5109,7 +5167,11 @@ export class SyncEngine {
                 return false
             }
             beforeResume?.()
-            const again = await this.resumeEndedSession(session, before)
+            // A recycle must not undo an archive either: the window between the end of the process and the resume is
+            // seconds long, and a session put away in it would come back alive and spend tokens with nobody watching
+            // (2026-12-11 audit: the restart path re-checked the archive there, the three recycle paths — sweep, message,
+            // pick — did not).
+            const again = await this.resumeEndedSession(session, before, { refuseArchived: true })
             if (!again) {
                 // Its process is gone and it did not come back: the mark of "opened again for this build" is taken back
                 // too, or the session would never be looked at again — it has to be, it is not running at all now.
@@ -5172,6 +5234,10 @@ export class SyncEngine {
         opts: { machineIds?: string[]; sessionIds?: string[]; includeBusy?: boolean }
     ): RestartPlan {
         const wanted = opts.sessionIds === undefined ? null : new Set(opts.sessionIds)
+        // A hub that runs for weeks drops what its restarts and recycles left behind for sessions that are gone: here
+        // too, because this is the one path a page reaches on every open (a `dryRun` included) — the sweep is not
+        // (2026-12-11 audit, R-14).
+        this.forgetRestartStateFromTick()
         const sessions = this.sessionCache.getSessionsByNamespace(namespace)
             .filter((session) => wanted === null || wanted.has(session.id))
         // Live only (see `getPrimaryLiveRunningBySessionIds`): a zombie `running` row must not hold a session against
@@ -5179,9 +5245,13 @@ export class SyncEngine {
         const runningJobs = this.store.sessionJobs.getPrimaryLiveRunningBySessionIds(sessions.map((session) => session.id))
         const runningSessionIds = new Set(runningJobs.keys())
         // Read-only: the plan is what a page asks for before anything happens, and `dryRun` promises it starts nothing
-        // (2026-12-11 audit: the resume-target answer wrote a recovered agent session id back to the row).
+        // (2026-12-11 audit: the resume-target answer wrote a recovered agent session id back to the row). Asked of dsh
+        // sessions only: nothing else is ever queued (`not_dsh` comes before this gate in the plan's table), and asking
+        // it of the rest read two hundred messages of every old claude/codex row on the hub's own thread, for an answer
+        // nothing used (2026-12-11 audit, R-19).
         const resumeTargets = new Set(
             sessions
+                .filter((session) => session.metadata?.flavor === 'dsh')
                 .filter((session) => this.resolveLocalResumeTarget(session.id, session.namespace, { persist: false }).type === 'success')
                 .map((session) => session.id)
         )
@@ -5204,7 +5274,11 @@ export class SyncEngine {
             machines,
             runningJobs: runningSessionIds,
             resumeTargets,
-            stopping: new Set(this.stops.stopping.keys()),
+            // Both halves of "a stop is under way": one asked for and not yet being carried out (`requests`), and one
+            // that is (`stopping`). A plan that read only the second listed a session as queued while the action side
+            // (`restartBlockedBy`, `dshProcessMayBeEndedNow`) would refuse it — the list promising what the run then
+            // skips (2026-12-11 audit, C9).
+            stopping: new Set([...this.stops.stopping.keys(), ...this.stops.requests.keys()]),
             historyBusy: { actions: this.historyActionsInFlight, archivedFork, rewind },
             gate: {
                 // Answered from an index this plan built once: the question is the machine's (a process of the installed
@@ -5520,7 +5594,12 @@ export class SyncEngine {
         }
         this.restartRunByNamespace.set(namespace, runId)
         console.info(`[restart-all] run=${runId} phase=start total=${run.total} queued=${plan.candidates.length} skipped=${plan.counts.skipped}`)
-        void this.executeRestartRun(run, plan.candidates, opts.includeBusy === true)
+        // Nothing waits on this promise: a throw out of it would be an unhandled rejection with nothing in the log but
+        // a run that stopped (`executeRestartRun` settles its own rows in a `finally`, so the run is not lost — what is
+        // lost is the reason). Said here, and the hub goes on (2026-12-11 audit, R-18).
+        void this.executeRestartRun(run, plan.candidates, opts.includeBusy === true).catch((error: unknown) => {
+            console.warn(`[restart-all] run=${runId} phase=done the run threw (${error instanceof Error ? error.message : String(error)})`)
+        })
         return { runId, plan, status: 'running' }
     }
 
@@ -5538,10 +5617,11 @@ export class SyncEngine {
             // The sessions it never started are answered for now, while the ones in flight are still being ended and
             // opened: a row left `queued` under a run that is over reads as "waiting" on every page that asks.
             const settled = this.settleUnstartedRows(run, 'run_timed_out')
-            // The slot goes at once: what is in flight keeps going, but a page that asks for a new run is not held back
-            // by a run that will never start anything again (2026-12-11 audit: it was, and neither cancel (409) nor
-            // start (409) would say why).
-            if (this.restartRunByNamespace.get(run.namespace) === run.runId) this.restartRunByNamespace.delete(run.namespace)
+            // The slot is **not** given up here. A timeout says nothing about the sessions it already started: their
+            // processes are still being ended and opened, and a second run let in now would end what this one just
+            // opened and read the plan again inside the 30-second interval — the very hole the cancel path closed by
+            // keeping its slot (`startSessionRestartRun` reads `restartRunActive` of the taken run). It goes with the
+            // run's own `finally`, when the last restart in flight is done (2026-12-11 audit, R-08).
             console.warn(`[restart-all] run=${run.runId} phase=timeout after ${timeoutMs} ms; ${waiting.length} not started, ${settled} settled`)
         }, timeoutMs)
         timer.unref?.()
@@ -5555,7 +5635,15 @@ export class SyncEngine {
                         if (at < 0) break
                         const candidate = waiting.splice(at, 1)[0]!
                         // A seam for a test that needs the machine to change between two candidates (see `restartConfig`).
-                        this.restartConfig.beforeCandidate?.(candidate)
+                        // Guarded: it runs between taking the candidate out of the queue and counting it as in flight, so
+                        // a throw here would drop one candidate unaccounted for and, worse, leave the pump with a
+                        // promise nobody rejects — the run then waits for a timeout that has the run's own count wrong
+                        // (2026-12-11 audit, R-18).
+                        try {
+                            this.restartConfig.beforeCandidate?.(candidate)
+                        } catch (error) {
+                            console.warn(`[restart-all] run=${run.runId} session ${candidate.sessionId}: the run's own hook threw (${error instanceof Error ? error.message : String(error)})`)
+                        }
                         // The build the machine's runner was of when this was planned (or, for a row planned without
                         // one, now): a machine that changed under the run opens what the run did not plan for.
                         const changedBuild = runBuildChanged(
@@ -5682,17 +5770,24 @@ export class SyncEngine {
     }
 
     /**
-     * Stops a run from starting anything more: what is in flight is not interrupted. Whether a running run was found.
-     * The namespace stays taken while those in flight finish — the slot is released when nothing of the run is left —
-     * so a request that comes now is refused (`run_in_progress`) rather than ending the processes this run is opening.
+     * Stops a run from starting anything more: what is in flight is not interrupted. Whether a run that could still be
+     * stopped was found.
+     *
+     * A run that ran out of time is one of them: it starts nothing more either, so what is left for the operator is
+     * saying what the receipt should read — "stopped because nobody is waiting for it" rather than "ran out of time" —
+     * and taking its slot back from the page's point of view. Its in-flight restarts still are not interrupted, and the
+     * slot itself still goes only when the last of them is done (`executeRestartRun`'s `finally`), so a request that
+     * comes now is still refused `run_in_progress` — 2026-12-11 audit: the commit message said a timed-out run could be
+     * cancelled and the endpoint answered 409 `run_not_running`, which is the one thing the page could not explain.
      */
     cancelSessionRestartRun(runId: string, namespace: string): boolean {
         const run = this.getSessionRestartRun(runId, namespace)
-        if (!run || run.state !== 'running') return false
+        if (!run || (run.state !== 'running' && run.state !== 'timed_out')) return false
+        const wasTimedOut = run.state === 'timed_out'
         run.state = 'cancelled'
         // What it never started is answered for here, not whenever the last restart in flight happens to finish.
         this.settleUnstartedRows(run, 'run_cancelled')
-        console.info(`[restart-all] run=${runId} phase=cancel done=${run.done} of ${run.total}; what is in flight is not interrupted`)
+        console.info(`[restart-all] run=${runId} phase=cancel done=${run.done} of ${run.total}${wasTimedOut ? ' (it had already run out of time)' : ''}; what is in flight is not interrupted`)
         return true
     }
 
@@ -5874,6 +5969,19 @@ export class SyncEngine {
                 if (!known.has(sessionId)) map.delete(sessionId)
             }
         }
+    }
+
+    /**
+     * `forgetRestartStateOfGoneSessions` from a path that runs whether or not
+     * the sweep does (the inactivity tick, and every run of restarts). The one
+     * caller it had was inside the sweep, so a hub started with
+     * `HAPI_DSH_IDLE_RECYCLE=off` — or one whose sweep stood back for a run for
+     * long enough — never dropped anything (2026-12-11 audit, R-14).
+     */
+    private forgetRestartStateFromTick(): void {
+        // An engine built without its constructor (a test that seeds what the tick reaches for) has none of this.
+        if (this.lastRestartAt === undefined || this.sessionCache === undefined) return
+        this.forgetRestartStateOfGoneSessions()
     }
 
     /**

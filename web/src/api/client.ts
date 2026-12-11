@@ -272,6 +272,15 @@ type ErrorPayload = {
     code?: unknown
 }
 
+/**
+ * The sentence `request()` throws when the token was rejected and a refresh did
+ * not bring one back. Not an `ApiError` on purpose — no status, no body, nothing
+ * a caller could retry — but a caller that has words for it can tell it apart by
+ * this constant rather than by matching a string of its own (2026-12-11 audit,
+ * C15: a page showed this English sentence under a Chinese dialog).
+ */
+export const SESSION_EXPIRED_MESSAGE = 'Session expired. Please sign in again.'
+
 function parseErrorCode(bodyText: string): string | undefined {
     try {
         const parsed = JSON.parse(bodyText) as ErrorPayload
@@ -645,6 +654,20 @@ export type SessionRestartAllRequest = {
     dryRun?: boolean
 }
 
+/**
+ * What a restart-all would do, as the hub's own plan counts it: `queued` is the
+ * number of sessions a run would actually restart, and `byReason` says why the
+ * rest are left alone. A page that showed the count of *online* sessions instead
+ * promised a restart for every one of them, while the plan was leaving most of
+ * them alone (2026-12-11 audit, R-14/C5).
+ */
+export type SessionRestartPlanCounts = {
+    total: number
+    queued: number
+    skipped: number
+    byReason: Record<string, number>
+}
+
 /** The hub's answer to a restart-all that started: the run to watch. */
 export type SessionRestartRunStarted = {
     runId: string
@@ -812,7 +835,7 @@ export class ApiClient {
                         return await this.request<T>(path, init, attempt + 1, refreshed)
                     }
                 }
-                throw new Error('Session expired. Please sign in again.')
+                throw new Error(SESSION_EXPIRED_MESSAGE)
             }
 
             if (!res.ok) {
@@ -2059,6 +2082,26 @@ export class ApiClient {
     }
 
     /**
+     * What a restart-all would do, and nothing else: the hub plans and answers
+     * `{plan, counts}` without starting a run. This is what the confirm says,
+     * so the count a reader is promised is the count the run acts on.
+     *
+     * Read on the hub's one thread, but bounded: the body carries no
+     * `sessionIds` beyond the scope of the ask, and the hub answers a request
+     * past 64 KiB with 413.
+     */
+    async previewSessionRestartAll(
+        body: SessionRestartAllRequest = {},
+        options?: { signal?: AbortSignal }
+    ): Promise<SessionRestartPlanCounts> {
+        const answer = await this.request<{ plan?: unknown; counts: SessionRestartPlanCounts }>(
+            '/api/maintenance/sessions/restart-all',
+            { method: 'POST', body: JSON.stringify({ ...body, dryRun: true }), signal: options?.signal }
+        )
+        return answer.counts
+    }
+
+    /**
      * The run of the moment in the caller's namespace: the one being watched, or
      * null. The hub answers `no-store` — a run's progress is not a page to come
      * back to — and the request asks for no copy of its own either.
@@ -2213,7 +2256,7 @@ export class ApiClient {
 
         const res = await runAttempt(null)
         if (res.status === 401) {
-            throw new Error('Session expired. Please sign in again.')
+            throw new Error(SESSION_EXPIRED_MESSAGE)
         }
 
         const text = await res.text()
@@ -2326,7 +2369,7 @@ export class ApiClient {
 
         const res = await runAttempt(null)
         if (res.status === 401) {
-            throw new Error('Session expired. Please sign in again.')
+            throw new Error(SESSION_EXPIRED_MESSAGE)
         }
         const text = await res.text()
         let parsed: CursorMigrateOutcome | null = null

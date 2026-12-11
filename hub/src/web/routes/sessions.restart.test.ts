@@ -128,13 +128,32 @@ describe('POST /sessions/:id/restart', () => {
         expect(calls).toEqual([])
     })
 
-    it('answers a skipped restart as 200 with the reason it was left alone', async () => {
+    it('answers a gate the caller can act on with a status, and never `ok` for a session it did not restart', async () => {
+        // Four gates used to fall through to `200 {ok: true, outcome: 'skipped'}`: the status said the restart happened
+        // and `ok` said so too, while the outcome said it did not (2026-12-11 audit, C7).
+        const refused: Array<{ reason: string; status: number }> = [
+            { reason: 'not_running', status: 409 },
+            { reason: 'archived', status: 409 },
+            { reason: 'no_machine', status: 409 },
+            { reason: 'session_not_found', status: 404 }
+        ]
+        for (const { reason, status } of refused) {
+            const { app } = createApp({
+                restartSessionNow: async () => ({ outcome: 'skipped', reason, ms: 1 })
+            })
+            const response = await restart(app, 'session-1')
+            expect(response.status).toBe(status)
+            expect(await response.json()).toMatchObject({ ok: false, outcome: 'skipped', reason })
+        }
+
+        // A gate this build of the route has not learned yet is still not a restart: 200 says "answered", and `ok`
+        // says what came of it, which is nothing.
         const { app } = createApp({
-            restartSessionNow: async () => ({ outcome: 'skipped', reason: 'not_running', ms: 1 })
+            restartSessionNow: async () => ({ outcome: 'skipped', reason: 'something_new', ms: 1 })
         })
         const response = await restart(app, 'session-1')
         expect(response.status).toBe(200)
-        expect(await response.json()).toEqual({ ok: true, outcome: 'skipped', reason: 'not_running', ms: 1 })
+        expect(await response.json()).toEqual({ ok: false, outcome: 'skipped', reason: 'something_new', ms: 1 })
     })
 
     it('takes the status of a gate that says come back later or not on this hub', async () => {

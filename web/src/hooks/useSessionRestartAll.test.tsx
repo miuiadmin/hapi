@@ -54,6 +54,80 @@ afterEach(() => {
 })
 
 describe('useSessionRestartAll', () => {
+    it('asks the hub what its plan would do, and keeps it for the confirm', async () => {
+        // The confirm said "{count} online sessions will be disconnected and opened again" with the count of the page's
+        // own online rows, while the plan restarted 11 of 82 (2026-12-11 audit, R-14/C5). `dryRun` was a field of the
+        // wire type with no caller at all.
+        const previewSessionRestartAll = vi.fn(async () => ({
+            total: 82, queued: 11, skipped: 71, byReason: { permission_needed: 20, busy_turn: 7 }
+        }))
+        const api = createApi({ previewSessionRestartAll })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => {
+            hook.current.ask({ machineIds: ['machine-a'] })
+        })
+        await act(async () => { await Promise.resolve() })
+
+        expect(previewSessionRestartAll).toHaveBeenCalledWith(
+            { machineIds: ['machine-a'], includeBusy: false },
+            expect.anything()
+        )
+        expect(hook.current.preview).toEqual({ total: 82, queued: 11, skipped: 71, byReason: { permission_needed: 20, busy_turn: 7 } })
+        expect(hook.current.previewing).toBe(false)
+
+        // Ticking the confirm's box changes what would be queued, so the plan is asked for again with it.
+        await act(async () => { await hook.current.previewPlan(true) })
+        expect(previewSessionRestartAll).toHaveBeenLastCalledWith(
+            { machineIds: ['machine-a'], includeBusy: true },
+            expect.anything()
+        )
+    })
+
+    it('keeps the confirm on the page\'s own count when the hub cannot answer the plan', async () => {
+        const api = createApi({
+            previewSessionRestartAll: vi.fn(async () => { throw new ApiError('HTTP 503', 503, 'hub_not_connected') })
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { hook.current.ask() })
+        await act(async () => { await Promise.resolve() })
+
+        // No plan: the dialog falls back to the online count and says it is an estimate. Nothing throws into the page.
+        expect(hook.current.preview).toBeNull()
+        expect(hook.current.stage).toBe('confirm')
+    })
+
+    it('stops the run it is watching, not a run it never asked the hub about', async () => {
+        // The click landed before the first poll answered: `run` was still null, the page entered `cancelled` without a
+        // request, and said "what was in flight was not interrupted" about a run the hub was still carrying out
+        // (2026-12-11 audit, C11).
+        const cancelSessionRestartRun = vi.fn(async () => ({ cancelling: true as const }))
+        let firstPoll: ((value: SessionRestartRun) => void) | undefined
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            // The first reading of the run has not come back yet: this is the window the audit found.
+            getSessionRestartRun: vi.fn()
+                .mockImplementationOnce(() => new Promise<SessionRestartRun>((resolve) => { firstPoll = resolve }))
+                .mockResolvedValue(run({ runId: 'restart-1', state: 'cancelled', done: 2, total: 2 })),
+            cancelSessionRestartRun
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        expect(hook.current.stage).toBe('running')
+        expect(hook.current.run).toBeNull()
+
+        await act(async () => { await hook.current.cancel() })
+
+        // The run the watcher holds is the one the hub is asked to stop — not "cancelled" with no request at all.
+        expect(cancelSessionRestartRun).toHaveBeenCalledWith('restart-1')
+        expect(hook.current.stage).toBe('cancelled')
+
+        // The reading that was in flight when the click landed is not the page's any more.
+        await act(async () => { firstPoll!(run({ runId: 'restart-1', done: 1 })) })
+    })
+
     it('watches the run a second at a time until it is done, then stops', async () => {
         const getSessionRestartRun = vi.fn()
             .mockResolvedValueOnce(run({ done: 1, results: [result('session-a', 'restarted'), result('session-b', 'ending')] }))

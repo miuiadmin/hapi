@@ -86,3 +86,46 @@ describe('RestartSessionDialog', () => {
         expect(screen.getByRole('button', { name: 'Restart' })).toBeDisabled()
     })
 })
+
+describe('what the dialog must not promise', () => {
+    it('asks before it takes a turn in flight, and carries that ask on the request', () => {
+        // The confirm promised "a turn under way goes with it" and the request never carried `includeBusy`: the case an
+        // operator most often wants — restart a session that is working — always answered `busy` and read as a failure of
+        // another kind (2026-12-11 audit, C4).
+        const restart = restartState()
+        renderDialog(restart)
+
+        const takeTurn = screen.getByRole('checkbox')
+        expect(takeTurn).not.toBeChecked()
+
+        fireEvent.click(screen.getByRole('button', { name: 'Restart' }))
+        expect(restart.start).toHaveBeenLastCalledWith(false)
+
+        fireEvent.click(takeTurn)
+        expect(takeTurn).toBeChecked()
+        fireEvent.click(screen.getByRole('button', { name: 'Restart' }))
+        expect(restart.start).toHaveBeenLastCalledWith(true)
+    })
+
+    it('will not close while the hub is ending a process', () => {
+        // A page that closed here stopped listening to an answer that still comes: neither the outcome nor the refreshed
+        // session was shown, and the click read as "cancelled" a restart nobody had cancelled (2026-12-11 audit, C10).
+        const restart = restartState({ stage: 'starting' })
+        renderDialog(restart)
+
+        fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' })
+        expect(restart.dismiss).not.toHaveBeenCalled()
+        expect(screen.getByRole('button', { name: 'Restarting…' })).toBeDisabled()
+    })
+
+    it('offers to close, not to cancel, once the hub has answered', () => {
+        renderDialog(restartState({
+            stage: 'settled',
+            outcome: { ok: false, outcome: 'skipped', reason: 'derived_tool_work', ms: 3 }
+        }))
+
+        // Nothing is left to cancel: the secondary button closes (2026-12-11 audit, C12).
+        expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
+        expect(screen.getAllByRole('button', { name: 'Close' }).length).toBeGreaterThan(0)
+    })
+})

@@ -5,7 +5,7 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { SESSION_RESTART_RETRY_COOLDOWN_MS, type SessionRestartAll } from '@/hooks/useSessionRestartAll'
 import { useTranslation } from '@/lib/use-translation'
-import { gateOf, restartErrorText, restartResultWords } from '@/lib/restartWords'
+import { gateOf, restartErrorText, restartResultWords, restartSkipWords } from '@/lib/restartWords'
 
 export { restartResultWords, gateOf } from '@/lib/restartWords'
 
@@ -65,7 +65,12 @@ function useSecondsLeft(until: number | null): number {
  */
 export function RestartSessionsDialog(props: {
     restart: SessionRestartAll
-    /** How many sessions this ask would restart: the page's online ones, or one machine's. */
+    /**
+     * How many sessions the page holds as online in this ask's scope — the
+     * ceiling, not the number a run restarts. The confirm's number comes from
+     * the hub's own plan (`restart.preview`, `dryRun`); this one is what the
+     * page can say when the plan could not be read.
+     */
     onlineCount: number
     machineName?: (machineId: string) => string | undefined
     sessionName?: (sessionId: string) => string | undefined
@@ -85,6 +90,38 @@ export function RestartSessionsDialog(props: {
     const confirming = restart.stage === 'confirm' || restart.stage === 'starting'
     const run = restart.run
     const current = currentResult(run)
+
+    // What the hub's plan says this ask would do. The count of online sessions is only what the page can offer when the
+    // plan could not be read: the two differ by every session a restart would leave alone — a turn in flight, a machine
+    // whose "Documents" dialog nobody has answered, a session that is not a dsh one — and the confirm used to promise
+    // the larger one (2026-12-11 audit, R-14/C5).
+    const plan = restart.preview
+    const planDescription = plan === null
+        ? t(
+            props.onlineCount === 1
+                ? 'settings.machines.restartAll.description.one'
+                : 'settings.machines.restartAll.description.other',
+            { count: count(props.onlineCount) }
+        )
+        : t('settings.machines.restartAll.plan.counts', {
+            queued: count(plan.queued),
+            online: count(props.onlineCount),
+            skipped: count(plan.skipped)
+        })
+    // The two or three gates that leave the most sessions alone: "11 of 82" without a reason reads as a bug.
+    const planReasons = plan === null
+        ? null
+        : Object.entries(plan.byReason)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, 3)
+            .map(([reason, howMany]) => {
+                const words = restartSkipWords(t, reason, { machine: t('settings.machines.restartAll.plan.someMachine') })
+                return words === null ? null : `${count(howMany)} · ${words}`
+            })
+            .filter((line): line is string => line !== null)
+    const planReasonsLine = planReasons !== null && planReasons.length > 0
+        ? t('settings.machines.restartAll.plan.reasons', { reasons: planReasons.join('; ') })
+        : null
 
     // A destructive default that is remembered is one click away from interrupting every turn on the hub: the box goes
     // back to "off" whenever the confirm is closed, however it was closed (2026-12-11 audit).
@@ -164,12 +201,7 @@ export function RestartSessionsDialog(props: {
                 isOpen={confirming}
                 onClose={restart.dismiss}
                 title={t('settings.machines.restartAll.title')}
-                description={t(
-                    props.onlineCount === 1
-                        ? 'settings.machines.restartAll.description.one'
-                        : 'settings.machines.restartAll.description.other',
-                    { count: count(props.onlineCount) }
-                )}
+                description={planDescription}
                 confirmLabel={t('settings.machines.restartAll.confirm')}
                 confirmingLabel={t('settings.machines.restartAll.confirming')}
                 isPending={restart.stage === 'starting'}
@@ -177,17 +209,33 @@ export function RestartSessionsDialog(props: {
                 blockDismissWhilePending
                 keepOpenAfterConfirm
                 destructive
-                onConfirm={() => restart.start({ includeBusy: interruptBusy })}
+                // The refusal is said here, in the page's language: the confirm is what asked, and letting it through
+                // untouched showed the hub's English sentence (`Restarting every session is only available to the hub
+                // owner`) under a Chinese dialog — the words `restartErrorText` has were unreachable on this path
+                // (2026-12-11 audit, C6). `ConfirmDialog` prints a plain `Error` as it is.
+                onConfirm={() => restart.start({ includeBusy: interruptBusy }).catch((error: unknown) => {
+                    throw new Error(restartErrorText(t, error))
+                })}
             >
-                <label className="flex items-start gap-2 text-sm text-[var(--app-fg)]">
-                    <input
-                        type="checkbox"
-                        className="mt-0.5"
-                        checked={interruptBusy}
-                        onChange={(event) => setInterruptBusy(event.target.checked)}
-                    />
-                    <span>{t('settings.machines.restartAll.interruptBusy')}</span>
-                </label>
+                <div className="flex flex-col gap-1.5">
+                    <label className="flex items-start gap-2 text-sm text-[var(--app-fg)]">
+                        <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            checked={interruptBusy}
+                            // Ticking it changes what would be queued, so the plan is asked again with it: a number
+                            // that does not move when the box does would be the wrong number for the ask that follows.
+                            onChange={(event) => {
+                                setInterruptBusy(event.target.checked)
+                                void restart.previewPlan(event.target.checked)
+                            }}
+                        />
+                        <span>{t('settings.machines.restartAll.interruptBusy')}</span>
+                    </label>
+                    {planReasonsLine ? (
+                        <p className="text-xs leading-snug text-[var(--app-hint)]">{planReasonsLine}</p>
+                    ) : null}
+                </div>
             </ConfirmDialog>
 
             <Dialog
@@ -229,6 +277,10 @@ export function RestartSessionsDialog(props: {
                                 const detail = restartResultWords(t, result, machineName)
                                 const status = t(`settings.machines.restartAll.status.${result.status}`)
                                 const name = sessionName(result.sessionId)
+                                // The reason the session was left alone is the useful half of the row, and it is a
+                                // separate line: `aria-label` alone left a reader with "S · Left alone" and no way to
+                                // hear why (2026-12-11 audit, C13).
+                                const detailId = `restart-session-detail-${result.sessionId}`
                                 return (
                                     <li
                                         key={result.sessionId}
@@ -237,6 +289,7 @@ export function RestartSessionsDialog(props: {
                                         // repeats down the list: without this a reader says "Left alone, left alone"
                                         // and never says which session.
                                         aria-label={`${name} · ${status}`}
+                                        {...(detail ? { 'aria-describedby': detailId } : {})}
                                         title={result.sessionId}
                                         className="flex items-start justify-between gap-3 px-2 py-1.5"
                                     >
@@ -244,6 +297,7 @@ export function RestartSessionsDialog(props: {
                                             <div className="truncate text-sm text-[var(--app-fg)]">{name}</div>
                                             {detail ? (
                                                 <div
+                                                    id={detailId}
                                                     className={`mt-0.5 text-xs leading-snug ${statusClass(result)}`}
                                                     // The hub's own sentence stays reachable (hover) while the words
                                                     // on the line are the page's: it names the internal id and the

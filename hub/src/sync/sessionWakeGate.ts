@@ -9,7 +9,9 @@ import { waitUntilSessionActive } from './sessionJobWake'
  * one, so a machine that is asleep or offline costs one cheap resume
  * rejection per interval instead of one per scheduler tick. At most
  * `SESSION_WAKE_MAX_CONCURRENT_RESUMES` resumes run in the whole hub at
- * once; a wake that finds the budget spent is deferred, not attempted.
+ * once — counting the ones a run of session restarts is making
+ * (`reservedResumes`) — and a wake that finds the budget spent is deferred,
+ * not attempted.
  *
  * An archived session is never resumed here: the wake is refused with
  * `session_archived` before `resumeSession` is called, because resuming
@@ -54,6 +56,15 @@ export type SessionWakeGateDeps = {
     maxBackoffMs?: number
     /** Resumes allowed at once across the hub. */
     maxConcurrentResumes?: number
+    /**
+     * Resumes *other* paths are running right now — a run of session restarts
+     * (`restartRunActive`), which ends a process and starts another on the same
+     * runners this gate resumes on. Counted against the same budget: a machine
+     * asked for two restarts and three wakes at once starts five processes in
+     * the window one 29-second budget is sized for, which is how half a batch
+     * fails (2026-12-11 audit, R10).
+     */
+    reservedResumes?: () => number
     log?: (message: string, detail: Record<string, unknown>) => void
 }
 
@@ -134,7 +145,10 @@ export class SessionWakeGate {
         }
         const blockedUntil = this.backoffUntil.get(sessionId)
         if (blockedUntil !== undefined && blockedUntil > this.now()) return { type: 'deferred' }
-        if (this.resumesInFlight >= (this.deps.maxConcurrentResumes ?? SESSION_WAKE_MAX_CONCURRENT_RESUMES)) {
+        // One budget for every process this hub starts by resuming: what this gate is running, plus what a run of
+        // restarts is (it passes itself in as `reservedResumes`).
+        const budget = this.deps.maxConcurrentResumes ?? SESSION_WAKE_MAX_CONCURRENT_RESUMES
+        if (this.resumesInFlight + (this.deps.reservedResumes?.() ?? 0) >= budget) {
             return { type: 'deferred' }
         }
 

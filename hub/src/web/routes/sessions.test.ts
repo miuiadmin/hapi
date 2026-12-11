@@ -1937,7 +1937,7 @@ describe('sessions routes', () => {
         const response = await app.request('/api/sessions/missing-id/reopen', { method: 'POST' })
 
         expect(response.status).toBe(404)
-        expect(await response.json()).toEqual({ error: 'Session not found' })
+        expect(await response.json()).toEqual({ error: 'Session not found', code: 'session_not_found' })
     })
 
     it('maps engine resume_unavailable into a 409', async () => {
@@ -2157,7 +2157,7 @@ describe('sessions routes', () => {
             const response = await app.request('/api/sessions/missing-id/archive', { method: 'POST' })
 
             expect(response.status).toBe(404)
-            expect(await response.json()).toEqual({ error: 'Session not found' })
+            expect(await response.json()).toEqual({ error: 'Session not found', code: 'session_not_found' })
         })
 
         it('returns 409 for an inactive non-archived row whose lifecycle is not running', async () => {

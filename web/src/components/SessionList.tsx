@@ -109,6 +109,8 @@ import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/use-translation'
 import { DEFAULT_SESSION_PREVIEW_LIMIT, useSessionPreviewLimit } from '@/hooks/useSessionPreviewLimit'
 import { useSessionListStatusMode } from '@/hooks/useSessionListStatusMode'
+import { useSessionRestart } from '@/hooks/useSessionRestart'
+import { RestartSessionDialog } from '@/components/RestartSessionDialog'
 import { DEFAULT_SESSION_LIST_VIEW, useSessionListView, type SessionListView } from '@/hooks/useSessionListView'
 import { SessionListViewMenu } from '@/components/SessionListViewMenu'
 import { useKeepUnreadSessionsVisible } from '@/hooks/useKeepUnreadSessionsVisible'
@@ -1534,6 +1536,9 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
         ? t('session.action.reopenCursorUnverified')
         : undefined
 
+    // The same question the session's own page asks, on the row's own menu: restarting one session was reachable only
+    // from the detail page, so a list of them had no way to move one onto the new build (2026-12-11 audit, C16).
+    const restart = useSessionRestart(api ?? null, s.id)
     const { archiveSession, reopenSession, renameSession, upsertExternalRef, removePrimaryExternalRef, suggestSessionTitle, updateSessionSummary, setPinMode, isPending } = useSessionActions(
         api,
         s.id,
@@ -1848,6 +1853,8 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
                     : undefined}
                 forkDisabledReason={forkDisabledReason}
                 onArchive={() => setArchiveOpen(true)}
+                onRestartSession={s.active && api ? restart.ask : undefined}
+                restartDisabledReason={restart.stage === 'starting' ? t('dialog.sessionRestart.confirming') : undefined}
                 // Reopening a session whose archive is still being confirmed
                 // races the hub (it refuses with "in progress"); the row already
                 // reads as archived, so Reopen waits for the request to settle.
@@ -1860,6 +1867,14 @@ const SessionItem = memo(function SessionItem(props: SessionItemProps) {
                 reopenHint={cursorReopenUnverifiedHint}
                 onDelete={() => props.onRequestDelete(s)}
                 anchorPoint={menuAnchorPoint}
+            />
+
+            <RestartSessionDialog
+                restart={restart}
+                sessionId={s.id}
+                sessionName={sessionName}
+                machineId={s.metadata?.machineId}
+                machineName={machineLabel}
             />
 
             {forkFlow.preview ? (
