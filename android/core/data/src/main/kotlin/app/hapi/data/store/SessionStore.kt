@@ -660,6 +660,15 @@ class SessionStore(
      * — heartbeat against the phone's clock — erased the very meter the hub was
      * still writing whenever the device ran 20 minutes fast.
      *
+     * A list row's verdict is never this gate's answer. `GET /api/sessions?jobStates=true`
+     * says what the row *looks like* — its `attachedJobState` can only age a `live` into a
+     * `stale`, it can never turn one back into `live` — while an erase here is irreversible
+     * record deletion. So the list's answer is for rendering only, never for erasing: the
+     * question "may this record go?" is asked of the Hub, right here, about this session, at
+     * the moment it is asked (the thirteenth-round audit's hard constraint: a list
+     * answer may only age a `live` out of being live, so it can never be the evidence
+     * that something is safe to erase).
+     *
      * Each erase carries the row's `runId` when the hub gave one, so a key
      * reused by a newer run cannot lose the newer run's record — and it is the
      * hub that refuses (`409 attached_job_running`) when a row started
@@ -782,6 +791,15 @@ class SessionStore(
                 nextTaskRunAt = existing?.nextTaskRunAt,
                 attachedJob = existing?.attachedJob,
                 attachedJobUpdatedAt = existing?.attachedJobUpdatedAt ?: 0,
+                // The hub's opt-in verdict rides with the projection it describes
+                // (`?jobStates=true`). This row keeps that projection, so it keeps the
+                // verdict too — dropping it here would send every session that emits a
+                // full event back to a locally derived answer, which is exactly how the
+                // web list lost it on this path (2026-12-11 audit, A). A row that never
+                // carried a verdict (an older hub, or a patch that replaced the
+                // projection) keeps carrying none.
+                attachedJobState = existing?.attachedJobState,
+                attachedJobLiveUntil = existing?.attachedJobLiveUntil,
             )
             val next = list.toMutableList()
             if (index >= 0) next[index] = summary else next.add(summary)

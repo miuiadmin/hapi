@@ -92,7 +92,8 @@ class TokenAuthenticatorTest {
 
         assertEquals(3, server.requestCount)
         val first = server.takeRequest()
-        assertEquals("/api/sessions?view=slim", first.path)
+        // The list read also asks for the hub's job verdict (`?jobStates=true`).
+        assertEquals("/api/sessions?view=slim&jobStates=true", first.path)
         assertEquals("Bearer $jwt1", first.getHeader("Authorization"))
 
         val auth = server.takeRequest()
@@ -103,7 +104,7 @@ class TokenAuthenticatorTest {
         assertEquals(accessToken, authBody.getValue("accessToken").jsonPrimitive.content)
 
         val retry = server.takeRequest()
-        assertEquals("/api/sessions?view=slim", retry.path)
+        assertEquals("/api/sessions?view=slim&jobStates=true", retry.path)
         assertEquals("Bearer $jwt2", retry.getHeader("Authorization"))
 
         val stored = store.get(hubUrl)

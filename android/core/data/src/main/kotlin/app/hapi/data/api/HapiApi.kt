@@ -550,7 +550,15 @@ class HapiApi internal constructor(
     // ------------------------------------------------------------ sessions --
 
     /**
-     * `GET /api/sessions?view=slim` — `order = "updatedAt"` for pure recency.
+     * `GET /api/sessions?view=slim&jobStates=true` — `order = "updatedAt"` for pure recency.
+     *
+     * `jobStates=true` asks the hub for its own verdict beside each row
+     * (`attachedJobState` + `attachedJobLiveUntil`, web `getSessions`): "busy?" and
+     * "clearable?" answered once, by the hub, instead of re-derived per client from a
+     * heartbeat and the phone's clock (`SessionJobVerdict` ages the answer). A request
+     * that did not opt in gets the bytes it got before, which is why the switch is
+     * explicit; a hub older than it ignores the parameter and the row answers from the
+     * shared predicate.
      *
      * The answer's `serverTime` is a clock sample (web `getSessions`): the reservation is taken
      * before the request, so an answer that took a while is still placed correctly against a
@@ -559,6 +567,7 @@ class HapiApi internal constructor(
     suspend fun getSessions(limit: Int? = null, order: String? = null): SessionsResponse {
         val target = url("api", "sessions").apply {
             addQueryParameter("view", "slim")
+            addQueryParameter("jobStates", "true")
             limit?.let { addQueryParameter("limit", it.toString()) }
             order?.let { addQueryParameter("order", it) }
         }

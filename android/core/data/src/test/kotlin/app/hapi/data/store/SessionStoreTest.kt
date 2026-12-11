@@ -1,8 +1,11 @@
 package app.hapi.data.store
 
 import app.hapi.data.sse.SseSubscriptionKey
+import app.hapi.protocol.wire.AttachedJob
+import app.hapi.protocol.wire.AttachedJobPrimaryState
 import app.hapi.protocol.wire.PendingRequest
 import app.hapi.protocol.wire.SessionSummaryMetadata
+import app.hapi.protocol.wire.jobState
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
@@ -255,6 +258,71 @@ class SessionStoreTest {
         testScheduler.advanceTimeBy(10_000)
         testScheduler.runCurrent()
         assertEquals(1, server.requestCount, "Job patches are applied, not refetched")
+    }
+
+    /**
+     * `?jobStates=true` — the hub's verdict on the row's job, and the rules that
+     * keep both keys alive across every rebuild path (iOS
+     * `theJobVerdictSurvivesTheRebuildPaths`, 2026-12-11 audit, A).
+     *
+     * The two keys describe *the projection they came with*, so:
+     * a read carries them; a full-session event cannot carry a projection and
+     * therefore keeps both the row's projection and its verdict; a patch that
+     * leaves the projection alone keeps both; a patch that replaces the
+     * projection drops the verdict with it (keeping it would say "not busy"
+     * about a job that just started).
+     */
+    @Test
+    fun `the hub's job verdict survives the rebuild paths`() = runStoreTest { store, server ->
+        val heartbeat = 1_700_000_000_000L
+        val liveUntil = heartbeat + 15 * 60 * 1000L
+        val job = AttachedJob(
+            key = "build",
+            label = "build the docs",
+            status = AttachedJob.STATUS_RUNNING,
+            heartbeatAt = heartbeat,
+            latestRunningHeartbeatAt = heartbeat,
+            startedAt = heartbeat - 60_000,
+            updatedAt = heartbeat,
+        )
+        val listed = summary("s1", updatedAt = 100).copy(
+            attachedJob = job,
+            attachedJobUpdatedAt = 7,
+            attachedJobState = "live",
+            attachedJobLiveUntil = liveUntil,
+        )
+        server.enqueueJson(sessionsResponseJson(listed))
+        store.refresh()
+        assertEquals("live", store.sessions.value.single().attachedJobState)
+        assertEquals(liveUntil, store.sessions.value.single().attachedJobLiveUntil)
+
+        // A full `Session` event derives no job projection, so the row keeps the
+        // projection it had — and the verdict describes that projection.
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", fullSessionJson(session("s1", updatedAt = 200))))
+        val afterFull = store.sessions.value.single()
+        assertEquals("build", afterFull.attachedJob?.key)
+        assertEquals("live", afterFull.attachedJobState, "a full-session event dropped the verdict")
+        assertEquals(liveUntil, afterFull.attachedJobLiveUntil)
+        assertEquals(200, afterFull.updatedAt)
+
+        // A patch that leaves the projection alone keeps both keys.
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """{"thinking":true}"""))
+        val afterPatch = store.sessions.value.single()
+        assertTrue(afterPatch.thinking)
+        assertEquals("live", afterPatch.attachedJobState)
+        assertEquals(liveUntil, afterPatch.attachedJobLiveUntil)
+
+        // A patch that replaces the projection drops the verdict with it: the row
+        // answers from the shared predicate until the next read answers again.
+        store.applySessionEvent(globalScope, sessionUpdatedEvent("s1", """{"attachedJob":{"version":8,"value":null}}"""))
+        val afterJobPatch = store.sessions.value.single()
+        assertNull(afterJobPatch.attachedJob)
+        assertNull(afterJobPatch.attachedJobState, "a replaced projection kept the verdict")
+        assertNull(afterJobPatch.attachedJobLiveUntil)
+        assertEquals(AttachedJobPrimaryState.NONE, afterJobPatch.jobState(liveUntil))
+        testScheduler.advanceTimeBy(10_000)
+        testScheduler.runCurrent()
+        assertEquals(1, server.requestCount, "the verdict rides the caches; no refetch is forced")
     }
 
     @Test

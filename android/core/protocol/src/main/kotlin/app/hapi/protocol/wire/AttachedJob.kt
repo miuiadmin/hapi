@@ -39,10 +39,18 @@ enum class AttachedJobPrimaryState(val wire: String) {
  * a fixture being checked), and it is pinned to the same golden file as the other two ports
  * (`SessionJobLivenessFixtureTest`).
  */
-fun attachedJobPrimaryState(job: AttachedJob?, nowMs: Long): String = when {
-    job == null || !job.isRunning -> AttachedJobPrimaryState.NONE.wire
-    job.isLiveForSection(nowMs) -> AttachedJobPrimaryState.LIVE.wire
-    else -> AttachedJobPrimaryState.STALE.wire
+fun attachedJobPrimaryState(job: AttachedJob?, nowMs: Long): String = attachedJobVerdict(job, nowMs).wire
+
+/**
+ * [attachedJobPrimaryState] as the word type rather than as text — the same
+ * three answers, one predicate. `shared/src/sessionJobs.ts`'s
+ * `attachedJobPrimaryState` is the source of this rule; the string form above
+ * and this one are the same function, so no caller has to choose between them.
+ */
+fun attachedJobVerdict(job: AttachedJob?, nowMs: Long): AttachedJobPrimaryState = when {
+    job == null || !job.isRunning -> AttachedJobPrimaryState.NONE
+    job.isLiveForSection(nowMs) -> AttachedJobPrimaryState.LIVE
+    else -> AttachedJobPrimaryState.STALE
 }
 
 /**

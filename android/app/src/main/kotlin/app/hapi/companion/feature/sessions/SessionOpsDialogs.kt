@@ -489,12 +489,14 @@ fun DeleteSessionDialog(
     scratchlistCount: Int = 0,
     botName: String? = null,
     /**
-     * The row's job is **still reporting** (`AttachedJob.isLiveForSection`, the
-     * newest running heartbeat the list projection names): the hub refuses
-     * `DELETE /sessions/:id` for it, so the copy warns instead of promising to clear
-     * it (web `dialog.delete.attachedJob`). A `running` row past the stale window is
-     * work the hub treats as a leftover and passes on — the copy stays plain, as on
-     * the web.
+     * The row's job is **still reporting** — the list row's own verdict
+     * (`SessionSummary.jobState(nowMs) == live`): the hub's answer when the list
+     * asked for it (`?jobStates=true`) and the shared protocol predicate
+     * otherwise, aged on the hub's clock. The hub refuses `DELETE /sessions/:id`
+     * for it, so the copy warns instead of promising to clear it (web
+     * `dialog.delete.attachedJob`). A `running` row past the stale window is
+     * work the hub treats as a leftover and passes on — the copy stays plain, as
+     * on the web.
      */
     hasLiveAttachedJob: Boolean = false,
     sessionId: String = "",

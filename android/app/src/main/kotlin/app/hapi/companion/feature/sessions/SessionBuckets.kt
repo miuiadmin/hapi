@@ -1,6 +1,7 @@
 package app.hapi.companion.feature.sessions
 
 import app.hapi.protocol.wire.SessionSummary
+import app.hapi.protocol.wire.hasLiveAttachedJob
 
 /**
  * The "in progress" section's buckets — a port of `bucketRunningSessions` /
@@ -37,17 +38,21 @@ object SessionBuckets {
     fun hasRunningAttachedJob(summary: SessionSummary): Boolean = summary.attachedJob?.isRunning == true
 
     /**
-     * `hasLiveAttachedJob` — the row's job is **still reporting** (`isLiveForSection`:
-     * the newest running heartbeat the projection names, as the web's
-     * `isAttachedJobLive` reads it):
-     * work in progress the hub will not let go of. The delete prompt warns
-     * with this, not with [hasRunningAttachedJob]: a `running` row past the
-     * stale window is a leftover the hub cascades over, and a copy promising a
-     * refusal that will not come is worse than none (web `dialog.delete.attachedJob`,
-     * whose `409 attached_job_running` marks the same split, for a row the list did not show).
+     * `hasLiveAttachedJob` — the row's job is **still reporting**: work in
+     * progress the hub will not let go of. The delete prompt warns with this,
+     * not with [hasRunningAttachedJob]: a `running` row past the stale window is
+     * a leftover the hub cascades over, and a copy promising a refusal that will
+     * not come is worse than none (web `dialog.delete.attachedJob`, whose `409
+     * attached_job_running` marks the same split, for a row the list did not show).
+     *
+     * Read from the row's verdict (`SessionSummary.hasLiveAttachedJob`): the
+     * hub's own answer when the list asked for it (`?jobStates=true`), aged on
+     * the hub's clock ([nowMs]); the shared protocol predicate only when the row
+     * carries none. No surface recomputes liveness from a heartbeat any more
+     * (2026-12-11 audit, A).
      */
     fun hasLiveAttachedJob(summary: SessionSummary, nowMs: Long): Boolean =
-        summary.attachedJob?.isLiveForSection(nowMs) == true
+        summary.hasLiveAttachedJob(nowMs)
 
     /**
      * `hasUnarchivedJob`: a process can outlive its session. Its meter stays
@@ -67,16 +72,16 @@ object SessionBuckets {
      * heartbeat stopped is a record the hub cascades over, so keeping a
      * conversation the operator archived, or a "New session" stub, on the
      * strength of it would put something on the list that has no process
-     * behind it. The web reads raw `status` here; the projection's
-     * `latestRunningHeartbeatAt` is what this client has to tell the two apart
-     * (see [hasLiveAttachedJob]).
+     * behind it. That question is the row's verdict ([hasLiveAttachedJob]):
+     * the hub's own answer when the list asked for it, the shared protocol
+     * predicate otherwise — never this client's own reading of a heartbeat.
      */
     fun hasLiveUnarchivedJob(summary: SessionSummary, nowMs: Long): Boolean =
         summary.metadata?.lifecycleState != LIFECYCLE_ARCHIVED && hasLiveAttachedJob(summary, nowMs)
 
-    /** `hasInProgressJobSession`: a running job whose heartbeat is live (the newest running one when the hub names it). */
+    /** `hasInProgressJobSession`: a running job whose supervisor still reports — the row's verdict, not a heartbeat count. */
     fun hasInProgressJobSession(summary: SessionSummary, nowMs: Long): Boolean =
-        summary.attachedJob?.let { hasUnarchivedJob(summary) && !it.isStaleForSection(nowMs) } ?: false
+        hasUnarchivedJob(summary) && hasLiveAttachedJob(summary, nowMs)
 
     /**
      * `isAgentForegroundThinking`: the hub's `thinking` that belongs in

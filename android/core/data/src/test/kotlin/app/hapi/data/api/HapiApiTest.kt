@@ -1262,6 +1262,10 @@ class HapiApiTest {
         val url = server.takeRequest().requestUrl!!
         assertEquals("/api/sessions", url.encodedPath)
         assertEquals("slim", url.queryParameter("view"))
+        // The list asks for the hub's own job verdict (`attachedJobState` /
+        // `attachedJobLiveUntil`): "busy?" and "clearable?" answered once, by the hub,
+        // instead of re-derived per client from a heartbeat and the phone's clock.
+        assertEquals("true", url.queryParameter("jobStates"))
         assertEquals("50", url.queryParameter("limit"))
         assertEquals("updatedAt", url.queryParameter("order"))
 

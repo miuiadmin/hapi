@@ -50,6 +50,30 @@ data class SessionSummary(
     val attachedJob: AttachedJob? = null,
     /** Watermark for versioned `attachedJob` patches; absent (older hub) gates as 0. */
     val attachedJobUpdatedAt: Long = 0,
+    /**
+     * The hub's own verdict on [attachedJob] — `live|stale|none`
+     * ([AttachedJobPrimaryState]) — sent only to a listing that asked for it
+     * (`GET /api/sessions?jobStates=true`). Read it through [jobState] and
+     * never re-derive it: `shared/src/sessionJobs.ts` is the one rule, this
+     * key is that rule's *answer*, and a client's only job with it is to age
+     * it on the hub's clock (2026-12-11 audit, A).
+     *
+     * Null means the hub sent none: an older hub, a request that did not opt
+     * in, or a row whose projection an SSE patch has just replaced (a verdict
+     * describes the projection it came with, so replacing that projection
+     * drops the verdict with it — `SummaryPatching.applySessionSummaryPatch`).
+     */
+    val attachedJobState: String? = null,
+    /**
+     * The hub-clock instant [attachedJobState] `live` stops holding: the
+     * newest running heartbeat plus `ATTACHED_JOB_STALE_MS`, as
+     * `attachedJobLiveUntil` computes it. Null unless the verdict is `live`.
+     *
+     * An instant, not a rule: comparing the hub's clock against it is the
+     * whole of what a client may do with the answer — no window, no heartbeat
+     * arithmetic, no device clock.
+     */
+    val attachedJobLiveUntil: Long? = null,
     val model: String? = null,
     val modelReasoningEffort: String? = null,
     val effort: String? = null,

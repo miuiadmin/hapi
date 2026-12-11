@@ -90,6 +90,49 @@ class SessionJobLivenessFixtureTest {
     }
 
     @Test
+    fun `a verdict the hub derived from the predicate ages back to the same answer`() {
+        // The hub computes `attachedJobState`/`attachedJobLiveUntil` from this very
+        // predicate (`attachedJobStateProjection`); the client's only job is to age that
+        // answer. So for every case, a row carrying the verdict the hub would have sent
+        // must read exactly as the projection does — at the fixture's `now`, and at any
+        // instant after it (only `live` can move, and it only moves to `stale`).
+        val now = fixture.getValue("now").jsonPrimitive.long
+        for (case in fixture.getValue("cases").jsonArray.map { it.jsonObject }) {
+            val name = case.getValue("name").jsonPrimitive.content
+            val job = case.getValue("job")
+                .takeIf { it !is JsonNull }
+                ?.let { HapiJson.decodeFromJsonElement<AttachedJob>(it) }
+            val state = attachedJobVerdict(job, now)
+            val liveUntil = if (state == AttachedJobPrimaryState.LIVE) {
+                (job?.latestRunningHeartbeatAt ?: job?.heartbeatAt)?.plus(AttachedJob.STALE_AFTER_MS)
+            } else {
+                null
+            }
+            val row = SessionSummary(
+                id = name,
+                attachedJob = job,
+                attachedJobState = state.wire,
+                attachedJobLiveUntil = liveUntil,
+            )
+
+            assertEquals(state, row.jobState(now), "$name: the verdict disagrees with the predicate that computed it")
+            when (state) {
+                AttachedJobPrimaryState.LIVE -> {
+                    // The deadline is the predicate's own window: still a report at it, a
+                    // record one millisecond past it, and nowhere in between.
+                    val until = requireNotNull(liveUntil) { "$name: a live verdict needs a deadline" }
+                    assertEquals(AttachedJobPrimaryState.LIVE, row.jobState(until), "$name: at the deadline is still a report")
+                    assertEquals(AttachedJobPrimaryState.STALE, row.jobState(until + 1), "$name: one millisecond past the deadline")
+                }
+                else -> {
+                    assertEquals(state, row.jobState(now + AttachedJob.STALE_AFTER_MS), "$name: an aged row still says what the hub said")
+                    assertEquals(state, row.jobState(0), "$name: stale/none must never move by themselves")
+                }
+            }
+        }
+    }
+
+    @Test
     fun `a verdict is not a recomputation of the row's own heartbeat`() {
         val now = fixture.getValue("now").jsonPrimitive.long
         val freshSibling = fixture.getValue("cases").jsonArray
@@ -112,6 +155,8 @@ class SessionJobLivenessFixtureTest {
             "one-millisecond-past-the-window",
             "fresh-sibling-behind-an-old-primary-row",
             "missing-latest-running-heartbeat-falls-back-to-the-row",
+            "missing-latest-running-heartbeat-with-a-stopped-row",
+            "completed-with-a-fresh-heartbeat",
             "no-running-row-at-all",
         )
     }

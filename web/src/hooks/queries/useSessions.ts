@@ -98,7 +98,34 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
             // this list re-derives from the raw projection with the local clock
             // (2026-12-11 audit, A). Older hubs ignore the unknown query; those
             // rows fall back to the shared protocol predicate until one answers.
-            const response = await api.getSessions({ view: 'slim', jobStates: true, signal })
+            //
+            // `onNotModified`: the poll goes out with the `If-None-Match` of the
+            // last answer, and a `304` is answered from the cache — the rows on
+            // screen, with every SSE patch applied since that answer. Not from the
+            // snapshot that minted the validator: a `304` says the hub's projection
+            // is unchanged, not that this page has not renamed, archived or
+            // re-ordered a row since, and answering with the snapshot would put a
+            // row SSE has already removed back on the list.
+            let notModified = false
+            const response = await api.getSessions({
+                view: 'slim',
+                jobStates: true,
+                signal,
+                onNotModified: () => {
+                    notModified = true
+                    return queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)
+                }
+            })
+            if (notModified) {
+                if (response === undefined) {
+                    // The hub said "unchanged" and this page holds nothing to answer with (the cache was
+                    // cleared under the request). Fail the read rather than hand react-query `undefined`:
+                    // the client forgets the validator when it has no bytes, so the retry is a real fetch.
+                    throw new Error('Sessions unchanged, but no cached rows to answer with')
+                }
+                // Nothing to merge and nothing new to persist: these are the bytes already on screen.
+                return response
+            }
             // SSE may have delivered newer input while this GET was in flight.
             // Retain its monotonic ordering clock, not deleted rows or stale data.
             const current = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)

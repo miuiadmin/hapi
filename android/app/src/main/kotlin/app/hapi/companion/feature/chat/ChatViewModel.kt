@@ -1679,15 +1679,24 @@ class ChatViewModel(
         .stateIn(scope, SharingStarted.Eagerly, null)
 
     /**
-     * The list row's primary attached job for this session, read live (web
+     * The list row this conversation's job verdict rides on, read live (web
      * `useSessionListAttachedJob`): the detail the header renders carries no
-     * attached job, so the delete-confirm copy reads the liveness of this row
-     * instead (`isLive`) — a meter that still reports is the hub's to refuse,
-     * a leftover is the record the store may erase. Null when the list has no
-     * row for the session or the hub reports no job — the hub's 409 fallback
-     * covers that case.
+     * attached job, so the delete-confirm copy reads *this row's* verdict
+     * (`SessionSummary.jobState`) instead of re-deriving liveness from a
+     * heartbeat. Null when the list has no row for the session — the hub's 409
+     * fallback covers that case.
      */
-    val runningAttachedJob: StateFlow<AttachedJob?> = summaryFlow()
+    val listRow: StateFlow<SessionSummary?> = summaryFlow()
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
+    /**
+     * The list row's primary attached job for this session, read live (web
+     * `useSessionListAttachedJob`): what the row draws. Whether it is *work in
+     * progress* is [listRow]'s verdict (`isLive`/`isStale`), never this job's
+     * heartbeat against the phone's clock. Null when the list has no row for the
+     * session or the hub reports no job.
+     */
+    val runningAttachedJob: StateFlow<AttachedJob?> = listRow
         .map { it?.attachedJob }
         .distinctUntilChanged()
         .stateIn(scope, SharingStarted.Eagerly, null)

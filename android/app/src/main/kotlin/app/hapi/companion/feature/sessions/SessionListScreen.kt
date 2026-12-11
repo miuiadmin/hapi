@@ -183,6 +183,7 @@ import app.hapi.protocol.wire.SummaryText
 import app.hapi.protocol.wire.TodoProgress
 import app.hapi.protocol.wire.formatCompactElapsed
 import app.hapi.protocol.wire.formatJobQuantity
+import app.hapi.protocol.wire.hasLiveAttachedJob
 import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
@@ -1079,9 +1080,11 @@ fun SessionListScreen(
         val summaries by viewModel.sessionSummaries.collectAsState()
         val summary = summaries.firstOrNull { it.id == target.id } ?: target.summary
         // Two questions, two answers (2026-12-11 audit): the copy warns about the job the hub will
-        // refuse over (still reporting, `isLiveForSection`), while the clearing the confirm may ask
-        // for is the hub's own verdict — `GET /sessions/:id/jobs`'s `primaryState` — read at the
-        // moment it clears, never a local guess about which rows stopped reporting.
+        // refuse over (`SessionSummary.jobState`, the row's own verdict), while the clearing the
+        // confirm may ask for is a separate read of the hub — `GET /sessions/:id/jobs`'s
+        // `primaryState` — taken at the moment it clears, never a local guess about which rows
+        // stopped reporting. The list's answer is a rendering answer: it says what the row looks
+        // like, and it is never used to erase (see `SessionStore.clearStaleAttachedJobs`).
         val hasRunningAttachedJob = summary.attachedJob?.isRunning == true
         // The hub's clock, not the phone's (A): this is the answer the copy's "still reporting"
         // reads, and a laptop 20 minutes fast would name a live meter as a leftover.
@@ -1091,7 +1094,7 @@ fun SessionListScreen(
                 value = viewModel.nowMillis()
             }
         }
-        val hasLiveAttachedJob = summary.attachedJob?.isLiveForSection(jobNowMs) == true
+        val hasLiveAttachedJob = summary.hasLiveAttachedJob(jobNowMs)
         val homeBot = botOwningSession(bots, target.id)
         // Web `useIsMutating` over this session's archive key: a delete cannot be
         // confirmed while the row's own archive is still on its way.
@@ -3489,6 +3492,11 @@ internal fun attachedJobStatus(
     val remaining = job.remaining
     val done = job.done
     val total = job.total
+    // This row's *own* silence, not the session's verdict: the meter's "no heartbeat · 5m"
+    // suffix is a fact about this projection's heartbeat (web `formatAttachedJobProgress`
+    // reads `isAttachedJobStale` the same way), while "busy?" and "clearable?" are the
+    // row's verdict (`SessionSummary.jobState`). A fresh sibling keeps the session busy and
+    // this line amber, which is exactly what the two questions differ on.
     val isStale = job.isStale(nowMs)
     val elapsed = formatCompactElapsed(maxOf(0, nowMs - job.startedAt))
     val progress = when {

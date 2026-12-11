@@ -225,7 +225,10 @@ object SummaryPatching {
      *   recompute the derived fields. `pendingRequests`' fallback `since` is
      *   the summary's post-patch `updatedAt`, matching the reference.
      * - `attachedJob` gates strictly (`>`) on `attachedJobUpdatedAt`, like
-     *   the reference: a lagged heartbeat must not resurrect a clear.
+     *   the reference: a lagged heartbeat must not resurrect a clear. When it
+     *   does replace the projection, the `?jobStates=true` verdict that
+     *   described the *old* projection is dropped with it; a patch that leaves
+     *   the projection alone leaves the verdict alone (the copy carries it).
      * - `teamState` is a summary no-op (not rendered on the list).
      * - `activeTurnStartedAt` / `scratchlistUpdatedAt` / `serviceTier` /
      *   `permissionMode` / `collaborationMode` / `copilotAgentMode` have no
@@ -288,7 +291,20 @@ object SummaryPatching {
         }
         patch.attachedJob?.let { job ->
             if (job.version > current.attachedJobUpdatedAt) {
-                next = next.copy(attachedJob = job.value, attachedJobUpdatedAt = job.version)
+                next = next.copy(
+                    attachedJob = job.value,
+                    attachedJobUpdatedAt = job.version,
+                    // The opt-in verdict (`?jobStates=true`) described the projection this
+                    // patch just replaced. Drop it rather than answer "not busy" about a job
+                    // that just started (or name a `clear-stale` for one that just came
+                    // alive): the row falls back to the shared protocol predicate
+                    // (`SessionJobVerdict`) until the next list read answers again. The web
+                    // list lost the verdict on every rebuild path by keeping a second carry
+                    // list; here the drop sits on the one branch that replaces the projection
+                    // (2026-12-11 audit, A).
+                    attachedJobState = null,
+                    attachedJobLiveUntil = null,
+                )
             }
         }
         return next
@@ -367,6 +383,11 @@ object SummaryPatching {
             // Heartbeats move only `heartbeatAt`, which drives the stale state.
             && current.attachedJob == next.attachedJob
             && current.attachedJobUpdatedAt == next.attachedJobUpdatedAt
+            // A verdict change alone is a render-relevant change: the row's job line and its
+            // "clearable" answer move with it, with no other field moving (iOS
+            // `aVerdictChangeIsRenderRelevant`).
+            && current.attachedJobState == next.attachedJobState
+            && current.attachedJobLiveUntil == next.attachedJobLiveUntil
     }
 
     /**

@@ -3,6 +3,7 @@ package app.hapi.companion.feature.sessions
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.SessionSummary
 import app.hapi.protocol.wire.SessionSummaryMetadata
+import app.hapi.protocol.wire.hasStaleAttachedJob
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -125,8 +126,42 @@ class SessionBucketsTest {
         assertTrue(SessionBuckets.hasUnarchivedJob(summary("stale", job = job(16))))
     }
 
-    // --------------------------------------------------------- splitting --
+    /**
+     * The hub's own verdict (`?jobStates=true`) answers "busy?" and
+     * "clearable?" — not this client's arithmetic over a heartbeat. A phone
+     * whose clock is minutes off, or a hub whose window differs, cannot move a
+     * live meter into a zombie (or the reverse) any more: the verdict is the
+     * hub's, and the only thing a client does with it is age it on the hub's
+     * clock (2026-12-11 audit, A).
+     */
+    @Test
+    fun `the row's verdict answers busy and clearable, not its heartbeat`() {
+        val liveUntil = now + 15 * minute
+        // A fresh heartbeat the hub still calls a record: the hub is the answer.
+        val staleByVerdict = summary("stale-verdict", job = job(1))
+            .copy(attachedJobState = "stale", attachedJobLiveUntil = null)
+        assertFalse(SessionBuckets.hasLiveAttachedJob(staleByVerdict, now))
+        assertTrue(staleByVerdict.hasStaleAttachedJob(now))
+        assertFalse(SessionBuckets.isPinnedInProgressSession(staleByVerdict, now), "a record does not float")
+        // The meter itself is still shown: a leftover keeps its progress line.
+        assertTrue(SessionBuckets.hasRunningAttachedJob(staleByVerdict))
 
+        // An old heartbeat the hub still calls work: also the hub's answer, and
+        // one that keeps floating and keeps the row in the list's job exception.
+        val liveByVerdict = summary("live-verdict", job = job(60))
+            .copy(attachedJobState = "live", attachedJobLiveUntil = liveUntil)
+        assertTrue(SessionBuckets.hasLiveAttachedJob(liveByVerdict, now))
+        assertFalse(liveByVerdict.hasStaleAttachedJob(now))
+        assertTrue(SessionBuckets.isPinnedInProgressSession(liveByVerdict, now))
+        assertTrue(SessionBuckets.hasLiveUnarchivedJob(liveByVerdict, now))
+        // The verdict expires at the deadline the hub sent, and not before: at it,
+        // still a report; one millisecond past it, a record.
+        assertTrue(SessionBuckets.hasLiveAttachedJob(liveByVerdict, liveUntil))
+        assertFalse(SessionBuckets.hasLiveAttachedJob(liveByVerdict, liveUntil + 1))
+        assertTrue(liveByVerdict.hasStaleAttachedJob(liveUntil + 1))
+    }
+
+    // --------------------------------------------------------- splitting --
     @Test
     fun `bucketSessionRows splits the pinned prefix buckets and rest in order`() {
         val rows = listOf(

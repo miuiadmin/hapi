@@ -1,5 +1,8 @@
 import { HUB_CLOCK_HEADER, HubClock, parseHubClockHeader } from '@/lib/hubClock'
 import { getConfiguredEndpointPool, isTransportFailureStatus, type EndpointPool } from '@/lib/endpointPool'
+// `decodeJwtClaims` reads the token's `ns` (tenant) claim — half of the identity a remembered validator is bound
+// to (`noteConditionalIdentity`). `offlineCache` pulls in nothing from this module, so there is no cycle.
+import { decodeJwtClaims } from '@/lib/offlineCache'
 import type {
     AttachedJob,
     BotItemAskRequest,
@@ -412,17 +415,41 @@ export type ApiRequestInit = RequestInit & {
     timeoutMs?: number | null
     /**
      * What to answer when the hub replies `304 Not Modified` — the bytes the
-     * caller already holds, since a `304` carries none.
+     * caller already holds, since a `304` carries none — and, by being present,
+     * what makes this read *conditional*: the `ETag` of this identity's last
+     * answer on this path goes out as `If-None-Match`.
      *
-     * A `304` is only ever the answer to a conditional read (the caller set
-     * `If-None-Match`), and this wrapper keeps no cache of its own: the bytes a
-     * `304` says are unchanged live with the caller, so the caller is the one
-     * who can produce them. Nothing in this client sends `If-None-Match` yet —
-     * the hub's ETag work runs ahead of its clients — so no call site is in
-     * that position today; the clock sample a `304` carries is taken for every
-     * answer, with or without this.
+     * Both halves are one switch on purpose. A `304` is only honest for a caller
+     * that can produce the bytes, and this hub puts weak validators on several
+     * read routes (`/api/sessions`, `/api/sessions/:id`, `/api/machines`, …): a
+     * client that asked without being able to answer would turn a read into
+     * `undefined` at the call site. Callers that say nothing here keep the
+     * unconditional read they have always had.
+     *
+     * Which bytes a `304` means is the caller's call, and it must be the bytes
+     * the page *currently* holds — not a snapshot taken when the validator was
+     * minted. The hub's `304` says its own projection is unchanged; it says
+     * nothing about SSE patches this page applied since, and re-answering with
+     * the older snapshot would put back rows SSE has since removed.
      */
     onNotModified?: () => unknown
+}
+
+/**
+ * One remembered validator: the `ETag` the hub answered with, the bytes it
+ * stood for, and the identity that obtained it.
+ *
+ * Kept per request path, in one small map (only reads that opted in by passing
+ * `onNotModified` are ever stored). Everything a `304` needs is here, because a
+ * `304` carries none of it.
+ */
+type ConditionalRead = {
+    /** Who presented this validator; nothing of it may outlive that identity. */
+    identity: string
+    /** The hub's weak validator, verbatim (`W/"…"`). */
+    etag: string
+    /** The body the hub called current at that `ETag`. */
+    body: unknown
 }
 
 type Wait = {
@@ -819,6 +846,15 @@ export class ApiClient {
     private readonly endpointPool: EndpointPool | null
     private readonly getToken: (() => string | null) | null
     private readonly onUnauthorized: ((options?: { keepalive?: boolean }) => Promise<string | null>) | null
+    /**
+     * Validators this client may present on a read (`If-None-Match`), by request
+     * path — the paths whose callers pass `onNotModified`, nothing else.
+     */
+    private readonly conditionalReads = new Map<string, ConditionalRead>()
+    /** The identity the entries in `conditionalReads` belong to; see `noteConditionalIdentity`. */
+    private conditionalIdentity: string | null = null
+    /** The token `conditionalIdentity` was derived from — decoding a JWT per poll is waste. */
+    private conditionalIdentityToken: string | null | undefined = undefined
     /** Pages started before anything asked for them (`prefetchMessages`,
      *  `prefetchReconcileManifest`), by session and query: the first page and
      *  the reconcile's fingerprint list of one open are in flight together. */
@@ -946,6 +982,99 @@ export class ApiClient {
         this.hubClock.observe(serverTime, order)
     }
 
+    /**
+     * The identity a remembered validator is bound to: the hub it was read from,
+     * the tenant the token names (`ns`), and the token itself.
+     *
+     * A validator is only meaningful for the caller that obtained it, so the
+     * identity is stored beside every entry and this map is dropped whole the
+     * moment it changes. Presenting `A`'s `If-None-Match` as `B` would invite a
+     * `304` that tells `B` its own stale bytes are current — the hub cannot know
+     * which of the two showed up.
+     *
+     * A refresh that rotates the token is an identity change here too. That is
+     * the safe direction (one full body after a refresh), and the entry comes
+     * back with the first answer the new token earns.
+     */
+    private noteConditionalIdentity(token: string | null): string {
+        if (this.conditionalIdentity !== null && this.conditionalIdentityToken === token) {
+            return this.conditionalIdentity
+        }
+        const namespace = token ? decodeJwtClaims(token).ns : 'default'
+        const identity = `${this.baseUrl ?? ''}\u0000${namespace}\u0000${token ?? ''}`
+        if (this.conditionalIdentity !== null && this.conditionalIdentity !== identity) {
+            this.conditionalReads.clear()
+        }
+        this.conditionalIdentity = identity
+        this.conditionalIdentityToken = token
+        return identity
+    }
+
+    /** The validator this identity may present on `key` — never one another identity earned. */
+    private rememberedValidator(key: string, identity: string): string | null {
+        const entry = this.conditionalReads.get(key)
+        if (!entry) return null
+        if (entry.identity !== identity) {
+            this.conditionalReads.delete(key)
+            return null
+        }
+        return entry.etag
+    }
+
+    /**
+     * Keeps what a `200` says is current, so the next read of the same path can
+     * ask "still?" instead of paying for the body again.
+     *
+     * An answer without a validator (a hub older than these routes' ETag work, or
+     * something in front that strips the header) keeps nothing: the next read
+     * goes out unconditional rather than guessing at a validator.
+     */
+    private rememberConditionalAnswer(key: string, identity: string, etag: string | null, body: unknown): void {
+        if (!etag) {
+            this.conditionalReads.delete(key)
+            return
+        }
+        this.conditionalReads.set(key, { identity, etag, body })
+    }
+
+    /**
+     * The bytes a `304` stands for. The one place that is decided.
+     *
+     * The caller's current bytes win, always — see `ApiRequestInit.onNotModified`:
+     * a `304` says the hub's projection is unchanged, not that this page has not
+     * patched it since. The body remembered at the last `200` is the fallback for
+     * a caller whose own cache is gone, and answering with it is still better than
+     * dropping rows on the floor.
+     *
+     * With neither, the validator is forgotten and the answer is `undefined` — the
+     * same answer this route gave before any of this existed — so the next read
+     * goes out unconditional and brings real bytes instead of `304`-ing forever on
+     * a body this client no longer has.
+     */
+    private answerNotModified<T>(args: {
+        key: string
+        identity: string
+        /** The validator the hub repeated on the `304`; the remembered one stands in if it is bare. */
+        etag: string | null
+        onNotModified?: () => unknown
+    }): T {
+        const entry = this.conditionalReads.get(args.key)
+        const held = entry && entry.identity === args.identity ? entry : undefined
+        const produced = args.onNotModified?.()
+        const body = produced !== undefined ? produced : held?.body
+        if (body === undefined) {
+            this.conditionalReads.delete(args.key)
+            return undefined as T
+        }
+        const etag = args.etag ?? held?.etag
+        if (etag) {
+            // The bytes the page holds *now* become the remembered ones: a later `304` that has to fall
+            // back must not reach past them to the rows this client saw before the patch.
+            this.conditionalReads.set(args.key, { identity: args.identity, etag, body })
+        }
+        return body as T
+    }
+
     private buildUrl(path: string, transportOrigin?: string | null): string {
         const origin = transportOrigin !== undefined ? transportOrigin : this.getActiveTransportOrigin()
         if (!origin) {
@@ -965,7 +1094,8 @@ export class ApiClient {
         overrideToken?: string | null
     ): Promise<T> {
         // `timeoutMs` is for this method and not for fetch; `onNotModified` is the caller's own answer to a
-        // `304` and never goes on the wire.
+        // `304` and never goes on the wire — it is read below to decide, with the method, whether this read may
+        // go out conditional at all.
         const { timeoutMs, signal, onNotModified, ...rest } = init ?? {}
         const method = (rest.method ?? 'GET').toUpperCase()
         const changesSomething = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
@@ -989,6 +1119,21 @@ export class ApiClient {
         }
 
         const requestOrigin = this.getActiveTransportOrigin()
+        // A conditional read is one whose caller said what a `304` means (`onNotModified`): only then may the
+        // hub be asked "still?". Every other request goes out unconditional, even on routes that carry a
+        // validator — a caller that cannot produce the bytes must never be answered without them.
+        // `HEAD` is conditional like `GET`; the hub only ever answers `304` to those two.
+        const conditionalKey = `${method} ${path}`
+        const conditional = !changesSomething && typeof onNotModified === 'function'
+        // Asked of every request, not only conditional ones: an identity that changed must drop what the old one
+        // held even when the first request after the change is a write, or the drop would wait for the next poll.
+        const identity = this.noteConditionalIdentity(authToken ?? null)
+        if (conditional && !headers.has('if-none-match')) {
+            const validator = this.rememberedValidator(conditionalKey, identity)
+            if (validator) {
+                headers.set('if-none-match', validator)
+            }
+        }
         // The wait covers the answer's body too: headers that arrive and a body that does not is no answer.
         const wait = beginWait(signal, waitMs, !changesSomething)
         // Set once a failed answer was noted with its status. The pool hears of a failed request once, from the answer: the
@@ -1012,10 +1157,15 @@ export class ApiClient {
             if (res.status === 304) {
                 // An answer, not a failure — and deliberately not routed through the `!res.ok` branch below, which
                 // would throw `HTTP 304` at a caller that asked for a conditional read and got exactly what it asked
-                // for. The body is the caller's to produce (`onNotModified`); without one there is nothing honest to
-                // return, and `undefined` is still better than a fabricated body.
+                // for. The body is the caller's to produce (`onNotModified`); the bytes this client remembered at the
+                // last `200` stand in when the caller's own cache is gone (`answerNotModified`).
                 this.noteTransportResponse(requestOrigin, res.status)
-                return onNotModified ? onNotModified() as T : undefined as T
+                return this.answerNotModified<T>({
+                    key: conditionalKey,
+                    identity,
+                    etag: res.headers.get('etag'),
+                    onNotModified
+                })
             }
             if (res.status === 401) {
                 this.noteTransportResponse(requestOrigin, res.status)
@@ -1049,6 +1199,9 @@ export class ApiClient {
             // The body's `serverTime` stays readable for one reason — a hub older than the header still answers it,
             // and those hubs are why `HubClock.now()` has a fallback at all.
             if (!sampledFromHeader) this.observeHubClockBody(payload, clockOrder)
+            // What this answer says is current, kept for the next conditional read of the same path. Only reads
+            // that opted in (`onNotModified`) are remembered: the validator of a one-shot read is dead weight.
+            if (conditional) this.rememberConditionalAnswer(conditionalKey, identity, res.headers.get('etag'), payload)
             return payload
         } catch (error) {
             // A browser rejects an aborted fetch with its own AbortError; the wait running out is told apart here.
@@ -1219,6 +1372,17 @@ export class ApiClient {
          *  the JSON older hubs sent, which is what every other client reads. */
         jobStates?: true
         signal?: AbortSignal
+        /** The rows the caller already holds, for a `304` — and, by being
+         *  supplied, what makes this read conditional (`If-None-Match` with the
+         *  validator of this identity's last answer on this exact path).
+         *
+         *  This is the one read the page polls every 5–15 s, so it is the one
+         *  where a `304` pays: the hub answers "unchanged" with headers alone
+         *  and skips serializing the whole list (`hub/src/web/routes/sessions.ts`,
+         *  `sessionListEtagSource`). It must answer with the rows on screen
+         *  *now* — SSE patches included — not with the projection that minted
+         *  the validator (see `ApiRequestInit.onNotModified`). */
+        onNotModified?: () => SessionsResponse | undefined
     }): Promise<SessionsResponse> {
         const params = new URLSearchParams()
         if (options?.view === 'slim') params.set('view', 'slim')
@@ -1227,7 +1391,10 @@ export class ApiClient {
         const query = search ? `?${search}` : ''
         // The clock comes with the answer, and `request` is where every answer is
         // read (`X-Hapi-Server-Time` first, so a `304` still refreshes it).
-        return await this.request<SessionsResponse>(`/api/sessions${query}`, { signal: options?.signal })
+        return await this.request<SessionsResponse>(`/api/sessions${query}`, {
+            signal: options?.signal,
+            onNotModified: options?.onNotModified
+        })
     }
 
     async getScratchlistSessionIds(options?: { signal?: AbortSignal }): Promise<string[]> {
@@ -3275,6 +3442,13 @@ export class ApiClient {
         // The clock of this answer is sampled in `request` like every other one
         // (`X-Hapi-Server-Time`, so a `304` still refreshes it); the body's
         // `serverTime` is still on the answer for callers that read it.
+        //
+        // Deliberately *not* conditional, unlike the list it seeds: this is the
+        // first read of a fresh client (`App.tsx` runs it once per connection and
+        // refuses to re-seed), so there is never a validator to present — a
+        // conditional request here could only ever come back `200`. The route
+        // does carry one (`/api/bootstrap`), for a client that one day re-seeds
+        // the same connection and can say what a `304` means.
         return await this.request<{
             sessions: unknown[]
             machines: MachinesResponse['machines']
