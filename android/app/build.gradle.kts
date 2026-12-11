@@ -99,9 +99,17 @@ android {
         applicationId = "run.hapi.companion"
         minSdk = 26
         targetSdk = 36
-        versionCode = gitCommitCount ?: 1
-        // Tracks the hapi CLI/hub release train.
-        versionName = providers.gradleProperty("hapiVersionName").orElse("0.36.7").get()
+        // Berry releases carry an epoch-second code, independent of the
+        // upstream commit count: the standalone repository only has Android
+        // history, so a commit count would go backwards on the first import.
+        versionCode = providers.gradleProperty("berryVersionCode")
+            .map(String::toInt)
+            .orElse(gitCommitCount ?: 1)
+            .get()
+        // Berry version = <our semver>-<upstream release it tracks>.
+        versionName = providers.gradleProperty("berryVersionName")
+            .orElse(providers.gradleProperty("hapiVersionName").orElse("0.0.1-v29.270-stack"))
+            .get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
