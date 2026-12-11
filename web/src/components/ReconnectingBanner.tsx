@@ -1,6 +1,6 @@
 import { Spinner } from '@/components/Spinner'
+import { StatusStrip } from '@/components/StatusStrip'
 import { useTranslation } from '@/lib/use-translation'
-import { useLayoutEffect, useRef } from 'react'
 
 function getReasonLabel(reason: string, t: (key: string) => string): string {
     if (reason === 'heartbeat-timeout') {
@@ -24,28 +24,22 @@ function getReasonLabel(reason: string, t: (key: string) => string): string {
     return reason
 }
 
+/**
+ * The connection strip: syncing, reconnecting, or the auth-refresh failure —
+ * one source, one block of the status column. It no longer reports a height
+ * (`onHeightChange`) because there is nothing above it to measure against: a
+ * block in a column takes its space from the column (`StatusStack`).
+ */
 export function ReconnectingBanner({
     isReconnecting,
     reason,
     message,
-    onHeightChange
 }: {
     isReconnecting: boolean
     reason?: string | null
     message?: string
-    onHeightChange?: (height: number) => void
 }) {
     const { t } = useTranslation()
-    const ref = useRef<HTMLDivElement>(null)
-    useLayoutEffect(() => {
-        if (!isReconnecting || !ref.current || !onHeightChange) return
-        const element = ref.current
-        const measure = () => onHeightChange(element.getBoundingClientRect().height)
-        measure()
-        const observer = new ResizeObserver(measure)
-        observer.observe(element)
-        return () => { observer.disconnect(); onHeightChange(0) }
-    }, [isReconnecting, onHeightChange])
     const reasonLabel = reason ? getReasonLabel(reason, t) : null
 
     if (!isReconnecting) {
@@ -58,15 +52,13 @@ export function ReconnectingBanner({
     // A reconnect with a reason is the error case for the reader (`alert`,
     // assertive) — the same split the Android banner makes.
     return (
-        <div
-            ref={ref}
+        <StatusStrip
+            testId="reconnecting-banner"
             role={reasonLabel ? 'alert' : 'status'}
-            aria-live={reasonLabel ? 'assertive' : 'polite'}
-            className="fixed top-0 left-0 right-0 bg-[var(--app-banner-bg)] text-[var(--app-banner-text)] text-center pb-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] text-sm font-medium z-50 flex items-center justify-center gap-2 border-b border-[var(--app-divider)]"
         >
             <Spinner size="sm" label={null} className="text-[var(--app-banner-text)]" />
             {message ?? t('reconnecting.message')}
             {reasonLabel ? <span className="text-[var(--app-hint)]">({reasonLabel})</span> : null}
-        </div>
+        </StatusStrip>
     )
 }

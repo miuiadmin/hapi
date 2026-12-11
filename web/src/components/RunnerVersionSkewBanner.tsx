@@ -4,7 +4,6 @@ import type { Machine } from '@/types/api'
 import { useMachines } from '@/hooks/queries/useMachines'
 import { useTranslation } from '@/lib/use-translation'
 import { useAppContext } from '@/lib/app-context'
-import { useOnlineStatus } from '@/hooks/useOnlineStatus'
 import { usePlatform } from '@/hooks/usePlatform'
 import {
     clearRunnerSkewTempDismiss,
@@ -29,16 +28,15 @@ export function listSkewedMachines(machines: Machine[]): Machine[] {
 }
 
 /**
- * Compact, minimizable skew banner (#1084 dogfood).
+ * Compact, minimizable skew banner (#1084 dogfood), a block of the status column.
  * Temp-dismiss (1h, sessionStorage) or minimize so sessions stay clickable.
  * Manual Restart asks hub to stop-runner (escape hatch when version handoff
  * is stuck or HAPI_DISABLE_VERSION_HANDOFF=1). Normal upgrades self-restart.
  */
-export function RunnerVersionSkewBanner({ inStatusStack = false }: { inStatusStack?: boolean } = {}) {
+export function RunnerVersionSkewBanner() {
     const { api } = useAppContext()
     const { machines } = useMachines(api, true)
     const { t } = useTranslation()
-    const isOnline = useOnlineStatus()
     const { haptic } = usePlatform()
     const skewed = listSkewedMachines(machines)
     const [minimized, setMinimized] = useState(() => isRunnerSkewMinimized())
@@ -102,7 +100,11 @@ export function RunnerVersionSkewBanner({ inStatusStack = false }: { inStatusSta
         return null
     }
 
-    const placement = inStatusStack ? 'mx-4 mt-2 shrink-0' : `fixed left-4 right-4 z-40 ${isOnline ? 'top-2' : 'top-10'}`
+    // A block of the top status column (`StatusStack`), never a layer over the page: this card used to be `fixed` at
+    // `top-2` (or `top-10` to clear a strip it guessed might be there), which covered the header of whichever page was
+    // underneath — the case the 2026-12-11 audit (W2) opened with. Nothing to report a height for, either: the column
+    // reserves the block by laying it out.
+    const placement = 'mx-4 mt-2 shrink-0'
     const hosts = skewed.map(machineDisplayHost).join(', ')
 
     if (minimized) {

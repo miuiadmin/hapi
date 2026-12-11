@@ -264,6 +264,13 @@ export class ModelCatalogService {
     private readonly latestFingerprint = new Map<string, string>()
     private readonly recollectAt = new Map<string, number>()
     private readonly recollectFailures = new Map<string, { fingerprint: string; count: number }>()
+    /**
+     * One follow-up per machine at a time, in the order the heartbeats arrived. Without it two heartbeats carrying
+     * different fingerprints both read a record that has no standing fingerprint yet and both stamp it as the
+     * standing one: the change is taken for the baseline and no read happens, which is the one thing this path
+     * exists to notice. Two heartbeats apart the ordering does not matter; the same instant is what did.
+     */
+    private readonly following = new Map<string, Promise<void>>()
     private readonly now: () => number
 
     constructor(deps: ModelCatalogServiceDeps) {
@@ -583,7 +590,20 @@ export class ModelCatalogService {
      * until the files change again. Nothing happens while the owner has the
      * list switched off.
      */
-    private async followSetupChange(machineId: string, fingerprint: string): Promise<void> {
+    private followSetupChange(machineId: string, fingerprint: string): Promise<void> {
+        const previous = this.following.get(machineId) ?? Promise.resolve()
+        const next = previous
+            .then(() => this.followSetupChangeNow(machineId, fingerprint))
+            .catch(() => undefined)
+            .finally(() => {
+                if (this.following.get(machineId) === next) this.following.delete(machineId)
+            })
+        this.following.set(machineId, next)
+        return next
+    }
+
+    /** The work of one follow-up, run in the machine's own queue (see `following`). */
+    private async followSetupChangeNow(machineId: string, fingerprint: string): Promise<void> {
         const record = (await this.load())?.machines[machineId]
         if (!record || record.readWith !== MODEL_CATALOG_READ_VERSION || record.setupFingerprint === fingerprint) return
         if (record.setupFingerprint === undefined) {

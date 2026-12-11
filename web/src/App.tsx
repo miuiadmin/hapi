@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Outlet, useLocation, useMatchRoute, useRouter } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { getTelegramWebApp, isTelegramApp } from '@/hooks/useTelegram'
@@ -33,7 +33,6 @@ import { useTranslation } from '@/lib/use-translation'
 import { translateIncomingToast } from '@/lib/incoming-toast'
 import { VoiceProvider } from '@/lib/voice-context'
 import { requireHubUrlForLogin } from '@/lib/runtime-config'
-import { statusStackHeight } from '@/lib/statusStackHeight'
 import { getAppGlobalSseSubscription, getAppSessionSseSubscription } from '@/lib/appSseSubscriptions'
 import { canUseAppBadging, useAppBadge } from '@/hooks/useAppBadge'
 import { useAppBadgePreference } from '@/hooks/useAppBadgePreference'
@@ -41,7 +40,8 @@ import { LoginPrompt } from '@/components/LoginPrompt'
 import { SessionActionErrorDialog } from '@/components/SessionActionErrorDialog'
 import { InstallPrompt } from '@/components/InstallPrompt'
 import { OfflineBanner } from '@/components/OfflineBanner'
-import { PwaUpdateBanner, PwaUpdateBannerWithStatusOffset } from '@/components/PwaUpdateBanner'
+import { PwaUpdateBanner } from '@/components/PwaUpdateBanner'
+import { StatusStack } from '@/components/StatusStack'
 import { SyncingBanner } from '@/components/SyncingBanner'
 import { ReconnectingBanner } from '@/components/ReconnectingBanner'
 import { VoiceErrorBanner } from '@/components/VoiceErrorBanner'
@@ -70,22 +70,16 @@ const REQUIRE_SERVER_URL = requireHubUrlForLogin()
 const CONNECTION_STATUS_DELAY_MS = 2_000
 
 /**
- * The signed-out screens carry the update banner too, and they are outside the app shell that reserves the space for
- * it: the same number is kept here, so the card floats over nothing a reader has to press — the login form's own
- * top-right control sat underneath it (2026-12-11 audit, W2).
+ * The signed-out screens carry the update card too, in the same top column the signed-in shell uses: same component,
+ * same flow, same safe-area owner. They used to keep their own copy of the measured padding, and the card floated over
+ * the login form's top-right control (2026-12-11 audit, W2).
  */
-function LoginScreenWithUpdateBanner({ children }: { children: ReactNode }) {
-    const [bannerHeight, setBannerHeight] = useState(0)
-    return (
-        <div className="h-full min-h-0" style={{ paddingTop: bannerHeight }}>
-            <PwaUpdateBanner onHeightChange={setBannerHeight} />
-            {children}
-        </div>
-    )
-}
-
 function withPwaBanner(content: ReactNode) {
-    return <LoginScreenWithUpdateBanner>{content}</LoginScreenWithUpdateBanner>
+    return (
+        <StatusStack slots={{ 'pwa-update': <PwaUpdateBanner /> }}>
+            {content}
+        </StatusStack>
+    )
 }
 
 export function App() {
@@ -693,21 +687,11 @@ function AppInner() {
     // is shown as it is. The other transient states wait before showing; quick reconnects never flash.
     const revealReconnecting = showReconnectingBanner
     const revealAuthRefresh = useDelayedFlag(showAuthRefreshBanner, CONNECTION_STATUS_DELAY_MS)
-    // One banner owns `connectionBannerHeight` at a time: two instances sharing `setConnectionBannerHeight`
-    // would overwrite each other's height with 0 whenever one unmounted while the other stayed visible.
+    // One connection strip, one source: the reconnect and the auth-refresh failure are the same strip with different
+    // words, so they can never be up together (they used to be two instances racing over one height field).
     const activeConnectionBanner = revealReconnecting
         ? 'reconnecting'
         : (revealAuthRefresh && streamConnected ? 'auth-refresh' : null)
-    const [connectionBannerHeight, setConnectionBannerHeight] = useState(0)
-    /**
-     * How much of the top of the page the update banner floats over: its bottom edge, safe area and offset included.
-     * Reserved in the same field as the connection banner's height, because it is the same band of the page — a
-     * route's header has to start below whatever floats there, and the settings header did not (2026-12-11 audit, W2).
-     */
-    const [updateBannerHeight, setUpdateBannerHeight] = useState(0)
-    // One band, not two: while a connection banner is up the update banner is a block of the column (`inStatusStack`),
-    // so it takes its space in the flow and adds nothing here (`statusStackHeight` has the rule and its tests).
-    const topBandHeight = statusStackHeight(connectionBannerHeight, updateBannerHeight)
     const revealSyncing = useDelayedFlag(isSyncing, CONNECTION_STATUS_DELAY_MS)
 
     useVisibilityReporter({
@@ -858,39 +842,40 @@ function AppInner() {
     return (
         <AppContextProvider value={{ api, token, baseUrl, transportOrigin: activeTransportOrigin, titleSuggestionAvailable, onAuthError: handleSseClosed }}>
             <VoiceProvider>
-                <SyncingBanner isSyncing={revealSyncing} />
-                <ReconnectingBanner
-                    isReconnecting={activeConnectionBanner !== null}
-                    message={activeConnectionBanner === 'auth-refresh'
-                        ? t('reconnecting.authRefreshFailed')
-                        : undefined}
-                    reason={activeConnectionBanner === 'auth-refresh'
-                        ? (connectionError?.diagnostic ?? (connectionError?.status ? `HTTP ${connectionError.status}` : null))
-                        : (!isOnline
-                            ? authConnectionMessage({}, false)
-                            : streamConnected ? sessionStreamDisconnectReason : connectionMessage ?? sseDisconnectReason)}
-                    onHeightChange={setConnectionBannerHeight}
-                />
-                <VoiceErrorBanner />
-                <OfflineBanner
-                    isHubConnected={globalSubscriptionId !== null}
-                    isReconnecting={showReconnectingBanner}
-                />
-                <div className="h-full min-h-0 flex flex-col" style={{
-                    paddingTop: topBandHeight,
-                    '--route-safe-area-top': topBandHeight ? '0px' : undefined
-                } as CSSProperties}>
-                    <PwaUpdateBannerWithStatusOffset
-                        isSyncing={revealSyncing}
-                        isReconnecting={activeConnectionBanner !== null}
-                        inStatusStack={connectionBannerHeight > 0}
-                        onHeightChange={setUpdateBannerHeight}
-                    />
-                    <RunnerVersionSkewBanner inStatusStack={connectionBannerHeight > 0} />
-                    <div className="flex min-h-0 flex-1 flex-col">
-                        <Outlet />
-                    </div>
-                </div>
+                {/* Every status source of the app, in one column of the page (`StatusStack`): strips and cards are
+                    blocks of it, in priority order, and nothing floats over the routes any more. Each source keeps its
+                    own visibility rule, so a source that is off leaves no block behind. */}
+                <StatusStack
+                    slots={{
+                        reconnecting: activeConnectionBanner !== null
+                            ? (
+                                <ReconnectingBanner
+                                    isReconnecting
+                                    message={activeConnectionBanner === 'auth-refresh'
+                                        ? t('reconnecting.authRefreshFailed')
+                                        : undefined}
+                                    reason={activeConnectionBanner === 'auth-refresh'
+                                        ? (connectionError?.diagnostic ?? (connectionError?.status ? `HTTP ${connectionError.status}` : null))
+                                        : (!isOnline
+                                            ? authConnectionMessage({}, false)
+                                            : streamConnected ? sessionStreamDisconnectReason : connectionMessage ?? sseDisconnectReason)}
+                                />
+                            )
+                            : null,
+                        syncing: <SyncingBanner isSyncing={revealSyncing} />,
+                        offline: (
+                            <OfflineBanner
+                                isHubConnected={globalSubscriptionId !== null}
+                                isReconnecting={showReconnectingBanner}
+                            />
+                        ),
+                        'voice-error': <VoiceErrorBanner />,
+                        'runner-skew': <RunnerVersionSkewBanner />,
+                        'pwa-update': <PwaUpdateBanner />,
+                    }}
+                >
+                    <Outlet />
+                </StatusStack>
                 <ToastContainer />
                 <SessionActionErrorDialog />
                 <InstallPrompt />

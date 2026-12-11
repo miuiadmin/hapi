@@ -2449,6 +2449,18 @@ export class SyncEngine {
         return this.store.sessionJobs.getPrimaryRunning(sessionId)
     }
 
+    /**
+     * The job that would actually be cut: the one whose heartbeat is inside
+     * `ATTACHED_JOB_STALE_MS`. A `running` row whose supervisor is gone is not
+     * one, and this is the same read `sessionCache.deleteSession` refuses on —
+     * the route that answers "a job is running" has to ask the layer below's
+     * question, or it refuses a delete the layer then performs
+     * (2026-12-11 audit, I-8).
+     */
+    getPrimaryLiveAttachedJob(sessionId: string) {
+        return this.store.sessionJobs.getPrimaryLiveRunning(sessionId)
+    }
+
     getPrimaryAttachedJobsBySessionIds(sessionIds: string[]) {
         return this.store.sessionJobs.getPrimaryRunningBySessionIds(sessionIds)
     }

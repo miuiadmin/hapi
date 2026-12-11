@@ -510,3 +510,132 @@ describe('planRestartSessions — the meter a queued session keeps', () => {
         expect(decision).not.toHaveProperty('staleJob')
     })
 })
+
+/**
+ * What a plan costs, counted rather than timed.
+ *
+ * The hub plans every session it holds on its one thread: the plan itself, then the confirmation box, then the run
+ * that reads its own plan again. A gate that rebuilds something per session turns that into O(n²) — the shape the
+ * permission index had before it was hoisted once per plan (2026-12-11 audit, R2-04) — and no wall-clock assertion
+ * catches it on a machine whose load nobody controls. So the instruments here are the questions the plan asks: a set
+ * that counts `has`, a map that counts `get`, and a gate that counts its own calls. What is pinned is the shape of the
+ * growth (ten times the sessions is ten times the questions, not a hundred) and a hard per-session ceiling, never a
+ * duration.
+ */
+function countedSet(ids: string[] = []) {
+    const values = new Set(ids)
+    let asked = 0
+    const set = {
+        get size() { return values.size },
+        has(value: string) {
+            asked += 1
+            return values.has(value)
+        },
+        keys: () => values.keys(),
+        values: () => values.values(),
+        entries: () => values.entries(),
+        forEach: (callback: (value: string, key: string, source: Set<string>) => void) => values.forEach(callback),
+        [Symbol.iterator]: () => values[Symbol.iterator](),
+    }
+    return { set: set as unknown as ReadonlySet<string>, asked: () => asked }
+}
+
+/** The same, for `staleJobs` handed in as rows: the plan reads those with `get`. */
+function countedMap(entries: Array<[string, { jobKey: string; runId?: string; startedAt: number; heartbeatAt: number }]>) {
+    const values = new Map(entries)
+    let asked = 0
+    const map = {
+        get size() { return values.size },
+        get(key: string) {
+            asked += 1
+            return values.get(key)
+        },
+        has: (key: string) => values.has(key),
+        keys: () => values.keys(),
+        values: () => values.values(),
+        entries: () => values.entries(),
+        forEach: (callback: (value: unknown, key: string, source: Map<string, unknown>) => void) => values.forEach(callback),
+        [Symbol.iterator]: () => values[Symbol.iterator](),
+    }
+    return { map: map as unknown as ReadonlyMap<string, { jobKey: string; runId?: string; startedAt: number; heartbeatAt: number }>, asked: () => asked }
+}
+
+/** One plan over `size` plain sessions on one healthy machine, with every question counted. */
+function measuredPlan(size: number) {
+    const ids = Array.from({ length: size }, (_, index) => `s${String(index).padStart(4, '0')}`)
+    const sessions = ids.map((id, index) => session({ id, activeAt: NOW - index }))
+    const runningJobs = countedSet()
+    const staleJobs = countedSet()
+    const resumeTargets = countedSet(ids)
+    const stopping = countedSet()
+    const historyBusy = countedSet()
+    const asked: string[] = []
+    const result = planRestartSessions({
+        sessions,
+        machines: [machine()],
+        runningJobs: runningJobs.set,
+        staleJobs: staleJobs.set,
+        resumeTargets: resumeTargets.set,
+        stopping: stopping.set,
+        historyBusy: historyBusy.set,
+        gate: {
+            needsByHandPermission: (sessionId) => {
+                asked.push(sessionId)
+                return false
+            },
+        },
+        // The cap is a different gate's business and is counted elsewhere: here every
+        // session is planned, so the cost is the whole list's.
+        opts: { now: NOW, mode: 'batch', max: size },
+    })
+    const questions = runningJobs.asked() + staleJobs.asked() + resumeTargets.asked() + stopping.asked() + historyBusy.asked()
+    return { result, asked, questions, gateCalls: asked.length }
+}
+
+describe('planRestartSessions — what a plan costs', () => {
+    it('asks the gate once per session and never twice about the same one', () => {
+        const large = measuredPlan(500)
+        expect(large.result.decisions).toHaveLength(500)
+        expect(large.result.counts.byReason).toEqual({})
+        // A session asked about twice is what O(n²) looks like from the outside.
+        expect(new Set(large.asked).size).toBe(large.asked.length)
+        expect(large.gateCalls).toBe(500)
+        expect(large.result.counts.queued).toBe(large.result.candidates.length)
+        expect(large.result.candidates).toHaveLength(500)
+    })
+
+    it('grows with the sessions, not with their square', () => {
+        const small = measuredPlan(50)
+        const large = measuredPlan(500)
+        // Ten times the sessions, at most ten times the questions: a gate rebuilt per
+        // session would make this a hundred. The bound is a ratio, so the machine's speed
+        // is not part of the answer.
+        expect(large.questions).toBeLessThanOrEqual(small.questions * 10)
+        expect(large.gateCalls).toBeLessThanOrEqual(small.gateCalls * 10)
+        // And a ceiling on what one session may cost, so a gate added per session is
+        // visible even when the ratio still looks linear.
+        expect(large.questions / large.gateCalls).toBeLessThanOrEqual(6)
+        expect(small.questions / small.gateCalls).toBe(large.questions / large.gateCalls)
+    })
+
+    it('reads the meter rows once per session, however many carry one', () => {
+        const size = 400
+        const ids = Array.from({ length: size }, (_, index) => `s${String(index).padStart(4, '0')}`)
+        // Half of them keep a zombie row: the map is read for their sake, and read once.
+        const meters = countedMap(ids.slice(0, size / 2).map((id) => [id, { jobKey: 'zombie', startedAt: 1_000, heartbeatAt: 2_000 }]))
+        const result = planRestartSessions({
+            sessions: ids.map((id, index) => session({ id, activeAt: NOW - index })),
+            machines: [machine()],
+            runningJobs: new Set<string>(),
+            staleJobs: meters.map,
+            resumeTargets: new Set(ids),
+            stopping: new Set<string>(),
+            historyBusy: new Set<string>(),
+            gate: { needsByHandPermission: () => false },
+            opts: { now: NOW, mode: 'batch', max: size },
+        })
+        expect(result.counts.staleJobs).toBe(size / 2)
+        expect(meters.asked()).toBeLessThanOrEqual(size)
+        expect(result.decisions.filter((decision) => decision.staleJob !== undefined)).toHaveLength(size / 2)
+    })
+})

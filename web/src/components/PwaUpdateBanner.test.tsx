@@ -1,21 +1,12 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
-import { PwaUpdateBanner, PwaUpdateBannerWithStatusOffset } from '@/components/PwaUpdateBanner'
+import { PwaUpdateBanner } from '@/components/PwaUpdateBanner'
 
 const usePwaUpdateMock = vi.fn()
-const useVoiceOptionalMock = vi.fn()
 
 vi.mock('@/lib/pwa-update-context', () => ({
     usePwaUpdateContext: () => usePwaUpdateMock(),
-}))
-
-vi.mock('@/lib/voice-context', () => ({
-    useVoiceOptional: () => useVoiceOptionalMock(),
-}))
-
-vi.mock('@/hooks/useOnlineStatus', () => ({
-    useOnlineStatus: () => true,
 }))
 
 vi.mock('@/hooks/usePlatform', () => ({
@@ -38,7 +29,6 @@ function renderBanner() {
 describe('PwaUpdateBanner', () => {
     beforeEach(() => {
         vi.clearAllMocks()
-        useVoiceOptionalMock.mockReturnValue(null)
         Object.defineProperty(window, 'localStorage', {
             value: {
                 getItem: vi.fn(() => 'en'),
@@ -86,63 +76,24 @@ describe('PwaUpdateBanner', () => {
         expect(reload).toHaveBeenCalledTimes(1)
     })
 
-    it('honors a custom top offset when provided', () => {
+    it('is a block of the column, not a layer over the page', () => {
+        // The card used to be `fixed left-4 right-4` at one of three guessed offsets, and the shell patched the page up
+        // with the height it reported. A positioned card cannot reserve its own space: it sat on the settings header
+        // (2026-12-11 audit, W2), and two of them stacked on each other. Nothing about its placement is a prop any
+        // more — the top status column (`StatusStack`) lays it out.
         usePwaUpdateMock.mockReturnValue({
             needRefresh: true,
             reload: vi.fn(),
         })
 
-        render(
-            <I18nProvider>
-                <PwaUpdateBanner topClassName="top-12" />
-            </I18nProvider>,
-        )
+        renderBanner()
 
-        expect(screen.getByTestId('pwa-update-banner')).toHaveClass('top-12')
-    })
-
-    it('reports the band it covers at the top of the page, so no header renders under it', () => {
-        // The card floats below the safe-area inset, and the shell reserves exactly this much above the routes: the
-        // settings header used to sit underneath it (2026-12-11 audit, W2). Its height alone is not the number — the
-        // inset and the offset above it are part of what the card covers.
-        usePwaUpdateMock.mockReturnValue({
-            needRefresh: true,
-            reload: vi.fn(),
-        })
-        const onHeightChange = vi.fn()
-        const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
-            .mockReturnValue({ top: 47, bottom: 147, height: 100, left: 0, right: 0, width: 0, x: 0, y: 47, toJSON: () => ({}) } as DOMRect)
-
-        const view = render(
-            <I18nProvider>
-                <PwaUpdateBanner onHeightChange={onHeightChange} />
-            </I18nProvider>,
-        )
-
-        expect(onHeightChange).toHaveBeenCalledWith(147)
-
-        // Gone: nothing is reserved any more, or the page keeps a band of empty space at the top for ever.
-        view.unmount()
-        expect(onHeightChange).toHaveBeenLastCalledWith(0)
-        measure.mockRestore()
-    })
-
-    it('reserves nothing while it is a block of the status stack', () => {
-        // In the stack it takes its space in the flow; adding its height to the shell's padding would reserve it twice.
-        usePwaUpdateMock.mockReturnValue({
-            needRefresh: true,
-            reload: vi.fn(),
-        })
-        const onHeightChange = vi.fn()
-
-        render(
-            <I18nProvider>
-                <PwaUpdateBanner inStatusStack onHeightChange={onHeightChange} />
-            </I18nProvider>,
-        )
-
-        expect(screen.getByTestId('pwa-update-banner')).not.toHaveClass('fixed')
-        expect(onHeightChange).not.toHaveBeenCalled()
+        const banner = screen.getByTestId('pwa-update-banner')
+        expect(banner).not.toHaveClass('fixed')
+        expect(banner).not.toHaveClass('absolute')
+        expect(banner).not.toHaveClass('sticky')
+        expect(banner.className).not.toMatch(/\btop-/)
+        expect(banner.className).not.toMatch(/\bz-\d/)
     })
 
     it('announces the update as a status without putting the button inside it', () => {
@@ -158,27 +109,6 @@ describe('PwaUpdateBanner', () => {
         expect(status).toHaveAttribute('aria-live', 'polite')
         // The Reload button is the reader's own move, outside the live region.
         expect(status.contains(screen.getByRole('button', { name: 'Reload' }))).toBe(false)
-    })
-
-    it('offsets below voice error banners when shown inside the voice provider', () => {
-        usePwaUpdateMock.mockReturnValue({
-            needRefresh: true,
-            reload: vi.fn(),
-        })
-        useVoiceOptionalMock.mockReturnValue({
-            status: 'error',
-            errorMessage: 'Mic failed',
-        })
-
-        render(
-            <I18nProvider>
-                <PwaUpdateBannerWithStatusOffset isSyncing={false} isReconnecting={false} />
-            </I18nProvider>,
-        )
-
-        expect(screen.getByTestId('pwa-update-banner')).toHaveClass(
-            'top-[calc(env(safe-area-inset-top)+3rem)]'
-        )
     })
 
     it('expands the rationale section when the disclosure is opened', () => {

@@ -170,7 +170,71 @@ describe('NotificationHub', () => {
         hub.stop()
     })
 
+    /**
+     * A cooldown wide enough that no overshoot of a 5 ms wait can reach it.
+     *
+     * This was 20 ms against `sleep(5)`, and the gap was one busy machine away from closing:
+     * on a loaded hub the second emit's 5 ms wait routinely took longer than 20 ms, the window
+     * had expired, a second notification went out, and a real throttle read as broken
+     * (2026-12-11: this line reddened the whole-suite gate twice in a row). The throttle is
+     * asserted against a window nothing can overshoot; that it is not *permanent* is asserted
+     * separately, where an overshoot of the wait only proves the case.
+     */
+    const READY_COOLDOWN_MS = 60_000
+
     it('throttles ready notifications per session', async () => {
+        const engine = new FakeSyncEngine()
+        const channel = new StubChannel()
+        const hub = new NotificationHub(engine as unknown as SyncEngine, [channel], {
+            permissionDebounceMs: 1,
+            readyCooldownMs: READY_COOLDOWN_MS
+        })
+
+        const session = createSession()
+        engine.setSession(session)
+
+        const readyEvent = (sessionId: string, seq: number): SyncEvent => ({
+            type: 'message-received',
+            sessionId,
+            message: {
+                id: `message-${seq}`,
+                seq,
+                localId: null,
+                createdAt: 0,
+                content: {
+                    role: 'agent',
+                    content: {
+                        id: `event-${seq}`,
+                        type: 'event',
+                        data: { type: 'ready' }
+                    }
+                }
+            }
+        })
+
+        engine.emit(readyEvent(session.id, 1))
+        await sleep(5)
+        expect(channel.readySessions).toHaveLength(1)
+
+        // However late this wait lands, the window has not expired: the second ready is a
+        // repeat of the first, not news.
+        engine.emit(readyEvent(session.id, 2))
+        await sleep(5)
+        expect(channel.readySessions).toHaveLength(1)
+
+        // Per session, not per hub: another session's ready is its own meter.
+        const other = createSession({ id: 'session-2' })
+        engine.setSession(other)
+        engine.emit(readyEvent(other.id, 3))
+        await sleep(5)
+        expect(channel.readySessions.map((notified) => notified.id)).toEqual([session.id, other.id])
+
+        hub.stop()
+    })
+
+    it('sends ready again once the cooldown has passed', async () => {
+        // The other half of the same question, and the half where a slow machine cannot hurt:
+        // a wait that overshoots only makes the window that much more certainly expired.
         const engine = new FakeSyncEngine()
         const channel = new StubChannel()
         const hub = new NotificationHub(engine as unknown as SyncEngine, [channel], {
@@ -180,36 +244,27 @@ describe('NotificationHub', () => {
 
         const session = createSession()
         engine.setSession(session)
-
-        const readyEvent: SyncEvent = {
+        const ready = (seq: number): SyncEvent => ({
             type: 'message-received',
             sessionId: session.id,
             message: {
-                id: 'message-1',
-                seq: 1,
+                id: `message-${seq}`,
+                seq,
                 localId: null,
                 createdAt: 0,
                 content: {
                     role: 'agent',
-                    content: {
-                        id: 'event-1',
-                        type: 'event',
-                        data: { type: 'ready' }
-                    }
+                    content: { id: `event-${seq}`, type: 'event', data: { type: 'ready' } }
                 }
             }
-        }
+        })
 
-        engine.emit(readyEvent)
+        engine.emit(ready(1))
         await sleep(5)
         expect(channel.readySessions).toHaveLength(1)
 
-        engine.emit(readyEvent)
-        await sleep(5)
-        expect(channel.readySessions).toHaveLength(1)
-
-        await sleep(30)
-        engine.emit(readyEvent)
+        await sleep(60)
+        engine.emit(ready(2))
         await sleep(5)
         expect(channel.readySessions).toHaveLength(2)
 

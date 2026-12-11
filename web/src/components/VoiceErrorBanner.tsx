@@ -1,6 +1,16 @@
 import { useEffect } from 'react'
+import { StatusStrip } from '@/components/StatusStrip'
 import { useVoiceOptional } from '@/lib/voice-context'
 
+/**
+ * A failed voice turn, said in the status column instead of over the page.
+ *
+ * It is the shortest-lived of the six (three seconds, then it puts the voice
+ * state back to disconnected), so it sits above the two action cards and below
+ * the connection strips: a dropped line explains a failed voice turn, not the
+ * other way round. `role="alert"`: it is a failure that appears and leaves on
+ * its own, and nothing else will mention it.
+ */
 export function VoiceErrorBanner() {
     const voice = useVoiceOptional()
 
@@ -21,8 +31,8 @@ export function VoiceErrorBanner() {
     }
 
     return (
-        <div className="fixed top-0 left-0 right-0 bg-red-500 text-white text-center pb-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] text-sm font-medium z-50 flex items-center justify-center border-b border-red-600">
+        <StatusStrip testId="voice-error-banner" role="alert" tone="error">
             {voice.errorMessage}
-        </div>
+        </StatusStrip>
     )
 }

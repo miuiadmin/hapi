@@ -353,37 +353,111 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
         expect(clientHeartbeat.status).toBe(400)
     })
 
-    it('refuses DELETE /sessions/:id while a primary attached job is running', async () => {
-        const session = createSession({ active: false })
-        let deleted = false
-        const engine = {
-            resolveSessionAccess: () => ({ ok: true as const, sessionId: session.id, session }),
-            getPrimaryAttachedJob: () => ({
+    /**
+     * The route asks the same question the data layer refuses on
+     * (`sessionCache.deleteSession` → `getPrimaryLiveRunning`), so the two cannot
+     * disagree: a live meter keeps the record, a `running` row whose supervisor
+     * stopped reporting does not (2026-12-11 audit, I-8).
+     */
+    describe('DELETE /sessions/:id', () => {
+        function appFor(options: {
+            job: AttachedJob | null
+            onDelete?: () => void
+            deleteError?: string
+        }) {
+            const session = createSession({ active: false })
+            let deleted = false
+            const engine = {
+                resolveSessionAccess: () => ({ ok: true as const, sessionId: session.id, session }),
+                // The live read: the route must not ask the raw row, whose zombie
+                // `running` heartbeat the delete then ignores.
+                getPrimaryLiveAttachedJob: () => options.job,
+                getPrimaryAttachedJob: () => {
+                    throw new Error('the route asked for the raw row, not the live one')
+                },
+                deleteSession: async () => {
+                    deleted = true
+                    options.onDelete?.()
+                    if (options.deleteError !== undefined) throw new Error(options.deleteError)
+                }
+            } as unknown as SyncEngine
+
+            const app = new Hono<WebAppEnv>()
+            app.use('*', async (c, next) => {
+                c.set('namespace', 'default')
+                await next()
+            })
+            app.route('/api', createSessionsRoutes(() => engine))
+            return { app, session, deleted: () => deleted }
+        }
+
+        it('refuses while a live job is running, and says nothing is stale to clear', async () => {
+            const liveJob: AttachedJob = {
                 key: 'beets',
                 label: 'beets import',
-                status: 'running' as const,
-                heartbeatAt: 1,
+                status: 'running',
+                // Reporting now: not a zombie, so the meter is real work.
+                heartbeatAt: Date.now(),
                 startedAt: 1,
                 updatedAt: 1
-            }),
-            deleteSession: async () => {
-                deleted = true
             }
-        } as unknown as SyncEngine
-
-        const app = new Hono<WebAppEnv>()
-        app.use('*', async (c, next) => {
-            c.set('namespace', 'default')
-            await next()
+            const { app, session, deleted } = appFor({ job: liveJob })
+            const res = await app.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(409)
+            expect(deleted()).toBe(false)
+            const body = await res.json() as { code: string; error: string; job: AttachedJob; canClearStale: boolean }
+            expect(body.code).toBe('attached_job_running')
+            expect(body.error).toMatch(/attached job is running/i)
+            // The shape web and Android parse is unchanged; the value says the truth:
+            // a job that got in the way is live, so there is no zombie meter to clear.
+            expect(body.job).toEqual(liveJob)
+            expect(body.canClearStale).toBe(false)
         })
-        app.route('/api', createSessionsRoutes(() => engine))
 
-        const res = await app.request(`http://localhost/api/sessions/${session.id}`, {
-            method: 'DELETE'
+        it('deletes over a zombie row: a `running` heartbeat that stopped is not work', async () => {
+            // The layer below deletes this session (`getPrimaryLiveRunning` is empty), so a
+            // route that refused here would promise a 409 the data layer contradicts.
+            const { app, session, deleted } = appFor({
+                job: null,
+                onDelete: () => {}
+            })
+            const res = await app.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(200)
+            expect(await res.json()).toEqual({ ok: true })
+            expect(deleted()).toBe(true)
         })
-        expect(res.status).toBe(409)
-        expect(deleted).toBe(false)
-        const body = await res.json() as { error: string }
-        expect(body.error).toMatch(/attached job is running/i)
+
+        it('answers the race the read cannot close with the guard\'s own body', async () => {
+            const session = createSession({ active: false })
+            const lateJob: AttachedJob = {
+                key: 'beets',
+                label: 'beets import',
+                status: 'running',
+                heartbeatAt: Date.now(),
+                startedAt: 1,
+                updatedAt: 1
+            }
+            // Nothing live at the read, a live one by the time the delete ran.
+            let reads = 0
+            const engine = {
+                resolveSessionAccess: () => ({ ok: true as const, sessionId: session.id, session }),
+                getPrimaryLiveAttachedJob: () => (reads++ === 0 ? null : lateJob),
+                deleteSession: async () => {
+                    throw new Error('Cannot delete a session while an attached job is running. Complete or clear it first.')
+                }
+            } as unknown as SyncEngine
+            const raced = new Hono<WebAppEnv>()
+            raced.use('*', async (c, next) => {
+                c.set('namespace', 'default')
+                await next()
+            })
+            raced.route('/api', createSessionsRoutes(() => engine))
+            const res = await raced.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(409)
+            const body = await res.json() as { code: string; job: AttachedJob; canClearStale: boolean }
+            expect(body.code).toBe('attached_job_running')
+            expect(body.job).toEqual(lateJob)
+            expect(body.canClearStale).toBe(false)
+        })
     })
 })

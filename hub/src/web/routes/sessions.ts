@@ -2069,12 +2069,24 @@ export function createSessionsRoutes(
             return c.json({ code: 'session_active', error: 'Cannot delete active session. Archive it first.' }, 409)
         }
 
-        // Attached jobs outlive active=false; CASCADE would erase the live meter and
-        // leave supervisors PATCHing a deleted session (404 forever).
-        const job = engine.getPrimaryAttachedJob(sessionResult.sessionId)
+        // Attached jobs outlive active=false; CASCADE would erase a live meter and
+        // leave supervisors PATCHing a deleted session (404 forever). Only a *live*
+        // one is a reason to refuse: a `running` row whose heartbeat stopped is a
+        // zombie whose supervisor will never write the terminal status that would let
+        // the row go, and the data layer deletes over it
+        // (`sessionCache.deleteSession` → `getPrimaryLiveRunning`). Asking the raw row
+        // here refused a delete the layer below performs — up to sixteen minutes of "a
+        // job is running" for a job that is not (2026-12-11 audit, I-8).
+        const job = engine.getPrimaryLiveAttachedJob(sessionResult.sessionId)
         if (job) {
             return c.json({
-                code: 'attached_job_running', job, canClearStale: isAttachedJobStale(job),
+                code: 'attached_job_running',
+                job,
+                // A row that got in the way here is live by the read above, so there is
+                // no zombie meter to clear; the field stays in the body because the web
+                // and Android dialogs read it (`canClearStale === true` offers the clear,
+                // anything else says "a live meter is running" — 2026-12-11 audit, I-8).
+                canClearStale: isAttachedJobStale(job),
                 error: 'Cannot delete a session while an attached job is running. Complete or clear it first.'
             }, 409)
         }
@@ -2084,8 +2096,17 @@ export function createSessionsRoutes(
             return c.json({ ok: true })
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Failed to delete session'
-            // Map lifecycle conflicts to 409 (active race, or running attached job)
-            if (message.includes('active') || message.includes('attached job')) {
+            // The race the read above cannot close: a job began reporting between it and
+            // the delete. Answered with the body of the guard, so a caller reads one shape
+            // whichever side answered it.
+            if (message.includes('attached job')) {
+                const liveJob = engine.getPrimaryLiveAttachedJob(sessionResult.sessionId)
+                return c.json(liveJob
+                    ? { code: 'attached_job_running', job: liveJob, canClearStale: isAttachedJobStale(liveJob), error: message }
+                    : { code: 'attached_job_running', error: message }, 409)
+            }
+            // Map lifecycle conflicts to 409 (active race)
+            if (message.includes('active')) {
                 return c.json({ error: message }, 409)
             }
             return c.json({ error: message }, 500)

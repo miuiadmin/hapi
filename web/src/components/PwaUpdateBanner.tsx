@@ -1,65 +1,36 @@
-import { useLayoutEffect, useRef } from 'react'
-import { useOnlineStatus } from '@/hooks/useOnlineStatus'
 import { usePlatform } from '@/hooks/usePlatform'
 import { usePwaUpdateContext } from '@/lib/pwa-update-context'
 import { useTranslation } from '@/lib/use-translation'
-import { useVoiceOptional } from '@/lib/voice-context'
 
-export function PwaUpdateBanner({
-    topClassName,
-    inStatusStack = false,
-    onHeightChange
-}: {
-    topClassName?: string
-    inStatusStack?: boolean
-    /**
-     * How much of the top of the screen the banner takes, in pixels: the
-     * distance from the viewport's top edge to the banner's bottom one, safe
-     * area and offset included. The shell reserves that much above the routes
-     * (the same number `ReconnectingBanner` hands over), so no route's header
-     * renders underneath a floating card — the settings header used to be
-     * covered by this one until it did (2026-12-11 audit, W2).
-     *
-     * Called with 0 when the banner leaves, and while it is in the status stack
-     * instead of floating: there it is a block of the column and takes its space
-     * in the flow, not out of the top of the page.
-     */
-    onHeightChange?: (height: number) => void
-} = {}) {
+/**
+ * The stale-shell card: a block of the top status column.
+ *
+ * It used to float (`fixed left-4 right-4` at one of three guessed offsets —
+ * `top-[calc(env(safe-area-inset-top)+0.5rem)]`, `…+2.5rem` over the offline
+ * strip, `…+3rem` over the connection strip) and report its own bottom edge so
+ * the shell could reserve that band. The guesses were wrong whenever two of the
+ * fixed banners were up at once, and the reserved band was the only reason a
+ * route header did not end up underneath the card (2026-12-11 audit, W2). In the
+ * column there is no offset to guess and nothing to report: it moves down by
+ * itself when a strip appears above it.
+ */
+export function PwaUpdateBanner() {
     const { t } = useTranslation()
     const { needRefresh, reload } = usePwaUpdateContext()
-    const isOnline = useOnlineStatus()
     const { haptic } = usePlatform()
-    const ref = useRef<HTMLDivElement>(null)
-
-    useLayoutEffect(() => {
-        if (!needRefresh || inStatusStack || !onHeightChange) return
-        const element = ref.current
-        if (!element) return
-        // Fixed: the box is placed below the safe-area inset, so what it covers is its bottom edge, not its height.
-        const measure = () => onHeightChange(element.getBoundingClientRect().bottom)
-        measure()
-        // Every browser this ships in has it; a test environment without one still gets the measurement above, and the
-        // page still gets its band back when the banner leaves.
-        const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
-        observer?.observe(element)
-        return () => { observer?.disconnect(); onHeightChange(0) }
-    }, [needRefresh, inStatusStack, onHeightChange])
 
     if (!needRefresh) {
         return null
     }
 
-    const topClass = topClassName ?? (isOnline
-        ? 'top-[calc(env(safe-area-inset-top)+0.5rem)]'
-        : 'top-[calc(env(safe-area-inset-top)+2.5rem)]')
-    const placement = inStatusStack ? 'mx-4 mt-2 shrink-0' : `fixed left-4 right-4 z-50 ${topClass}`
-
     return (
         <div
-            ref={ref}
             data-testid="pwa-update-banner"
-            className={`${placement} bg-[var(--app-secondary-bg)] border border-[var(--app-border)] rounded-lg p-4 shadow-lg`}
+            // `mx-4 mt-2 shrink-0`: a card, not a full-width strip — but still a block of the column, so the strips
+            // above it and the page below it are laid out around it rather than under it. It no longer reads the
+            // browser's online state to choose an offset (`+0.5rem` / `+2.5rem` / `+3rem`), because the strip above it
+            // makes its own room now.
+            className="shrink-0 mx-4 mt-2 bg-[var(--app-secondary-bg)] border border-[var(--app-border)] rounded-lg p-4 shadow-lg"
         >
             <div className="flex items-center justify-between gap-3">
                 {/* The words are the status; the Reload button stays outside the
@@ -94,34 +65,5 @@ export function PwaUpdateBanner({
                 </p>
             </details>
         </div>
-    )
-}
-
-export function PwaUpdateBannerWithStatusOffset({
-    isSyncing,
-    isReconnecting,
-    inStatusStack,
-    onHeightChange,
-}: {
-    isSyncing: boolean
-    isReconnecting: boolean
-    inStatusStack?: boolean
-    /** See `PwaUpdateBanner`: the space this banner covers at the top of the page, for the shell to reserve. */
-    onHeightChange?: (height: number) => void
-}) {
-    const voice = useVoiceOptional()
-    const hasTopStatusBanner =
-        isSyncing ||
-        isReconnecting ||
-        Boolean(voice && voice.status === 'error' && voice.errorMessage)
-
-    return (
-        <PwaUpdateBanner
-            inStatusStack={inStatusStack}
-            onHeightChange={onHeightChange}
-            topClassName={hasTopStatusBanner
-                ? 'top-[calc(env(safe-area-inset-top)+3rem)]'
-                : undefined}
-        />
     )
 }

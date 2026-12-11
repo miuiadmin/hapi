@@ -1,5 +1,6 @@
 import { useOnlineStatus } from '@/hooks/useOnlineStatus'
 import { Spinner } from '@/components/Spinner'
+import { StatusStrip } from '@/components/StatusStrip'
 import { useTranslation } from '@/lib/use-translation'
 
 export function SyncingBanner({ isSyncing }: { isSyncing: boolean }) {
@@ -12,15 +13,12 @@ export function SyncingBanner({ isSyncing }: { isSyncing: boolean }) {
     }
 
     // `role="status"`: a sync start/stop is announced, like the offline and
-    // reconnecting strips beside it.
+    // reconnecting strips beside it. A block of the status column, not a layer
+    // over the page: nothing to report a height for (see `StatusStack`).
     return (
-        <div
-            role="status"
-            aria-live="polite"
-            className="fixed top-0 left-0 right-0 bg-[var(--app-banner-bg)] text-[var(--app-banner-text)] text-center pb-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] text-sm font-medium z-50 flex items-center justify-center gap-2 border-b border-[var(--app-divider)]"
-        >
+        <StatusStrip testId="syncing-banner" role="status">
             <Spinner size="sm" label={null} className="text-[var(--app-banner-text)]" />
             {t('syncing.title')}
-        </div>
+        </StatusStrip>
     )
 }
