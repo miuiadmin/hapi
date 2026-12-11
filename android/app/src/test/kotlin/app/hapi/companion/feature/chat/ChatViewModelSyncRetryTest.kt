@@ -173,15 +173,26 @@ class ChatViewModelSyncRetryTest {
         // An epoch reset: the cursors are gone, so a cursor catch-up would only fail again. The fresh first
         // page is what `loadMessageContext`'s `200 null` answer asks for, with the rows still there.
         store.loadMessageContext("m1")
-        runCurrent()
+        // Wait for the reset to be *applied* rather than for one more scheduler round: `runCurrent()` returns
+        // when the queue is drained, not when the store has finished the work the queue started, and on a loaded
+        // runner the two are not the same instant (2026-12-12, twice red in CI, green in isolation).
+        store.state.first { it.requiresLatestReset }
         // A fallback poll already on its way before the reset may land after it; measure from the reset.
         val before = tailAsks(api)
-        assertTrue(store.state.value.requiresLatestReset, "the window must fetch a fresh first page")
-        assertTrue(store.state.value.loadFailed, "and the failure it already had is untouched")
+        assertTrue(
+            store.state.value.loadFailed,
+            "the failure it already had is untouched (asks: ${api.queries.value})",
+        )
 
         advanceTimeBy(120_000L)
         runCurrent()
-        assertEquals(before, tailAsks(api), "no cursor catch-up is attempted under a reset")
+        // The queries are in the message on purpose: this case has been red in CI and green here, and a count
+        // alone says nothing about *which* ask appeared. The next red names it.
+        assertEquals(
+            before,
+            tailAsks(api),
+            "no cursor catch-up is attempted under a reset (asks: ${api.queries.value})",
+        )
         h.close()
     }
 }
