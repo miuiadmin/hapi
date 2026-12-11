@@ -1038,6 +1038,9 @@
     <string name="chat_notice_camera_permission">拍照需要相机权限</string>
     <string name="chat_notice_attachment_too_large">%1$s 超过 50 MB 上传上限</string>
     <string name="chat_notice_attachment_unreadable">无法读取 %1$s</string>
+    <string name="chat_notice_attachment_schedule_pending">已排定发送，附件先不加——请先取消排定</string>
+    <string name="chat_notice_attachment_sending">消息发送中，附件稍后再加</string>
+    <string name="chat_composer_drop_hint">松开即可添加附件</string>
     <string name="chat_notice_cancel_failed">没取消成，消息还在</string>
     <string name="chat_notice_edit_kept_draft">输入框里还有没发的内容，这条消息留在原处。</string>
     <string name="chat_notice_steer_failed">插入失败，消息仍在队列中</string>

@@ -1,6 +1,8 @@
 package app.hapi.companion.feature.chat
 
 import androidx.annotation.MainThread
+import androidx.annotation.StringRes
+import app.hapi.companion.R
 import app.hapi.companion.feature.chat.attachments.AttachmentPolicy
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentFailure
 import app.hapi.companion.feature.chat.attachments.ComposerAttachmentStatus
@@ -787,6 +789,48 @@ data class ComposerUiState(
  */
 fun scratchlistSendRouting(scratchlistMode: Boolean, schedulePending: Boolean): Boolean =
     scratchlistMode && !schedulePending
+
+/**
+ * Why the composer refuses files arriving from outside it right now — a paste
+ * or a drop — or null when it takes them.
+ *
+ * Web `handlePaste` (`HappyComposer.tsx:1626-1652`) drops a clipboard file
+ * whole while a scheduled send is pending: the hub tears the per-CLI upload
+ * dir down before a mature emit could read the files, so `scheduledAt` +
+ * attachments is a submission it rejects. The web's attachment *button* is
+ * disabled for the same reason (`ComposerButtons.hasAttachments`), which is
+ * why the paste path needed its own guard — and on Android the paste and drop
+ * paths bypass the button too. One gate answers both, and the screen says the
+ * same sentence for either. A send already out is refused as well: the tray it
+ * would land in is being consumed.
+ *
+ * The attach button itself keeps its own rule (`enabled = !hasSchedule`); this
+ * gate is only the file paths that do not go through it.
+ */
+enum class AttachmentIntakeBlock {
+    /** A scheduled send is pending: schedule + attachments cannot be submitted. */
+    SCHEDULE,
+
+    /** A send is in flight; the tray is spoken for until it settles. */
+    SENDING,
+}
+
+/** The gate above, as one decision: which reason the composer is closed for, if any. */
+fun attachmentIntakeBlock(hasSchedule: Boolean, isSending: Boolean): AttachmentIntakeBlock? = when {
+    hasSchedule -> AttachmentIntakeBlock.SCHEDULE
+    isSending -> AttachmentIntakeBlock.SENDING
+    else -> null
+}
+
+/**
+ * What a refused paste or drop says — the toast the intake posts and the line
+ * its drag overlay shows, from one mapping so the two can never disagree.
+ */
+@StringRes
+fun attachmentIntakeBlockNoticeRes(block: AttachmentIntakeBlock): Int = when (block) {
+    AttachmentIntakeBlock.SCHEDULE -> R.string.chat_notice_attachment_schedule_pending
+    AttachmentIntakeBlock.SENDING -> R.string.chat_notice_attachment_sending
+}
 
 /**
  * Web `getToolCardDisplayPresentation(mode).groupingMode`: `grouped` groups

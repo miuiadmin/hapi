@@ -38,7 +38,7 @@ DSH's ACP `session/list` carries neither titles nor timestamps, so the runner re
 Several processes can open the same native session. Before continuing an imported session in HAPI, close or reload any other Claude / Codex / Cursor / OpenCode / Pi / DeepSeek Harness process that has it open, so the two do not write diverging histories.
 :::
 
-The iOS and Android apps do not have an import picker. Sessions imported from the web appear in their session lists like any other.
+The iOS app has no import picker; sessions imported elsewhere appear in its session list like any other. Android carries the same picker in **New session**, next to the agent picker (**Import \<agent\> history** → **Choose history**): the same newest-first list, working-directory filter, title/prompt/path/ID search and **Imported** badge, where one selection lands on the form and several are imported right away.
 
 ## Machine selection
 

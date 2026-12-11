@@ -95,7 +95,7 @@ Scheduled send is available on web, iOS (clock menu with the same presets plus *
 
 ## Repeat and queue tasks
 
-The same clock button (**Schedule and tasks**) has two more modes on the web app. Both hand a schedule to the hub, which then sends the prompts into the conversation on its own, as if you had typed them.
+The same clock button (**Schedule and tasks**) has two more modes on the web app and on Android. Both hand a schedule to the hub, which then sends the prompts into the conversation on its own, as if you had typed them.
 
 - **Repeat**: one message, sent on a fixed interval (at least one minute, at most 30 days). It starts now or at a time you pick (within a year), and runs until you pause or delete it — or, if you set a number of runs, until it has run that many times.
 - **Queue**: a list of messages, sent in order. The first goes out at once (or at the time you pick); each following one goes out one interval after the agent **took** the previous one, so the gap is measured from the agent, not from the send.
@@ -127,7 +127,7 @@ While a prompt a task sent waits for the agent — in the conversation if the ag
 
 Tasks run with the session's permission mode. Where that mode does not ask before it acts, the Repeat and Queue forms say so.
 
-Tasks are text-only and have no 7-day limit. The iOS and Android apps cannot create them yet; prompts a task sends show up in their threads like any other message (without the **From task** mark), and the session list there does not mark them yet.
+Tasks are text-only and have no 7-day limit. Android creates them from the same clock panel (its **Send**, **Repeat** and **Queue** modes, with **History** in the panel's header), lists them under **Tasks** in its pending panel with pause, run now, edit and delete, marks the session row and the prompts a task sent, and offers **Skip this message** on one that still waits. On iOS they are web-only: prompts a task sends show up in its threads like any other message (without the **From task** mark), and the session list there does not mark them yet.
 
 ## Model and effort
 
@@ -183,7 +183,7 @@ Typing a trigger character opens a suggestion list.
 - **`@` file mentions** — Codex and Copilot sessions also list files from the session's working directory.
 - **`$` skills** — skills available to the session.
 
-The iOS and Android apps support slash-command suggestions and `@` session and file mentions (files for Codex and Copilot).
+The iOS and Android apps support slash-command suggestions and `@` session and file mentions (files for Codex and Copilot). Android also offers the `$` skills menu, ranked the web's way and seeded by the skills it used last.
 
 ## Attachments
 

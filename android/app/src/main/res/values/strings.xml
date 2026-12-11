@@ -1043,6 +1043,9 @@
     <string name="chat_notice_camera_permission">Camera permission is needed to take a photo</string>
     <string name="chat_notice_attachment_too_large">%1$s is over the 50 MB upload limit</string>
     <string name="chat_notice_attachment_unreadable">Couldn’t read %1$s</string>
+    <string name="chat_notice_attachment_schedule_pending">Attachments wait while a send is scheduled — clear the schedule first</string>
+    <string name="chat_notice_attachment_sending">Attachments wait until this message is sent</string>
+    <string name="chat_composer_drop_hint">Drop to attach</string>
     <string name="chat_notice_cancel_failed">Could not cancel — the message is still there</string>
     <string name="chat_notice_edit_kept_draft">The composer holds a draft, so this message was left in place.</string>
     <string name="chat_notice_steer_failed">Steer failed — message stays queued</string>

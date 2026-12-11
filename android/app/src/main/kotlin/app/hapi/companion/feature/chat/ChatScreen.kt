@@ -10,6 +10,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -80,6 +81,9 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draganddrop.DragAndDropEvent
+import androidx.compose.ui.draganddrop.DragAndDropTarget
+import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -88,6 +92,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -244,6 +249,48 @@ internal object OutlineOpenSignal {
     /** The conversation takes the request; nothing is left for a later one. */
     fun consume() {
         pending.value = false
+    }
+}
+
+/**
+ * Attachable content URIs on [clip] — the one reading both file paths that
+ * come from outside the composer share: a clipboard paste and a drag-and-drop
+ * from another app. (Both arrive as a `ClipData`, because content-URI grants
+ * travel with it; Compose's `ClipboardManager` is text-only.) Empty ⇒ not a
+ * paste/drop with files, and the caller leaves the event alone.
+ */
+internal fun clipAttachableUris(clip: ClipData?): List<Uri> {
+    if (clip == null) return emptyList()
+    val items = (0 until clip.itemCount).map { ClipboardClipItem(clip.getItemAt(it).uri?.toString()) }
+    return ClipboardAttachments.attachableUris(items).map(Uri::parse)
+}
+
+/**
+ * The line a drag over the composer shows: what letting go does — attach the
+ * files — or, while the intake gate is closed, the same sentence a refused
+ * paste gets, so the reader learns before letting go instead of after. Drawn
+ * over the card (`chat-composer-drop-overlay`), never instead of it.
+ */
+@Composable
+private fun ChatComposerDropOverlay(block: AttachmentIntakeBlock?, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.hapi
+    val text = when (block) {
+        null -> stringResource(R.string.chat_composer_drop_hint)
+        else -> stringResource(attachmentIntakeBlockNoticeRes(block))
+    }
+    Surface(
+        modifier = modifier.testTag("chat-composer-drop-overlay"),
+        shape = RoundedCornerShape(12.dp),
+        color = colors.codeBackground,
+        border = BorderStroke(1.dp, if (block == null) colors.link else colors.hint),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (block == null) colors.link else colors.hint,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+        )
     }
 }
 
@@ -679,24 +726,46 @@ internal fun ChatScreen(
         scope.launch { uris.forEach { ingestUri(it) } }
     }
 
+    /**
+     * The one gate every file that arrives from *outside* the composer's button
+     * passes — a paste, a clipboard row, a drop of another app's files. The
+     * attach button keeps its own rule (the composer disables it while a
+     * schedule is pending); these paths never see that button, so they ask here
+     * and say why when the answer is no, instead of dropping the files in
+     * silence (web `handlePaste` drops them silently; the notice is Android's).
+     */
+    fun attachmentIntakeBlocked(): Boolean {
+        val block = attachmentIntakeBlock(
+            hasSchedule = pendingSchedule != null,
+            isSending = composerState.isSending,
+        ) ?: return false
+        toasts.showNotice(context.getString(attachmentIntakeBlockNoticeRes(block)))
+        return true
+    }
+
+    /** Files from outside the button's tray: refused whole while the gate is closed. */
+    fun ingestUrisFromOutside(uris: List<Uri>): Boolean {
+        if (uris.isEmpty()) return false
+        if (attachmentIntakeBlocked()) return false
+        ingestUris(uris)
+        return true
+    }
+
     // Paste-to-attach: the framework clipboard service, because another
     // app's content-URI grants travel via ClipData and Compose's
     // ClipboardManager is text-only.
     val clipboardManager = remember { context.getSystemService(ClipboardManager::class.java) }
 
-    /** Attachable content URIs on [clip] (empty ⇒ fall through to text paste). */
-    fun clipboardAttachableUris(clip: ClipData?): List<Uri> {
-        if (clip == null) return emptyList()
-        val items = (0 until clip.itemCount).map { ClipboardClipItem(clip.getItemAt(it).uri?.toString()) }
-        return ClipboardAttachments.attachableUris(items).map(Uri::parse)
-    }
-
     // Ctrl/Cmd+V in the composer: attach clipboard files when present, else
     // report false so the default text paste runs (web handlePaste semantics).
     val pasteFromClipboard: () -> Boolean = {
-        val uris = clipboardAttachableUris(clipboardManager.primaryClip)
-        if (uris.isEmpty()) false else {
-            ingestUris(uris)
+        val uris = clipAttachableUris(clipboardManager.primaryClip)
+        if (uris.isEmpty()) {
+            false
+        } else {
+            // Refused by the gate still counts as "this was a file paste": the
+            // text must not land in the draft behind the notice.
+            ingestUrisFromOutside(uris)
             true
         }
     }
@@ -707,7 +776,7 @@ internal fun ChatScreen(
     LaunchedEffect(attachmentSheetOpen) {
         if (attachmentSheetOpen) {
             clipboardPick = clipboardManager.primaryClip?.let { clip ->
-                val uris = clipboardAttachableUris(clip)
+                val uris = clipAttachableUris(clip)
                 if (uris.isEmpty()) {
                     null
                 } else {
@@ -1032,223 +1101,283 @@ internal fun ChatScreen(
                     val density = LocalDensity.current
                     val imeBottom = WindowInsets.ime.getBottom(density)
                     val keyboardHeight = with(density) { imeBottom.toDp() }
-                    Column(
+                    // Files dragged in from another app (a file manager, Photos, a
+                    // desktop's drag that Android hands over as a `ClipData`): the
+                    // same intake a clipboard paste uses, with the same gate — and
+                    // an overlay saying what the drop will do while the drag is over
+                    // the composer. The composer's own attach button keeps its rule.
+                    var dragHovering by remember { mutableStateOf(false) }
+                    val dropIntake = rememberUpdatedState<(List<Uri>) -> Boolean> { uris ->
+                        ingestUrisFromOutside(uris)
+                    }
+                    val dropTarget = remember {
+                        object : DragAndDropTarget {
+                            override fun onStarted(event: DragAndDropEvent) {
+                                dragHovering = true
+                            }
+
+                            override fun onEntered(event: DragAndDropEvent) {
+                                dragHovering = true
+                            }
+
+                            override fun onExited(event: DragAndDropEvent) {
+                                dragHovering = false
+                            }
+
+                            override fun onEnded(event: DragAndDropEvent) {
+                                dragHovering = false
+                            }
+
+                            override fun onDrop(event: DragAndDropEvent): Boolean {
+                                dragHovering = false
+                                val uris = clipAttachableUris(event.toAndroidDragEvent().clipData)
+                                if (uris.isEmpty()) return false
+                                return dropIntake.value(uris)
+                            }
+                        }
+                    }
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .onSizeChanged { composerStripHeight = it.height }
-                            .navigationBarsPadding()
-                            .imePadding(),
-                    ) {
-                        // The questions the agent asked without waiting for them (web `AsyncQuestionsPanel`): a fold over
-                        // the composer's line that opens on request; nothing at all while there are none.
-                        AsyncQuestionsPanel(
-                            questions = state.header.asyncQuestions,
-                            enabled = state.header.active,
-                            overrides = state.permissionOverrides,
-                            onAction = viewModel::resolvePermission,
-                            targetRequestId = asyncTarget?.requestId,
-                            targetVersion = locationVersion,
-                            onTargetConsumed = { viewModel.consumeLocateTarget(locationVersion) },
-                        )
-                        // A send that failed because the session was stopped and
-                        // would not resume (the notice for a stopped session
-                        // itself sits under the header, as on the web).
-                        // The composer's line about a send it could not make (web `composer-send-error`): what
-                        // kept the message in the page's words, and its Reopen while the hub refused the
-                        // send as `session_inactive` and the session can come back.
-                        val sendError = viewModel.composerSendError.collectAsState().value
-                        // The EN chip's state, collected in the composer's own scope: the
-                        // top bar's menu row reads the same badge through its own.
-                        val translationBadge by viewModel.inputTranslationBadge.collectAsState()
-                        // Where the web draws it: under the status line and 8 above the card (web `composer-send-error`).
-                        // A session-inactive error keeps its Reopen action visible, disabled while the request is out.
-                        // The composer can report an error even while the history can't load.
-                        // One line over the composer: a send that could not be
-                        // made first (it is the reader's to act on), then what a
-                        // stop left (P6s).
-                        val interruption = interruptedPrompt
-                        val sendErrorLine: (@Composable () -> Unit)? = if (sendError != null) {
-                            {
-                                ComposerSendErrorLine(
-                                    error = sendError,
-                                    reopenPending = reopenCard.reopenPending,
-                                    onReopen = { viewModel.reopenSession(fromSendFailure = true) },
-                                )
-                            }
-                        } else if (interruption != null) {
-                            {
-                                InterruptedPromptLine(
-                                    notice = interruption,
-                                    onDismiss = viewModel::dismissInterruptedPrompt,
-                                )
-                            }
-                        } else {
-                            null
-                        }
-                        // The line above the composer carries the context meter,
-                        // the effort and the permission mode (web `StatusBar`); the
-                        // first and the last open the config sheet, which hosts
-                        // the context readout and the mode switcher.
-                        val permissionMode = displayedPermissionMode(configState.permissionMode, configState.flavor)
-                        // A Codex session whose models could not be listed is told so here, over the composer
-                        // (web `session.codexModelsLoadFailed`); of other flavors nothing is said.
-                        val codexModelsError by viewModel.codexModelsError.collectAsState()
-                        if (codexModelsError != null) CodexModelsErrorLine(codexModelsError.orEmpty())
-                        CompositionLocalProvider(
-                            LocalComposerSendError provides (sendError != null),
-                        ) {
-                        ChatComposer(
-                            state = composerState,
-                            connected = !reconnecting,
-                            status = ComposerStatus(
-                                thinking = state.header.thinking,
-                                pendingRequests = state.header.pendingRequestsCount,
-                                pendingRequestKinds = state.header.pendingRequestKinds,
-                                backgroundTasks = state.header.backgroundTaskCount,
-                                restoring = reopenPending,
-                                contextUsage = state.contextUsage,
-                                contextDetails = state.contextDetails,
-                                quotaBuckets = viewModel.agentQuotaBuckets.collectAsState().value,
-                                effortLabel = effortStatusLabel(configState.flavor, configState.effort),
-                                fastMode = configState.flavor == "codex" &&
-                                    SessionConfigSections.isFastServiceTier(configState.serviceTier),
-                                // Web `collaborationModeLabel` / `copilotAgentModeLabel`: the
-                                // mode the session runs in, in blue, beside its settings.
-                                modeLabel = modeStatusLabel(
-                                    configState.flavor,
-                                    configState.collaborationMode,
-                                    configState.copilotAgentMode,
-                                ),
-                                permissionMode = permissionMode,
-                                // The word names the requests waiting on the user; a tap goes
-                                // to one of them (web `onPendingRequestClick`).
-                                pendingTargets = state.header.pendingTargets,
-                                pendingClick = if (state.header.pendingTargets.isEmpty()) {
-                                    null
-                                } else {
-                                    { requestId -> viewModel.openLocateTarget(ChatOpenTarget(pendingRequestId = requestId)) }
+                            .dragAndDropTarget(
+                                // Only a drag that carries files is ours: text dragged
+                                // inside the field, and this app's own drags, fall through
+                                // to their own targets.
+                                shouldStartDragAndDrop = { event ->
+                                    clipAttachableUris(event.toAndroidDragEvent().clipData).isNotEmpty()
                                 },
-                                // The EN chip (web `StatusBar.inputTranslation`): the
-                                // ViewModel's badge carries what the web's hook does —
-                                // visibility (a provider, or a session already on),
-                                // the effective state, whether it came from the hub
-                                // default, and a toggle in flight (the chip waits then).
-                                inputTranslation = translationBadge.takeIf { it.visible }?.let { badge ->
-                                    ComposerInputTranslation(
-                                        enabled = badge.enabled,
-                                        fromDefault = badge.fromDefault,
-                                        pending = badge.pending,
-                                        onToggle = viewModel::toggleTranslateInput,
-                                    )
-                                },
+                                target = dropTarget,
                             ),
-                            onContextClick = { configSheetOpen = true },
-                            onPermissionClick = { configSheetOpen = true },
-                            aboveCard = sendErrorLine,
-                            onCardHeightChanged = { composerCardHeight = it },
-                            // The toolbar's gear opens the same sheet (web `composer.settings`).
-                            onOpenSettings = { configSheetOpen = true },
-                            // P6r: the Web's four remaining toolbar items, placed by the operator in
-                            // Settings → chat → toolbar. Each draws only where it has something to do —
-                            // a model/effort label (the sheet's own rows), a fast tier this flavor has,
-                            // a voice session that is connected — as the Web's slots do.
-                            modelValueLabel = modelValueLabel,
-                            onModelValueClick = if (modelValueLabel != null) {
-                                { configSheetOpen = true }
-                            } else {
-                                null
-                            },
-                            effortValueLabel = effortValueLabel,
-                            onEffortValueClick = if (effortValueLabel != null) {
-                                { configSheetOpen = true }
-                            } else {
-                                null
-                            },
-                            fastModeEnabled = fastMode,
-                            onFastModeToggle = if (configState.fastModeAvailable) {
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onSizeChanged { composerStripHeight = it.height }
+                                .navigationBarsPadding()
+                                .imePadding(),
+                        ) {
+                            // The questions the agent asked without waiting for them (web `AsyncQuestionsPanel`): a fold over
+                            // the composer's line that opens on request; nothing at all while there are none.
+                            AsyncQuestionsPanel(
+                                questions = state.header.asyncQuestions,
+                                enabled = state.header.active,
+                                overrides = state.permissionOverrides,
+                                onAction = viewModel::resolvePermission,
+                                targetRequestId = asyncTarget?.requestId,
+                                targetVersion = locationVersion,
+                                onTargetConsumed = { viewModel.consumeLocateTarget(locationVersion) },
+                            )
+                            // A send that failed because the session was stopped and
+                            // would not resume (the notice for a stopped session
+                            // itself sits under the header, as on the web).
+                            // The composer's line about a send it could not make (web `composer-send-error`): what
+                            // kept the message in the page's words, and its Reopen while the hub refused the
+                            // send as `session_inactive` and the session can come back.
+                            val sendError = viewModel.composerSendError.collectAsState().value
+                            // The EN chip's state, collected in the composer's own scope: the
+                            // top bar's menu row reads the same badge through its own.
+                            val translationBadge by viewModel.inputTranslationBadge.collectAsState()
+                            // Where the web draws it: under the status line and 8 above the card (web `composer-send-error`).
+                            // A session-inactive error keeps its Reopen action visible, disabled while the request is out.
+                            // The composer can report an error even while the history can't load.
+                            // One line over the composer: a send that could not be
+                            // made first (it is the reader's to act on), then what a
+                            // stop left (P6s).
+                            val interruption = interruptedPrompt
+                            val sendErrorLine: (@Composable () -> Unit)? = if (sendError != null) {
                                 {
-                                    viewModel.setServiceTier(
-                                        if (SessionConfigSections.isFastServiceTier(configState.serviceTier)) "standard" else "fast",
+                                    ComposerSendErrorLine(
+                                        error = sendError,
+                                        reopenPending = reopenCard.reopenPending,
+                                        onReopen = { viewModel.reopenSession(fromSendFailure = true) },
+                                    )
+                                }
+                            } else if (interruption != null) {
+                                {
+                                    InterruptedPromptLine(
+                                        notice = interruption,
+                                        onDismiss = viewModel::dismissInterruptedPrompt,
                                     )
                                 }
                             } else {
                                 null
-                            },
-                            voiceMicMuted = (voiceAssistantState as? VoiceAssistantState.Connected)?.muted,
-                            onVoiceMicToggle = if (voiceAssistantState is VoiceAssistantState.Connected) {
-                                voiceAssistant?.let { controller -> { controller.toggleMute() } }
-                            } else {
-                                null
-                            },
-                            onTextChange = viewModel::onComposerInputChange,
-                            currentInput = viewModel::currentComposerInput,
-                            onSend = { viewModel.sendMessage() },
-                            onSendSteer = { viewModel.sendMessage(steer = true) },
-                            onAbort = viewModel::abortSession,
-                            attachments = attachmentItems,
-                            onAddAttachment = { attachmentSheetOpen = true },
-                            onAttachmentRetry = viewModel.attachments::retry,
-                            onAttachmentRemove = viewModel.attachments::remove,
-                            onAttachmentMove = viewModel.attachments::move,
-                            onPasteFromClipboard = pasteFromClipboard,
-                            slashSuggestions = slashSuggestions,
-                            onSlashCommandSelected = viewModel::selectSlashCommand,
-                            skillSuggestions = skillSuggestions,
-                            onSkillSelected = viewModel::selectSkill,
-                            mentionSuggestions = mentionSuggestions,
-                            onMentionSelected = viewModel::selectMentionSuggestion,
-                            onMentionAction = viewModel::toggleMentionInactiveCollapsed,
-                            pendingSchedule = pendingSchedule,
-                            onScheduleSelected = viewModel::setPendingSchedule,
-                            onClearSchedule = { viewModel.setPendingSchedule(null) },
-                            keyboardHeight = keyboardHeight,
-                            // The clock panel's task modes where the hub has the routes (web: no bridge on a hub that answers 404).
-                            tasks = if (taskList?.unsupported == true) null else TaskPickerBridge(
-                                composerText = { composerState.text },
-                                permissionMode = { taskConfig.permissionMode },
-                                modeLabel = { taskConfig.permissionModes.firstOrNull { it.wireId == taskConfig.permissionMode }?.label },
-                                make = TaskMaker { request, text, onDone -> viewModel.createTask(request, text, onDone) },
-                                history = if (viewModel.sessionId in taskHistoryBlind) null else viewModel.taskHistorySource(),
-                                // Web: a `session-tasks-changed` invalidates the open History's
-                                // query, so the runs are asked for again while it shows.
-                                historyInvalidation = taskHistoryInvalidation,
-                            ),
-                            dictation = if (dictationAvailable || (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null)) {
-                                dictationState
-                            } else {
-                                null
-                            },
-                            onDictationToggle = onDictationToggle,
-                            onDictationCancel = { dictation?.cancel() },
-                            onDictationSend = onDictationSend,
-                            onOpenFiles = onOpenFiles,
-                            // Web `showTerminalButton` + the screen's own gate
-                            // (`canViewAgentTerminal`'s sibling): an active session on a
-                            // host that reports the capability. Both composer
-                            // presentations (the card and the full-page editor) read
-                            // this one toolbar.
-                            onOpenTerminal = if (state.header.active && state.header.terminalSupported) {
-                                onOpenTerminal
-                            } else {
-                                null
-                            },
-                            onOpenScratchlist = if (viewModel.scratchlistEnabled) onOpenScratchlist else null,
-                            onParkDraft = if (
-                                parkDraftEligible(viewModel.scratchlistEnabled, composerState.text)
+                            }
+                            // The line above the composer carries the context meter,
+                            // the effort and the permission mode (web `StatusBar`); the
+                            // first and the last open the config sheet, which hosts
+                            // the context readout and the mode switcher.
+                            val permissionMode = displayedPermissionMode(configState.permissionMode, configState.flavor)
+                            // A Codex session whose models could not be listed is told so here, over the composer
+                            // (web `session.codexModelsLoadFailed`); of other flavors nothing is said.
+                            val codexModelsError by viewModel.codexModelsError.collectAsState()
+                            if (codexModelsError != null) CodexModelsErrorLine(codexModelsError.orEmpty())
+                            CompositionLocalProvider(
+                                LocalComposerSendError provides (sendError != null),
                             ) {
-                                viewModel::parkComposerDraft
-                            } else {
-                                null
-                            },
-                            scratchlistCount = scratchlistCount,
-                            onToggleScratchlist = if (viewModel.scratchlistEnabled) {
-                                { viewModel.setScratchlistMode(!composerState.routesToScratchlist) }
-                            } else {
-                                null
-                            },
-                            fuePrefs = fuePrefs,
-                        )
+                            ChatComposer(
+                                state = composerState,
+                                connected = !reconnecting,
+                                status = ComposerStatus(
+                                    thinking = state.header.thinking,
+                                    pendingRequests = state.header.pendingRequestsCount,
+                                    pendingRequestKinds = state.header.pendingRequestKinds,
+                                    backgroundTasks = state.header.backgroundTaskCount,
+                                    restoring = reopenPending,
+                                    contextUsage = state.contextUsage,
+                                    contextDetails = state.contextDetails,
+                                    quotaBuckets = viewModel.agentQuotaBuckets.collectAsState().value,
+                                    effortLabel = effortStatusLabel(configState.flavor, configState.effort),
+                                    fastMode = configState.flavor == "codex" &&
+                                        SessionConfigSections.isFastServiceTier(configState.serviceTier),
+                                    // Web `collaborationModeLabel` / `copilotAgentModeLabel`: the
+                                    // mode the session runs in, in blue, beside its settings.
+                                    modeLabel = modeStatusLabel(
+                                        configState.flavor,
+                                        configState.collaborationMode,
+                                        configState.copilotAgentMode,
+                                    ),
+                                    permissionMode = permissionMode,
+                                    // The word names the requests waiting on the user; a tap goes
+                                    // to one of them (web `onPendingRequestClick`).
+                                    pendingTargets = state.header.pendingTargets,
+                                    pendingClick = if (state.header.pendingTargets.isEmpty()) {
+                                        null
+                                    } else {
+                                        { requestId -> viewModel.openLocateTarget(ChatOpenTarget(pendingRequestId = requestId)) }
+                                    },
+                                    // The EN chip (web `StatusBar.inputTranslation`): the
+                                    // ViewModel's badge carries what the web's hook does —
+                                    // visibility (a provider, or a session already on),
+                                    // the effective state, whether it came from the hub
+                                    // default, and a toggle in flight (the chip waits then).
+                                    inputTranslation = translationBadge.takeIf { it.visible }?.let { badge ->
+                                        ComposerInputTranslation(
+                                            enabled = badge.enabled,
+                                            fromDefault = badge.fromDefault,
+                                            pending = badge.pending,
+                                            onToggle = viewModel::toggleTranslateInput,
+                                        )
+                                    },
+                                ),
+                                onContextClick = { configSheetOpen = true },
+                                onPermissionClick = { configSheetOpen = true },
+                                aboveCard = sendErrorLine,
+                                onCardHeightChanged = { composerCardHeight = it },
+                                // The toolbar's gear opens the same sheet (web `composer.settings`).
+                                onOpenSettings = { configSheetOpen = true },
+                                // P6r: the Web's four remaining toolbar items, placed by the operator in
+                                // Settings → chat → toolbar. Each draws only where it has something to do —
+                                // a model/effort label (the sheet's own rows), a fast tier this flavor has,
+                                // a voice session that is connected — as the Web's slots do.
+                                modelValueLabel = modelValueLabel,
+                                onModelValueClick = if (modelValueLabel != null) {
+                                    { configSheetOpen = true }
+                                } else {
+                                    null
+                                },
+                                effortValueLabel = effortValueLabel,
+                                onEffortValueClick = if (effortValueLabel != null) {
+                                    { configSheetOpen = true }
+                                } else {
+                                    null
+                                },
+                                fastModeEnabled = fastMode,
+                                onFastModeToggle = if (configState.fastModeAvailable) {
+                                    {
+                                        viewModel.setServiceTier(
+                                            if (SessionConfigSections.isFastServiceTier(configState.serviceTier)) "standard" else "fast",
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                voiceMicMuted = (voiceAssistantState as? VoiceAssistantState.Connected)?.muted,
+                                onVoiceMicToggle = if (voiceAssistantState is VoiceAssistantState.Connected) {
+                                    voiceAssistant?.let { controller -> { controller.toggleMute() } }
+                                } else {
+                                    null
+                                },
+                                onTextChange = viewModel::onComposerInputChange,
+                                currentInput = viewModel::currentComposerInput,
+                                onSend = { viewModel.sendMessage() },
+                                onSendSteer = { viewModel.sendMessage(steer = true) },
+                                onAbort = viewModel::abortSession,
+                                attachments = attachmentItems,
+                                onAddAttachment = { attachmentSheetOpen = true },
+                                onAttachmentRetry = viewModel.attachments::retry,
+                                onAttachmentRemove = viewModel.attachments::remove,
+                                onAttachmentMove = viewModel.attachments::move,
+                                onPasteFromClipboard = pasteFromClipboard,
+                                slashSuggestions = slashSuggestions,
+                                onSlashCommandSelected = viewModel::selectSlashCommand,
+                                skillSuggestions = skillSuggestions,
+                                onSkillSelected = viewModel::selectSkill,
+                                mentionSuggestions = mentionSuggestions,
+                                onMentionSelected = viewModel::selectMentionSuggestion,
+                                onMentionAction = viewModel::toggleMentionInactiveCollapsed,
+                                pendingSchedule = pendingSchedule,
+                                onScheduleSelected = viewModel::setPendingSchedule,
+                                onClearSchedule = { viewModel.setPendingSchedule(null) },
+                                keyboardHeight = keyboardHeight,
+                                // The clock panel's task modes where the hub has the routes (web: no bridge on a hub that answers 404).
+                                tasks = if (taskList?.unsupported == true) null else TaskPickerBridge(
+                                    composerText = { composerState.text },
+                                    permissionMode = { taskConfig.permissionMode },
+                                    modeLabel = { taskConfig.permissionModes.firstOrNull { it.wireId == taskConfig.permissionMode }?.label },
+                                    make = TaskMaker { request, text, onDone -> viewModel.createTask(request, text, onDone) },
+                                    history = if (viewModel.sessionId in taskHistoryBlind) null else viewModel.taskHistorySource(),
+                                    // Web: a `session-tasks-changed` invalidates the open History's
+                                    // query, so the runs are asked for again while it shows.
+                                    historyInvalidation = taskHistoryInvalidation,
+                                ),
+                                dictation = if (dictationAvailable || (voiceInputMode == VoiceInputMode.ASSISTANT && voiceAssistant != null)) {
+                                    dictationState
+                                } else {
+                                    null
+                                },
+                                onDictationToggle = onDictationToggle,
+                                onDictationCancel = { dictation?.cancel() },
+                                onDictationSend = onDictationSend,
+                                onOpenFiles = onOpenFiles,
+                                // Web `showTerminalButton` + the screen's own gate
+                                // (`canViewAgentTerminal`'s sibling): an active session on a
+                                // host that reports the capability. Both composer
+                                // presentations (the card and the full-page editor) read
+                                // this one toolbar.
+                                onOpenTerminal = if (state.header.active && state.header.terminalSupported) {
+                                    onOpenTerminal
+                                } else {
+                                    null
+                                },
+                                onOpenScratchlist = if (viewModel.scratchlistEnabled) onOpenScratchlist else null,
+                                onParkDraft = if (
+                                    parkDraftEligible(viewModel.scratchlistEnabled, composerState.text)
+                                ) {
+                                    viewModel::parkComposerDraft
+                                } else {
+                                    null
+                                },
+                                scratchlistCount = scratchlistCount,
+                                onToggleScratchlist = if (viewModel.scratchlistEnabled) {
+                                    { viewModel.setScratchlistMode(!composerState.routesToScratchlist) }
+                                } else {
+                                    null
+                                },
+                                fuePrefs = fuePrefs,
+                            )
+                            }
                         }
+                    // What a drag over the composer will do, said in one line:
+                    // the drop hint, or the same sentence a refused paste gets.
+                    if (dragHovering) {
+                        ChatComposerDropOverlay(
+                            block = attachmentIntakeBlock(
+                                hasSchedule = pendingSchedule != null,
+                                isSending = composerState.isSending,
+                            ),
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
                     }
                 }
             }
@@ -1543,7 +1672,8 @@ internal fun ChatScreen(
             onTakePhoto = onTakePhoto,
             onPickFiles = { documentPickerLauncher.launch(arrayOf("*/*")) },
             clipboardLabel = clipboardPick?.first,
-            onPasteFromClipboard = { clipboardPick?.second?.let(::ingestUris) },
+            // The sheet's clipboard row is a paste like any other: same gate, same notice.
+            onPasteFromClipboard = { clipboardPick?.second?.let { ingestUrisFromOutside(it) } },
         )
     }
     if (configSheetOpen) {

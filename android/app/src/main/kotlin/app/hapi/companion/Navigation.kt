@@ -991,6 +991,22 @@ fun HapiNavigation() {
                 ChatHost(
                     viewModel = holder.viewModel,
                     media = remember(hubGraph, sessionId, appContext) {
+                        // The files route this session's workspace is read through: one
+                        // gateway per chat, reused by every markdown relative image
+                        // (web `ChatMarkdownImage`'s `readSessionFile`).
+                        val workspaceFiles = ApiFilesGateway(hubGraph.session.api)
+                        val readWorkspaceImageContent: suspend (String) -> String? = { path ->
+                            val response = try {
+                                workspaceFiles.readFile(sessionId, path)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
+                            }
+                            // 404 / not-a-file / a refused read all arrive as `success = false`:
+                            // the caller degrades the image to its link.
+                            response?.takeIf { it.success }?.content
+                        }
                         ChatMedia(
                             imageLoader = hubGraph.imageLoader,
                             generatedImageUrl = { imageId ->
@@ -1008,6 +1024,9 @@ fun HapiNavigation() {
                                     fileName,
                                 )
                             },
+                            // A relative `![](shots/x.png)` is a file in this session's
+                            // workspace, not a hub URL: read it and paint the bytes.
+                            readWorkspaceImageContent = readWorkspaceImageContent,
                         )
                     },
                     onBack = closeChat,

@@ -1067,6 +1067,9 @@
     <string name="chat_notice_camera_permission">写真を撮影するにはカメラの権限が必要です</string>
     <string name="chat_notice_attachment_too_large">%1$s はアップロード上限の 50 MB を超えています</string>
     <string name="chat_notice_attachment_unreadable">%1$s を読み取れませんでした</string>
+    <string name="chat_notice_attachment_schedule_pending">送信予約中は添付できません — 先に予約を解除してください</string>
+    <string name="chat_notice_attachment_sending">送信中は添付できません — 送信後にもう一度お試しください</string>
+    <string name="chat_composer_drop_hint">ドロップして添付</string>
     <string name="chat_notice_cancel_failed">キャンセルできませんでした。メッセージは残っています</string>
     <string name="chat_notice_edit_kept_draft">入力欄に下書きがあるため、このメッセージは元のまま残しました。</string>
     <string name="chat_notice_steer_failed">ステアに失敗しました — メッセージはキューに残ります</string>

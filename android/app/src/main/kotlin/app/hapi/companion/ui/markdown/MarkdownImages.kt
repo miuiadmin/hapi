@@ -9,16 +9,19 @@ import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material3.MaterialTheme
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -34,7 +37,9 @@ import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.ui.components.ZoomableImage
 import app.hapi.companion.ui.components.ZoomableImageContent
 import app.hapi.companion.ui.theme.hapi
+import app.hapi.protocol.markdown.HrefDecision
 import app.hapi.protocol.markdown.HrefPolicy
+import app.hapi.protocol.markdown.MarkdownFileAssets
 import coil.compose.AsyncImagePainter
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
@@ -42,6 +47,8 @@ import coil.imageLoader
 import org.commonmark.node.Code
 import org.commonmark.node.Image
 import org.commonmark.node.Node
+import java.util.Base64
+import kotlin.coroutines.cancellation.CancellationException
 import org.commonmark.node.Text as MdText
 
 // ── src routing (web `denyOnlyTransform` parity) ─────────────────────────────
@@ -98,16 +105,33 @@ internal data class MarkdownInlineImageSpec(
     val url: String,
     /** True → hub-origin src, must go through the authed [ChatMedia] loader. */
     val authed: Boolean,
-)
+    /**
+     * Non-null ⇒ [url] is a session-workspace path: read it through the
+     * authed files route and paint the bytes as a `data:` URL (web
+     * `markdown-image.tsx`), instead of guessing a hub URL for it.
+     */
+    val workspacePath: String? = null,
+) {
+    /** Key of this picture's intrinsic shape in [MarkdownImageAspects]. */
+    val modelKey: String get() = workspacePath?.let { "$WORKSPACE_ASPECT_PREFIX$it" } ?: url
+}
+
+/** Namespace for a workspace src's aspect entry, so a path never collides with a URL. */
+private const val WORKSPACE_ASPECT_PREFIX = "workspace:"
 
 /**
  * Build the spec for one markdown image node, or null when it must degrade to
- * the classified-link fallback: denied/unrenderable src, or a relative src
- * without both the authed loader and a live hub resolver (previews, tests).
+ * the classified-link fallback: denied/unrenderable src, a workspace-looking
+ * src every route refuses, or a relative src without both a reader and a live
+ * hub resolver (previews, tests).
  *
  * web 同构/分歧: the web renders every surviving `<img>` src as-is with no
  * credentials; native additionally refuses relative srcs it cannot auth-load
- * rather than emitting a request that is guaranteed to 401.
+ * rather than emitting a request that is guaranteed to 401. With
+ * [hasWorkspaceReader] (the chat surface), a relative src naming a workspace
+ * image is read from the session's own files — the web's `ChatMarkdownImage`
+ * path — so it renders without inventing a hub URL; [hubMediaUrl] keeps
+ * serving the srcs that are not workspace images (hub routes, `//host/x`).
  */
 internal fun markdownInlineImageSpec(
     destination: String,
@@ -115,6 +139,7 @@ internal fun markdownInlineImageSpec(
     ordinal: Int,
     hubMediaUrl: (path: String) -> String? = { null },
     hasAuthedLoader: Boolean = false,
+    hasWorkspaceReader: Boolean = false,
 ): MarkdownInlineImageSpec? {
     return when (val src = resolveMarkdownImageSrc(destination)) {
         is MarkdownImageSrc.Absolute -> MarkdownInlineImageSpec(
@@ -124,17 +149,76 @@ internal fun markdownInlineImageSpec(
             authed = false,
         )
         is MarkdownImageSrc.Relative -> {
-            if (!hasAuthedLoader) return null
-            val url = hubMediaUrl(src.path) ?: return null
-            MarkdownInlineImageSpec(
-                id = "$INLINE_IMAGE_ID_PREFIX:$ordinal",
-                alt = alt,
-                url = url,
-                authed = true,
-            )
+            if (hasWorkspaceReader && isWorkspaceImagePath(src.path)) {
+                MarkdownInlineImageSpec(
+                    id = "$INLINE_IMAGE_ID_PREFIX:$ordinal",
+                    alt = alt,
+                    url = src.path,
+                    // The read rides the authed files route, not the image loader.
+                    authed = false,
+                    workspacePath = src.path,
+                )
+            } else {
+                if (!hasAuthedLoader) return null
+                val url = hubMediaUrl(src.path) ?: return null
+                MarkdownInlineImageSpec(
+                    id = "$INLINE_IMAGE_ID_PREFIX:$ordinal",
+                    alt = alt,
+                    url = url,
+                    authed = true,
+                )
+            }
         }
         null -> null
     }
+}
+
+/**
+ * True when a scheme-less src names a file a session workspace could hold: an
+ * image by extension, and not a protocol-relative `//host/x` (which is another
+ * origin's picture, hub-joined rather than read as a path).
+ */
+internal fun isWorkspaceImagePath(path: String): Boolean {
+    if (path.startsWith("//")) return false
+    return MarkdownFileAssets.imageMimeType(stripSrcMeta(path)) != null
+}
+
+/** Web `stripHrefMeta`: everything before the first `#` or `?`. */
+private fun stripSrcMeta(value: String): String {
+    val cut = listOf(value.indexOf('#'), value.indexOf('?')).filter { it >= 0 }.minOrNull()
+    return if (cut == null) value else value.substring(0, cut)
+}
+
+/**
+ * One workspace image as the `data:` URL the renderer paints: the web
+ * `markdown-image.tsx` read (`readSessionFile` → `data:<mime>;base64,…`),
+ * minus the blob plumbing.
+ *
+ * [read] is the authed files reader (base64 of the file's bytes, null when the
+ * hub has no such file — a 404 is the ordinary "not here" answer). Every
+ * refusal is silent: not an image by extension, unreadable, undecodable,
+ * empty, or past [MarkdownFileAssets.MAX_MARKDOWN_IMAGE_BYTES]. The caller
+ * degrades to the image's link, exactly as the web's fallback does.
+ */
+internal suspend fun markdownWorkspaceImageDataUrl(
+    path: String,
+    read: suspend (path: String) -> String?,
+): String? {
+    val mime = MarkdownFileAssets.imageMimeType(stripSrcMeta(path)) ?: return null
+    val base64 = try {
+        read(path)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } ?: return null
+    val bytes = try {
+        Base64.getMimeDecoder().decode(base64)
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
+    if (bytes.isEmpty() || bytes.size.toLong() > MarkdownFileAssets.MAX_MARKDOWN_IMAGE_BYTES) return null
+    return "data:$mime;base64,$base64"
 }
 
 /** Alt text = the image node's inline children concatenated (web `alt` attribute). */
@@ -178,6 +262,13 @@ internal data class MarkdownImageEntry(
     val authed: Boolean,
     /** Web `markdownImageFileName`: the src's basename, else the alt, else "Image". */
     val fileName: String,
+    /**
+     * Non-null ⇒ the picture is a session-workspace file, read once as a
+     * `data:` URL ([markdownWorkspaceImageDataUrl]); until that read lands
+     * there is no model to show, so the gallery waits for it
+     * ([markdownGalleryEntries]).
+     */
+    val workspacePath: String? = null,
 ) {
     /** Web `label`: the alt text when it says something, else the file name. */
     val label: String get() = alt.ifBlank { fileName }
@@ -209,6 +300,7 @@ internal fun markdownImageEntries(
     document: Node,
     hubMediaUrl: (path: String) -> String? = { null },
     hasAuthedLoader: Boolean = false,
+    hasWorkspaceReader: Boolean = false,
 ): List<MarkdownImageEntry> {
     val entries = mutableListOf<MarkdownImageEntry>()
     var ordinal = 0
@@ -224,6 +316,7 @@ internal fun markdownImageEntries(
                     ordinal = ordinal,
                     hubMediaUrl = hubMediaUrl,
                     hasAuthedLoader = hasAuthedLoader,
+                    hasWorkspaceReader = hasWorkspaceReader,
                 )
                 if (spec != null) {
                     entries += MarkdownImageEntry(
@@ -237,6 +330,7 @@ internal fun markdownImageEntries(
                                 ?: spec.url,
                             alt = alt,
                         ),
+                        workspacePath = spec.workspacePath,
                     )
                 }
                 ordinal += 1
@@ -247,6 +341,20 @@ internal fun markdownImageEntries(
     }
     walk(document)
     return entries
+}
+
+/**
+ * The entries a viewer can actually page through: everything with a URL of its
+ * own, plus the workspace pictures whose read already produced a `data:` URL.
+ * A workspace picture that failed to read renders as its link and is not a
+ * preview trigger, so leaving it out keeps the viewer's positions aligned with
+ * the placeholders a tap can come from.
+ */
+internal fun markdownGalleryEntries(
+    entries: List<MarkdownImageEntry>,
+    workspaceDataUrls: Map<String, String>,
+): List<MarkdownImageEntry> = entries.filter { entry ->
+    entry.workspacePath == null || workspaceDataUrls.containsKey(entry.id)
 }
 
 /** Where a tapped placeholder sits in its segment's gallery (-1 when it has none). */
@@ -279,18 +387,81 @@ internal class MarkdownImageGalleryState {
 /** The segment's gallery, for the inline images to open into; null outside a markdown segment. */
 internal val LocalMarkdownImageGallery = staticCompositionLocalOf<MarkdownImageGalleryState?> { null }
 
-// ── Inline content assembly ──────────────────────────────────────────────────
+// ── Intrinsic shape of a picture ─────────────────────────────────────────────
 
 /**
- * Placeholder box height as a fraction of the column width. AnnotatedString
- * placeholders cannot resize after layout, so one fixed aspect reserves space
- * and [ContentScale.Inside] letterboxes the bitmap inside it.
- *
- * web 同构/分歧: the web `<img>` settles at its natural size capped by
- * `max-w-full` with no height constraint; native reserves a fixed 3:4 box
- * (the transparent letterbox doubles as the web `my-3` spacing).
+ * Height ÷ width of the box a markdown image reserves when nothing says how
+ * tall the picture is: 3:4, the shape the inline renderer has always used.
+ * AnnotatedString placeholders cannot resize after layout, so this one number
+ * is the room a picture gets before its decode lands.
  */
-private const val INLINE_IMAGE_BOX_ASPECT = 3f / 4f
+internal const val INLINE_IMAGE_FALLBACK_ASPECT = 3f / 4f
+
+/** Widest box a picture may claim (6:1 panorama): past this it letterboxes. */
+internal const val INLINE_IMAGE_MIN_ASPECT = 1f / 6f
+
+/** Tallest box a picture may claim (3:1 scrollshot): past this it letterboxes. */
+internal const val INLINE_IMAGE_MAX_ASPECT = 3f
+
+/**
+ * The box aspect for [aspect] (a decoded picture's height ÷ width): the
+ * picture's own shape inside the transcript's sane bounds, else the 3:4
+ * default for an image nothing has decoded yet and for one that failed.
+ */
+internal fun markdownImageBoxAspect(aspect: Float?): Float {
+    if (aspect == null || !aspect.isFinite() || aspect <= 0f) return INLINE_IMAGE_FALLBACK_ASPECT
+    return aspect.coerceIn(INLINE_IMAGE_MIN_ASPECT, INLINE_IMAGE_MAX_ASPECT)
+}
+
+/**
+ * The intrinsic shapes this process has decoded, keyed by image model
+ * ([MarkdownInlineImageSpec.modelKey]).
+ *
+ * Read when a span's placeholders are built, written when a picture's decode
+ * settles: a picture coming back into view (scroll, re-entry, a re-streamed
+ * message) then reserves its real shape on the first frame instead of the 3:4
+ * default — which is what keeps a transcript from jumping as it fills. A box
+ * already laid out is not resized by a later record: the placeholder aspect is
+ * a snapshot taken at build time, so the only thing a decode can change is the
+ * *next* time that span is composed. Plain (not snapshot) state on purpose —
+ * the cache must not recompose anything by itself.
+ */
+internal class MarkdownImageAspects {
+    // Bounded: a long-lived process sees unbounded distinct pictures, and a
+    // shape it has forgotten only costs the 3:4 default it had before.
+    private val aspects = object : LinkedHashMap<String, Float>(64, 0.75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Float>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    /** The recorded aspect for [key], or null while nothing has decoded it. */
+    fun aspectFor(key: String): Float? = synchronized(aspects) { aspects[key] }
+
+    /** Record a decoded picture's pixel size; a degenerate size is ignored. */
+    fun record(key: String, width: Float, height: Float) {
+        if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
+        synchronized(aspects) { aspects[key] = height / width }
+    }
+
+    /** Record a decoded picture's intrinsic [size] (a Coil painter's, at rest). */
+    fun record(key: String, size: Size) = record(key, size.width, size.height)
+
+    private companion object {
+        /** Roughly the pictures a few long transcripts hold on screen. */
+        const val MAX_ENTRIES = 512
+    }
+}
+
+/**
+ * Process-wide on purpose: a LazyColumn cell that leaves the composition must
+ * not take what it learned about its pictures with it.
+ */
+internal val DefaultMarkdownImageAspects = MarkdownImageAspects()
+
+/** The aspect cache the current markdown segment reads (tests substitute their own). */
+internal val LocalMarkdownImageAspects = staticCompositionLocalOf { DefaultMarkdownImageAspects }
+
+// ── Inline content assembly ──────────────────────────────────────────────────
 
 /** Width used when the incoming constraints are unbounded (intrinsic measurement). */
 private val INLINE_IMAGE_UNBOUNDED_WIDTH = 320.dp
@@ -301,11 +472,17 @@ internal fun markdownImageInlineContent(
     maxWidth: Dp,
     density: Density,
     media: ChatMedia,
+    aspects: MarkdownImageAspects? = null,
 ): Map<String, InlineTextContent> {
     val width = if (maxWidth.isFinite) maxWidth else INLINE_IMAGE_UNBOUNDED_WIDTH
     val widthSp = with(density) { width.toSp() }
-    val heightSp = with(density) { (width * INLINE_IMAGE_BOX_ASPECT).toSp() }
     return specs.associate { spec ->
+        // A picture this process already decoded keeps its own shape (web: the
+        // `<img>`'s natural size); every other one — not decoded yet, or failed —
+        // keeps the 3:4 default. Read here, once, so the box never moves under
+        // the reader while the message is on screen.
+        val aspect = markdownImageBoxAspect(aspects?.aspectFor(spec.modelKey))
+        val heightSp = with(density) { (width * aspect).toSp() }
         spec.id to InlineTextContent(
             placeholder = Placeholder(
                 width = widthSp,
@@ -329,6 +506,13 @@ internal fun markdownImageInlineContent(
  * `ImagePreview`'s button): tapping it opens the segment's gallery at this
  * picture, with ←/→ paging through the rest.
  *
+ * A workspace src ([MarkdownInlineImageSpec.workspacePath]) has no URL to
+ * retry: it is read from the session's own files once
+ * ([markdownWorkspaceImageDataUrl]) and, when that read fails or 404s, the
+ * placeholder becomes the image's link — the web `markdownImageFallback`
+ * (`markdown-image.tsx:36-51`) that says the picture is unavailable and still
+ * takes the reader to its source.
+ *
  * web 同构/分歧: the web's markdown `<img>` is bare (no loading/failure UI —
  * broken images just vanish); native surfaces both states because Coil's
  * async pipeline would otherwise render an empty hole.
@@ -339,22 +523,121 @@ internal fun InlineMarkdownImage(
     media: ChatMedia,
     modifier: Modifier = Modifier,
 ) {
+    val aspects = LocalMarkdownImageAspects.current
+    val workspacePath = spec.workspacePath
+    val reader = media.readWorkspaceImageContent
+    if (workspacePath != null) {
+        val state by produceState<WorkspaceImageState>(
+            initialValue = WorkspaceImageState.Loading,
+            workspacePath,
+            reader,
+        ) {
+            val read = reader
+            value = when {
+                read == null -> WorkspaceImageState.Failed
+                else -> markdownWorkspaceImageDataUrl(workspacePath, read)
+                    ?.let { WorkspaceImageState.Ready(it) }
+                    ?: WorkspaceImageState.Failed
+            }
+        }
+        when (val settled = state) {
+            is WorkspaceImageState.Ready -> MarkdownImageBox(
+                spec = spec,
+                // The bytes are already here: no loader, no network, no hub token.
+                model = settled.dataUrl,
+                loader = LocalContext.current.imageLoader,
+                aspects = aspects,
+                modifier = modifier,
+            )
+            WorkspaceImageState.Failed -> WorkspaceImageLinkFallback(spec = spec, modifier = modifier)
+            WorkspaceImageState.Loading -> WorkspaceImageBoxPlaceholder(modifier = modifier)
+        }
+        return
+    }
     // Authed (hub-relative) srcs must go through the JWT loader; absolute URLs
     // use the process-default loader so the hub token is never attached to a
     // third-party host (the web sends no headers either).
     val loader = (if (spec.authed) media.imageLoader else null) ?: LocalContext.current.imageLoader
+    MarkdownImageBox(spec = spec, model = spec.url, loader = loader, aspects = aspects, modifier = modifier)
+}
+
+/** What a workspace src's one read settled on. */
+private sealed interface WorkspaceImageState {
+    data object Loading : WorkspaceImageState
+    data class Ready(val dataUrl: String) : WorkspaceImageState
+    data object Failed : WorkspaceImageState
+}
+
+/** The tonal box a picture occupies before anything of it has arrived. */
+@Composable
+private fun WorkspaceImageBoxPlaceholder(modifier: Modifier) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.hapi.codeBackground),
+    )
+}
+
+/**
+ * The picture could not be read: the placeholder turns into its own link, so
+ * the reader still reaches the file the markdown pointed at (web
+ * `markdownHrefPolicy` classification decides whether it is worth a tap).
+ */
+@Composable
+private fun WorkspaceImageLinkFallback(spec: MarkdownInlineImageSpec, modifier: Modifier) {
+    val handler = LocalMarkdownLinkHandler.current
+    val colors = MaterialTheme.hapi
+    val label = spec.alt.ifBlank { markdownImageFileName(url = spec.url, alt = spec.alt) }
+    val decision = HrefPolicy.classify(spec.url)
+    val clickable = decision is HrefDecision.Allowed || decision is HrefDecision.ConfirmFirst
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.codeBackground)
+            .then(if (clickable) Modifier.clickable { handler.onUrl(spec.url, decision) } else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (clickable) colors.link else colors.hint,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/**
+ * The picture itself: Coil through [loader], a retry label when the load
+ * fails, and — on the first frame that has the bitmap — the record of its
+ * intrinsic shape in [aspects], so the next time this span is built its
+ * placeholder is the picture's own shape.
+ */
+@Composable
+private fun MarkdownImageBox(
+    spec: MarkdownInlineImageSpec,
+    model: Any,
+    loader: coil.ImageLoader,
+    aspects: MarkdownImageAspects?,
+    modifier: Modifier,
+) {
     val colors = MaterialTheme.hapi
     val gallery = LocalMarkdownImageGallery.current
     val openLabel = stringResource(R.string.chat_markdown_image_open)
     var attempt by remember(spec.id) { mutableStateOf(0) }
     key(attempt) {
         SubcomposeAsyncImage(
-            model = spec.url,
+            model = model,
             imageLoader = loader,
             contentDescription = spec.alt.ifBlank { null },
             contentScale = ContentScale.Inside,
             modifier = modifier,
         ) {
+            val loaded = painter.state as? AsyncImagePainter.State.Success
+            LaunchedEffect(spec.modelKey, loaded) {
+                if (loaded != null) aspects?.record(spec.modelKey, loaded.painter.intrinsicSize)
+            }
             when (painter.state) {
                 is AsyncImagePainter.State.Error -> Box(
                     modifier = Modifier
@@ -395,18 +678,23 @@ internal fun InlineMarkdownImage(
 
 /**
  * The segment's gallery as the viewer wants it: every entry with the loader its
- * src needs (authed → the hub's credential loader, absolute → the process default),
- * in document order. Not composable, so the caller can keep it behind a
- * `remember` keyed on the entries.
+ * src needs (authed → the hub's credential loader, absolute → the process default,
+ * workspace → the `data:` URL its read already produced), in document order.
+ * Not composable, so the caller can keep it behind a `remember` keyed on the
+ * entries.
  */
 internal fun markdownGalleryImages(
     entries: List<MarkdownImageEntry>,
     media: ChatMedia,
     fallbackLoader: coil.ImageLoader?,
-): List<ZoomableImage> = entries.map { entry ->
+    workspaceDataUrls: Map<String, String> = emptyMap(),
+): List<ZoomableImage> = entries.mapNotNull { entry ->
+    val workspaceModel = entry.workspacePath?.let { workspaceDataUrls[entry.id] }
+    val model = workspaceModel ?: entry.url
+    if (entry.workspacePath != null && workspaceModel == null) return@mapNotNull null
     ZoomableImage(
         content = ZoomableImageContent.Loaded(
-            model = entry.url,
+            model = model,
             imageLoader = if (entry.authed) media.imageLoader ?: fallbackLoader else null,
         ),
         fileName = entry.fileName,

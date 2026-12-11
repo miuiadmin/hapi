@@ -128,15 +128,15 @@ The file is named `<title>-<id prefix>-<date>.json` or `.md`.
 
 | Action | Web / PWA | iOS | Android |
 |--------|-----------|-----|---------|
-| Fork latest turn | Yes | Yes (chat menu → **Fork Conversation**) | — |
-| Fork at a message / rewind | Yes | Yes (chat menu → **Rewind or Fork…**) | — |
-| Fork from session list, fork archived Codex | Yes | — | — |
-| Branch with options | Yes | — | — |
-| Export | JSON and Markdown | JSON only, saved through Files | — |
+| Fork latest turn | Yes | Yes (chat menu → **Fork Conversation**) | Yes (the actions under the latest message) |
+| Fork at a message / rewind | Yes | Yes (chat menu → **Rewind or Fork…**) | Yes (the actions under a message, with the same preview) |
+| Fork from session list, fork archived Codex | Yes | — | Yes (**Fork session** in the session row's menu) |
+| Branch with options | Yes | — | Yes (chat menu → **Branch conversation**) |
+| Export | JSON and Markdown | JSON only, saved through Files | JSON or Markdown, saved to a file or shared from the app |
 
 On iOS, **Rewind or Fork…** opens a sheet of the loaded user messages that have a native history point. Each row offers **Fork from Here** or **Rewind to Here**, gated like the web app:
 
 - **Fork:** the turn must be idle, except on Codex.
 - **Rewind:** always needs an idle turn.
 
-iOS fork and rewind work only on active sessions. Large or oversized exports show the same warning or limit as on the web. The Android app doesn't offer these actions yet. Use the web app or PWA instead.
+iOS fork and rewind work only on active sessions. Large or oversized exports show the same warning or limit as on the web. Android gates the same way the web does — fork needs an idle turn except on Codex, rewind always needs one — and its export dialog offers JSON or Markdown, saved to a file or shared from it.

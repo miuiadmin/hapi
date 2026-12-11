@@ -10,7 +10,7 @@ history. The apps connect directly to that hub and share the same conversations
 as the [Web/PWA](./pwa.md).
 
 The native apps are paid downloads. The [Web/PWA](./pwa.md) is free, works in
-any phone browser and includes features the apps do not have yet; see
+any phone browser and still covers some features on iOS; see
 [Features available through the web](#features-available-through-the-web).
 
 ## Install
@@ -106,7 +106,7 @@ directory browsing and session creation.
 | Scratchlist | On iOS, tap the tray beside the composer attachment button to enter **Save draft** mode; Android uses the chat menu. Text and attachments sync within the session. |
 | Dictation | Record audio, transcribe through a configured hub provider, then edit the inserted text before sending. |
 | Usage and storage | Available only to the hub owner (`default` namespace). |
-| Display | English/Simplified Chinese/Russian, theme preferences, system text scaling and machine filtering on the session list. |
+| Display | English/Simplified Chinese/Russian/Japanese, theme preferences, system text scaling and machine filtering on the session list. |
 
 ### Share to an Android session
 
@@ -132,10 +132,10 @@ Web sidebar adds directory grouping, client-side search ranking and a sort and
 filter menu. Both native apps mirror that menu: sort by last message or date
 created, **Active first** (on by default; manual pins still come first), show
 all, active or archived sessions, and an unread-only lens, alongside machine
-filtering and relevance-ranked text search. Android adds a date range; iOS adds
-**Mark All as Read**. Rows in all three clients use the same presence badges
-and show a running [attached job](./session-jobs.md). Android and iOS README
-files describe their platform-specific filter presentation and session-row
+filtering and relevance-ranked text search. Android adds a date range, and both
+apps offer **Mark All as Read**. Rows in all three clients use the same presence
+badges and show a running [attached job](./session-jobs.md). Android and iOS
+README files describe their platform-specific filter presentation and session-row
 differences.
 
 Selecting an attachment starts its upload after preparation, before you send
@@ -163,19 +163,26 @@ send it automatically. See [Voice input and assistant](./voice-assistant.md).
 
 ### Features available through the web
 
-Use the web app for the remote terminal, Work Graph, realtime dictation and
-voice assistant, Markdown export, and the skills picker. These have no native
-UI. On iOS, the chat's … menu forks the current conversation, rewinds or forks
-at a user message with a native history point, and exports the session as
-JSON; Android has no fork, rewind or export UI. Session history actions also
-depend on the agent's capabilities.
+On iOS, the remote terminal, realtime dictation, the voice assistant, the `$`
+skills picker and Markdown export are the web app's alone. Android has all of
+them natively: its terminal is a page of the chat, **Settings → Voice** holds
+the voice setup, the composer's `$` menu inserts a skill, and **Export
+conversation** offers JSON or Markdown. Work Graph has no client UI on any
+platform: the hub keeps that ledger and serves it over `/api/work-graph`.
+On iOS, the chat's … menu forks the current conversation, rewinds or forks at
+a user message with a native history point, and exports the session as JSON.
+Android offers the same fork and rewind from the actions under a message, plus
+**Fork session** in the session list, which also covers an archived Codex
+session. Session history actions also depend on the agent's capabilities.
 Both apps display existing scheduled messages and can schedule new ones: the
 composer's clock schedules a text-only send up to 7 days ahead (relative
-presets or a specific time). Repeat and queue tasks are web-only for now: the
-apps cannot create them, and the prompts a task sends arrive like any other
-user message.
-Android's full-text file export is a reader action,
-separate from exporting an entire session.
+presets or a specific time). Android's clock panel also creates repeat and
+queue tasks, lists them in its pending panel with pause, run now, edit and
+delete, and keeps their history; its session rows mark a task and its
+conversation marks the prompts a task sent. On iOS those tasks stay web-only:
+the prompts a task sends arrive like any other user message.
+Android's full-text file export is a reader action, separate from exporting an
+entire session.
 
 ## Multiple hubs and sign-out
 

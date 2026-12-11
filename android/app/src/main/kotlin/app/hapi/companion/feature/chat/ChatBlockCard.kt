@@ -30,11 +30,12 @@ import java.io.File
 /**
  * Hub-scoped media plumbing for chat blocks: the authed Coil loader, the
  * generated-image URL builder, the hub-relative media resolver used by
- * markdown inline images, and the raw byte fetcher used by non-image
- * generated media (video/audio/file download to the media cache) — all from
- * `HubGraph`. Null loader/fetcher (previews, tests) degrade: images to a
- * filename placeholder, inline images to a link fallback, gated media to the
- * unavailable error line.
+ * markdown inline images, the session-workspace image reader those images fall
+ * back to (a relative `![](shots/x.png)` is a file in the session's workspace,
+ * not a hub URL), and the raw byte fetcher used by non-image generated media
+ * (video/audio/file download to the media cache) — all from `HubGraph`. Null
+ * loader/fetcher (previews, tests) degrade: images to a filename placeholder,
+ * inline images to a link fallback, gated media to the unavailable error line.
  */
 data class ChatMedia(
     val imageLoader: ImageLoader?,
@@ -45,6 +46,16 @@ data class ChatMedia(
      */
     val hubMediaUrl: (path: String) -> String? = { null },
     val fetchGeneratedMedia: (suspend (url: String, imageId: String, fileName: String) -> File)? = null,
+    /**
+     * Reads one session-workspace file through the authed files route
+     * (`gateway.readFile`) and answers the base64 of its bytes — the payload a
+     * markdown relative image is painted from (`data:<mime>;base64,…`), as the
+     * web's `ChatMarkdownImage` does. Null (or the default) ⇒ relative srcs
+     * cannot be read in place and keep the hub-URL / link degradation; a null
+     * result from a wired reader means the hub has no such file (404 is the
+     * ordinary answer) and the image degrades to its link.
+     */
+    val readWorkspaceImageContent: (suspend (path: String) -> String?)? = null,
 )
 
 val LocalChatMedia = staticCompositionLocalOf {

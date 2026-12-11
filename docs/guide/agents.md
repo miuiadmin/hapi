@@ -94,9 +94,11 @@ HAPI supports two image delivery methods: Markdown images embedded in conversati
 |--------|---------------------------------|-------------------------|
 | Web/PWA | Loaded through the authenticated session file API | Loaded directly by the browser |
 | Native iOS | Placeholder rows or alternative text; no image loading | Placeholder rows or alternative text, with links where applicable; no inline image loading |
-| Native Android | Alternative text or links; no image loading | Alternative text or links; no inline image loading |
+| Native Android | Loaded inline through the hub's authenticated session file API, and openable in the image viewer | Loaded inline directly by the app, and openable in the image viewer |
 
 The native clients can display images delivered through `display_image`. Those generated-image messages use a separate rendering path from Markdown images.
+
+On Android, a Markdown image it cannot render — a denied scheme, a `data:` URL, or a load that failed — falls back to the link or the alternative text instead of leaving a broken image.
 
 #### Local Markdown images in Web/PWA
 

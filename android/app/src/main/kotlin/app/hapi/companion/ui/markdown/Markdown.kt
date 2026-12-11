@@ -216,14 +216,36 @@ fun Markdown(text: String, modifier: Modifier = Modifier) {
                 document = it.document,
                 hubMediaUrl = media.hubMediaUrl,
                 hasAuthedLoader = media.imageLoader != null,
+                hasWorkspaceReader = media.readWorkspaceImageContent != null,
             )
         }.orEmpty()
     }
-    val fallbackImageLoader = LocalContext.current.imageLoader
-    val galleryImages = remember(galleryEntries, media, fallbackImageLoader) {
-        markdownGalleryImages(galleryEntries, media, fallbackImageLoader)
+    // Workspace-src pictures of this segment, read once for the viewer when it
+    // opens: the placeholders already painted these bytes, and the viewer pages
+    // the same ones. Nothing is read while no viewer is up — a transcript with
+    // ten workspace pictures costs nothing until one of them is tapped — and a
+    // picture whose read fails here is not pageable (it renders as its link).
+    val workspaceImageData by produceState(
+        initialValue = emptyMap<String, String>(),
+        galleryEntries,
+        media.readWorkspaceImageContent,
+        gallery.openId,
+    ) {
+        val read = media.readWorkspaceImageContent ?: return@produceState
+        if (gallery.openId == null) return@produceState
+        value = galleryEntries
+            .mapNotNull { entry -> entry.workspacePath?.let { path -> entry.id to path } }
+            .mapNotNull { (id, path) -> markdownWorkspaceImageDataUrl(path, read)?.let { id to it } }
+            .toMap()
     }
-    val openImage = markdownImageIndex(galleryEntries, gallery.openId)
+    val visibleEntries = remember(galleryEntries, workspaceImageData) {
+        markdownGalleryEntries(galleryEntries, workspaceImageData)
+    }
+    val fallbackImageLoader = LocalContext.current.imageLoader
+    val galleryImages = remember(visibleEntries, media, fallbackImageLoader, workspaceImageData) {
+        markdownGalleryImages(visibleEntries, media, fallbackImageLoader, workspaceImageData)
+    }
+    val openImage = markdownImageIndex(visibleEntries, gallery.openId)
     if (openImage >= 0 && galleryImages.isNotEmpty()) {
         ZoomableImageViewerDialog(
             images = galleryImages,
@@ -838,10 +860,14 @@ private fun MarkdownInlineText(
         return
     }
     // Inline image placeholders adapt to the measured column width (web
-    // `max-w-full`); the subcompose only exists for image-bearing spans.
+    // `max-w-full`); the subcompose only exists for image-bearing spans. The
+    // shapes are read once, when the placeholders are built: a picture this
+    // process already decoded reserves its own aspect, everything else the 3:4
+    // default, and the boxes never move under the reader afterwards.
+    val imageAspects = LocalMarkdownImageAspects.current
     BoxWithConstraints {
         val imageContent = remember(ctx.images, maxWidth, density, media) {
-            markdownImageInlineContent(ctx.images, maxWidth, density, media)
+            markdownImageInlineContent(ctx.images, maxWidth, density, media, imageAspects)
         }
         Text(
             text = shown,
@@ -1140,6 +1166,11 @@ private fun AnnotatedString.Builder.appendClassifiedLink(
  * loadable ([markdownInlineImageSpec]); otherwise the classified-link fallback
  * below. Placeholder ids are unique per span (document order ordinal) and
  * stable across recompositions (same parse + media → same ids).
+ *
+ * With the chat's workspace reader wired, a relative src naming a workspace
+ * image becomes a workspace spec: the placeholder reads that file itself, so a
+ * markdown `![](shots/bug.png)` renders even though the hub has no route for
+ * the bare path (web `ChatMarkdownImage`).
  */
 private fun AnnotatedString.Builder.appendImage(node: Image, ctx: InlineContext) {
     val ordinal = ctx.ordinalOf(node)
@@ -1149,6 +1180,7 @@ private fun AnnotatedString.Builder.appendImage(node: Image, ctx: InlineContext)
         ordinal = ordinal,
         hubMediaUrl = ctx.media.hubMediaUrl,
         hasAuthedLoader = ctx.media.imageLoader != null,
+        hasWorkspaceReader = ctx.media.readWorkspaceImageContent != null,
     )
     if (spec == null) {
         appendImageFallback(node, ctx)

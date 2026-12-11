@@ -1035,6 +1035,9 @@
     <string name="chat_notice_camera_permission">Для фото нужен доступ к камере</string>
     <string name="chat_notice_attachment_too_large">%1$s превышает лимит загрузки 50 МБ</string>
     <string name="chat_notice_attachment_unreadable">Не удалось прочитать %1$s</string>
+    <string name="chat_notice_attachment_schedule_pending">Пока отправка запланирована, вложения не добавляются — сначала отмените план</string>
+    <string name="chat_notice_attachment_sending">Сообщение отправляется — вложения добавятся после</string>
+    <string name="chat_composer_drop_hint">Отпустите, чтобы прикрепить</string>
     <string name="chat_notice_cancel_failed">Не удалось отменить — сообщение на месте</string>
     <string name="chat_notice_edit_kept_draft">В поле ввода есть черновик, поэтому сообщение оставлено на месте.</string>
     <string name="chat_notice_steer_failed">Не удалось направить — сообщение остаётся в очереди</string>

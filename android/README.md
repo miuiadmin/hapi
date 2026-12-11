@@ -13,12 +13,16 @@ This README covers development builds.
 
 ## Current capabilities
 
-The app provides sessions/chat, approvals and questions, new sessions,
-attachments, files/Git, Scratchlist, standard dictation, usage/storage,
-settings and encrypted-relay or direct-FCM notifications. Model and permission
-controls follow agent/session capabilities; usage/storage require the owner
-namespace. See the [native app guide](../docs/guide/native-apps.md) for platform
-differences, pairing and features currently available through the web.
+The app provides sessions/chat (with the session's terminal, and fork, rewind,
+branch and JSON or Markdown export), approvals and questions, new sessions with
+the local history import, attachments, files/Git, Scratchlist, scheduled sends
+and repeat/queue tasks, dictation (standard upload or a realtime take) with the
+voice assistant, inline Markdown images, usage/storage, settings in English,
+Simplified Chinese, Russian and Japanese, and encrypted-relay or direct-FCM
+notifications. Model and permission controls follow agent/session capabilities;
+usage/storage require the owner namespace. See the
+[native app guide](../docs/guide/native-apps.md) for platform differences,
+pairing and what each platform leaves to the web.
 
 - **Session actions:** pin/archive plus Rename, Delete and explicit Reopen
   from the list/chat actions. Delete requires an inactive session. Resume or
@@ -26,7 +30,8 @@ differences, pairing and features currently available through the web.
   replace navigation with the returned ID.
 - **Composer:** optimistic send, queue/steer where supported, drafts and
   attachments uploaded on selection. Slash suggestions combine session
-  metadata and the slash-command RPC; the skills `$` picker has no UI.
+  metadata and the slash-command RPC; the `$` skills menu ranks the hub's
+  skills as the web does, seeded by the ones used last.
 - **Incoming shares:** Android Share → HAPI accepts single/multiple files,
   captions, text and links. Choose a session on the current or another paired
   hub; stopped sessions require explicit restore before upload. Content is
@@ -34,9 +39,11 @@ differences, pairing and features currently available through the web.
   staging survives pairing and process recreation until handoff, with a
   24-hour pending-content lifetime. Once imported, attachments follow the
   ordinary composer lifecycle (they are not persisted as attachment drafts).
-- **Dictation:** provider discovery on chat entry picks the first
-  `standard`-capable provider. The microphone stays hidden until one is
-  available. First use requests `RECORD_AUDIO`; `MediaRecorder` records
+- **Dictation:** provider discovery on chat entry resolves the stored provider
+  and mode against what the hub offers — the standard upload, or a realtime
+  take for a provider this build can drive (Deepgram, ElevenLabs). The
+  microphone stays hidden until one is available. First use requests
+  `RECORD_AUDIO`; `MediaRecorder` records
   m4a/AAC, multipart transcription inserts text into the draft without sending.
   `DictationController` is tested with recorder/API fakes. The composer's
   primary block is the web's `UnifiedButton` (`ComposerButtons.tsx`): the
@@ -371,8 +378,8 @@ live in resources; both files carry the **same key set** (lint
 **Language switching**
 
 `Settings → App language` offers Follow system (default) / English /
-简体中文. The choice persists in `LanguagePrefs` (DataStore) and applies
-immediately via `AppCompatDelegate.setApplicationLocales`:
+简体中文 / Русский / 日本語. The choice persists in `LanguagePrefs` (DataStore)
+and applies immediately via `AppCompatDelegate.setApplicationLocales`:
 
 - `MainActivity` extends `AppCompatActivity` (theme parent
   `Theme.AppCompat.DayNight.NoActionBar`) so per-app locales work back to
