@@ -88,7 +88,11 @@ data class SpaDestination(
                 pendingRequestId?.let { add("$PENDING_REQUEST_ID_PARAM=${encodeQueryValue(it)}") }
                 if (sidebarHidden) add("$SIDEBAR_PARAM=$SIDEBAR_HIDDEN")
             }
-            return if (params.isEmpty()) route else "$route?${params.joinToString("&")}"
+            if (params.isEmpty()) return route
+            // A route that already carries a query (`file`'s `path`/`staged`/…)
+            // takes the fold as one more parameter, never as a second `?`.
+            val separator = if ('?' in route) "&" else "?"
+            return "$route$separator${params.joinToString("&")}"
         }
 }
 

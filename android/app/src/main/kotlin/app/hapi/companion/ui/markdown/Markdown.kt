@@ -28,6 +28,7 @@ import app.hapi.companion.R
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -40,6 +41,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.Placeable
@@ -64,10 +68,13 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import app.hapi.companion.feature.chat.ChatMedia
 import app.hapi.companion.ui.components.ZoomableImageViewerDialog
 import app.hapi.companion.feature.chat.LocalChatMedia
@@ -128,6 +135,7 @@ import androidx.compose.ui.layout.positionInRoot
 import app.hapi.companion.feature.chat.blocks.LocalSearchMatch
 import app.hapi.companion.feature.chat.blocks.LocalSearchWordAnchor
 import app.hapi.companion.feature.chat.blocks.highlightSearchMatches
+import app.hapi.companion.feature.chat.blocks.withRainbowWords
 import app.hapi.companion.ui.theme.hapiTokens
 
 // ── Link handling ────────────────────────────────────────────────────────────
@@ -178,17 +186,27 @@ val LocalMarkdownLinkHandler = staticCompositionLocalOf<MarkdownLinkHandler> { N
  * Renders chat markdown with the shared HAPI pipeline: source transforms and
  * parser configuration come from `:core:protocol` ([MarkdownTransforms.parse]:
  * table repair, GFM tables/strikethrough/autolink, indented code disabled,
- * `$$`/`\[...\]`/`\(...\)` math extraction), then this walker maps the AST to
- * Compose. Display math renders through the offline KaTeX WebView
- * ([KaTeXMathBlock]); inline math is a declared v1 degradation (monospace TeX
- * via the code-span style) because an AnnotatedString cannot host a WebView
- * inline. `mermaid` fences render through the offline mermaid WebView
- * ([MermaidDiagramView], web-parity dispatch); other unknown fences degrade to
- * plain [CodeBlock]s; html blocks fall back to monospace text.
+ * `$…$`/`$$`/`\[...\]`/`\(...\)` math extraction), then this walker maps the AST
+ * to Compose. Display math renders through the offline KaTeX WebView
+ * ([KaTeXMathBlock]); inline math takes a reserved box in the run and is drawn
+ * into it from a KaTeX capture ([InlineMath], P6z), falling back to the raw TeX
+ * when the renderer produces no ink. `mermaid` fences render through the offline
+ * mermaid WebView ([MermaidDiagramView], web-parity dispatch); other unknown
+ * fences degrade to plain [CodeBlock]s; html blocks fall back to monospace text.
+ *
+ * [preserveSoftBreaks] is web `remarkBreaks` (P6z): a single newline inside a
+ * paragraph is a line break instead of a space. The user's own prompts render
+ * that way (`user-bubble.tsx` passes `preserveSingleLineBreaks`); agent prose
+ * keeps the collapsing default.
  */
 @Composable
-fun Markdown(text: String, modifier: Modifier = Modifier) {
-    val cache = LocalMarkdownRenderCache.current
+fun Markdown(text: String, modifier: Modifier = Modifier, preserveSoftBreaks: Boolean = false) {
+    // The prompt surface ([preserveSoftBreaks]) parses inline even where a cache
+    // is provided: the cache resolves on a background dispatcher and paints the
+    // previous revision until it lands, which for a prompt would flash its own
+    // `**` markers in the bubble for a frame. Agent prose is the streaming text
+    // and keeps the cache.
+    val cache = LocalMarkdownRenderCache.current.takeUnless { preserveSoftBreaks }
     val parsed = if (cache == null) {
         remember(text) { prepareDocument(text) }
     } else {
@@ -261,8 +279,11 @@ fun Markdown(text: String, modifier: Modifier = Modifier) {
         // list's, a quote's or a table's: what remains is room under the text.
         val trailing = parsed?.document?.lastChild?.let { blockMargins(it, last = true).bottom } ?: 0.dp
         Column(modifier = modifier.padding(bottom = trailing)) {
-            if (parsed != null) MarkdownBlockChildren(parsed.document, parsed, inListItem = false)
-            else Text(text)
+            if (parsed != null) {
+                MarkdownBlockChildren(parsed.document, parsed, inListItem = false, preserveSoftBreaks = preserveSoftBreaks)
+            } else {
+                Text(text)
+            }
         }
     }
 }
@@ -341,7 +362,12 @@ internal fun imageOrdinals(document: Node): Map<Node, Int> {
  * margins of its own.
  */
 @Composable
-private fun MarkdownBlockChildren(parent: Node, parsed: ParsedMarkdown, inListItem: Boolean) {
+private fun MarkdownBlockChildren(
+    parent: Node,
+    parsed: ParsedMarkdown,
+    inListItem: Boolean,
+    preserveSoftBreaks: Boolean = false,
+) {
     // "Loose" items — more than one paragraph — wrap each in a `<p>` on the web too.
     val looseItem = inListItem && parent.children().count { it is Paragraph } > 1
     val children = parent.children().toList()
@@ -364,7 +390,9 @@ private fun MarkdownBlockChildren(parent: Node, parsed: ParsedMarkdown, inListIt
             }
         }
         key(node) {
-            Box(Modifier.padding(top = gap)) { MarkdownBlock(node, parsed, inListItem) }
+            Box(Modifier.padding(top = gap)) {
+                MarkdownBlock(node, parsed, inListItem, preserveSoftBreaks)
+            }
         }
     }
 }
@@ -392,9 +420,14 @@ private fun blockMargins(node: Node, inLooseItem: Boolean = false, first: Boolea
 }
 
 @Composable
-private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolean) {
+private fun MarkdownBlock(
+    node: Node,
+    parsed: ParsedMarkdown,
+    inListItem: Boolean,
+    preserveSoftBreaks: Boolean = false,
+) {
     when (node) {
-        is Paragraph -> MarkdownInlineText(node, parsed)
+        is Paragraph -> MarkdownInlineText(node, parsed, preserveSoftBreaks = preserveSoftBreaks)
         // Web `markdown-text.tsx` renders h1–h6 as real `<h1>`–`<h6>` elements,
         // so a reader is told a section starts here. Only the role is added:
         // the type stays the one `headingStyle` already picked, and the block
@@ -404,10 +437,11 @@ private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolea
             parsed,
             style = headingStyle(node.level),
             modifier = Modifier.semantics { heading() },
+            preserveSoftBreaks = preserveSoftBreaks,
         )
-        is BlockQuote -> MarkdownBlockQuote(node, parsed)
-        is BulletList -> MarkdownList(node, ordered = false, parsed = parsed)
-        is OrderedList -> MarkdownList(node, ordered = true, parsed = parsed)
+        is BlockQuote -> MarkdownBlockQuote(node, parsed, preserveSoftBreaks)
+        is BulletList -> MarkdownList(node, ordered = false, parsed = parsed, preserveSoftBreaks = preserveSoftBreaks)
+        is OrderedList -> MarkdownList(node, ordered = true, parsed = parsed, preserveSoftBreaks = preserveSoftBreaks)
         is FencedCodeBlock -> {
             val code = node.literal.orEmpty().trimEnd('\n')
             val language = node.info?.trim()?.takeWhile { !it.isWhitespace() }?.ifEmpty { null }
@@ -435,11 +469,13 @@ private fun MarkdownBlock(node: Node, parsed: ParsedMarkdown, inListItem: Boolea
             codeEndPadding = 16.dp,
             fallbackLabel = stringResource(R.string.code_plain_fallback),
         )
-        is TableBlock -> MarkdownTable(node, parsed)
+        is TableBlock -> MarkdownTable(node, parsed, preserveSoftBreaks)
         is ThematicBreak -> HorizontalDivider(color = MaterialTheme.hapi.divider)
         is HtmlBlock -> HtmlBlockFallback(node.literal.orEmpty())
         is MathBlockNode -> KaTeXMathBlock(latex = node.latex)
-        else -> if (node.firstChild != null) MarkdownBlockChildren(node, parsed, inListItem)
+        else -> if (node.firstChild != null) {
+            MarkdownBlockChildren(node, parsed, inListItem, preserveSoftBreaks)
+        }
     }
 }
 
@@ -466,7 +502,7 @@ private fun headingStyle(level: Int): TextStyle {
 }
 
 @Composable
-private fun MarkdownBlockQuote(node: BlockQuote, parsed: ParsedMarkdown) {
+private fun MarkdownBlockQuote(node: BlockQuote, parsed: ParsedMarkdown, preserveSoftBreaks: Boolean = false) {
     val colors = MaterialTheme.hapi
     Row(
         modifier = Modifier
@@ -483,14 +519,19 @@ private fun MarkdownBlockQuote(node: BlockQuote, parsed: ParsedMarkdown) {
         )
         CompositionLocalProvider(LocalContentColor provides colors.blockquoteForeground) {
             Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
-                MarkdownBlockChildren(node, parsed, inListItem = false)
+                MarkdownBlockChildren(node, parsed, inListItem = false, preserveSoftBreaks = preserveSoftBreaks)
             }
         }
     }
 }
 
 @Composable
-private fun MarkdownList(list: Node, ordered: Boolean, parsed: ParsedMarkdown) {
+private fun MarkdownList(
+    list: Node,
+    ordered: Boolean,
+    parsed: ParsedMarkdown,
+    preserveSoftBreaks: Boolean = false,
+) {
     // web: `[&>li]:mt-1.5` — 6px between two items, none above the first.
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         var index = (list as? OrderedList)?.markerStartNumber ?: 1
@@ -503,7 +544,7 @@ private fun MarkdownList(list: Node, ordered: Boolean, parsed: ParsedMarkdown) {
                     ordered -> "$index."
                     else -> null // bullet rows draw a disc
                 }
-                MarkdownListItem(item, marker, parsed, task = task)
+                MarkdownListItem(item, marker, parsed, task = task, preserveSoftBreaks = preserveSoftBreaks)
                 index += 1
             }
             item = item.next
@@ -512,7 +553,13 @@ private fun MarkdownList(list: Node, ordered: Boolean, parsed: ParsedMarkdown) {
 }
 
 @Composable
-private fun MarkdownListItem(item: ListItem, marker: String?, parsed: ParsedMarkdown, task: Boolean? = null) {
+private fun MarkdownListItem(
+    item: ListItem,
+    marker: String?,
+    parsed: ParsedMarkdown,
+    task: Boolean? = null,
+    preserveSoftBreaks: Boolean = false,
+) {
     Row {
         // web: `pl-6` puts the text 24px in; the outside marker (hint
         // colored) ends 12px short of it. Both kinds of marker keep the
@@ -576,7 +623,7 @@ private fun MarkdownListItem(item: ListItem, marker: String?, parsed: ParsedMark
             )
         }
         Column {
-            MarkdownBlockChildren(item, parsed, inListItem = true)
+            MarkdownBlockChildren(item, parsed, inListItem = true, preserveSoftBreaks = preserveSoftBreaks)
         }
     }
 }
@@ -617,7 +664,7 @@ private fun HtmlBlockFallback(literal: String) {
 private class TableRowModel(val isHeader: Boolean, val cells: List<TableCell>)
 
 @Composable
-private fun MarkdownTable(table: TableBlock, parsed: ParsedMarkdown) {
+private fun MarkdownTable(table: TableBlock, parsed: ParsedMarkdown, preserveSoftBreaks: Boolean = false) {
     val colors = MaterialTheme.hapi
     val rows = remember(table) { collectTableRows(table) }
     if (rows.isEmpty()) return
@@ -634,7 +681,7 @@ private fun MarkdownTable(table: TableBlock, parsed: ParsedMarkdown) {
                 .background(colors.tableBackground)
                 .horizontalScroll(rememberScrollState()),
         ) {
-            TableGrid(rows, columnCount, colors, parsed, fillWidth = fillWidth)
+            TableGrid(rows, columnCount, colors, parsed, fillWidth = fillWidth, preserveSoftBreaks = preserveSoftBreaks)
         }
     }
 }
@@ -674,6 +721,7 @@ private fun TableGrid(
     colors: HapiExtendedColors,
     parsed: ParsedMarkdown,
     fillWidth: Dp,
+    preserveSoftBreaks: Boolean = false,
 ) {
     // web cells: `px-3 py-2 text-sm` (the header row semibold).
     val cellStyle = LocalTextStyle.current.copy(fontSize = 14.sp, lineHeight = 20.sp)
@@ -706,6 +754,7 @@ private fun TableGrid(
                                 TableCell.Alignment.RIGHT -> TextAlign.End
                                 else -> TextAlign.Start
                             },
+                            preserveSoftBreaks = preserveSoftBreaks,
                         )
                     }
                 }
@@ -781,6 +830,12 @@ private fun TableGrid(
  * (`.aui-md-code`): 0.38em of padding on either side of the text — two
  * placeholders wide exactly that — and, once the lines are laid out, a
  * rounded fill drawn behind the run, per line.
+ *
+ * Inline math takes a placeholder too ([InlineMath]), sized by the box the
+ * formula reserved; the captured picture is drawn into that box once the lines
+ * are laid out, at the surrounding text's baseline. A formula whose renderer
+ * produced no ink is never a placeholder at all: it is the raw TeX, in the
+ * code-span style, exactly as before P6z.
  */
 @Composable
 private fun MarkdownInlineText(
@@ -789,13 +844,32 @@ private fun MarkdownInlineText(
     style: TextStyle = LocalTextStyle.current,
     textAlign: TextAlign? = null,
     modifier: Modifier = Modifier,
+    preserveSoftBreaks: Boolean = false,
 ) {
     val handler = LocalMarkdownLinkHandler.current
     val colors = MaterialTheme.hapi
     val media = LocalChatMedia.current
     val resolvedStyle = if (textAlign != null) style.copy(textAlign = textAlign) else style
-    val (annotated, ctx) = remember(parent, colors, handler, media) {
-        val context = InlineContext(colors, handler, media, parsed.imageOrdinals)
+    val density = LocalDensity.current
+    val fontSize = resolvedStyle.fontSize
+    val emPx = with(density) { if (fontSize.isSp) fontSize.toPx() else 15.dp.toPx() }
+    // The formula's own size and color are part of its picture's identity
+    // (`InlineMathRequest.key`): a theme flip or a font-scale change renders
+    // the formula again instead of reusing a picture drawn for another one.
+    val contentColor = LocalContentColor.current.toArgb()
+    val fontPx = emPx.roundToInt().coerceAtLeast(8)
+    var failedMath by remember(parent) { mutableStateOf(emptySet<String>()) }
+    val (annotated, ctx) = remember(parent, colors, handler, media, preserveSoftBreaks, contentColor, fontPx, failedMath) {
+        val context = InlineContext(
+            colors = colors,
+            handler = handler,
+            media = media,
+            imageOrdinals = parsed.imageOrdinals,
+            preserveSoftBreaks = preserveSoftBreaks,
+            textColorArgb = contentColor,
+            fontPx = fontPx,
+            failedMath = failedMath,
+        )
         buildAnnotatedString { appendInlineChildren(parent, context, insideLink = false) } to context
     }
     // A search jump's word (web `HappyThread`'s match highlight): painted onto
@@ -816,16 +890,44 @@ private fun MarkdownInlineText(
             )
         }
     }
-    val shown = highlighted?.text ?: annotated
+    val rainbow = LocalMarkdownRainbow.current
+    val shown = remember(highlighted, annotated, rainbow, ctx.codeRuns, ctx.linkRuns) {
+        val base = highlighted?.text ?: annotated
+        // Web `LazyRainbowText` (`processChildrenForRainbow`): the prompt's
+        // special words come out coloured letter by letter, and nothing the
+        // walker drew as a link or a code run is recoloured.
+        if (!rainbow) base else withRainbowWords(base, excluded = ctx.codeRuns + ctx.linkRuns)
+    }
+    // The inline formulas of this text: their pictures, and the ones that
+    // resolved to nothing. A failure turns its placeholder into raw TeX, which
+    // is why the string is rebuilt then (and only then).
+    val injectedRenderer = LocalInlineMathRenderer.current
+    val appContext = LocalContext.current.applicationContext
+    val renderer = injectedRenderer ?: remember(appContext) { KaTeXInlineMathRenderer(appContext) }
+    val mathRequests = remember(ctx, contentColor, fontPx) { ctx.math.map { it.request }.distinctBy { it.key } }
+    // A paragraph without a formula starts no coroutine: the common case (most
+    // text) must not pay for the feature.
+    val mathState by if (mathRequests.isEmpty()) {
+        remember { mutableStateOf(InlineMathState()) }
+    } else {
+        produceState(InlineMathState(), mathRequests, renderer) {
+            value = resolveInlineMath(mathRequests, renderer)
+        }
+    }
+    LaunchedEffect(mathState.failed, failedMath) {
+        if (mathState.failed.isNotEmpty() && mathState.failed != failedMath) failedMath = mathState.failed
+    }
+    val mathBitmaps = mathState.bitmaps
     val anchor = LocalSearchWordAnchor.current
     var textCoordinates by remember(annotated) { mutableStateOf<LayoutCoordinates?>(null) }
-    val density = LocalDensity.current
-    val fontSize = resolvedStyle.fontSize
     val codePads = remember(ctx, fontSize, density) { codePadContent(ctx, fontSize, density) }
+    val mathPads = remember(ctx.math, fontSize, density) { inlineMathContent(ctx.math, fontSize) }
+    var layoutResult by remember(annotated) { mutableStateOf<TextLayoutResult?>(null) }
     var codeBoxes by remember(annotated) { mutableStateOf(emptyList<CodeBox>()) }
+    var mathDraws by remember(annotated) { mutableStateOf(emptyList<MathDraw>()) }
     val boxes = codeBoxes
-    val emPx = with(density) { if (fontSize.isSp) fontSize.toPx() else 15.dp.toPx() }
-    val drawCodeBoxes = Modifier.drawBehind {
+    val draws = mathDraws
+    val drawBehindText = Modifier.drawBehind {
         boxes.forEach { box ->
             drawRoundRect(
                 color = colors.inlineCodeBackground,
@@ -834,8 +936,19 @@ private fun MarkdownInlineText(
                 cornerRadius = CornerRadius(CodeRadius.toPx()),
             )
         }
+        draws.forEach { draw ->
+            drawImage(
+                image = draw.image,
+                srcOffset = IntOffset.Zero,
+                srcSize = IntSize(draw.image.width, draw.image.height),
+                dstOffset = IntOffset(draw.left.roundToInt(), draw.top.roundToInt()),
+                dstSize = IntSize(draw.width.roundToInt().coerceAtLeast(1), draw.height.roundToInt().coerceAtLeast(1)),
+                filterQuality = FilterQuality.High,
+            )
+        }
     }
     val laidOut: (TextLayoutResult) -> Unit = { result ->
+        layoutResult = result
         codeBoxes = ctx.codeRuns.flatMap { run -> codeBoxes(result, run, emPx) }
         // Where the painted word sits, in root coordinates: what the transcript
         // scrolls into view (`LocalSearchWordAnchor`).
@@ -845,15 +958,48 @@ private fun MarkdownInlineText(
             anchor(coordinates.positionInRoot().y + result.getBoundingBox(first.first).top)
         }
     }
+    // The formulas' pictures are placed from the lines the text settled on, and
+    // again whenever a capture lands: a picture that arrives after the layout is
+    // drawn into the box the run already reserved, so nothing reflows and the
+    // words after the formula never move.
+    LaunchedEffect(layoutResult, mathBitmaps, ctx.math, emPx) {
+        val result = layoutResult ?: return@LaunchedEffect
+        mathDraws = ctx.math.mapNotNull { math ->
+            val image = mathBitmaps[math.request.key] ?: return@mapNotNull null
+            if (math.run.isEmpty()) return@mapNotNull null
+            val line = result.getLineForOffset(math.run.first)
+            val baseline = result.getLineBaseline(line)
+            val left = result.getBoundingBox(math.run.first).left
+            MathDraw(
+                image = image,
+                left = left,
+                top = baseline - math.box.ascentEm * emPx,
+                width = math.box.widthEm * emPx,
+                height = math.box.heightEm * emPx,
+            )
+        }
+    }
+    // The anchor needs both halves — where the lines are, and where the text
+    // sits on screen — and they arrive in that order (layout, then placement),
+    // so the report waits for the pair instead of hoping for a second layout.
+    LaunchedEffect(highlighted?.first, layoutResult, textCoordinates, anchor) {
+        val first = highlighted?.first ?: return@LaunchedEffect
+        val result = layoutResult ?: return@LaunchedEffect
+        val placed = textCoordinates ?: return@LaunchedEffect
+        if (anchor != null && placed.isAttached) {
+            anchor(placed.positionInRoot().y + result.getBoundingBox(first.first).top)
+        }
+    }
     // The caller's modifier carries what the block is (a heading), the drawn boxes its look.
     val textModifier = modifier
-        .then(drawCodeBoxes)
+        .then(drawBehindText)
         .then(if (anchor == null) Modifier else Modifier.onGloballyPositioned { textCoordinates = it })
+    val pads = if (mathPads.isEmpty()) codePads else codePads + mathPads
     if (ctx.images.isEmpty()) {
         Text(
             text = shown,
             style = resolvedStyle,
-            inlineContent = codePads,
+            inlineContent = pads,
             onTextLayout = laidOut,
             modifier = textModifier,
         )
@@ -872,10 +1018,48 @@ private fun MarkdownInlineText(
         Text(
             text = shown,
             style = resolvedStyle,
-            inlineContent = codePads + imageContent,
+            inlineContent = pads + imageContent,
             onTextLayout = laidOut,
             modifier = textModifier,
         )
+    }
+}
+
+/** Web `LazyRainbowText`'s special words, as a switch the markdown walker reads (P6z). */
+internal val LocalMarkdownRainbow = staticCompositionLocalOf { false }
+
+/** A formula's picture, and the box on the text it is drawn into. */
+private class MathDraw(
+    val image: ImageBitmap,
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+)
+
+/**
+ * The placeholder every inline formula takes: the size it reserved (in em of
+ * the surrounding text), sitting on the text's baseline. Nothing is composed
+ * inside it — the picture is drawn by the text itself, at the baseline the
+ * layout settled on ([MathDraw]).
+ */
+private fun inlineMathContent(
+    math: List<InlineMathPlaceholder>,
+    fontSize: TextUnit,
+): Map<String, InlineTextContent> {
+    if (math.isEmpty()) return emptyMap()
+    val em = if (fontSize.isSp) fontSize else 15.sp
+    return math.associate { formula ->
+        formula.id to InlineTextContent(
+            Placeholder(
+                width = em * formula.box.widthEm,
+                // The room the formula needs *above* the baseline, which is what
+                // the line must grow for. Its descenders ride in the descent the
+                // font's line height already leaves under every line.
+                height = em * formula.box.ascentEm,
+                placeholderVerticalAlign = PlaceholderVerticalAlign.AboveBaseline,
+            ),
+        ) { }
     }
 }
 
@@ -937,6 +1121,14 @@ private class InlineContext(
     val media: ChatMedia,
     /** Document-order ordinal per image node ([ParsedMarkdown.imageOrdinals]). */
     val imageOrdinals: Map<Node, Int> = emptyMap(),
+    /** Web `remarkBreaks`: a single newline is a line break, not a space (user prompts). */
+    val preserveSoftBreaks: Boolean = false,
+    /** The color inline formulas are drawn in (KaTeX `currentColor`). */
+    val textColorArgb: Int = 0,
+    /** The body size in physical pixels: the size a formula's picture is captured at. */
+    val fontPx: Int = 15,
+    /** Formulas whose picture could not be produced: they print their TeX instead. */
+    val failedMath: Set<String> = emptySet(),
 ) {
     /** Inline image specs in document order (ordinal = placeholder key suffix). */
     val images: MutableList<MarkdownInlineImageSpec> = mutableListOf()
@@ -967,7 +1159,41 @@ private class InlineContext(
 
     /** The runs drawn as code boxes: [start, end) in the built string, their two pads included. */
     val codeRuns = mutableListOf<IntRange>()
+
+    /** The runs that are links: never recoloured by the prompt's rainbow (web keeps them out of it too). */
+    val linkRuns = mutableListOf<IntRange>()
+
+    /** The inline formulas of this text, in document order. */
+    val math = mutableListOf<InlineMathPlaceholder>()
+
+    /**
+     * Record a formula's placeholder for [latex]; null when its picture is
+     * known to fail, in which case the caller prints the raw TeX instead.
+     */
+    fun placeholderFor(latex: String): InlineMathPlaceholder? {
+        val request = InlineMathRequest(latex = latex, textColorArgb = textColorArgb, fontPx = fontPx)
+        if (request.key in failedMath) return null
+        val placeholder = InlineMathPlaceholder(
+            id = "$MATH_PLACEHOLDER_PREFIX${math.size}",
+            box = InlineMathMetrics.exact(latex) ?: reserveInlineMathBox(latex),
+            request = request,
+        )
+        math += placeholder
+        return placeholder
+    }
 }
+
+/** One inline formula in a text run: its identity, the box it reserved, and the run it took. */
+internal class InlineMathPlaceholder(
+    val id: String,
+    val box: InlineMathBox,
+    val request: InlineMathRequest,
+) {
+    /** [start, end) of the placeholder in the built string; empty until appended. */
+    var run: IntRange = IntRange.EMPTY
+}
+
+private const val MATH_PLACEHOLDER_PREFIX = "hapi-md-math-"
 
 private fun AnnotatedString.Builder.appendInlineChildren(
     parent: Node,
@@ -987,9 +1213,9 @@ private fun AnnotatedString.Builder.appendInlineNode(node: Node, ctx: InlineCont
             val literal = node.literal.orEmpty()
             if (insideLink) append(literal) else appendTextWithFilePaths(literal, ctx)
         }
-        // Soft breaks collapse to spaces on the assistant surface (web parity;
-        // user prompts get a breaks-preserving variant later).
-        is SoftLineBreak -> append(' ')
+        // Web `remarkBreaks` (user prompts): a single newline is a line break;
+        // everywhere else it collapses to a space, as GFM reads it.
+        is SoftLineBreak -> append(if (ctx.preserveSoftBreaks) '\n' else ' ')
         is HardLineBreak -> append('\n')
         is Emphasis -> withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
             appendInlineChildren(node, ctx, insideLink)
@@ -1004,20 +1230,31 @@ private fun AnnotatedString.Builder.appendInlineNode(node: Node, ctx: InlineCont
         is Link -> if (insideLink) appendInlineChildren(node, ctx, true) else appendLink(node, ctx)
         is Image -> appendImage(node, ctx)
         is HtmlInline -> append(node.literal.orEmpty())
-        is MathInlineNode -> appendMathLiteral(node.latex, ctx)
+        is MathInlineNode -> appendInlineMath(node.latex, ctx)
         is MathBlockNode -> appendMathLiteral(node.latex, ctx)
         else -> appendInlineChildren(node, ctx, insideLink)
     }
 }
 
 /**
- * Inline math, declared v1 degradation: an [AnnotatedString] cannot host the
- * KaTeX WebView inline, so `\(...\)` and mid-paragraph `$$...$$` render as the
- * raw TeX in the code-span style (readable, copyable, clearly math). Block
- * math gets the full KaTeX treatment via [KaTeXMathBlock]; this branch only
- * fires for inline occurrences and for display nodes that could not be hoisted
- * out of their paragraph.
+ * Inline math (P6z): `$…$`, `\(…\)` and mid-paragraph `$$…$$` take a
+ * placeholder the run reserves ([InlineMath]) and a KaTeX picture drawn into
+ * it — the same offline capture that draws display math. A formula the
+ * renderer could not draw ([InlineContext.placeholderFor] answering null) is
+ * the raw TeX in the code-span style instead, which is also how a display
+ * formula that could not be hoisted out of its paragraph is drawn
+ * ([appendMathLiteral]).
  */
+private fun AnnotatedString.Builder.appendInlineMath(latex: String, ctx: InlineContext) {
+    val placeholder = ctx.placeholderFor(latex) ?: return appendMathLiteral(latex, ctx)
+    val start = length
+    // The TeX is the placeholder's own text: a copy, a share card and a search
+    // all read the formula as its source, which is what a formula *is*.
+    appendInlineContent(placeholder.id, latex)
+    placeholder.run = start until length
+}
+
+/** The raw TeX of a formula, in the code-span style (web's `katex` fallback look). */
 private fun AnnotatedString.Builder.appendMathLiteral(latex: String, ctx: InlineContext) {
     appendCodeRun(ctx) { withStyle(ctx.codeSpanStyle) { append(latex) } }
 }
@@ -1077,15 +1314,30 @@ private fun AnnotatedString.Builder.appendFilePathLink(
             }
         }
     } else {
-        withLink(LinkAnnotation.Clickable("hapi-file:$path", ctx.linkStyles, listener)) { append(display) }
+        appendLinkSpan(ctx) {
+            withLink(LinkAnnotation.Clickable("hapi-file:$path", ctx.linkStyles, listener)) { append(display) }
+        }
     }
+}
+
+/**
+ * Append [block] as a link run: the range is remembered so the prompt's rainbow
+ * leaves linked text alone (web `processChildrenForRainbow` only colours string
+ * children, never the `<a>`s the plugins made).
+ */
+private fun AnnotatedString.Builder.appendLinkSpan(ctx: InlineContext, block: AnnotatedString.Builder.() -> Unit) {
+    val start = length
+    block()
+    if (length > start) ctx.linkRuns += start until length
 }
 
 /** A `/sessions/<id>` citation: ordinary link text opening that session's chat. */
 private fun AnnotatedString.Builder.appendSessionLink(sessionId: String, display: String, ctx: InlineContext) {
     val listener = LinkInteractionListener { ctx.handler.onSessionReference(sessionId) }
-    withLink(LinkAnnotation.Clickable("hapi-session:$sessionId", ctx.linkStyles, listener)) {
-        append(display)
+    appendLinkSpan(ctx) {
+        withLink(LinkAnnotation.Clickable("hapi-session:$sessionId", ctx.linkStyles, listener)) {
+            append(display)
+        }
     }
 }
 
@@ -1117,8 +1369,10 @@ private fun AnnotatedString.Builder.appendLink(node: Link, ctx: InlineContext) {
     val filePath = MarkdownTransforms.rewriteExplicitLinkTarget(destination)
     if (filePath != null) {
         val listener = LinkInteractionListener { ctx.handler.onFilePath(filePath, null) }
-        withLink(LinkAnnotation.Clickable("hapi-file:$filePath", ctx.linkStyles, listener)) {
-            appendInlineChildren(node, ctx, insideLink = true)
+        appendLinkSpan(ctx) {
+            withLink(LinkAnnotation.Clickable("hapi-file:$filePath", ctx.linkStyles, listener)) {
+                appendInlineChildren(node, ctx, insideLink = true)
+            }
         }
         return
     }
@@ -1128,8 +1382,10 @@ private fun AnnotatedString.Builder.appendLink(node: Link, ctx: InlineContext) {
     val citedSession = SessionPathLinks.parseSessionPathHref(destination)
     if (citedSession != null) {
         val listener = LinkInteractionListener { ctx.handler.onSessionReference(citedSession) }
-        withLink(LinkAnnotation.Clickable("hapi-session:$citedSession", ctx.linkStyles, listener)) {
-            appendInlineChildren(node, ctx, insideLink = true)
+        appendLinkSpan(ctx) {
+            withLink(LinkAnnotation.Clickable("hapi-session:$citedSession", ctx.linkStyles, listener)) {
+                appendInlineChildren(node, ctx, insideLink = true)
+            }
         }
         return
     }
@@ -1152,11 +1408,15 @@ private fun AnnotatedString.Builder.appendClassifiedLink(
             // Web `A()`: the router's own path — here the app's route, which the
             // host pushes exactly as a session citation pushes its chat.
             val listener = LinkInteractionListener { ctx.handler.onSpaRoute(decision.target) }
-            withLink(LinkAnnotation.Clickable("hapi-spa:${decision.target}", ctx.linkStyles, listener)) { content() }
+            appendLinkSpan(ctx) {
+                withLink(LinkAnnotation.Clickable("hapi-spa:${decision.target}", ctx.linkStyles, listener)) { content() }
+            }
         }
         else -> {
             val listener = LinkInteractionListener { ctx.handler.onUrl(url, decision) }
-            withLink(LinkAnnotation.Clickable("url:$url", ctx.linkStyles, listener)) { content() }
+            appendLinkSpan(ctx) {
+                withLink(LinkAnnotation.Clickable("url:$url", ctx.linkStyles, listener)) { content() }
+            }
         }
     }
 }

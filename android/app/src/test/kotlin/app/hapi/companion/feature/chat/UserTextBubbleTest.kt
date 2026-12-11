@@ -8,7 +8,15 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.performFirstLinkClick
-import app.hapi.companion.feature.chat.blocks.userPromptParts
+import app.hapi.companion.feature.chat.blocks.LocalSearchMatch
+import app.hapi.companion.feature.chat.blocks.LocalSearchWordAnchor
+import app.hapi.companion.feature.chat.blocks.UserTextBlockView
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.test.onRoot
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
 import app.hapi.companion.ui.markdown.MarkdownLinkHandler
 import app.hapi.protocol.markdown.HrefDecision
@@ -26,6 +34,9 @@ import app.hapi.protocol.chat.UserTextBlock
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -96,15 +107,16 @@ class UserTextBubbleTest {
     }
 
     @OptIn(ExperimentalTestApi::class)
-    @Test fun `user prompt only links session citations and retains the wire when copied`() {
-        val wire = "Keep **bold** [web](https://example.test) [Peer \\[title\\]](/sessions/full%2Fpeer-id) /sessions/other-id"
-        val shown = "Keep **bold** [web](https://example.test) Peer [title] /sessions/other-id"
+    @Test fun `a prompt is markdown, and the wire is what gets copied`() {
+        val wire = "Keep **bold** and `npm run` [web](https://example.test) " +
+            "[Peer \\[title\\]](/sessions/full%2Fpeer-id) /sessions/other-id"
         val opened = mutableListOf<String>()
+        var openedUrl: String? = null
         val handler = object : MarkdownLinkHandler {
-            override fun onFilePath(path: String, line: Int?) = error("user text must not open files")
-            override fun onUrl(url: String, decision: HrefDecision) = error("user text must not open other URLs")
+            override fun onFilePath(path: String, line: Int?) = Unit
+            override fun onUrl(url: String, decision: HrefDecision) { openedUrl = url }
             override fun onSessionReference(sessionId: String) { opened += sessionId }
-            override fun onSpaRoute(target: String) = error("user text must not open app pages")
+            override fun onSpaRoute(target: String) = Unit
         }
         compose.setContent {
             HapiTheme(darkTheme = false, dynamicColor = false) {
@@ -113,20 +125,125 @@ class UserTextBubbleTest {
                 }
             }
         }
-        val node = compose.onNodeWithText(shown)
-        val text = node.fetchSemanticsNode().config[SemanticsProperties.Text].first { it.text == shown }
-        val links = text.getLinkAnnotations(0, text.length)
-        assertEquals(listOf("hapi-session:full/peer-id", "hapi-session:other-id"), links.map { (it.item as LinkAnnotation.Clickable).tag })
-        node.performFirstLinkClick { (it.item as? LinkAnnotation.Clickable)?.tag == "hapi-session:full/peer-id" }
+
+        // P6z: the operator's own words render as markdown (web `user-bubble.tsx`
+        // → `MarkdownRenderer preserveSingleLineBreaks`): the markers are gone
+        // and their meaning is in the spans.
+        val texts = annotatedTexts()
+        val paragraph = texts.first { "Keep" in it.text }
+        assertTrue(paragraph.text.contains("bold"), paragraph.text)
+        assertFalse(paragraph.text.contains("**"), "the bold marker must not be drawn: " + paragraph.text)
+        val bold = paragraph.text.indexOf("bold")
+        assertTrue(
+            paragraph.spanStyles.any {
+                it.item.fontWeight == FontWeight.SemiBold && it.start <= bold && it.end >= bold + "bold".length
+            },
+            "bold text carries the semibold span",
+        )
+        val code = paragraph.text.indexOf("npm run")
+        assertTrue(code >= 0, paragraph.text)
+        assertTrue(
+            paragraph.spanStyles.any {
+                it.item.fontFamily == FontFamily.Monospace && it.start <= code && it.end >= code + "npm run".length
+            },
+            "an inline code run keeps the monospace face",
+        )
+        // The links are the walker's: the session citation, the web URL.
+        val tags = paragraph.getLinkAnnotations(0, paragraph.text.length).map { (it.item as LinkAnnotation.Clickable).tag }
+        assertTrue(tags.contains("hapi-session:full/peer-id"), tags.toString())
+        assertTrue(tags.contains("url:https://example.test"), tags.toString())
+
+        compose.onNodeWithText(paragraph.text).performFirstLinkClick {
+            (it.item as? LinkAnnotation.Clickable)?.tag == "hapi-session:full/peer-id"
+        }
         compose.runOnIdle { assertEquals(listOf("full/peer-id"), opened) }
+
+        // Copy is the message on the wire, never the drawing: the same text the
+        // operator sent, markers and all (web `getMessageCopyText`).
         assertCopied(wire)
     }
 
-    @Test fun `ordinary markdown and invalid session destinations remain literal`() {
-        val source = "**bold** [file](/sessions/chat.kt) [invalid](/sessions/id?query) [web](https://example.test)"
-        val parts = userPromptParts(source)
-        assertEquals(source, parts.joinToString("") { it.text })
-        assertEquals(emptyList(), parts.mapNotNull { it.sessionId })
+    @Test fun `a prompt's special words are still coloured, its links are not`() {
+        // Web `LazyRainbowText`: the rainbow rides on the rendered markdown —
+        // a special word in prose is coloured letter by letter, and one inside a
+        // link is not (there it is a string child of an `<a>`, not of the `<p>`).
+        mount(prompt("please step by step look at [step by step](https://x.test)"))
+
+        val texts = annotatedTexts()
+        val prose = texts.first { "please" in it.text }
+        val at = prose.text.indexOf("step by step")
+        assertTrue(at >= 0, prose.text)
+        // One span per letter, over the prose occurrence…
+        val letters = prose.spanStyles.filter { it.end - it.start == 1 }
+        assertEquals(
+            "step by step".length,
+            letters.count { it.start >= at && it.end <= at + "step by step".length },
+            "each letter of the special word is coloured",
+        )
+        // …and none over the linked one: a link keeps its own style.
+        val linked = prose.text.lastIndexOf("step by step")
+        assertTrue(linked > at, "the link's copy follows the prose one")
+        assertTrue(
+            letters.none { it.start >= linked && it.end <= linked + "step by step".length },
+            "the linked words keep the link's own style",
+        )
+    }
+
+    @Test fun `a prompt's single line breaks stay line breaks, blocks stay blocks`() {
+        val wire = "first line\nsecond line\n\n- one\n- two\n\n```\ncode boat\n```"
+        mount(prompt(wire))
+
+        val texts = annotatedTexts().map { it.text }
+        // Web `remarkBreaks`: a soft break is a break, not a space.
+        assertTrue(texts.any { it.contains("first line\nsecond line") }, texts.toString())
+        // A list is a list and a fence is a fence — not one paragraph of prose.
+        assertTrue(texts.any { it.contains("one") })
+        assertTrue(texts.any { it.contains("two") })
+        assertTrue(texts.any { it.contains("code boat") })
+    }
+
+    @Test fun `a search hit in a rendered prompt reports where it landed`() {
+        var anchored: Float? = null
+        val text = "a first paragraph with nothing\n\nthe **needle** sits here"
+        compose.setContent {
+            HapiTheme(darkTheme = false, dynamicColor = false) {
+                CompositionLocalProvider(
+                    LocalMarkdownLinkHandler provides noopHandler,
+                    LocalSearchMatch provides SearchMatchTarget("needle"),
+                    LocalSearchWordAnchor provides { y -> anchored = y },
+                ) {
+                    UserTextBlockView(prompt(text))
+                }
+            }
+        }
+        compose.waitForIdle()
+
+        // The block that paints the word is the one that says where it is.
+        assertNotNull(anchored, "the prompt reports the painted word's position")
+        // And the word itself is painted with the match background.
+        val painted = annotatedTexts().first { "needle" in it.text }
+        assertTrue(
+            painted.spanStyles.any { it.item.background != androidx.compose.ui.graphics.Color.Unspecified },
+            "the match carries a background span",
+        )
+    }
+
+    private val noopHandler = object : MarkdownLinkHandler {
+        override fun onFilePath(path: String, line: Int?) = Unit
+        override fun onUrl(url: String, decision: HrefDecision) = Unit
+        override fun onSessionReference(sessionId: String) = Unit
+        override fun onSpaRoute(target: String) = Unit
+    }
+
+    /** Every text the prompt drew, in tree order (the markdown walker makes one per block). */
+    private fun annotatedTexts(): List<AnnotatedString> {
+        val out = mutableListOf<AnnotatedString>()
+        fun walk(node: SemanticsNode) {
+            node.config.getOrNull(SemanticsProperties.Text)?.let { out += it }
+            node.children.forEach(::walk)
+        }
+        walk(compose.onRoot().fetchSemanticsNode())
+        return out
     }
 
     private fun assertCopied(expected: String) {

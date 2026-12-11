@@ -1,9 +1,14 @@
 package app.hapi.companion.feature.home
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import app.hapi.companion.ui.components.Text
 import androidx.compose.runtime.Composable
@@ -15,7 +20,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import app.hapi.companion.R
 import app.hapi.companion.feature.sessions.ChatOpenTarget
@@ -34,6 +41,7 @@ import app.hapi.protocol.wire.SessionRestartResponse
 import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.companion.feature.sessions.machineStripFor
 import app.hapi.companion.feature.sessions.status
+import app.hapi.companion.feature.settings.StatusStackMode
 import app.hapi.data.store.BotListState
 import app.hapi.companion.ui.components.FueCalloutTexts
 import app.hapi.companion.ui.components.HapiAlertDialog
@@ -59,6 +67,57 @@ internal fun headerMachineLine(widthDp: Int, state: SessionListUiState): Pair<St
     return named?.let { it.label to it.sessionCount }
 }
 
+/**
+ * The top of Home: the status strips, then the list — or the strips over the
+ * list (web `StatusStack`, `hapi-status-stack-mode`).
+ *
+ * The four connection notices (`Offline`, `Reconnecting`, `AuthRefresh`,
+ * `Syncing`) and the runner-skew card are blocks of **one** column, so they can
+ * never cover each other whatever the mode; the mode only decides what that
+ * column does to the page:
+ *
+ * - [StatusStackMode.INLINE] — the column is the first block of a `Column`, so
+ *   it takes its own height from the page and the list starts below it.
+ *   Nothing is ever covered.
+ * - [StatusStackMode.FLOAT] — the column is one overlay at the top of a `Box`
+ *   and the list keeps the whole box, so a strip appearing does not move the
+ *   page. What the reader pays is the first rows of the list, which the strips
+ *   cover while one is up.
+ *
+ * **The overlay takes no touch.** It is a plain `Column` with a background —
+ * no `clickable`, no pointer input of its own — so a tap or a drag that lands
+ * on a strip falls through to the list underneath it and a row under a strip is
+ * still a row a finger reaches (the strips' own buttons keep their own taps).
+ * An empty column measures nothing, so with no strip up the floating mode has
+ * no lid over the page at all.
+ */
+@Composable
+internal fun HomeStatusStack(
+    mode: StatusStackMode,
+    modifier: Modifier = Modifier,
+    slots: @Composable ColumnScope.() -> Unit,
+    content: @Composable () -> Unit,
+) {
+    if (mode == StatusStackMode.FLOAT) {
+        Box(modifier.testTag("home-status-float")) {
+            Box(Modifier.fillMaxSize().testTag("home-status-content")) { content() }
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.background)
+                    .testTag("home-status-column"),
+                content = slots,
+            )
+        }
+    } else {
+        Column(modifier.testTag("home-status-inline")) {
+            Column(Modifier.fillMaxWidth().testTag("home-status-column"), content = slots)
+            Box(Modifier.fillMaxWidth().weight(1f).testTag("home-status-content")) { content() }
+        }
+    }
+}
+
 /** Session list with a full-width search mode and the sort and filter menu under the header's button. */
 @Composable
 fun HomeScreen(
@@ -80,6 +139,13 @@ fun HomeScreen(
     connectionChrome: ConnectionChrome? = null,
     /** Runner version-skew banner state; null hides the banner (slice C-②). */
     runnerSkewChrome: RunnerSkewChrome? = null,
+    /**
+     * Where the status strips sit (Settings → Display, web `hapi-status-stack-mode`):
+     * their own band above the list ([StatusStackMode.INLINE], the default), or
+     * floating over it ([StatusStackMode.FLOAT]). The host route supplies the
+     * stored preference; a test or a preview that does not simply gets `inline`.
+     */
+    statusStackMode: StatusStackMode = StatusStackMode.INLINE,
     /** Browse workspace roots; hidden when the parent route has none. */
     onBrowse: (() -> Unit)? = null,
     /**
@@ -217,23 +283,29 @@ fun HomeScreen(
                 )
             },
         ) { padding ->
-            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-                connectionChrome?.let { GlobalConnectionBanner(it) }
-                runnerSkewChrome?.let { RunnerSkewBanner(it) }
-                SessionListScreen(
-                    viewModel = viewModel,
-                    onOpenSession = onOpenSession,
-                    modifier = Modifier.fillMaxSize(),
-                    sessionExport = sessionExport,
-                    onNewSessionInGroup = onNewSessionInGroup,
-                    // The web's empty state has the same two buttons its header does.
-                    onNewSession = onNewSession,
-                    onBrowse = onBrowse,
-                    onForkSession = if (viewModel.sessionForkAvailable) viewModel::requestSessionFork else null,
-                    restartSession = restartSession,
-                    currentRestartRun = currentRestartRun,
-                )
-            }
+            HomeStatusStack(
+                mode = statusStackMode,
+                modifier = Modifier.fillMaxSize().padding(padding),
+                slots = {
+                    connectionChrome?.let { GlobalConnectionBanner(it) }
+                    runnerSkewChrome?.let { RunnerSkewBanner(it) }
+                },
+                content = {
+                    SessionListScreen(
+                        viewModel = viewModel,
+                        onOpenSession = onOpenSession,
+                        modifier = Modifier.fillMaxSize(),
+                        sessionExport = sessionExport,
+                        onNewSessionInGroup = onNewSessionInGroup,
+                        // The web's empty state has the same two buttons its header does.
+                        onNewSession = onNewSession,
+                        onBrowse = onBrowse,
+                        onForkSession = if (viewModel.sessionForkAvailable) viewModel::requestSessionFork else null,
+                        restartSession = restartSession,
+                        currentRestartRun = currentRestartRun,
+                    )
+                },
+            )
         }
     }
 

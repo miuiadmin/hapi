@@ -60,6 +60,10 @@ class DisplayViewModel(
         write { it.copy(sessionListStatusMode = mode) }
     }
 
+    fun setStatusStackMode(mode: StatusStackMode) {
+        write { it.copy(statusStackMode = mode) }
+    }
+
     fun setFontScale(scale: AppFontScale) {
         write { it.copy(fontScale = scale) }
     }

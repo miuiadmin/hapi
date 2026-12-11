@@ -98,6 +98,7 @@ fun SettingsDisplayScreen(
         terminalFontSize = terminalSize,
         onSetTerminalFontSize = graph.terminalFontPrefs::save,
         onSetSessionListStatusMode = viewModel::setSessionListStatusMode,
+        onSetStatusStackMode = viewModel::setStatusStackMode,
         onSetFontScale = viewModel::setFontScale,
         onSetHeaderMetadata = viewModel::setHeaderMetadata,
         onBack = onBack,
@@ -137,6 +138,7 @@ internal fun SettingsDisplayContent(
     onSetEagerLoading: (Boolean) -> Unit = {},
     onSetBaselineMode: (Boolean) -> Unit = {},
     onSetAppBadgeEnabled: (Boolean) -> Unit = {},
+    onSetStatusStackMode: (StatusStackMode) -> Unit = {},
     badgeNotificationStatus: BadgeNotificationStatus = BadgeNotificationStatus.UNAVAILABLE,
     onOpenBadgeNotificationSettings: () -> Boolean = { false },
     terminalFontSize: Int? = null,
@@ -259,6 +261,25 @@ internal fun SettingsDisplayContent(
                 },
                 selected = settings.sessionListStatusMode,
                 onSelect = onSetSessionListStatusMode,
+            )
+        }
+
+        // Web `display.tsx:209` — a section of its own, right after the session list's:
+        // where the status column sits. `hideLabel`: the section's title already names
+        // the group, and the sentence under it explains both choices.
+        SettingsSection(
+            title = stringResource(R.string.settings_display_status_stack),
+            description = stringResource(R.string.settings_display_status_stack_description),
+        ) {
+            SettingsChoiceGroup(
+                label = stringResource(R.string.settings_display_status_stack),
+                showLabel = false,
+                options = StatusStackMode.entries.map {
+                    SettingsChoice(value = it, label = stringResource(statusStackModeLabelRes(it)))
+                },
+                selected = settings.statusStackMode,
+                onSelect = onSetStatusStackMode,
+                modifier = Modifier.testTag("settings-status-stack"),
             )
         }
 
@@ -578,6 +599,11 @@ private fun <T> ChoiceRow(
         columns = columns,
         description = description,
     )
+}
+
+private fun statusStackModeLabelRes(mode: StatusStackMode): Int = when (mode) {
+    StatusStackMode.INLINE -> R.string.settings_display_status_stack_inline
+    StatusStackMode.FLOAT -> R.string.settings_display_status_stack_float
 }
 
 private fun statusModeLabelRes(mode: SessionListStatusMode): Int = when (mode) {

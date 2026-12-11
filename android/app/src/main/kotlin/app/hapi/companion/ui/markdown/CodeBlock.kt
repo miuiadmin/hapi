@@ -77,12 +77,25 @@ import kotlinx.coroutines.withContext
  * 64k characters, and the rest is plain text that lays out as it already did.
  *
  * A block still renders plain when its language has no scanner here
- * ([CodeHighlighter.knows]), when it is blank, when the highlighter fails, and
- * when no line boundary falls inside the character budget (one enormous line,
- * where a cut would colour half a token — see [highlightSliceEnd]).
+ * ([CodeHighlighter.knows]), when it is blank and when the highlighter fails.
+ * A block of one enormous line — no line boundary inside the character budget —
+ * is **not** one of those cases (P6z): it is coloured on its first line, whole
+ * up to [MAX_HIGHLIGHT_SINGLE_LINE_CHARS] characters (see [highlightSliceEnd]),
+ * so a >64k single-line block no longer turns grey.
  */
 internal const val MAX_HIGHLIGHT_LINES = 400
 internal const val MAX_HIGHLIGHT_CHARS = 64_000
+
+/**
+ * The hard cap of a **single** line that is coloured anyway (P6z): a block whose
+ * first line alone is longer than [MAX_HIGHLIGHT_CHARS] has no line boundary
+ * inside the character budget, and cutting nothing there would leave the block
+ * entirely grey — the one outcome the budget was never meant to cause. Such a
+ * line is coloured whole up to this many characters (and a longer one is
+ * coloured up to the cap and no further), so a 100k-character minified line
+ * comes back coloured instead of as a grey wall.
+ */
+internal const val MAX_HIGHLIGHT_SINGLE_LINE_CHARS = 256_000
 
 /** The span cache: at most this many entries, and this many characters of source between them. */
 internal const val HIGHLIGHT_CACHE_SIZE = 200
@@ -224,14 +237,16 @@ private fun CodeHeaderButton(onClick: () -> Unit, description: String, content: 
  * Highlighting is **budgeted, not all-or-nothing** (P6y): the head of the block
  * that fits [MAX_HIGHLIGHT_LINES] lines and [MAX_HIGHLIGHT_CHARS] characters is
  * coloured and the rest of the same block is drawn plain — the spans simply stop
- * at the cut ([highlightSliceEnd]), which is always on a line boundary, so the
- * string stays as long as [code] and a wrapped line's `[start, end)` slice of it
- * stays valid. Highlighting therefore costs a bounded slice whatever the block's
+ * at the cut ([highlightSliceEnd]), which ends on a line boundary except for a
+ * block of one enormous line (which is cut inside that line, P6z), so the string
+ * stays as long as [code] and a wrapped line's `[start, end)` slice of it stays
+ * valid. Highlighting therefore costs a bounded slice whatever the block's
  * size; a 50k-line output is one 64k-character highlight plus text that lays out
  * as it already did. A block stays entirely plain only for an unknown language,
- * blank code, a highlighter failure, or a single line longer than the character
- * budget. The body wraps at container width when [LocalCodeWrap] is on, else
- * scrolls horizontally (web `Pre` twin).
+ * blank code or a highlighter failure — a single line longer than the character
+ * budget is coloured on that first line instead (P6z, up to
+ * [MAX_HIGHLIGHT_SINGLE_LINE_CHARS]). The body wraps at container width when
+ * [LocalCodeWrap] is on, else scrolls horizontally (web `Pre` twin).
  *
  * The defaults are the web's `CodeBlock` (tool results, terminal output):
  * `text-xs` (12/16) text whose cell ends 32px before the right edge, and a
@@ -552,17 +567,22 @@ private fun countLines(code: String): Int {
 }
 
 /**
- * Where the coloured segment of [code] ends (P6y) — the one cut the budget is:
- * the longest prefix that is coloured, always ending **at** a newline so whole
- * lines are coloured and none is cut mid-token, holding at most [maxLines]
- * complete lines and at most [maxChars] characters. [code].length when the whole
- * block fits both budgets, and 0 when nothing can be coloured.
+ * Where the coloured segment of [code] ends — the one cut the budget is: the
+ * longest prefix that is coloured, ending **at** a newline so whole lines are
+ * coloured and none is cut mid-token, holding at most [maxLines] complete lines
+ * and at most [maxChars] characters. [code].length when the whole block fits
+ * both budgets, and 0 when nothing can be coloured (blank code, an empty block,
+ * a non-positive budget).
  *
- * 0 is deliberate for a block whose first line alone is longer than [maxChars]:
- * no line boundary falls inside the budget, and a cut mid-line would colour a
- * fragment of a token — such a block stays plain (it is one enormous line: there
- * is no head to read). Blank code, a non-positive budget and an empty block are
- * 0 too.
+ * **No newline inside the budget** is not "nothing" (P6z): the first line is
+ * then longer than [maxChars], and the block is *split on that first line* — the
+ * slice is the whole first line, or [MAX_HIGHLIGHT_SINGLE_LINE_CHARS] characters
+ * of it when even that is too long. A single-line block is therefore coloured
+ * (up to the 256k hard cap) instead of coming back as a grey wall, and a block of
+ * one 100k-character line followed by short ones colours that first line and
+ * stops there. Cutting mid-line is the price of colouring at all here, and it is
+ * bounded: the slice never exceeds the hard cap, so the colour stops inside one
+ * line at worst, never at the end of a 2 MB paste.
  */
 internal fun highlightSliceEnd(
     code: String,
@@ -584,7 +604,13 @@ internal fun highlightSliceEnd(
         }
         index += 1
     }
-    return end
+    if (end > 0) return end
+    // No boundary inside the character budget: the first line is enormous, and
+    // the cut falls on it — its whole length when the hard cap allows it, the
+    // cap otherwise — so the block is coloured at least at its head.
+    val firstNewline = code.indexOf('\n')
+    val firstLineEnd = if (firstNewline < 0) code.length else firstNewline
+    return minOf(firstLineEnd, MAX_HIGHLIGHT_SINGLE_LINE_CHARS)
 }
 
 /**

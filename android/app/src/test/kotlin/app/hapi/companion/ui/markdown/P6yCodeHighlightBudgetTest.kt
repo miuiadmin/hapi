@@ -37,6 +37,11 @@ import kotlin.test.assertTrue
  * 420-line fence), the shared card's spans following the same cut, and the
  * cache's character budget — the memory bound that replaced "200 entries,
  * whatever they weigh".
+ *
+ * P6z kept all of that and moved one rule: a block with **no newline inside the
+ * character budget** is cut on its first line instead of staying plain (see
+ * [highlightSliceEnd] and `P6zCodeHighlightSingleLineTest`), so the two cases
+ * below that used to expect 0 now expect the first line.
  */
 class P6yCodeHighlightBudgetTest {
 
@@ -101,12 +106,14 @@ class P6yCodeHighlightBudgetTest {
     }
 
     @Test
-    fun `one enormous line with no boundary in the budget stays plain`() {
-        // Documented: with no newline inside the character budget there is no
-        // line boundary to cut on, and a cut mid-line would colour half a token.
-        assertEquals(0, highlightSliceEnd("x".repeat(100_000)))
-        assertEquals(0, highlightSliceEnd("x".repeat(100_000) + "\nshort"))
-        // A boundary that *is* inside the budget is taken, however far in.
+    fun `one enormous line is cut on that line, not left plain`() {
+        // P6z changed this: with no newline inside the character budget the cut
+        // falls on the first line itself (whole, up to the 256k hard cap), so a
+        // single-line block is coloured instead of coming back grey.
+        assertEquals(100_000, highlightSliceEnd("x".repeat(100_000)))
+        assertEquals(100_000, highlightSliceEnd("x".repeat(100_000) + "\nshort"))
+        assertEquals(MAX_HIGHLIGHT_SINGLE_LINE_CHARS, highlightSliceEnd("x".repeat(MAX_HIGHLIGHT_SINGLE_LINE_CHARS + 1)))
+        // A boundary that *is* inside the budget is still taken first, however far in.
         assertEquals(100, highlightSliceEnd("x".repeat(100) + "\n" + "y".repeat(100_000)))
     }
 
@@ -159,8 +166,11 @@ class P6yCodeHighlightBudgetTest {
         assertTrue(card.none { it.start >= end }, "the tail carries no span")
         // Inside the budget the card is unchanged: a short fence still has spans.
         assertTrue(CodeHighlights.spans(fits, "kotlin", false, ink).isNotEmpty())
-        // And a single enormous line is plain on both, as before.
-        assertTrue(CodeHighlights.spans("x".repeat(100_000), "kotlin", false, ink).isEmpty())
+        // And a single enormous line is no longer plain on either (P6z): the cut
+        // is that line, and the card's spans sit inside it.
+        val enormous = "const a = 1;".repeat(9_000)
+        assertEquals(enormous.length, highlightSliceEnd(enormous))
+        assertTrue(CodeHighlights.spans(enormous, "kotlin", false, ink).all { it.end <= highlightSliceEnd(enormous) })
     }
 
     // ------------------------------------------------------------- the cache --

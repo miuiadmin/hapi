@@ -28,6 +28,7 @@ import androidx.compose.material3.Surface
 import app.hapi.companion.ui.components.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -54,15 +55,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.LinkAnnotation
-import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -79,9 +75,9 @@ import app.hapi.companion.feature.chat.LocalChatInspection
 import app.hapi.companion.feature.chat.LocalChatSurfaceColors
 import app.hapi.companion.feature.chat.messagePreview
 import app.hapi.companion.feature.chat.rememberMessageTimestamp
-import app.hapi.companion.feature.chat.composer.ComposerSegments
 import app.hapi.companion.ui.markdown.LocalMarkdownLinkHandler
-import app.hapi.protocol.markdown.SessionPathLinks
+import app.hapi.companion.ui.markdown.LocalMarkdownRainbow
+import app.hapi.companion.ui.markdown.Markdown
 import app.hapi.companion.ui.theme.LocalHapiTypeStyles
 import app.hapi.companion.ui.theme.HapiTypography
 import app.hapi.companion.ui.theme.hapi
@@ -111,9 +107,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import java.util.Locale
 import kotlin.math.roundToLong
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 
 /** Web `text-[10px] leading-none`: the lines under a prompt's text. */
 private val Caption = TextStyle(fontSize = 10.sp, lineHeight = 10.sp)
@@ -394,79 +387,24 @@ private fun BranchReference(blockId: String, reference: String) {
     }
 }
 
-internal data class UserPromptPart(val text: String, val sessionId: String? = null)
-
 /**
- * Session-only linkification. Do not feed user text to the general Markdown renderer: formatting,
- * file paths, other links, etc. keep their original characters. Explicit non-session Markdown
- * links are left whole, rather than treating a fragment of an invalid destination as a citation.
+ * The operator's own words (web `user-bubble.tsx` → `LazyRainbowText` →
+ * `MarkdownRenderer preserveSingleLineBreaks`, P6z): their prompts are markdown
+ * like everything else they read — bold, inline code, lists, fences and bare
+ * URLs all render — and a single newline stays the line break they typed
+ * ([Markdown]'s `preserveSoftBreaks`).
+ *
+ * The prompt's own two decorations ride on top of that renderer rather than
+ * inside it: search hits and their scroll anchor are the walker's
+ * (`LocalSearchMatch`, `LocalSearchWordAnchor`), and [LocalMarkdownRainbow]
+ * colours the special words letter by letter.
  */
-internal fun userPromptParts(source: String): List<UserPromptPart> = buildList {
-    fun appendPlain(text: String) {
-        var cursor = 0
-        for (citation in SessionPathLinks.detectBareSessionCitations(text)) {
-            if (citation.range.first > cursor) add(UserPromptPart(text.substring(cursor, citation.range.first)))
-            add(UserPromptPart(citation.display, citation.sessionId))
-            cursor = citation.range.last + 1
-        }
-        if (cursor < text.length) add(UserPromptPart(text.substring(cursor)))
-    }
-    var cursor = 0
-    for (link in ComposerSegments.markdownLinks(source)) {
-        appendPlain(source.substring(cursor, link.range.first))
-        val id = link.sessionId
-        if (id != null) add(UserPromptPart(link.label.ifEmpty { id.take(8) }, id))
-        else add(UserPromptPart(source.substring(link.range.first, link.range.last + 1)))
-        cursor = link.range.last + 1
-    }
-    appendPlain(source.substring(cursor))
-}
-
 @Composable
-private fun SessionOnlyPromptText(text: String, style: TextStyle) {
-    val parts = remember(text) { userPromptParts(text) }
-    val handler = LocalMarkdownLinkHandler.current
-    val ink = MaterialTheme.hapi.link
-    val annotated = remember(parts, handler, ink) {
-        buildAnnotatedString {
-            for (part in parts) {
-                val id = part.sessionId
-                if (id == null) append(part.text) else {
-                    val linkStyle = TextLinkStyles(style = SpanStyle(color = ink, textDecoration = TextDecoration.Underline))
-                    withLink(LinkAnnotation.Clickable("hapi-session:$id", linkStyle,
-                        LinkInteractionListener { handler.onSessionReference(id) })) { append(part.text) }
-                }
-            }
-        }
-    }
-    // A search jump's word (web `HappyThread`'s match highlight) over the
-    // prompt's own words, and where it landed, for the transcript to scroll to.
-    val searchTarget = LocalSearchMatch.current
-    val tokens = MaterialTheme.hapiTokens
-    val highlighted = remember(annotated, searchTarget, tokens) {
-        searchTarget?.takeIf { it.active }?.let { target ->
-            highlightSearchMatches(annotated, target.query, emptyList(), tokens.searchMatchBg, tokens.searchMatchFg)
-        }
-    }
-    val anchor = LocalSearchWordAnchor.current
-    var coordinates by remember(annotated) { mutableStateOf<LayoutCoordinates?>(null) }
-    // Web `LazyRainbowText`: a prompt's special words come out coloured letter by
-    // letter. Lazy in the web's sense — a prompt without one of them costs a
-    // lowercase scan and nothing else — and only the words this bubble draws are
-    // coloured (the preview it shows, never the whole message behind "view full").
-    val drawn = highlighted?.text ?: annotated
-    val rainbow = remember(drawn) { withRainbowWords(drawn) }
-    Text(
-        text = rainbow,
-        style = style,
-        onTextLayout = { result ->
-            val first = highlighted?.first
-            val placed = coordinates
-            if (anchor != null && first != null && placed != null && placed.isAttached) {
-                anchor(placed.positionInRoot().y + result.getBoundingBox(first.first).top)
-            }
-        },
-        modifier = if (anchor == null) Modifier else Modifier.onGloballyPositioned { coordinates = it },
+private fun PromptMarkdown(text: String) {
+    Markdown(
+        text = text,
+        preserveSoftBreaks = true,
+        modifier = Modifier.testTag("chat-user-prompt-markdown"),
     )
 }
 
@@ -477,23 +415,24 @@ private fun PromptText(block: UserTextBlock, text: String) {
     val (directives, words) = remember(text) { extractLeadingDirectives(text) }
     val preview = remember(words) { messagePreview(words) }
     val inspection = LocalChatInspection.current
-    SelectionContainer {
-        val style = LocalHapiTypeStyles.current.body
-        if (directives.isEmpty()) {
-            SessionOnlyPromptText(text = preview.text, style = style)
-        } else if (preview.text.isNotBlank() && !preview.text.contains('\n') && !preview.text.contains('\r')) {
-            // On one line with its words: `inline-flex items-center gap-x-1`.
-            FlexRow(gap = 4.dp) {
-                directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
-                SessionOnlyPromptText(text = preview.text, style = style)
-            }
-        } else {
-            // …or over them, 8px above: `flex-col gap-2`.
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                FlexRow(gap = 6.dp) {
+    CompositionLocalProvider(LocalMarkdownRainbow provides true) {
+        SelectionContainer {
+            if (directives.isEmpty()) {
+                PromptMarkdown(preview.text)
+            } else if (preview.text.isNotBlank() && !preview.text.contains('\n') && !preview.text.contains('\r')) {
+                // On one line with its words: `inline-flex items-center gap-x-1`.
+                FlexRow(gap = 4.dp) {
                     directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
+                    PromptMarkdown(preview.text)
                 }
-                if (preview.text.isNotBlank()) SessionOnlyPromptText(text = preview.text, style = style)
+            } else {
+                // …or over them, 8px above: `flex-col gap-2`.
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlexRow(gap = 6.dp) {
+                        directives.forEach { DirectiveChip(it, Modifier.noShrink()) }
+                    }
+                    if (preview.text.isNotBlank()) PromptMarkdown(preview.text)
+                }
             }
         }
     }
@@ -1055,10 +994,19 @@ internal fun promptRainbowSpans(text: String, phase: Float = 0f): List<PromptRai
  * Web `LazyRainbowText`'s `processChildrenForRainbow`: the text with its special
  * words coloured, every other character — and every link, match highlight and
  * style already on it — left as it was.
+ *
+ * [excluded] holds the runs the walker drew as something other than a string
+ * child (a link, a code span, a formula's placeholder). The web only recolours
+ * string children, so a special word inside one of those stays its own colour.
  */
-internal fun withRainbowWords(base: AnnotatedString, phase: Float = 0f): AnnotatedString {
+internal fun withRainbowWords(
+    base: AnnotatedString,
+    phase: Float = 0f,
+    excluded: List<IntRange> = emptyList(),
+): AnnotatedString {
     if (!promptHasRainbowWord(base.text)) return base
     val spans = promptRainbowSpans(base.text, phase)
+        .filter { span -> excluded.none { span.start >= it.first && span.start <= it.last } }
     if (spans.isEmpty()) return base
     return buildAnnotatedString {
         append(base)

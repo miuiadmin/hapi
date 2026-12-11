@@ -142,6 +142,17 @@ fun isSessionArchivable(summary: SessionSummary): Boolean =
     summary.active || isLiveLifecycleState(summary.metadata?.lifecycleState)
 
 /**
+ * The archive affordance's *second* gate (web `archiveNeedsConfirmation`, P6z):
+ * archiving stops an agent, so a conversation that is replying, waiting on an
+ * approval or running background work still goes through the confirmation even
+ * when the operator reaches for the row-end button instead of the menu. A
+ * conversation a bot lives in is the fourth condition, and it is the caller's
+ * (it needs the bot list, `botOwningSession`).
+ */
+fun sessionArchiveNeedsConfirmation(summary: SessionSummary): Boolean =
+    summary.thinking || summary.pendingRequestsCount > 0 || summary.backgroundTaskCount > 0
+
+/**
  * The agent icon's presence badge (web `SessionRowSummary`): work running —
  * a turn, background tasks, a tool call the hub sees in the tail — is a
  * solid mark; connected and waiting is a ring; stopped or archived, a power

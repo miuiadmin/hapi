@@ -234,7 +234,9 @@ class HubNavigationRestorationTest {
     }
 
     @Test fun terminalRouteMatchesPatternAndPopsCleanlyOnHubSwitch() = withNavigation {
-        assertEquals("chat/{sessionId}/terminal", Routes.TERMINAL)
+        // P6z: the terminal carries the session rail's fold too
+        // (`sidebar={sidebar}`), so it renders with the rail as the chat has it.
+        assertEquals("chat/{sessionId}/terminal?sidebar={sidebar}", Routes.TERMINAL)
         assertEquals("chat/$SESSION/terminal", Routes.terminal(SESSION))
         org.junit.Assert.assertTrue(Routes.TERMINAL in hubScopedSessionRoutes)
 

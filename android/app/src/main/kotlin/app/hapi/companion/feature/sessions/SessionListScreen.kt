@@ -621,9 +621,13 @@ fun SessionListScreen(
                                 sheetRow = row
                             },
                             // The row's end (web hover archive / quick unpin). A conversation a bot lives in is
-                            // never archived behind its back: the same confirmation the menu opens stands here.
+                            // never archived behind its back, and one that is replying, waiting on an approval or
+                            // running background work is still stopped by archiving: both take the same
+                            // confirmation the menu opens (web `archiveNeedsConfirmation`, P6z).
                             onQuickArchive = { target ->
-                                if (viewModel.botOwningSession(target.id) != null) {
+                                if (sessionArchiveNeedsConfirmation(target.summary) ||
+                                    viewModel.botOwningSession(target.id) != null
+                                ) {
                                     archiveRow = target
                                 } else {
                                     viewModel.archiveSession(target.id)
@@ -2250,6 +2254,82 @@ private fun BucketLabel(kind: RunningBucket, count: Int) {
 /** What asks for the operator, as the web's `requestKind` names it: a permission, or an answer. */
 internal enum class RequestKind { Permission, Input }
 
+/** How many tools the pending mark's tooltip names before it stops listing and counts the rest. */
+internal const val PENDING_TOOLTIP_MAX_TOOLS = 5
+
+/**
+ * The pending requests' tools, as the row's "pending" mark says them (P6z).
+ *
+ * @property tools the tool names to show — the hub's own tokens, which are
+ * never translated — in the order the hub listed them, at most
+ * [PENDING_TOOLTIP_MAX_TOOLS] of them.
+ * @property more how many pending requests those lines do not name: the tail
+ * of a long queue, and — the one case a cap alone would get wrong — the queue
+ * of a **single** tool, where listing "Bash" alone would hide that three more
+ * Bash requests are waiting ("Bash", "+3 more").
+ */
+internal data class PendingToolTooltip(val tools: List<String>, val more: Int) {
+    val isEmpty: Boolean get() = tools.isEmpty() && more <= 0
+}
+
+/**
+ * Reads a summary's `pendingRequests` into the mark's tooltip: distinct tools in
+ * the hub's order, a single tool counted rather than repeated, at most [max]
+ * names and the rest counted in [PendingToolTooltip.more]. A request whose tool
+ * is blank names nothing and is not counted.
+ */
+internal fun pendingToolTooltip(
+    requests: List<PendingRequest>,
+    max: Int = PENDING_TOOLTIP_MAX_TOOLS,
+): PendingToolTooltip {
+    val counts = LinkedHashMap<String, Int>()
+    for (request in requests) {
+        val tool = request.tool.trim()
+        if (tool.isEmpty()) continue
+        counts[tool] = (counts[tool] ?: 0) + 1
+    }
+    if (counts.isEmpty()) return PendingToolTooltip(emptyList(), 0)
+    // One type: the name once and how many more of it are waiting. Five
+    // identical lines say less than "Bash +4 more" does.
+    if (counts.size == 1) {
+        val (tool, count) = counts.entries.first()
+        return PendingToolTooltip(listOf(tool), count - 1)
+    }
+    val named = if (max < 1) emptyList() else counts.keys.take(max)
+    val covered = named.sumOf { counts.getValue(it) }
+    return PendingToolTooltip(named, counts.values.sum() - covered)
+}
+
+/**
+ * The pending mark's tooltip: the queue behind the mark (P6z) — its one word, the
+ * tools waiting on the operator, and "+N more" for the requests no line names.
+ * The tool names are the hub's own tokens and are never translated: `Bash` is
+ * `Bash` in every language; only the count after them is the tooltip's.
+ */
+@Composable
+internal fun PendingRequestsTooltip(waiting: PendingToolTooltip) {
+    Column(Modifier.testTag("session-pending-tooltip")) {
+        Text(
+            text = stringResource(R.string.sessions_badge_pending),
+            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+        )
+        for (tool in waiting.tools) {
+            Text(
+                text = tool,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 2.dp).testTag("session-pending-tool"),
+            )
+        }
+        if (waiting.more > 0) {
+            Text(
+                text = stringResource(R.string.sessions_pending_more, waiting.more),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 2.dp).testTag("session-pending-more"),
+            )
+        }
+    }
+}
+
 /**
  * What a row shows besides its title and time. The web's `SessionRowSummary`
  * decides it from the session, the status mode and the section; it is
@@ -2796,6 +2876,7 @@ internal const val OFFLINE_ALPHA = 0.38f
  * task — then 8px on the cluster at the end: todos, a pending count, the
  * spinner while work runs or else the unread dot, and the time.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SessionRowHeaderLine(
     row: SessionRowUi,
@@ -2840,31 +2921,49 @@ private fun SessionRowHeaderLine(
             } else {
                 Modifier
             }
-            Row(
-                modifier = badgeModifier,
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Icon(
-                    imageVector = if (kind == RequestKind.Permission) HapiIcons.Hand else HapiIcons.Message,
-                    contentDescription = if (marks.pendingWord) null else label,
-                    tint = tokens.badgeWarningText,
-                    modifier = Modifier.size(14.dp).testTag("session-request-${kind.name.lowercase()}"),
-                )
-                // `text-[11px] font-medium leading-none`, when the mark has no tooltip to name it.
-                if (marks.pendingWord) {
-                    Text(
-                        text = stringResource(R.string.sessions_badge_pending),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 11.sp,
-                            lineHeight = 11.sp,
-                            letterSpacing = 0.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        color = tokens.badgeWarningText,
-                        maxLines = 1,
-                        modifier = Modifier.testTag("session-pending-word"),
+            // P6z: the mark carries the queue behind it — which tools are waiting,
+            // spelled out on a long press (and on a hover, where there is one).
+            // The tool names are the hub's tokens and stay untranslated; the count
+            // after them is the tooltip's own word.
+            val waiting = remember(summary.pendingRequests) { pendingToolTooltip(summary.pendingRequests) }
+            val mark: @Composable () -> Unit = {
+                Row(
+                    modifier = badgeModifier,
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = if (kind == RequestKind.Permission) HapiIcons.Hand else HapiIcons.Message,
+                        contentDescription = if (marks.pendingWord) null else label,
+                        tint = tokens.badgeWarningText,
+                        modifier = Modifier.size(14.dp).testTag("session-request-${kind.name.lowercase()}"),
                     )
+                    // `text-[11px] font-medium leading-none`, when the mark has no tooltip to name it.
+                    if (marks.pendingWord) {
+                        Text(
+                            text = stringResource(R.string.sessions_badge_pending),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 11.sp,
+                                lineHeight = 11.sp,
+                                letterSpacing = 0.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            color = tokens.badgeWarningText,
+                            maxLines = 1,
+                            modifier = Modifier.testTag("session-pending-word"),
+                        )
+                    }
+                }
+            }
+            if (waiting.isEmpty) {
+                mark()
+            } else {
+                TooltipBox(
+                    positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                    tooltip = { PlainTooltip { PendingRequestsTooltip(waiting) } },
+                    state = rememberTooltipState(),
+                ) {
+                    mark()
                 }
             }
         }

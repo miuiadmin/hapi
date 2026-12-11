@@ -38,6 +38,8 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -315,9 +317,19 @@ internal fun SettingsVoiceContent(
             SettingsSection(title = stringResource(R.string.settings_voice_behavior)) {
                 SettingsChoiceGroup(
                     label = stringResource(R.string.settings_voice_opening),
+                    // Web `settings.voice.opening.*.hint`: "Greet me"/"Brief me" alone
+                    // never says what the assistant actually does on connect.
                     options = listOf(
-                        SettingsChoice(false, stringResource(R.string.settings_voice_opening_greet)),
-                        SettingsChoice(true, stringResource(R.string.settings_voice_opening_brief)),
+                        SettingsChoice(
+                            value = false,
+                            label = stringResource(R.string.settings_voice_opening_greet),
+                            description = stringResource(R.string.settings_voice_opening_greet_description),
+                        ),
+                        SettingsChoice(
+                            value = true,
+                            label = stringResource(R.string.settings_voice_opening_brief),
+                            description = stringResource(R.string.settings_voice_opening_brief_description),
+                        ),
                     ),
                     selected = s.proactiveOpening,
                     onSelect = onSetProactiveOpening,
@@ -325,10 +337,25 @@ internal fun SettingsVoiceContent(
                 SettingsDivider()
                 SettingsChoiceGroup(
                     label = stringResource(R.string.settings_voice_response_length),
+                    // Web `settings.voice.responseLength.*.hint`: what each length means,
+                    // in the row it belongs to (the web prints the chosen one's sentence
+                    // under the control; a phone has the room for all three).
                     options = listOf(
-                        SettingsChoice(VoiceResponseLength.BRIEF, stringResource(R.string.settings_voice_length_brief)),
-                        SettingsChoice(VoiceResponseLength.BALANCED, stringResource(R.string.settings_voice_length_balanced)),
-                        SettingsChoice(VoiceResponseLength.DETAILED, stringResource(R.string.settings_voice_length_detailed)),
+                        SettingsChoice(
+                            value = VoiceResponseLength.BRIEF,
+                            label = stringResource(R.string.settings_voice_length_brief),
+                            description = stringResource(R.string.settings_voice_length_brief_description),
+                        ),
+                        SettingsChoice(
+                            value = VoiceResponseLength.BALANCED,
+                            label = stringResource(R.string.settings_voice_length_balanced),
+                            description = stringResource(R.string.settings_voice_length_balanced_description),
+                        ),
+                        SettingsChoice(
+                            value = VoiceResponseLength.DETAILED,
+                            label = stringResource(R.string.settings_voice_length_detailed),
+                            description = stringResource(R.string.settings_voice_length_detailed_description),
+                        ),
                     ),
                     selected = s.responseLength,
                     onSelect = onSetResponseLength,
@@ -755,6 +782,23 @@ private fun credentialProviderLabel(provider: String): String = when (provider) 
     else -> provider
 }
 
+/**
+ * Whether a voice's preview can play (web `voice-voices.tsx`'s `canPreview`): the
+ * previews come from ElevenLabs, so they need that backend **and** the voice's
+ * own URL. Anything else is a button that says why it is off instead.
+ */
+internal fun voicePreviewAvailable(backend: String?, previewUrl: String?): Boolean =
+    backend == "elevenlabs" && !previewUrl.isNullOrBlank()
+
+/**
+ * The sentence a disabled preview button carries: the backend is ElevenLabs and
+ * the voice has no URL (`preview.unavailable`), or the backend is not ElevenLabs
+ * at all (`preview.elevenlabsOnly`) — the web's two `title`s.
+ */
+internal fun voicePreviewUnavailableReasonRes(backend: String?): Int =
+    if (backend == "elevenlabs") R.string.settings_voice_preview_unavailable
+    else R.string.settings_voice_preview_elevenlabs_only
+
 @Composable
 fun SettingsVoiceVoicesScreen(
     viewModel: VoiceSettingsViewModel,
@@ -802,27 +846,45 @@ internal fun SettingsVoiceVoicesContent(
                 )
             }
         } else {
+            // Web `voice-voices.tsx`: the preview button is on **every** row — a row
+            // that cannot play one shows it disabled rather than losing it, and the
+            // section says why in one sentence below the list.
+            val previewReason = stringResource(voicePreviewUnavailableReasonRes(state.effectiveBackend))
+            val anyPreviewable = state.voices.any { voicePreviewAvailable(state.effectiveBackend, it.previewUrl) }
             SettingsSection(title = null) {
                 VoiceChoiceRow(
                     name = stringResource(R.string.settings_voice_voice_default),
                     description = null,
                     selected = selectedVoiceId == null,
                     canPreview = false,
+                    previewReason = previewReason,
                     playing = false,
                     onSelect = { onSelectVoice(null) },
                     onPreview = {},
                 )
                 state.voices.forEach { voice ->
                     SettingsDivider()
+                    val playable = voicePreviewAvailable(state.effectiveBackend, voice.previewUrl)
                     VoiceChoiceRow(
                         name = voice.name,
                         description = voice.description,
                         selected = selectedVoiceId == voice.id,
-                        canPreview = voice.previewUrl.isNotBlank(),
+                        canPreview = playable,
+                        previewReason = if (playable) null else previewReason,
                         playing = state.playingVoiceId == voice.id,
                         onSelect = { onSelectVoice(voice.id) },
                         onPreview = { onTogglePreview(voice) },
                         modifier = Modifier.testTag("voice-option-${voice.id}"),
+                    )
+                }
+                if (state.voices.isNotEmpty() && !anyPreviewable) {
+                    SettingsDivider()
+                    Text(
+                        text = previewReason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.hapi.hint,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            .testTag("voice-preview-reason"),
                     )
                 }
             }
@@ -830,8 +892,15 @@ internal fun SettingsVoiceVoicesContent(
     }
 }
 
+/**
+ * One voice of the list: the name and its description, and the preview button —
+ * which is always drawn, since a row without one reads as "this voice has no
+ * preview" when the truth is "no preview is possible here". A disabled button
+ * carries the reason the section spells out below the list
+ * ([voicePreviewUnavailableReasonRes]).
+ */
 @Composable
-private fun VoiceChoiceRow(
+internal fun VoiceChoiceRow(
     name: String,
     description: String?,
     selected: Boolean,
@@ -840,6 +909,7 @@ private fun VoiceChoiceRow(
     onSelect: () -> Unit,
     onPreview: () -> Unit,
     modifier: Modifier = Modifier,
+    previewReason: String? = null,
 ) {
     val tokens = MaterialTheme.hapiTokens
     Row(
@@ -867,14 +937,19 @@ private fun VoiceChoiceRow(
                 )
             }
         }
-        if (canPreview) {
-            HapiButton(
-                label = stringResource(if (playing) R.string.settings_voice_preview_stop else R.string.settings_voice_preview_play),
-                onClick = onPreview,
-                size = HapiButtonSize.Small,
-                variant = HapiButtonVariant.Outline,
-            )
-        }
+        HapiButton(
+            label = stringResource(if (playing) R.string.settings_voice_preview_stop else R.string.settings_voice_preview_play),
+            onClick = onPreview,
+            enabled = canPreview,
+            size = HapiButtonSize.Small,
+            variant = HapiButtonVariant.Outline,
+            // TalkBack: "Preview voice, disabled, <why>" — the button keeps its name.
+            modifier = if (!canPreview && previewReason != null) {
+                Modifier.semantics { stateDescription = previewReason }
+            } else {
+                Modifier
+            },
+        )
     }
 }
 

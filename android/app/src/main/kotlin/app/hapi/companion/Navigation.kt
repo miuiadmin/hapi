@@ -213,7 +213,9 @@ object Routes {
      *
      * [target] is the message / permission card the conversation opens on, and
      * [sidebarHidden] its web `sidebar=hidden` search (`HrefPolicy`'s deep links
-     * carry both here, so a link lands where the web's would).
+     * carry both here, so a link lands where the web's would — and P6z carries
+     * it on to every child page of the session, which the web's layout keeps
+     * hidden while the reader is inside one).
      */
     fun chat(
         sessionId: String,
@@ -238,14 +240,29 @@ object Routes {
     // is then stripped by target normalization, preserving a search for “null”.
     private fun encodeChatArgument(value: String): String = Uri.encode(if (value == "null") "$value " else value)
 
-    /** Session files browser (B-M4c): Changes / Browse / Search tabs. */
-    const val FILES = "chat/{sessionId}/files"
+    /**
+     * Session files browser (B-M4c): Changes / Browse / Search tabs.
+     *
+     * P6z: every child page of a session carries the chat's `sidebar=hidden`
+     * search too. On the web the rail's fold is the layout's state and survives a
+     * child navigation (the layout rewrites the URL so a reload keeps it); here
+     * the route is the state, so the search rides along
+     * ([app.hapi.companion.feature.home.foldsWideWorkspaceSidebar]).
+     */
+    const val FILES = "chat/{sessionId}/files?sidebar={sidebar}"
 
     /** Interactive session shell terminal over `/terminal` Socket.IO namespace. */
-    const val TERMINAL = "chat/{sessionId}/terminal"
+    const val TERMINAL = "chat/{sessionId}/terminal?sidebar={sidebar}"
 
-    fun terminal(sessionId: String) = "chat/$sessionId/terminal"
-    fun files(sessionId: String) = "chat/$sessionId/files"
+    fun terminal(sessionId: String, sidebarHidden: Boolean = false) =
+        sidebarQuery("chat/$sessionId/terminal", sidebarHidden)
+
+    fun files(sessionId: String, sidebarHidden: Boolean = false) =
+        sidebarQuery("chat/$sessionId/files", sidebarHidden)
+
+    /** [base] plus the web `sidebar=hidden` search, when the rail is folded. */
+    private fun sidebarQuery(base: String, sidebarHidden: Boolean): String =
+        if (sidebarHidden) "$base?sidebar=${app.hapi.protocol.markdown.SIDEBAR_HIDDEN}" else base
 
     /**
      * File viewer (B-M4c). `path` is base64url (no padding) so slashes and
@@ -253,7 +270,8 @@ object Routes {
      * (`encodeBase64` in `files.tsx`). `staged` picks the diff side, `mode`
      * (`diff`/`file`) the initial mode, `line` a citation line hint.
      */
-    const val FILE_VIEWER = "chat/{sessionId}/file?path={path}&staged={staged}&mode={mode}&line={line}"
+    const val FILE_VIEWER =
+        "chat/{sessionId}/file?path={path}&staged={staged}&mode={mode}&line={line}&sidebar={sidebar}"
 
     fun fileViewer(
         sessionId: String,
@@ -261,11 +279,13 @@ object Routes {
         staged: Boolean? = null,
         mode: String? = null,
         line: Int? = null,
+        sidebarHidden: Boolean = false,
     ): String = buildString {
         append("chat/").append(sessionId).append("/file?path=").append(encodeFilePath(path))
         staged?.let { append("&staged=").append(it) }
         mode?.let { append("&mode=").append(it) }
         line?.let { append("&line=").append(it) }
+        if (sidebarHidden) append("&sidebar=").append(app.hapi.protocol.markdown.SIDEBAR_HIDDEN)
     }
 
     fun encodeFilePath(path: String): String =
@@ -285,13 +305,18 @@ object Routes {
     /** Workspace browser entry from Home; distinct from a chat's file view. */
     const val BROWSE = "browse"
 
-    /** New-session form (B-M3d); optional machine and directory preselect. */
-    const val NEW_SESSION = "newSession?machineId={machineId}&directory={directory}"
+    /** New-session form (B-M3d); optional machine and directory preselect, and the session rail's fold (P6z). */
+    const val NEW_SESSION = "newSession?machineId={machineId}&directory={directory}&sidebar={sidebar}"
 
-    fun newSession(machineId: String? = null, directory: String? = null): String {
+    fun newSession(
+        machineId: String? = null,
+        directory: String? = null,
+        sidebarHidden: Boolean = false,
+    ): String {
         val params = buildList {
             if (machineId != null) add("machineId=${Uri.encode(machineId)}")
             if (directory != null) add("directory=${Uri.encode(directory)}")
+            if (sidebarHidden) add("sidebar=${app.hapi.protocol.markdown.SIDEBAR_HIDDEN}")
         }
         return if (params.isEmpty()) "newSession" else "newSession?${params.joinToString("&")}"
     }
@@ -344,6 +369,7 @@ fun HapiNavigation() {
 
     val navController = rememberNavController()
     val registryState by graph.hubRegistry.state.collectAsState()
+    val displaySettings by graph.displayPrefs.settings.collectAsState(initial = app.hapi.companion.feature.settings.DisplaySettings())
     val activeHubGraph by graph.activeHubGraph.collectAsState()
     val shares by graph.shareInbox.batches.collectAsState()
     val pendingShare = shares.firstOrNull()
@@ -523,7 +549,15 @@ fun HapiNavigation() {
     // `shouldShowSessionSidebar` on the web, where a chat-focused URL keeps the
     // rail hidden across reloads. The page then takes the row, with a control
     // that puts the rail back (and writes that back into the route).
-    val wideSidebarFolded = currentEntry?.sidebarHidden() == true && currentRoute == Routes.CHAT
+    //
+    // P6z: not the chat alone. The web's fold is the layout's state, so the
+    // session's files, one file, its terminal and the new-session form all stay
+    // folded too; each carries the search on its own route here, and this reads
+    // whichever page is up.
+    val wideSidebarFolded = app.hapi.companion.feature.home.foldsWideWorkspaceSidebar(
+        currentRoute,
+        currentEntry?.sidebarHidden() == true,
+    )
     // The arrangement (rail + page + files column) and the rail inside it are two
     // decisions: folding the rail away keeps the page in the wide workspace, so
     // the files column can still open beside it (web hides the `<nav>` and keeps
@@ -759,7 +793,9 @@ fun HapiNavigation() {
                 // bind it — see NEW_SESSION's onCreated).
                 onNewSession = { batchId ->
                     graph.pendingNewSessionShareBatchId.value = batchId
-                    navController.navigate(Routes.newSession()) { launchSingleTop = true }
+                    navController.navigate(Routes.newSession(sidebarHidden = navController.currentSidebarHidden())) {
+                        launchSingleTop = true
+                    }
                 },
             )
         }
@@ -775,7 +811,9 @@ fun HapiNavigation() {
                 // so no arrangement offers an entry the others hide.
                 val machines by hubGraph.machineStore.machines.collectAsState()
                 app.hapi.companion.feature.home.WideEmptySessionPane(
-                    onNewSession = { navController.navigate(Routes.newSession()) },
+                    onNewSession = {
+                        navController.navigate(Routes.newSession(sidebarHidden = navController.currentSidebarHidden()))
+                    },
                     onBrowse = if (canBrowseDirectories(machines)) {
                         { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
                     } else null,
@@ -807,12 +845,21 @@ fun HapiNavigation() {
                         onPairAnotherHub = { navController.navigate(Routes.PAIRING) },
                         onSignOut = { scope.launch { graph.signOut(activeHubUrl) } },
                         onOpenSession = { sessionId, target -> openChatFromHub(hubGraph, sessionId, target) },
+                        statusStackMode = displaySettings.statusStackMode,
                         onBrowse = if (canBrowseDirectories(machines)) {
                             { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
                         } else null,
-                        onNewSession = { navController.navigate(Routes.newSession()) },
+                        onNewSession = {
+                        navController.navigate(Routes.newSession(sidebarHidden = navController.currentSidebarHidden()))
+                    },
                         onNewSessionInGroup = { machineId, directory ->
-                            navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                            navController.navigate(
+                                Routes.newSession(
+                                    machineId = machineId,
+                                    directory = directory,
+                                    sidebarHidden = navController.currentSidebarHidden(),
+                                ),
+                            )
                         },
                         onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                         connectionChrome = hubGraph.connectionChrome,
@@ -837,7 +884,9 @@ fun HapiNavigation() {
                     graph = graph,
                     onBack = { navController.popBackStack() },
                     onStart = { machineId, path ->
-                        navController.navigate(Routes.newSession(machineId, path)) { launchSingleTop = true }
+                        navController.navigate(
+                            Routes.newSession(machineId, path, sidebarHidden = navController.currentSidebarHidden()),
+                        ) { launchSingleTop = true }
                     },
                 )
             }
@@ -1180,7 +1229,10 @@ fun HapiNavigation() {
                             // The header's toggle is the column's own browser.
                             widePanelFromChat = false
                         } else {
-                            navController.navigate(Routes.files(sessionId))
+                            // P6z: the child page keeps the rail as this chat has
+                            // it — the web's fold is layout state and survives the
+                            // navigation there.
+                            navController.navigate(Routes.files(sessionId, sidebarHidden = entry.sidebarHidden()))
                         }
                     },
                     onOpenFile = { path, line ->
@@ -1212,7 +1264,12 @@ fun HapiNavigation() {
                             // reader never saw.
                             widePanelFromChat = true
                         } else {
-                            navController.navigate(Routes.fileViewer(sessionId, path, mode = "file", line = line))
+                            navController.navigate(
+                                Routes.fileViewer(
+                                    sessionId, path, mode = "file", line = line,
+                                    sidebarHidden = entry.sidebarHidden(),
+                                ),
+                            )
                         }
                     },
                     onOpenScratchlist = { navController.navigate(Routes.scratchlist(sessionId)) },
@@ -1226,7 +1283,9 @@ fun HapiNavigation() {
                     // file links above: a link tapped in the exit animation of the
                     // old hub's chat must not land in the newly-active hub's graph.
                     onOpenSpaRoute = { target -> navOpenSpaRoute.value(hubGraph, target) },
-                    onOpenTerminal = { navController.navigate(Routes.terminal(sessionId)) },
+                    onOpenTerminal = {
+                        navController.navigate(Routes.terminal(sessionId, sidebarHidden = entry.sidebarHidden()))
+                    },
                     // First-sighting acknowledgements (web `useFue`): the composer's
                     // three badges and the rename dialog's title padlock.
                     fuePrefs = graph.fuePrefs,
@@ -1252,7 +1311,7 @@ fun HapiNavigation() {
 
         composable(
             route = Routes.TERMINAL,
-            arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+            arguments = sessionPageNavArguments,
         ) { entry ->
             val sessionId = entry.arguments?.getString("sessionId") ?: return@composable
             val hubGraph = activeHubGraph?.takeIf { it.hubUrl == registryState.activeHubUrl } ?: return@composable
@@ -1311,7 +1370,7 @@ fun HapiNavigation() {
 
         composable(
             route = Routes.FILES,
-            arguments = listOf(navArgument("sessionId") { type = NavType.StringType }),
+            arguments = sessionPageNavArguments,
         ) { entry ->
             val sessionId = entry.arguments?.getString("sessionId") ?: return@composable
             val hubGraph = activeHubGraph ?: return@composable
@@ -1420,7 +1479,11 @@ fun HapiNavigation() {
                         graph.activeHubGraph.value === hubGraph
                     ) {
                         navController.navigate(
-                            Routes.fileViewer(sessionId, path, staged = staged, mode = if (staged == null) "file" else null)
+                            Routes.fileViewer(
+                                sessionId, path, staged = staged,
+                                mode = if (staged == null) "file" else null,
+                                sidebarHidden = entry.sidebarHidden(),
+                            )
                         )
                     }
                 },
@@ -1451,6 +1514,7 @@ fun HapiNavigation() {
                     nullable = true
                     defaultValue = null
                 },
+                sidebarNavArgument,
             ),
         ) { entry ->
             val sessionId = entry.arguments?.getString("sessionId") ?: return@composable
@@ -1508,7 +1572,12 @@ fun HapiNavigation() {
                     if (graph.hubRegistry.activeHubUrl == hubGraph.hubUrl &&
                         graph.activeHubGraph.value === hubGraph
                     ) {
-                        navController.navigate(Routes.fileViewer(sessionId, targetPath, mode = "file"))
+                        navController.navigate(
+                            Routes.fileViewer(
+                                sessionId, targetPath, mode = "file",
+                                sidebarHidden = entry.sidebarHidden(),
+                            ),
+                        )
                     }
                 },
             )
@@ -1593,6 +1662,7 @@ fun HapiNavigation() {
                     nullable = true
                     defaultValue = null
                 },
+                sidebarNavArgument,
             ),
         ) { entry ->
             val hubGraph = activeHubGraph ?: return@composable
@@ -1867,12 +1937,21 @@ fun HapiNavigation() {
                                 launchSingleTop = true
                             }
                         },
+                        statusStackMode = displaySettings.statusStackMode,
                         onBrowse = if (canBrowseDirectories(sidebarMachines)) {
                             { navController.navigate(Routes.BROWSE) { launchSingleTop = true } }
                         } else null,
-                        onNewSession = { navController.navigate(Routes.newSession()) },
+                        onNewSession = {
+                        navController.navigate(Routes.newSession(sidebarHidden = navController.currentSidebarHidden()))
+                    },
                         onNewSessionInGroup = { machineId, directory ->
-                            navController.navigate(Routes.newSession(machineId = machineId, directory = directory))
+                            navController.navigate(
+                                Routes.newSession(
+                                    machineId = machineId,
+                                    directory = directory,
+                                    sidebarHidden = navController.currentSidebarHidden(),
+                                ),
+                            )
                         },
                         onOpenSettings = { navController.navigate(Routes.SETTINGS) },
                         connectionChrome = wideHubGraph.connectionChrome,
@@ -1972,10 +2051,12 @@ fun HapiNavigation() {
             // The chat page's rail fold (web `router.tsx`'s `sidebar=hidden`):
             // the route carries the state, so it outlives a recreation and a
             // link back into the page finds the rail as the reader left it.
-            onToggleSidebar = if (currentRoute == Routes.CHAT && currentEntry != null) {
+            onToggleSidebar = if (
+                currentEntry != null && currentRoute in app.hapi.companion.feature.home.wideWorkspaceSidebarRoutes
+            ) {
                 {
                     val entry = checkNotNull(currentEntry)
-                    navController.setChatSidebarHidden(entry, hidden = !wideSidebarFolded)
+                    navController.setSidebarHidden(entry, hidden = !wideSidebarFolded)
                 }
             } else {
                 null
@@ -2290,15 +2371,30 @@ private class SessionListViewModelHolder : ViewModel() {
 private const val CHAT_TARGET_CONSUMED = "chatTargetConsumed"
 private const val CHAT_SOURCE_HUB = "chatSourceHub"
 
+/**
+ * The web `sidebar=hidden` search every session page carries (P6z): nullable, so
+ * a route built without it is the plain page.
+ */
+internal val sidebarNavArgument = navArgument("sidebar") {
+    type = NavType.StringType
+    nullable = true
+    defaultValue = null
+}
+
 internal val chatNavArguments = listOf(
     navArgument("sessionId") { type = NavType.StringType },
-) + listOf("messageId", "messageQuery", "pendingRequestId", "sidebar").map { name ->
+) + listOf("messageId", "messageQuery", "pendingRequestId").map { name ->
     navArgument(name) {
         type = NavType.StringType
         nullable = true
         defaultValue = null
     }
-}
+} + sidebarNavArgument
+
+/** A session child page's arguments: which session, and whether its rail is folded. */
+internal val sessionPageNavArguments = listOf(
+    navArgument("sessionId") { type = NavType.StringType },
+) + sidebarNavArgument
 
 internal fun NavBackStackEntry.chatOpenTarget(): ChatOpenTarget? = arguments?.let {
     ChatOpenTarget(it.getString("messageId"), it.getString("messageQuery"), it.getString("pendingRequestId")).normalized()
@@ -2313,6 +2409,15 @@ internal fun NavBackStackEntry.sidebarHidden(): Boolean =
     arguments?.getString("sidebar") == app.hapi.protocol.markdown.SIDEBAR_HIDDEN
 
 /**
+ * The fold of the page on screen right now, read at the moment of a tap (P6z):
+ * a page pushed from the rail or the list keeps the rail as the reader sees it,
+ * and the click-time read is what lets the movable host's frozen captures still
+ * answer it.
+ */
+internal fun NavHostController.currentSidebarHidden(): Boolean =
+    currentBackStackEntry?.sidebarHidden() == true
+
+/**
  * Fold or unfold the session rail on this chat page — web `router.tsx`'s
  * `showSidebar` / the `sidebar=hidden` effect, done as the route's search so
  * the state survives a process recreation and a deep link out of this page.
@@ -2321,12 +2426,45 @@ internal fun NavBackStackEntry.sidebarHidden(): Boolean =
  * open-target), as [replaceConsumedChatTarget] does; the hub binding lives in
  * the entry's saved state, so it stays.
  */
-internal fun NavHostController.setChatSidebarHidden(entry: NavBackStackEntry, hidden: Boolean) {
-    if (entry.destination.route != Routes.CHAT) return
+internal fun NavHostController.setSidebarHidden(entry: NavBackStackEntry, hidden: Boolean) {
     if (entry.sidebarHidden() == hidden) return
-    val sessionId = entry.arguments?.getString("sessionId") ?: return
-    navigate(Routes.chat(sessionId, entry.chatOpenTarget(), sidebarHidden = hidden)) {
-        launchSingleTop = true
+    val target = entry.routeWithSidebar(hidden) ?: return
+    navigate(target) { launchSingleTop = true }
+}
+
+/**
+ * [entry]'s own page, respelled with the rail folded or unfolded (P6z): every
+ * session page keeps the search it was opened with — a chat its message target,
+ * a file its path and diff side, the new-session form its machine and directory
+ * — so folding the rail never costs the reader where they were.
+ *
+ * Null for a page whose route carries no fold at all (the settings pages, the
+ * session list itself).
+ */
+internal fun NavBackStackEntry.routeWithSidebar(hidden: Boolean): String? {
+    val sessionId = arguments?.getString("sessionId")
+    return when (destination.route) {
+        Routes.CHAT -> Routes.chat(sessionId.orEmpty(), chatOpenTarget(), sidebarHidden = hidden)
+        Routes.FILES -> Routes.files(sessionId.orEmpty(), sidebarHidden = hidden)
+        Routes.TERMINAL -> Routes.terminal(sessionId.orEmpty(), sidebarHidden = hidden)
+        Routes.FILE_VIEWER -> {
+            val encoded = arguments?.getString("path") ?: return null
+            val path = Routes.decodeFilePath(encoded) ?: return null
+            Routes.fileViewer(
+                sessionId = sessionId.orEmpty(),
+                path = path,
+                staged = arguments?.getString("staged")?.toBooleanStrictOrNull(),
+                mode = arguments?.getString("mode"),
+                line = arguments?.getString("line")?.toIntOrNull(),
+                sidebarHidden = hidden,
+            )
+        }
+        Routes.NEW_SESSION -> Routes.newSession(
+            machineId = arguments?.getString("machineId"),
+            directory = arguments?.getString("directory"),
+            sidebarHidden = hidden,
+        )
+        else -> null
     }
 }
 

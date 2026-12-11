@@ -294,6 +294,21 @@ fun keepsWideWorkspaceSidebar(
 ): Boolean = !sidebarHidden && livesInWideWorkspace(screenWidthDp, route)
 
 /**
+ * True when this page's own route folded the session rail away (web
+ * `shouldShowSessionSidebar`, P6z).
+ *
+ * Not only the chat: the web keeps the fold as layout state, so a child page of
+ * the session — its files, one file, its terminal — and the new-session form all
+ * render without the rail once the reader folded it, and the URL keeps saying so
+ * (`router.tsx` rewrites the search). Here every session page carries the
+ * `sidebar=hidden` search itself, so the fold is this route's own reading of it.
+ * The session list is the exception the web spells out: there the list *is* the
+ * rail, and a hidden search cannot fold it away from under the page.
+ */
+fun foldsWideWorkspaceSidebar(route: String?, sidebarHidden: Boolean): Boolean =
+    sidebarHidden && route != null && route != Routes.HOME && route in wideWorkspaceSidebarRoutes
+
+/**
  * True when this page is drawn in the wide workspace at all (>=840dp, hub-scoped
  * page) — the arrangement, not the rail: a chat whose URL folded the rail away
  * still gets the three-pane layout, it just starts without its rail, so the
