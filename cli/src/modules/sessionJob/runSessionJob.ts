@@ -59,6 +59,13 @@ export type RunSessionJobOptions = SessionJobClientOptions & {
 }
 
 const DEFAULT_HEARTBEAT_MS = 5 * 60 * 1000
+/**
+ * The longest a heartbeat may wait before the hub reads the supervisor as gone: the hub settles a job whose heartbeat
+ * is three intervals old (ATTACHED_JOB_STALE_MS in shared/src/sessionJobs.ts, 15 min), and a restart reads it as idle.
+ * A longer interval would make a live job look dead — and, since the hub now settles such a row as failed, take its
+ * meter away while the work is still running.
+ */
+const MAX_HEARTBEAT_MS = 5 * 60 * 1000
 const TERMINAL_STATUS_ATTEMPTS = 3
 const DEFAULT_TERMINAL_HUB_DOWN_DEADLINE_MS = 10 * 60 * 1000
 const TERMINAL_HUB_DOWN_BACKOFF_CAP_MS = 30_000
@@ -244,7 +251,7 @@ export async function runSessionJob(options: RunSessionJobOptions): Promise<numb
         ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
     const now = options.nowImpl ?? Date.now
     const hubDownDeadlineMs = options.terminalHubDownDeadlineMs ?? DEFAULT_TERMINAL_HUB_DOWN_DEADLINE_MS
-    const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS
+    const heartbeatMs = Math.min(MAX_HEARTBEAT_MS, Math.max(1_000, options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS))
 
     const childStartedAtMs = now()
     const untilMs = options.durationMs !== undefined

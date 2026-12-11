@@ -153,9 +153,19 @@ export type SessionMetadataSummary = {
 export type HubHealthResponse = {
     status: string
     protocolVersion: number
+    /**
+     * The build this hub is, when the one who installed it said so
+     * (`HAPI_BUILD_TAG`): the hub's binary and the page it serves are one file,
+     * so this is also the page's version. `null` when nothing set it — the answer
+     * to "which build is live" then still needs the file's hash (2026-12-11
+     * audit, D8/D4).
+     */
+    version?: string | null
     capabilities?: {
         workGraph?: boolean
         titleSuggestion?: boolean
+        /** Calls between runners: a runner of a build that opens a relay socket looks here before it does. */
+        modelRelay?: boolean
     }
 }
 

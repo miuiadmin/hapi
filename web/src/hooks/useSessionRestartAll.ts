@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
     ApiError,
+    expiredSessionRestartRun,
     type ApiClient,
     type SessionRestartPlanCounts,
     type SessionRestartRun,
@@ -239,6 +240,32 @@ export function useSessionRestartAll(api: ApiClient | null): SessionRestartAll {
                 setStage(stageOf(next))
             } catch (thrown) {
                 if (stale()) return
+                // A run the hub no longer keeps but remembers the end of (`410 run_expired`): the page is being told
+                // how it ended, with the per-session results, not that the run is gone. Read as an answer, not as a
+                // failure — retrying a run that ended half an hour ago asks the same question and gets the same 410
+                // (2026-12-11 audit, R2-01).
+                if (thrown instanceof ApiError && thrown.status === 410) {
+                    const expired = expiredSessionRestartRun(thrown)
+                    if (expired !== null) {
+                        const settled = settledRun(expired)
+                        setRun(settled)
+                        stopWatching()
+                        setStage(stageOf(settled))
+                        return
+                    }
+                    setError(thrown)
+                    stopWatching()
+                    setStage('running')
+                    return
+                }
+                // A run id this hub has never heard of (a page from before a hub restart, a stray link): asking
+                // again asks the same, and the retries used to spend half a minute on it before saying so.
+                if (thrown instanceof ApiError && thrown.status === 404) {
+                    setError(thrown)
+                    stopWatching()
+                    setStage('running')
+                    return
+                }
                 // Signed out (401) or the hub cannot say what it is running (503): asking again asks the same.
                 if (thrown instanceof ApiError && (thrown.status === 401 || thrown.status === 503)) {
                     setError(thrown)

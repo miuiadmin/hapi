@@ -12,7 +12,7 @@ function createPlan(overrides?: Partial<RestartPlan>): RestartPlan {
     return {
         candidates: [{ sessionId: 'session-1', machineId: 'machine-1', flavor: 'claude', activeAt: 10 }],
         decisions: [{ sessionId: 'session-1', machineId: 'machine-1', status: 'queued' }],
-        counts: { total: 1, queued: 1, skipped: 0, byReason: {} },
+        counts: { total: 1, queued: 1, skipped: 0, byReason: {}, staleJobs: 0 },
         truncated: false,
         ...overrides
     }
@@ -56,10 +56,13 @@ function createApp(opts?: {
     namespace?: string
     plan?: RestartPlan
     runs?: RestartRun[]
+    /** Runs the hub has dropped from its table but still remembers the end of (`RestartRun` by id). */
+    tombstones?: RestartRun[]
     startSessionRestartRun?: (namespace: string, startOpts: Record<string, unknown>) => Promise<{ runId: string; plan: RestartPlan; status: 'queued' | 'running' }>
 }) {
     const plan = opts?.plan ?? createPlan()
     const runs = new Map((opts?.runs ?? []).map((run) => [run.runId, run] as const))
+    const tombstones = new Map((opts?.tombstones ?? []).map((run) => [run.runId, run] as const))
     const startCalls: StartCall[] = []
     const cancelCalls: string[] = []
     const engine = {
@@ -81,6 +84,10 @@ function createApp(opts?: {
             const run = runs.get(runId)
             return run && run.namespace === namespace ? run : null
         },
+        getExpiredSessionRestartRun: (runId: string, namespace: string) => {
+            const run = tombstones.get(runId)
+            return run && run.namespace === namespace ? run : null
+        },
         cancelSessionRestartRun: (runId: string, namespace: string) => {
             cancelCalls.push(runId)
             const run = runs.get(runId)
@@ -96,7 +103,7 @@ function createApp(opts?: {
         await next()
     })
     app.route('/api/maintenance', createMaintenanceRoutes(() => engine))
-    return { app, runs, startCalls, cancelCalls }
+    return { app, runs, tombstones, startCalls, cancelCalls }
 }
 
 function cancel(app: Hono<WebAppEnv>, runId: string) {
@@ -262,6 +269,31 @@ describe('maintenance routes', () => {
             expect(await response.json()).toMatchObject({ code: 'run_not_found' })
         })
 
+        it('answers 410 with the run it remembers the end of, rather than 404 for a run that ended', async () => {
+            // A run is dropped for its age and count. `404` cannot be told apart from "this id never existed": the page
+            // retried for half a minute and then said it could not see a run that had been over for an hour, with none
+            // of the per-session results it was promised (2026-12-11 audit, R2-01).
+            const expired = createRun({ runId: 'restart-expired', state: 'done', done: 1, finishedAt: 1_780_000_000_100 })
+            const { app } = createApp({ tombstones: [expired] })
+
+            const response = await app.request('/api/maintenance/sessions/restart-all/restart-expired')
+
+            expect(response.status).toBe(410)
+            expect(await response.json()).toEqual({
+                error: 'Run has ended; this is what came of it',
+                code: 'run_expired',
+                run: expired,
+            })
+            expect(response.headers.get('Cache-Control')).toBe('no-store')
+        })
+
+        it('reads no tombstone of another namespace', async () => {
+            const { app } = createApp({ tombstones: [createRun({ runId: 'restart-expired', namespace: 'team-a' })] })
+            const response = await app.request('/api/maintenance/sessions/restart-all/restart-expired')
+            expect(response.status).toBe(404)
+            expect(await response.json()).toMatchObject({ code: 'run_not_found' })
+        })
+
         it('is the owner\'s alone', async () => {
             const { app } = createApp({ namespace: 'team-a', runs: [createRun({ namespace: 'team-a' })] })
             const response = await app.request('/api/maintenance/sessions/restart-all')
@@ -294,6 +326,15 @@ describe('maintenance routes', () => {
             const response = await cancel(app, 'restart-run-1')
             expect(response.status).toBe(409)
             expect(await response.json()).toMatchObject({ code: 'run_not_running' })
+        })
+
+        it('answers 409 for a run this hub has dropped, not 404: it ended, there is nothing to stop', async () => {
+            const { app, cancelCalls } = createApp({ tombstones: [createRun({ runId: 'restart-expired', state: 'done', done: 1 })] })
+            const response = await cancel(app, 'restart-expired')
+            expect(response.status).toBe(409)
+            expect(await response.json()).toMatchObject({ code: 'run_not_running' })
+            // Nothing was asked to stop: there is no run of that id any more.
+            expect(cancelCalls).toEqual([])
         })
 
         it('is the owner\'s alone', async () => {

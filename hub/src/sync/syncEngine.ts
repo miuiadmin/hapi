@@ -399,11 +399,32 @@ const FORCE_STOP_UNARCHIVE_RECHECK_MS = [5_000, 12_000]
 /** How long the sweep waits before asking again about a session whose machine's build and own key have not changed. */
 const IDLE_DSH_RECYCLE_LOOK_MS = 60_000
 /** How many restarts of sessions this hub keeps the result of: a page reads the run of the moment, and the last few. */
-const RESTART_RUNS_KEPT = 20
+export const RESTART_RUNS_KEPT = 20
 /** A finished run is kept this long for a page that is still polling it, however many came after. */
 const RESTART_RUN_KEEP_MS = 30 * 60_000
+/**
+ * How long a run this hub has dropped from `restartRuns` is still answered for.
+ *
+ * A run is dropped for its age and count, and a page that was polling it (a
+ * phone that slept through the end, a tab left open) then asked about a run id
+ * the hub had never heard of: `404 run_not_found` reads as "this run never
+ * existed", and the page retried a run that had been over for half an hour —
+ * 1 s → 2 s → 4 s → 8 s → 16 s, then "keep watching" a run with no results
+ * (2026-12-11 audit, R2-01). A tombstone says the run ended and hands back what
+ * came of it: `410 Gone` with the run, not a 404. One hour past the drop is
+ * longer than any polling client waits and shorter than the next deployment.
+ */
+const RESTART_TOMBSTONE_KEEP_MS = 60 * 60_000
+/** How many dropped runs are remembered by id; the oldest goes first. */
+const RESTART_TOMBSTONES_KEPT = 20
 /** How many times the restart's own mark on a session's row is tried past a lost version race. */
 const RESTART_MARK_ATTEMPTS = 5
+/**
+ * How often the inactivity tick settles the job meters of supervisors that are
+ * gone. Twelve ticks of five seconds: once a minute, at the same rate the
+ * session's own supervisor writes them.
+ */
+export const STALE_JOB_SETTLE_TICKS = 12
 /**
  * How long after this hub ended a session's process an end report for that
  * session may still be the last word of the process that was ended rather than
@@ -734,6 +755,13 @@ export class SyncEngine {
      * `lastRestartAt` is when a session was last restarted, so that a session is not restarted twice in a breath.
      */
     private readonly restartRuns = new Map<string, RestartRun>()
+    /**
+     * The runs this hub is no longer keeping but still remembers the end of, by
+     * id: what a page that was polling one is answered with — `410 Gone` and the
+     * run — instead of a `404` that reads as "no such run" and sets it off
+     * retrying a run that ended half an hour ago (2026-12-11 audit, R2-01).
+     */
+    private readonly restartTombstones = new Map<string, RestartRun>()
     private readonly restartRunByNamespace = new Map<string, string>()
     private readonly lastRestartAt = new Map<string, number>()
     /**
@@ -2168,6 +2196,9 @@ export class SyncEngine {
             })
         }
         clearAgentTerminalBuffer(payload.sid)
+        // The supervisor of this session's jobs was a child of the process that just ended: a meter still saying
+        // `running` will never be told otherwise (`settleStaleAttachedJobs`).
+        this.settleStaleAttachedJobs(payload.sid)
     }
 
     /**
@@ -2404,6 +2435,77 @@ export class SyncEngine {
 
     getPrimaryAttachedJobsBySessionIds(sessionIds: string[]) {
         return this.store.sessionJobs.getPrimaryRunningBySessionIds(sessionIds)
+    }
+
+    /**
+     * The job meters of a session whose supervisor stopped reporting: written as
+     * `failed`, because the process that would have written their terminal
+     * status is the one that just ended.
+     *
+     * `hapi job run` is spawned by the agent's shell, so it goes down with the
+     * session's process (a stop, the runner's tree-kill, the machine going to
+     * sleep) and its terminal PATCH is never sent. The row then says `running`
+     * for the rest of the hub's run: the list shows a meter that never moves,
+     * the session cannot be deleted (`sessionCache.deleteSession` refuses while a
+     * job runs), and the idle sweep is held back by it
+     * (2026-12-11 audit, I-1).
+     *
+     * Not `patchSessionJob`: that path schedules a terminal wake
+     * (`maybeScheduleJobTerminalWake`), and a wake for a job that ended hours ago
+     * would resume the session and post its prompt in the middle of the restart
+     * that is ending it. The store writes `wake_on_terminal = 0` in the same
+     * statement and leaves `run_id` alone, so a supervisor that is in fact still
+     * there takes its row back with its next heartbeat and its late terminal
+     * PATCH still lands (2026-12-11 audit, I-5).
+     */
+    private settleStaleAttachedJobs(sessionId?: string): void {
+        const settled = sessionId === undefined
+            ? this.store.sessionJobs.settleAllStale()
+            : this.store.sessionJobs.settleStaleOfSession(sessionId)
+        if (settled.length === 0) return
+        for (const job of settled) {
+            console.info(`[session-job] session ${job.sessionId}: job ${job.key} settled as failed — ${job.detail ?? 'no heartbeat'}`)
+        }
+        // One event per session: the list chrome reads the primary running job of a session, not each row.
+        for (const session of new Set(settled.map((job) => job.sessionId))) {
+            this.sessionCache.emitAttachedJobChanged(session, this.store.sessionJobs.getPrimaryRunning(session))
+        }
+    }
+
+    /**
+     * The hub-wide settle, once a minute on the inactivity tick.
+     *
+     * The end of a session is not the only way a supervisor goes: a hub that
+     * was down while the process it supervised exited never saw the end at all,
+     * and a machine that slept leaves a session that stays `active` for ever.
+     * Such a row is only reachable from a sweep of the table itself (2026-12-11
+     * audit, I-1).
+     */
+    private sweepStaleAttachedJobsFromTick(): void {
+        this.staleJobSettleTick += 1
+        if (this.staleJobSettleTick % STALE_JOB_SETTLE_TICKS !== 0) return
+        void this.startWhenWritable('settleStaleSessionJobs', async () => {
+            this.settleStaleAttachedJobs()
+        })
+    }
+
+    /**
+     * The meter of a job a stop's tree-kill took with it, settled against the
+     * heartbeat that was read before the kill: a supervisor that is still there
+     * (an orphan the kill did not reach) heartbeats, the CAS does not match, and
+     * its row is left as it is (2026-12-11 audit, I-2).
+     */
+    private settleCutAttachedJob(sessionId: string, job: import('@hapi/protocol').AttachedJob): void {
+        const settled = this.store.sessionJobs.settle(
+            sessionId,
+            job.key,
+            job.heartbeatAt,
+            Date.now(),
+            'stopped with its session'
+        )
+        if (settled.outcome !== 'settled') return
+        console.info(`[session-job] session ${sessionId}: job ${job.key} settled as failed — stopped with its session`)
+        this.sessionCache.emitAttachedJobChanged(sessionId, this.store.sessionJobs.getPrimaryRunning(sessionId))
     }
 
     // ---- Session tasks (repeat / queue schedules) ----------------------------
@@ -4032,6 +4134,12 @@ export class SyncEngine {
     private botSweepTick = 0
 
     /**
+     * Counts the inactivity ticks; the settle of job meters whose supervisor is
+     * gone runs on every twelfth (a minute), the rate the supervisor writes them.
+     */
+    private staleJobSettleTick = 0
+
+    /**
      * Once a minute, on the inactivity tick: a bot whose creation was
      * interrupted by a restart is not stale at the next hub start if that
      * came less than ten minutes in; it becomes so while the hub runs.
@@ -4117,6 +4225,9 @@ export class SyncEngine {
         this.runSessionTaskTick()
         void this.startWhenWritable('opencodeClears', () => this.reconcileOpenCodeClears())
         this.sweepIdleDshRecycleFromTick()
+        // A job meter whose supervisor is gone says `running` for ever: nothing else
+        // in the hub writes its terminal status (2026-12-11 audit, I-1).
+        this.sweepStaleAttachedJobsFromTick()
         this.reconcileDerivedToolWork()
         // Telemetry maintenance (P0) rides the same 5s tick: hub-plane queue
         // flush, dirty-bucket rollup, throttled retention sweep and the L3
@@ -4534,6 +4645,14 @@ export class SyncEngine {
         const state: ForceStopUnderWay = { askedAt: 0, processEnded: false, resumed: false, reportedEnd: false }
         this.stops.stopping.set(sessionId, state)
         let outcome: ForceStopOutcome = 'detached'
+        // A job meter of this session that is still live: the runner is about to tree-kill the process the
+        // supervisor was started under, and nothing else will ever write the row's terminal status. Read before
+        // the kill and settled after it, CAS on the heartbeat read here: a supervisor that is somehow still there
+        // heartbeats and the write does not land (2026-12-11 audit, I-2 — the kill path never asked).
+        const cutJob = kill ? this.store.sessionJobs.getPrimaryLiveRunning(sessionId) : null
+        if (cutJob !== null) {
+            console.info(`[session-job] session ${sessionId}: job ${cutJob.key} is cut by the kill; its supervisor will not report the end`)
+        }
         try {
             const metadata = this.sessionCache.getSession(sessionId)?.metadata
             const attempt: EndAttempt = kill && metadata
@@ -4542,6 +4661,9 @@ export class SyncEngine {
             if (kill && metadata && (attempt === 'stopped' || attempt === 'already_gone')) {
                 state.processEnded = true
                 await this.settleEndedProcess(sessionId, state)
+                // The job the kill took with it: its meter is settled here rather than being left to the minute
+                // sweep, because the row is the receipt of what this stop did (2026-12-11 audit, I-2).
+                if (cutJob !== null) this.settleCutAttachedJob(sessionId, cutJob)
                 // A task may have put a prompt in the queue while the stop was under way.
                 if (!state.resumed) {
                     pausedTasks += await this.pauseTasksWithWaitingPrompts(sessionId)
@@ -5244,6 +5366,14 @@ export class SyncEngine {
         // every restart and the sweep for the rest of the hub's run.
         const runningJobs = this.store.sessionJobs.getPrimaryLiveRunningBySessionIds(sessions.map((session) => session.id))
         const runningSessionIds = new Set(runningJobs.keys())
+        // …and a zombie row is not nothing: the session is queued, restarted, and its meter still says `running`
+        // afterwards. A plan that said `{status: 'queued'}` and nothing else was byte for byte what a clean session
+        // looked like, and the page had no way to tell the operator (2026-12-11 audit, I-4). The difference of the
+        // same two reads, so the two sets cannot disagree.
+        const staleJobSessionIds = new Set(
+            [...this.store.sessionJobs.getPrimaryRunningBySessionIds(sessions.map((session) => session.id)).keys()]
+                .filter((sessionId) => !runningSessionIds.has(sessionId))
+        )
         // Read-only: the plan is what a page asks for before anything happens, and `dryRun` promises it starts nothing
         // (2026-12-11 audit: the resume-target answer wrote a recovered agent session id back to the row). Asked of dsh
         // sessions only: nothing else is ever queued (`not_dsh` comes before this gate in the plan's table), and asking
@@ -5273,6 +5403,7 @@ export class SyncEngine {
             sessions: sessions.map((session) => this.restartViewOf(session, runningSessionIds)),
             machines,
             runningJobs: runningSessionIds,
+            staleJobs: staleJobSessionIds,
             resumeTargets,
             // Both halves of "a stop is under way": one asked for and not yet being carried out (`requests`), and one
             // that is (`stopping`). A plan that read only the second listed a session as queued while the action side
@@ -5597,6 +5728,17 @@ export class SyncEngine {
                 .sort((a, b) => a.startedAt - b.startedAt)[0]
             if (!oldest) break
             this.restartRuns.delete(oldest.runId)
+            // Dropped from the table, not forgotten: a page still polling this run is told how it ended rather than
+            // that the hub has never heard of it (`getExpiredSessionRestartRun`).
+            this.restartTombstones.set(oldest.runId, oldest)
+        }
+        for (const [runId, tomb] of [...this.restartTombstones]) {
+            if (now - (tomb.finishedAt ?? tomb.startedAt) > RESTART_TOMBSTONE_KEEP_MS) this.restartTombstones.delete(runId)
+        }
+        while (this.restartTombstones.size > RESTART_TOMBSTONES_KEPT) {
+            const oldest = [...this.restartTombstones.entries()].sort((a, b) => a[1].startedAt - b[1].startedAt)[0]
+            if (!oldest) break
+            this.restartTombstones.delete(oldest[0])
         }
         this.restartRunByNamespace.set(namespace, runId)
         console.info(`[restart-all] run=${runId} phase=start total=${run.total} queued=${plan.candidates.length} skipped=${plan.counts.skipped}`)
@@ -5768,6 +5910,19 @@ export class SyncEngine {
         return run && run.namespace === namespace ? run : null
     }
 
+    /**
+     * A run this hub no longer keeps in memory but remembers the end of: the run
+     * was dropped for its age (`RESTART_RUN_KEEP_MS`), or the hub's process was
+     * started again while a page was still polling it. The page is told how it
+     * ended — `410 Gone` with the run — rather than `404`, which cannot be told
+     * apart from "this id never existed" and set it off retrying a run that had
+     * been over for half an hour (2026-12-11 audit, R2-01).
+     */
+    getExpiredSessionRestartRun(runId: string, namespace: string): RestartRun | null {
+        const tomb = this.restartTombstones.get(runId)
+        return tomb && tomb.namespace === namespace ? tomb : null
+    }
+
     /** The run of the moment for a namespace: one that is still starting sessions, not one that has been told to stop. */
     currentSessionRestartRun(namespace: string): RestartRun | null {
         const runId = this.restartRunByNamespace.get(namespace)
@@ -5905,7 +6060,11 @@ export class SyncEngine {
 
     private async sweepIdleDshRecycleOnce(now: number): Promise<boolean> {
         const dshSessions = this.sessionCache.getSessions().filter((session) => session.active && session.metadata?.flavor === 'dsh')
-        const running = this.store.sessionJobs.getPrimaryRunningBySessionIds(dshSessions.map((session) => session.id))
+        // Live only, the same read the plan and `restartBlockedBy` make (`getPrimaryLiveRunningBySessionIds`): a
+        // `running` row whose heartbeat stopped is not work, and a sweep that took it for work froze the session's
+        // idle clock for ever — the candidate filter below it reads the same session as idle, so the two halves
+        // disagreed and the session stayed on an old build until someone restarted it by hand (2026-12-11 audit, I-3).
+        const running = this.store.sessionJobs.getPrimaryLiveRunningBySessionIds(dshSessions.map((session) => session.id))
         const seen = new Set<string>()
         for (const session of dshSessions) {
             seen.add(session.id)

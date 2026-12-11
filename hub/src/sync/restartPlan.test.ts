@@ -54,6 +54,7 @@ function plan(overrides: PlanOverrides = {}): RestartPlan {
         sessions,
         machines: overrides.machines ?? [machine()],
         runningJobs: overrides.runningJobs ?? new Set<string>(),
+        staleJobs: overrides.staleJobs ?? new Set<string>(),
         // Every session in a test can be resumed unless the test says otherwise.
         resumeTargets: overrides.resumeTargets ?? new Set(sessions.map((s) => s.id)),
         stopping: overrides.stopping ?? new Set<string>(),
@@ -211,7 +212,7 @@ describe('planRestartSessions — the busy group', () => {
             ['s4', 'skipped', 'archived', undefined],
         ])
         expect(result.counts).toEqual({
-            total: 4, queued: 2, skipped: 2, byReason: { pty: 1, archived: 1 },
+            total: 4, queued: 2, skipped: 2, byReason: { pty: 1, archived: 1 }, staleJobs: 0,
         })
     })
 })
@@ -356,6 +357,7 @@ describe('planRestartSessions — order', () => {
             sessions,
             machines: [machine()],
             runningJobs: new Set<string>(),
+            staleJobs: new Set<string>(),
             resumeTargets: new Set(['a', 'b']),
             stopping: new Set<string>(),
             historyBusy: new Set<string>(),
@@ -380,7 +382,7 @@ describe('planRestartSessions — the cap', () => {
         ])
         expect(result.truncated).toBe(true)
         expect(result.counts).toEqual({
-            total: 3, queued: 2, skipped: 1, byReason: { over_cap: 1 },
+            total: 3, queued: 2, skipped: 1, byReason: { over_cap: 1 }, staleJobs: 0,
         })
     })
 
@@ -445,6 +447,7 @@ describe('planRestartSessions — determinism', () => {
             sessions,
             machines,
             runningJobs: new Set(['s1']),
+            staleJobs: new Set<string>(),
             resumeTargets: new Set(['s1', 's2']),
             stopping: new Set(['s2']),
             historyBusy: { actions: new Set(['s3']) },

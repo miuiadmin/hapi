@@ -512,12 +512,14 @@ export class Store {
         if (currentVersion === SCHEMA_VERSION) {
             this.assertRequiredTablesPresent()
             this.ensureUsageScanParserVersion()
+            this.ensureSessionJobSweepIndex()
             return
         }
 
         if (currentVersion === 0 && !this.hasAnyUserTables()) {
             this.createSchema()
             this.ensureUsageScanParserVersion()
+            this.ensureSessionJobSweepIndex()
             this.setUserVersion(SCHEMA_VERSION)
             return
         }
@@ -644,6 +646,7 @@ export class Store {
     private finishSchemaUpgrade(versions: string): void {
         this.assertRequiredTablesPresent()
         this.ensureUsageScanParserVersion()
+        this.ensureSessionJobSweepIndex()
         this.setUserVersion(SCHEMA_VERSION)
         console.log(`[Store] Database schema migration complete (${versions}).`)
     }
@@ -816,6 +819,8 @@ export class Store {
             );
             CREATE INDEX IF NOT EXISTS idx_session_jobs_session_status_updated
                 ON session_jobs(session_id, status, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_session_jobs_status_heartbeat
+                ON session_jobs(status, heartbeat_at);
 
             ${SESSION_TASKS_TABLE_SQL}
             ${SESSION_TASK_RUNS_TABLE_SQL}
@@ -1708,6 +1713,20 @@ export class Store {
             this.db.exec('ALTER TABLE usage_scan_state ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 2')
             this.db.exec('DELETE FROM usage_scan_state')
         }
+    }
+
+    /**
+     * The sweep of stale job meters reads `WHERE status = 'running' AND heartbeat_at < ?`,
+     * which the table's one index (`session_id, status, updated_at`) cannot serve: every
+     * minute would be a full scan of a table that only ever grows (one row per `hapi job
+     * run`). The index is added here rather than in a versioned migration on purpose —
+     * a schema version is a door the build before this one cannot open, and an index is
+     * not: a rollback has to start on the database the newer build left behind.
+     */
+    private ensureSessionJobSweepIndex(): void {
+        const columns = this.db.prepare('PRAGMA table_info(session_jobs)').all() as Array<{ name: string }>
+        if (columns.length === 0) return
+        this.db.exec('CREATE INDEX IF NOT EXISTS idx_session_jobs_status_heartbeat ON session_jobs(status, heartbeat_at)')
     }
 
     private getUserVersion(): number {

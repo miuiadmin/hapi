@@ -645,6 +645,41 @@ export type SessionRestartRun = {
     results: SessionRestartRunResult[]
 }
 
+function isSessionRestartRun(value: unknown): value is SessionRestartRun {
+    if (value === null || typeof value !== 'object') return false
+    const run = value as Partial<SessionRestartRun>
+    return typeof run.runId === 'string'
+        && typeof run.state === 'string'
+        && typeof run.total === 'number'
+        && typeof run.done === 'number'
+        && Array.isArray(run.results)
+}
+
+/**
+ * The run a `410 Gone` (`run_expired`) carries: how it ended, with the
+ * per-session results.
+ *
+ * A run is kept for a while after it ends and then dropped (`RESTART_RUNS_KEPT`,
+ * `RESTART_RUN_KEEP_MS` in the hub), and a hub started again forgets every run
+ * it had. A page polling one of those used to get a `404`, which cannot be told
+ * apart from "this id never existed": it retried for half a minute and then said
+ * it could not see a run that had been over for an hour, with none of the
+ * per-session results it was promised (2026-12-11 audit, R2-01). The tombstone
+ * is the hub saying "this run ended, here is what came of it".
+ *
+ * `null` for anything that is not that answer — including the `404`, which is a
+ * run this hub never knew (a stray id, another hub's page).
+ */
+export function expiredSessionRestartRun(error: unknown): SessionRestartRun | null {
+    if (!(error instanceof ApiError) || error.status !== 410) return null
+    try {
+        const parsed = JSON.parse(error.body ?? '') as { run?: unknown }
+        return isSessionRestartRun(parsed.run) ? parsed.run : null
+    } catch {
+        return null
+    }
+}
+
 /** What a restart-all asks of the hub: everything it would restart, or only these machines / sessions. */
 export type SessionRestartAllRequest = {
     machineIds?: string[]
@@ -666,6 +701,16 @@ export type SessionRestartPlanCounts = {
     queued: number
     skipped: number
     byReason: Record<string, number>
+    /**
+     * Of `queued`, how many sessions still show a `running` background job whose
+     * supervisor stopped reporting. Nothing is under way — the session is
+     * restarted — but a restart does not clear that meter, and the confirm says so
+     * rather than promising a clean sheet (2026-12-11 audit, I-4).
+     *
+     * Optional: a hub from before the field cannot say, and a page that read a
+     * missing number as zero would claim there is nothing to say.
+     */
+    staleJobs?: number
 }
 
 /** The hub's answer to a restart-all that started: the run to watch. */
@@ -2114,7 +2159,12 @@ export class ApiClient {
         return answer.current ?? null
     }
 
-    /** One run by id. A run the hub no longer keeps is a 404. */
+    /**
+     * One run by id. Two answers mean the run is not here any more, and they say
+     * different things: `410 Gone` with the run it remembers the end of
+     * (`expiredSessionRestartRun`), and `404 run_not_found` for an id it has never
+     * heard of.
+     */
     async getSessionRestartRun(runId: string, options?: { signal?: AbortSignal }): Promise<SessionRestartRun> {
         return await this.request<SessionRestartRun>(
             `/api/maintenance/sessions/restart-all/${encodeURIComponent(runId)}`,

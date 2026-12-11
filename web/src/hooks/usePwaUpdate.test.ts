@@ -236,6 +236,59 @@ describe('usePwaUpdate', () => {
         expect(result.current.needRefresh).toBe(true)
     })
 
+    it('checks for an update now when the page asks, and says whether one was found', async () => {
+        // The deploy ends with a `systemctl restart`, and "did it take?" could not be answered from the page: the
+        // interval is an hour and there was no other way in (2026-12-11 audit, W1/W4).
+        const registration = {
+            update: vi.fn().mockResolvedValue(undefined),
+            waiting: null,
+            installing: null,
+        } as unknown as ServiceWorkerRegistration
+        const { result } = renderHook(() => usePwaUpdate())
+
+        act(() => {
+            capturedOptions.onRegistered?.(registration)
+        })
+        await act(async () => {
+            expect(await result.current.checkForUpdate()).toBe(false)
+        })
+        expect(registration.update).toHaveBeenCalledTimes(1)
+
+        // A build waiting on this page is one the reader can take now.
+        const waiting = { ...registration, waiting: {} } as unknown as ServiceWorkerRegistration
+        act(() => {
+            capturedOptions.onRegistered?.(waiting)
+        })
+        await act(async () => {
+            expect(await result.current.checkForUpdate()).toBe(true)
+        })
+        // Asking does not decide for the reader: `needRefresh` is set by the browser's own answer, not by the check.
+        expect(result.current.needRefresh).toBe(false)
+    })
+
+    it('falls back to the browser registration, and answers false when an update cannot be asked for', async () => {
+        const registration = {
+            update: vi.fn().mockRejectedValue(new Error('offline')),
+            waiting: null,
+            installing: null,
+        } as unknown as ServiceWorkerRegistration
+        Object.defineProperty(navigator, 'serviceWorker', {
+            configurable: true,
+            value: {
+                addEventListener: () => {},
+                removeEventListener: () => {},
+                getRegistration: async () => registration,
+            },
+        })
+        const { result } = renderHook(() => usePwaUpdate())
+
+        // Nothing has registered yet: the browser is asked, and its failure is an answer rather than a throw.
+        await act(async () => {
+            expect(await result.current.checkForUpdate()).toBe(false)
+        })
+        expect(registration.update).toHaveBeenCalledTimes(1)
+    })
+
     it('wires registration update checks from onRegistered', () => {
         vi.useFakeTimers()
 

@@ -1,6 +1,9 @@
 import { useState, type ChangeEvent } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { PROTOCOL_VERSION } from '@hapi/protocol'
 import { useTranslation } from '@/lib/use-translation'
+import { useAppContext } from '@/lib/app-context'
+import { usePwaUpdateContext } from '@/lib/pwa-update-context'
 import { downloadBlob } from '@/lib/file-download'
 import { exportSettings, importSettings } from '@/lib/settingsTransfer'
 import { NativeAppStoreLinks } from '@/components/NativeAppPromo'
@@ -10,7 +13,34 @@ const buttonClassName = 'cursor-pointer rounded-lg bg-[var(--app-button)] px-3 p
 
 export default function SettingsAboutPage() {
     const { t } = useTranslation()
+    const { api } = useAppContext()
     const [importError, setImportError] = useState(false)
+    // The build the hub says it is: the authoritative answer to "which version is live", where `__APP_VERSION__` is
+    // the version of the page's own package (2026-12-11 audit, W3/D4: About reported 0.36.7 for a hub running
+    // v29.245-stack, which is the version judgement done backwards in a ticket).
+    const health = useQuery({
+        queryKey: ['hub-health', 'about'],
+        queryFn: async () => await api.getHealth(),
+        staleTime: 60_000,
+    })
+    // The one PWA update path there is: the same hook the banner reads, so a new build reaches the page the same way
+    // whether it is found by the hourly check, by a tab coming back to the front, or by the button below (W1/W4).
+    const { needRefresh, reload, checkForUpdate } = usePwaUpdateContext()
+    const [checking, setChecking] = useState(false)
+    const [checkedUpToDate, setCheckedUpToDate] = useState(false)
+
+    const hubBuild = health.data?.version ?? null
+
+    const handleCheckForUpdate = async () => {
+        setChecking(true)
+        setCheckedUpToDate(false)
+        try {
+            const found = await checkForUpdate()
+            setCheckedUpToDate(!found)
+        } finally {
+            setChecking(false)
+        }
+    }
 
     const handleExport = () => {
         const file = exportSettings()
@@ -39,7 +69,37 @@ export default function SettingsAboutPage() {
                     <a href="https://hapi.run" target="_blank" rel="noopener noreferrer" className="text-[var(--app-link)] hover:underline">hapi.run</a>
                 } />
                 <SettingsRow label={t('settings.about.appVersion')} trailing={<span className="text-[var(--app-hint)]">{__APP_VERSION__}</span>} />
+                <SettingsRow label={t('settings.about.hubBuild')} trailing={
+                    <span data-testid="hub-build" className="text-[var(--app-hint)]">{hubBuild ?? '—'}</span>
+                } />
                 <SettingsRow label={t('settings.about.protocolVersion')} trailing={<span className="text-[var(--app-hint)]">{PROTOCOL_VERSION}</span>} />
+            </SettingsSection>
+            <SettingsSection>
+                <SettingsRow label={t('settings.about.update.title')} description={t('settings.about.update.description')} trailing={
+                    <div className="flex items-center gap-2">
+                        {checkedUpToDate && !needRefresh ? (
+                            <span data-testid="pwa-up-to-date" className="text-xs text-[var(--app-hint)]">{t('settings.about.update.upToDate')}</span>
+                        ) : null}
+                        <button
+                            type="button"
+                            className={buttonClassName}
+                            disabled={checking}
+                            onClick={() => {
+                                if (needRefresh) {
+                                    reload()
+                                    return
+                                }
+                                void handleCheckForUpdate()
+                            }}
+                        >
+                            {needRefresh
+                                ? t('pwa.update.reload')
+                                : checking
+                                    ? t('settings.about.update.checking')
+                                    : t('settings.about.update.check')}
+                        </button>
+                    </div>
+                } />
             </SettingsSection>
             <SettingsSection>
                 <SettingsRow label={t('settings.about.nativeApp.title')} description={t('settings.about.nativeApp.description')}>

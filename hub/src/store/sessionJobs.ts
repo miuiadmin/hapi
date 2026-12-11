@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { Database } from 'bun:sqlite'
-import { isAttachedJobStale } from '@hapi/protocol'
+import { ATTACHED_JOB_STALE_MS, isAttachedJobStale } from '@hapi/protocol'
 import type { AttachedJob, AttachedJobPatch, AttachedJobStatus, AttachedJobUpsert } from '@hapi/protocol'
 
 import type { StoredSessionJob } from './types'
@@ -152,6 +152,118 @@ export function getPrimaryLiveRunningBySessionIds(
         primary.delete(sessionId)
     }
     return primary
+}
+
+/**
+ * Why a meter that said `running` is `failed`: the supervisor that writes the
+ * terminal status is gone, and it went without writing it.
+ *
+ * The status has to be one of the three the protocol knows
+ * (`AttachedJobStatusSchema`), and `failed` is the one that says "this did not
+ * end the way it was meant to". The row is settled without touching `run_id`:
+ * a supervisor that turns out to be alive after all still holds the generation,
+ * so its next heartbeat keeps the row and its terminal PATCH lands on top of
+ * this one — a settlement that was wrong heals itself (2026-12-11 audit, I-1).
+ */
+export function staleSessionJobDetail(heartbeatAt: number, now: number = Date.now()): string {
+    const minutes = Math.max(1, Math.round((now - heartbeatAt) / 60_000))
+    return `its supervisor stopped reporting ${minutes} min ago`
+}
+
+export type SettleSessionJobResult =
+    | { outcome: 'settled'; job: StoredSessionJob }
+    | { outcome: 'not-running' }
+    | { outcome: 'not-found' }
+
+/**
+ * Write the terminal status of a `running` row whose supervisor is gone.
+ *
+ * CAS on `heartbeat_at` (the value the caller read) and on `status = 'running'`,
+ * so a supervisor that is still there — it heartbeats every five minutes —
+ * makes this a no-op and keeps the row. `wake_on_terminal` goes to 0 in the same
+ * statement: a terminal row with the opt-in set is one `claimSessionJobTerminalWake`
+ * would deliver, which would resume the session and post a prompt for a job that
+ * ended hours ago, inside the `end → resume` window of the very restart that is
+ * ending it (2026-12-11 audit, I-5).
+ *
+ * `run_id` is deliberately not touched: a later late PATCH from the real
+ * supervisor still matches its generation and takes the row over.
+ */
+export function settleSessionJob(
+    db: Database,
+    sessionId: string,
+    jobKey: string,
+    expectedHeartbeatAt: number,
+    now: number = Date.now(),
+    detail: string = staleSessionJobDetail(expectedHeartbeatAt, now)
+): SettleSessionJobResult {
+    const result = db.prepare(
+        `UPDATE session_jobs SET
+            status = 'failed',
+            wake_on_terminal = 0,
+            detail = ?,
+            updated_at = ?
+         WHERE session_id = ? AND job_key = ?
+           AND status = 'running'
+           AND heartbeat_at = ?`
+    ).run(detail, now, sessionId, jobKey, expectedHeartbeatAt)
+
+    if (result.changes > 0) {
+        const job = getSessionJob(db, sessionId, jobKey)
+        return job ? { outcome: 'settled', job } : { outcome: 'not-found' }
+    }
+    // Row gone, or it is not `running` any more, or it has reported since the caller looked.
+    return getSessionJob(db, sessionId, jobKey) === null
+        ? { outcome: 'not-found' }
+        : { outcome: 'not-running' }
+}
+
+/**
+ * Settle every stale `running` row of one session — the end of a session is
+ * where its job meters are orphaned (the supervisor is a child of the process
+ * that just ended). Only rows that already stopped reporting are taken: a
+ * supervisor that outlived the session's process keeps its row until it does.
+ */
+export function settleStaleRunningJobsOfSession(
+    db: Database,
+    sessionId: string,
+    now: number = Date.now()
+): StoredSessionJob[] {
+    const rows = db.prepare(
+        `SELECT ${JOB_COLUMNS}
+         FROM session_jobs
+         WHERE session_id = ? AND status = 'running'`
+    ).all(sessionId) as DbJobRow[]
+    return settleStaleRows(db, rows, now)
+}
+
+/**
+ * Settle every stale `running` row in the table: the hub-wide sweep, for the
+ * session that never ends (a machine that slept, a hub started again while the
+ * supervisor was gone). A hub that only settled on session end would never
+ * reach that row at all (2026-12-11 audit, I-1).
+ */
+export function settleStaleRunningJobs(db: Database, now: number = Date.now()): StoredSessionJob[] {
+    // The index on `(status, heartbeat_at)` is what keeps this from being a full
+    // scan of a table that only ever grows (one row per `hapi job run`).
+    const rows = db.prepare(
+        `SELECT ${JOB_COLUMNS}
+         FROM session_jobs
+         WHERE status = 'running' AND heartbeat_at < ?`
+    ).all(now - ATTACHED_JOB_STALE_MS) as DbJobRow[]
+    return settleStaleRows(db, rows, now)
+}
+
+function settleStaleRows(db: Database, rows: DbJobRow[], now: number): StoredSessionJob[] {
+    const settled: StoredSessionJob[] = []
+    for (const row of rows) {
+        // The same predicate the list and the plan read, so a row that is settled
+        // here is exactly one they have already stopped counting as live.
+        if (!isAttachedJobStale({ heartbeatAt: row.heartbeat_at }, now)) continue
+        const result = settleSessionJob(db, row.session_id, row.job_key, row.heartbeat_at, now)
+        if (result.outcome === 'settled') settled.push(result.job)
+    }
+    return settled
 }
 
 export type UpsertSessionJobResult =

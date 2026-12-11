@@ -61,6 +61,31 @@ describe('RestartSessionsDialog', () => {
         expect(reasons.textContent).toContain(en['settings.machines.restartAll.skip.permission_needed'].split('{machine}')[0].trim())
     })
 
+    it('says that a session it restarts keeps a background-job meter that still says running', () => {
+        // A `running` row whose supervisor stopped reporting does not hold a restart back (v29.245) — but a restart does
+        // not clear it either. A confirm that said nothing left the operator to find the chip still there afterwards,
+        // with no way to tell that from a restart that did not come off (2026-12-11 audit, I-4).
+        const restart = restartState({
+            stage: 'confirm',
+            preview: { total: 82, queued: 12, skipped: 70, byReason: { not_running: 39 }, staleJobs: 1 }
+        })
+        renderDialog(restart, 82)
+
+        const line = screen.getByTestId('restart-stale-jobs')
+        expect(line.textContent).toContain('1')
+        expect(line.textContent).toContain(en['settings.machines.restartAll.plan.staleJobs'].split('{count}')[1]!.trim().slice(0, 20))
+    })
+
+    it('says nothing about stale meters when there are none', () => {
+        const restart = restartState({
+            stage: 'confirm',
+            preview: { total: 4, queued: 2, skipped: 2, byReason: { not_running: 2 }, staleJobs: 0 }
+        })
+        renderDialog(restart, 4)
+
+        expect(screen.queryByTestId('restart-stale-jobs')).toBeNull()
+    })
+
     it('asks the hub for a fresh plan when the box that changes it is ticked', () => {
         const previewPlan = vi.fn(async () => {})
         const restart = restartState({ stage: 'confirm', previewPlan })

@@ -125,7 +125,7 @@ export function createMaintenanceRoutes(getSyncEngine: () => SyncEngine | null):
         if (engine instanceof Response) return engine
         c.header('Cache-Control', 'no-store')
         const run = engine.getSessionRestartRun(c.req.param('runId'), c.get('namespace'))
-        if (run === null) return c.json({ error: 'Run not found', code: 'run_not_found' }, 404)
+        if (run === null) return runGone(c, engine)
         return c.json(run)
     })
 
@@ -141,6 +141,11 @@ export function createMaintenanceRoutes(getSyncEngine: () => SyncEngine | null):
         const namespace = c.get('namespace')
         const runId = c.req.param('runId')
         if (engine.getSessionRestartRun(runId, namespace) === null) {
+            // A run this hub dropped is not one that never existed: it ended, and
+            // nothing of it is left to stop (2026-12-11 audit, R2-01).
+            if (engine.getExpiredSessionRestartRun(runId, namespace) !== null) {
+                return c.json({ error: 'Run is not running', code: 'run_not_running' }, 409)
+            }
             return c.json({ error: 'Run not found', code: 'run_not_found' }, 404)
         }
         if (!engine.cancelSessionRestartRun(runId, namespace)) {
@@ -150,4 +155,20 @@ export function createMaintenanceRoutes(getSyncEngine: () => SyncEngine | null):
     })
 
     return app
+}
+
+/**
+ * `410 Gone` for a run the hub no longer keeps but remembers the end of, and
+ * `404` for one it has never heard of. The two are different answers: a page
+ * that reads a 404 as "ask again" retries a run that is over, and one that
+ * reads it as "this run never existed" loses the per-session results it was
+ * promised. The run itself travels with the 410, so the page can show how it
+ * ended (2026-12-11 audit, R2-01).
+ */
+function runGone(c: Context<WebAppEnv>, engine: SyncEngine): Response {
+    const expired = engine.getExpiredSessionRestartRun(c.req.param('runId'), c.get('namespace'))
+    if (expired !== null) {
+        return c.json({ error: 'Run has ended; this is what came of it', code: 'run_expired', run: expired }, 410)
+    }
+    return c.json({ error: 'Run not found', code: 'run_not_found' }, 404)
 }

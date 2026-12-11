@@ -41,6 +41,17 @@ const hubSettingsFixture = {
         models: { claude: 'sonnet' }
     }
 }
+/**
+ * The About page reads the build the hub says it is (`/health`) and the one PWA update path there is: the same hook
+ * the banner uses. Both are mocked here, and the update one is a hoisted object so a test can say a new build is
+ * waiting (2026-12-11 audit, T3 — without these the page throws on mount, which reads like a product bug).
+ */
+const pwaUpdate = vi.hoisted(() => ({
+    needRefresh: false,
+    reload: vi.fn(),
+    checkForUpdate: vi.fn().mockResolvedValue(false),
+}))
+const getHealth = vi.fn().mockResolvedValue({ status: 'ok', protocolVersion: 1, version: 'v29.245-stack' })
 const getHubSettings = vi.fn().mockResolvedValue(hubSettingsFixture)
 const updateHubSettings = vi.fn().mockResolvedValue({
     ...hubSettingsFixture,
@@ -245,9 +256,14 @@ vi.mock('@/hooks/useChatSurfaceColors', () => ({
     toCustomChatSurfaceColorPreference: (value: string) => `custom:${value}`,
 }))
 
+vi.mock('@/lib/pwa-update-context', () => ({
+    usePwaUpdateContext: () => pwaUpdate,
+}))
+
 vi.mock('@/lib/app-context', () => ({
     useAppContext: () => ({
         api: {
+            getHealth,
             getHubSettings,
             updateHubSettings,
             getUsageSummary,
@@ -635,6 +651,45 @@ describe('responsive settings pages', () => {
         expect(screen.getByText(String(__APP_VERSION__))).toBeInTheDocument()
         expect(screen.getByText('Protocol Version')).toBeInTheDocument()
         expect(screen.getByRole('link', { name: 'hapi.run' })).toHaveAttribute('rel', 'noopener noreferrer')
+    })
+
+    it('shows the build the hub says it is, not only the version of the page package', async () => {
+        // `__APP_VERSION__` is the version of the page's own package: About said 0.36.7 for a hub running
+        // v29.245-stack, which is the version judgement done backwards in a ticket (2026-12-11 audit, W3).
+        renderPage(<SettingsAboutPage />)
+        expect(screen.getByText('Hub build')).toBeInTheDocument()
+        await waitFor(() => expect(screen.getByTestId('hub-build')).toHaveTextContent('v29.245-stack'))
+        expect(getHealth).toHaveBeenCalled()
+    })
+
+    it('says it does not know the build of a hub that was not told which one it is', async () => {
+        getHealth.mockResolvedValueOnce({ status: 'ok', protocolVersion: 1, version: null })
+        renderPage(<SettingsAboutPage />)
+        // Nothing to show until the hub answers, and nothing to show after: the page does not invent a build.
+        expect(screen.getByTestId('hub-build')).toHaveTextContent('—')
+        await waitFor(() => expect(getHealth).toHaveBeenCalled())
+        expect(screen.getByTestId('hub-build')).toHaveTextContent('—')
+    })
+
+    it('offers a way to ask for an update now, and to take it when one is waiting', async () => {
+        // The banner's hourly check is the only other way in, so "did the deploy take?" could not be answered from the
+        // page at all (2026-12-11 audit, W1/W4). The button asks through the same hook the banner reads.
+        const { unmount } = renderPage(<SettingsAboutPage />)
+        fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }))
+        await waitFor(() => expect(pwaUpdate.checkForUpdate).toHaveBeenCalledTimes(1))
+        expect(await screen.findByTestId('pwa-up-to-date')).toHaveTextContent('Up to date')
+        unmount()
+
+        // A build is waiting: the same button is the reload, and the banner and the page say the same thing.
+        pwaUpdate.needRefresh = true
+        try {
+            renderPage(<SettingsAboutPage />)
+            fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+            expect(pwaUpdate.reload).toHaveBeenCalledTimes(1)
+            expect(pwaUpdate.checkForUpdate).toHaveBeenCalledTimes(1)
+        } finally {
+            pwaUpdate.needRefresh = false
+        }
     })
 
     it('reports an invalid settings import file and keeps current settings', async () => {

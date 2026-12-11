@@ -14,10 +14,14 @@ import {
     markSessionJobTerminalWakeDelivered,
     clearAbandonedProvisionalWakeClaims,
     listPendingTerminalWakes,
+    settleSessionJob,
+    settleStaleRunningJobs,
+    settleStaleRunningJobsOfSession,
     transferSessionJobs,
     upsertSessionJob,
     allocateRemappedJobKey,
     type PatchSessionJobResult,
+    type SettleSessionJobResult,
     type TransferSessionJobsResult,
     type UpsertSessionJobResult
 } from './sessionJobs'
@@ -56,6 +60,25 @@ export class SessionJobsStore {
 
     getPrimaryLiveRunningBySessionIds(sessionIds: string[], now?: number): Map<string, AttachedJob> {
         return getPrimaryLiveRunningBySessionIds(this.db, sessionIds, now)
+    }
+
+    /**
+     * Write the terminal status of a `running` row whose supervisor is gone,
+     * CAS on the heartbeat the caller read (see `settleSessionJob`). Not
+     * `patch`: that path schedules a terminal wake.
+     */
+    settle(sessionId: string, jobKey: string, expectedHeartbeatAt: number, now?: number, detail?: string): SettleSessionJobResult {
+        return settleSessionJob(this.db, sessionId, jobKey, expectedHeartbeatAt, now, detail)
+    }
+
+    /** Settle the stale `running` rows of one session (the end of its process). */
+    settleStaleOfSession(sessionId: string, now?: number): StoredSessionJob[] {
+        return settleStaleRunningJobsOfSession(this.db, sessionId, now)
+    }
+
+    /** Settle every stale `running` row in the table (the minute sweep). */
+    settleAllStale(now?: number): StoredSessionJob[] {
+        return settleStaleRunningJobs(this.db, now)
     }
 
     upsert(

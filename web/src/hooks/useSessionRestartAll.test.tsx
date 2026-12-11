@@ -391,6 +391,54 @@ describe('useSessionRestartAll', () => {
         expect(hook.current.error).toBeInstanceOf(ApiError)
     })
 
+    it('reads a run the hub has dropped as an answer, not as a poll to retry', async () => {
+        // A run is dropped for its age and count. The page used to read the 404 as a transient failure: 1 s → 2 s → 4 s
+        // → 8 s → 16 s of asking about a run that had been over for half an hour, and then "keep watching" a run whose
+        // per-session results were gone (2026-12-11 audit, R2-01). The hub answers `410 run_expired` with the run.
+        const expired = run({
+            state: 'done',
+            done: 2,
+            results: [result('session-a', 'restarted'), result('session-b', 'skipped')],
+        })
+        const getSessionRestartRun = vi.fn(async () => {
+            throw new ApiError('HTTP 410', 410, 'run_expired', JSON.stringify({ code: 'run_expired', run: expired }))
+        })
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            getSessionRestartRun
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        await act(async () => { await Promise.resolve() })
+
+        // One question, and the page has the run: how it ended, with the rows it was promised.
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(1)
+        expect(hook.current.stage).toBe('done')
+        expect(hook.current.run?.results.map((row) => row.status)).toEqual(['restarted', 'skipped'])
+        expect(hook.current.error).toBeNull()
+        expect(hook.current.watching).toBe(false)
+    })
+
+    it('gives up on a run id the hub has never heard of, instead of asking half a minute for it', async () => {
+        const getSessionRestartRun = vi.fn(async () => {
+            throw new ApiError('HTTP 404', 404, 'run_not_found', JSON.stringify({ code: 'run_not_found' }))
+        })
+        const api = createApi({
+            runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),
+            getSessionRestartRun
+        })
+        const { result: hook } = renderHook(() => useSessionRestartAll(api))
+
+        await act(async () => { await hook.current.start() })
+        await act(async () => { await vi.advanceTimersByTimeAsync(SESSION_RESTART_POLL_MS * 2) })
+
+        expect(getSessionRestartRun).toHaveBeenCalledTimes(1)
+        expect(hook.current.error).toBeInstanceOf(ApiError)
+        expect(hook.current.stage).toBe('running')
+        expect(hook.current.watching).toBe(false)
+    })
+
     it('says a run that ran out of time as one', async () => {
         const api = createApi({
             runSessionRestartAll: vi.fn(async () => ({ runId: 'restart-1', status: 'queued' as const })),

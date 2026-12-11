@@ -122,6 +122,13 @@ export function RestartSessionsDialog(props: {
     const planReasonsLine = planReasons !== null && planReasons.length > 0
         ? t('settings.machines.restartAll.plan.reasons', { reasons: planReasons.join('; ') })
         : null
+    // A session queued here whose background-job meter still says `running` although its supervisor stopped reporting
+    // long ago: the restart does not clear it, and a confirm that said nothing left the operator to find the chip
+    // still there afterwards, with no way to tell that from a restart that did not come off (2026-12-11 audit, I-4).
+    const staleJobCount = plan?.staleJobs ?? 0
+    const staleJobsLine = staleJobCount > 0
+        ? t('settings.machines.restartAll.plan.staleJobs', { count: count(staleJobCount) })
+        : null
 
     // A destructive default that is remembered is one click away from interrupting every turn on the hub: the box goes
     // back to "off" whenever the confirm is closed, however it was closed (2026-12-11 audit).
@@ -234,6 +241,9 @@ export function RestartSessionsDialog(props: {
                     </label>
                     {planReasonsLine ? (
                         <p className="text-xs leading-snug text-[var(--app-hint)]">{planReasonsLine}</p>
+                    ) : null}
+                    {staleJobsLine ? (
+                        <p data-testid="restart-stale-jobs" className="text-xs leading-snug text-[var(--app-hint)]">{staleJobsLine}</p>
                     ) : null}
                 </div>
             </ConfirmDialog>

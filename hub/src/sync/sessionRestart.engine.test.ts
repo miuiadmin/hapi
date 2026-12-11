@@ -1,11 +1,17 @@
 import { afterEach, describe, expect, it, spyOn } from 'bun:test'
-import { MACHINE_CAPABILITIES } from '@hapi/protocol'
+import { ATTACHED_JOB_STALE_MS, MACHINE_CAPABILITIES } from '@hapi/protocol'
 import type { Session } from '@hapi/protocol/types'
 import { RpcRegistry } from '../socket/rpcRegistry'
 import { Store } from '../store'
 import type { Machine } from './machineCache'
 import type { RpcGateway } from './rpcGateway'
-import { SyncEngine, type RestartRun, type RestartSessionOutcome } from './syncEngine'
+import {
+    SyncEngine,
+    RESTART_RUNS_KEPT,
+    STALE_JOB_SETTLE_TICKS,
+    type RestartRun,
+    type RestartSessionOutcome
+} from './syncEngine'
 
 /**
  * "Restart all sessions" at the hub's engine: one session's process ended and the session opened again in a process of
@@ -50,6 +56,14 @@ type Internals = {
     sweepIdleDshRecycleFromTick(): void
     planRestartOf(namespace: string, opts: { includeBusy?: boolean }): { decisions: Array<{ sessionId: string; status: string; reason?: string }> }
     restartRunActive: Map<string, number>
+    restartRuns: Map<string, RestartRun>
+    restartTombstones: Map<string, RestartRun>
+    /** The minute sweep of job meters whose supervisor is gone (see `sweepStaleAttachedJobsFromTick`). */
+    sweepStaleAttachedJobsFromTick(): void
+    staleJobSettleTick: number
+    /** How long the idle sweep has seen each session with nothing going on (`sweepIdleDshRecycleOnce`). */
+    dshIdleSince: Map<string, number>
+    sweepIdleDshRecycleOnce(now: number): Promise<boolean>
     stops: { stopping: Map<string, unknown>; requests: Map<string, unknown> }
     resolveLocalResumeTarget(sessionId: string, namespace: string, opts?: { persist?: boolean }): { type: string }
     stopped: boolean
@@ -927,5 +941,188 @@ describe('what the restart paths must not do', () => {
         internals.lastRestartAt.set('gone-session', 1)
         internals.planRestartOf('default', {})
         expect(internals.lastRestartAt.has('gone-session')).toBe(false)
+    })
+})
+
+describe('the job meters of a session whose supervisor is gone', () => {
+    afterEach(() => {
+        delete process.env.HAPI_SESSION_RESTART
+        delete process.env.HAPI_DSH_IDLE_RECYCLE
+    })
+
+    /** `hapi job run`'s last write, long enough ago that nothing is reporting for it any more. */
+    const staleHeartbeat = () => Date.now() - ATTACHED_JOB_STALE_MS - 60_000
+
+    it('settles the meter of a session that just ended, and says which job it was', () => {
+        // `hapi job run` is spawned under the agent's shell: the session's process is ended, the supervisor goes with
+        // it, and its terminal PATCH is never sent. The row said `running` for the rest of the hub's run — the meter
+        // never moved, the session could not be deleted and the idle sweep was held back by it
+        // (2026-12-11 audit, I-1: the production row was 62.8 hours old).
+        const { engine, store, dshSession } = make()
+        const session = dshSession('ended-with-job', { hostPid: 4242 })
+        store.sessionJobs.upsert(session.id, 'r11s-hub', {
+            label: 'R11s VM 控制 hub HTTP:8080',
+            status: 'running',
+            wakeOnTerminal: true,
+            wakePrompt: 'the job finished'
+        }, staleHeartbeat())
+        const said: string[] = []
+        const info = spyOn(console, 'info').mockImplementation((line: unknown) => { said.push(String(line)) })
+        try {
+            engine.handleSessionEnd({ sid: session.id, time: Date.now() })
+        } finally {
+            info.mockRestore()
+        }
+
+        expect(store.sessionJobs.get(session.id, 'r11s-hub')).toMatchObject({ status: 'failed' })
+        // Not through `patchSessionJob`: a terminal row with the opt-in set is one a wake would resume, inside the
+        // `end → resume` window of the very restart that is ending the session (2026-12-11 audit, I-5).
+        expect(store.sessionJobs.listPendingTerminalWakes()).toEqual([])
+        expect(store.sessionJobs.get(session.id, 'r11s-hub')!.wakeOnTerminal).toBe(false)
+        expect(said.some((line) => line.includes('[session-job] session') && line.includes('job r11s-hub settled as failed'))).toBe(true)
+    })
+
+    it('leaves a job that is still reporting alone, even though its session ended', () => {
+        // A supervisor that outlived the session's process is still there: its row is the receipt of work that has not
+        // finished, and the only thing that may end it is its own terminal PATCH (or, fifteen minutes after it stops,
+        // the minute sweep).
+        const { engine, store, dshSession } = make()
+        const session = dshSession('ended-with-live-job', { hostPid: 4242 })
+        store.sessionJobs.upsert(session.id, 'live', { label: 'Live', status: 'running' }, Date.now() - 1_000)
+
+        engine.handleSessionEnd({ sid: session.id, time: Date.now() })
+
+        expect(store.sessionJobs.get(session.id, 'live')!.status).toBe('running')
+    })
+
+    it('settles a meter of a session that never ends, once a minute on the inactivity tick', () => {
+        // The end of a session is not the only way a supervisor goes: a machine that slept, a hub that was down while
+        // the process exited. Such a session stays `active` for ever, and only a sweep of the table itself reaches it.
+        const { engine, internals, store, dshSession } = make()
+        const session = dshSession('never-ends', { hostPid: 4242 })
+        store.sessionJobs.upsert(session.id, 'zombie', { label: 'Zombie', status: 'running' }, staleHeartbeat())
+
+        internals.staleJobSettleTick = 0
+        for (let tick = 0; tick < STALE_JOB_SETTLE_TICKS - 1; tick += 1) internals.sweepStaleAttachedJobsFromTick()
+        expect(store.sessionJobs.get(session.id, 'zombie')!.status).toBe('running')
+
+        internals.sweepStaleAttachedJobsFromTick()
+        expect(store.sessionJobs.get(session.id, 'zombie')!.status).toBe('failed')
+        expect(engine.getPrimaryAttachedJob(session.id)).toBeNull()
+    })
+
+    it('tells the plan which queued sessions keep a meter that says running', async () => {
+        // A zombie row is not a reason to leave the session alone, but it is not nothing either: the session is
+        // restarted and its meter still says `running` afterwards. A decision that read `{status: 'queued'}` and
+        // nothing else was byte for byte what a clean session looked like, so the page could not say it
+        // (2026-12-11 audit, I-4).
+        const { engine, store, dshSession } = make()
+        const zombie = dshSession('plan-zombie-job', { hostPid: 4242 })
+        const clean = dshSession('plan-clean-job', { hostPid: 4343 })
+        store.sessionJobs.upsert(zombie.id, 'r11s-hub', { label: 'R11s VM', status: 'running' }, staleHeartbeat())
+
+        const dry = await engine.startSessionRestartRun('default', { dryRun: true })
+
+        // Still queued — a zombie row does not hold a restart back (v29.245) — and said so.
+        expect(dry.plan.decisions.find((decision) => decision.sessionId === zombie.id))
+            .toMatchObject({ status: 'queued', jobStale: true })
+        expect(dry.plan.decisions.find((decision) => decision.sessionId === clean.id))
+            .not.toHaveProperty('jobStale')
+        expect(dry.plan.counts.staleJobs).toBe(1)
+        expect(dry.plan.counts.queued).toBe(2)
+        // Not a skip reason: the counts still add up to the rows the caller handed in.
+        expect(dry.plan.counts.skipped).toBe(0)
+    })
+
+    it('counts a session whose meter says running but reports nothing as idle, so the sweep can reach it', async () => {
+        // The sweep kept its own account of "how long has this session had nothing going on" from the raw `running`
+        // rows, while the candidate filter under it read the same session through `getPrimaryLiveRunning` and found it
+        // idle: the two halves disagreed, the idle clock was reset on every round, and the session stayed on an old
+        // build until someone restarted it by hand (2026-12-11 audit, I-3 — d1136dbe was the one such session).
+        const { engine, internals, store, dshSession } = make()
+        const zombie = dshSession('sweep-zombie-job', { hostPid: 4242 })
+        const live = dshSession('sweep-live-job', { hostPid: 4343 })
+        store.sessionJobs.upsert(zombie.id, 'r11s-hub', { label: 'R11s VM', status: 'running' }, staleHeartbeat())
+        store.sessionJobs.upsert(live.id, 'busy', { label: 'Busy', status: 'running' }, Date.now() - 1_000)
+
+        const now = Date.now()
+        await internals.sweepIdleDshRecycleOnce(now)
+
+        // Seen with nothing going on: the sweep may pick it up once it has been idle long enough.
+        expect(internals.dshIdleSince.get(zombie.id)).toBe(now)
+        // …and a session with real work is not.
+        expect(internals.dshIdleSince.has(live.id)).toBe(false)
+        void engine
+    })
+
+    it('does not count a live job as a stale meter', async () => {
+        const { engine, store, dshSession } = make()
+        const session = dshSession('plan-live-job', { hostPid: 4242 })
+        store.sessionJobs.upsert(session.id, 'live', { label: 'Live', status: 'running' }, Date.now() - 1_000)
+
+        const dry = await engine.startSessionRestartRun('default', { dryRun: true })
+
+        // A live job is work a restart would cut: the plan leaves the session alone and has nothing stale to report.
+        expect(dry.plan.decisions.find((decision) => decision.sessionId === session.id))
+            .toMatchObject({ status: 'skipped', reason: 'session_job_running' })
+        expect(dry.plan.counts.staleJobs).toBe(0)
+    })
+})
+
+describe('a run this hub has dropped but still remembers the end of', () => {
+    afterEach(() => {
+        delete process.env.HAPI_SESSION_RESTART
+    })
+
+    /** A finished run, old enough to be dropped by the next one (`RESTART_RUN_KEEP_MS` before it starts); index 0 is the oldest. */
+    function finishedRun(index: number): RestartRun {
+        const startedAt = Date.now() - 3_600_000 + index
+        return {
+            runId: `restart-dropped-${index}`,
+            namespace: 'default',
+            state: 'done',
+            total: 1,
+            done: 1,
+            startedAt,
+            finishedAt: startedAt + 1_000,
+            results: [{ sessionId: `session-${index}`, machineId: 'm-work', flavor: 'dsh', status: 'restarted' }],
+        }
+    }
+
+    it('answers with how it ended instead of 404, so a page still polling it is not sent round again', async () => {
+        // A run is dropped for its age and count. A page polling one of those got `404 run_not_found`, which cannot be
+        // told apart from "this id never existed": the page retried for half a minute and then said it could not see a
+        // run that had ended an hour ago, with none of the per-session results it was promised
+        // (2026-12-11 audit, R2-01).
+        const { engine, internals } = make()
+        const dropped = finishedRun(0)
+        internals.restartRuns.set(dropped.runId, dropped)
+        for (let index = 1; index < RESTART_RUNS_KEPT + 1; index += 1) {
+            const run = finishedRun(index)
+            internals.restartRuns.set(run.runId, run)
+        }
+
+        const started = await engine.startSessionRestartRun('default')
+        await untilFinished(engine, started.runId)
+
+        expect(internals.restartRuns.size).toBeLessThanOrEqual(RESTART_RUNS_KEPT)
+        expect(engine.getSessionRestartRun(dropped.runId, 'default')).toBeNull()
+        expect(engine.getExpiredSessionRestartRun(dropped.runId, 'default')).toMatchObject({
+            runId: dropped.runId,
+            state: 'done',
+            results: dropped.results,
+        })
+    })
+
+    it('does not hand a run of another namespace to a caller', async () => {
+        const { engine, internals } = make()
+        const dropped = { ...finishedRun(0), namespace: 'team-a' }
+        internals.restartTombstones.set(dropped.runId, dropped)
+
+        expect(engine.getExpiredSessionRestartRun(dropped.runId, 'default')).toBeNull()
+        expect(engine.getExpiredSessionRestartRun(dropped.runId, 'team-a')).toMatchObject({ runId: dropped.runId })
+        // A run the hub really has never heard of is still `null` on both reads.
+        expect(engine.getSessionRestartRun('restart-never', 'default')).toBeNull()
+        expect(engine.getExpiredSessionRestartRun('restart-never', 'default')).toBeNull()
     })
 })

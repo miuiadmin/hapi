@@ -113,6 +113,17 @@ export interface RestartDecision {
     status: 'queued' | 'skipped'
     reason?: RestartSkipReason
     busyBy?: RestartBusyBy
+    /**
+     * A `session_jobs` row of this session says `running` while its supervisor
+     * stopped reporting: nothing is under way, so it does not hold the restart
+     * back — but the meter is not something a restart clears either, and a
+     * session queued here is one whose row will still say `running` afterwards
+     * (2026-12-11 audit, I-4).
+     *
+     * Not a `busyBy` and not a skip reason: `RestartBusyBy` is the group a
+     * restart releases, and a zombie row is neither released nor in the way.
+     */
+    jobStale?: true
 }
 
 export interface RestartPlan {
@@ -120,7 +131,20 @@ export interface RestartPlan {
     candidates: RestartCandidate[]
     /** Every session the plan looked at, in the same order, queued or skipped. */
     decisions: RestartDecision[]
-    counts: { total: number; queued: number; skipped: number; byReason: Record<string, number> }
+    counts: {
+        total: number
+        queued: number
+        skipped: number
+        byReason: Record<string, number>
+        /**
+         * Of `queued`, how many carry a `running` job row whose supervisor is
+         * gone (`jobStale`). Said as its own count because there is no reason
+         * to file it under: the session is restarted, and the meter still says
+         * `running` after it — a page that promised a clean sheet would be
+         * wrong about exactly these.
+         */
+        staleJobs: number
+    }
     /** Some queued session fell past `max`; `decisions` still carries it, as `over_cap`. */
     truncated: boolean
 }
@@ -165,6 +189,13 @@ export interface RestartPlanInput {
      * is not one — see `getPrimaryLiveRunningBySessionIds`.
      */
     runningJobs: ReadonlySet<string>
+    /**
+     * Sessions whose `session_jobs` row says `running` while its heartbeat has
+     * stopped (`getPrimaryRunningJobsBySessionIds` minus `runningJobs`): not work
+     * a restart would cut, but not nothing either — the meter outlives the
+     * restart (2026-12-11 audit, I-4).
+     */
+    staleJobs: ReadonlySet<string>
     /** Sessions a runner can open again from their transcript. */
     resumeTargets: ReadonlySet<string>
     /** Sessions a stop is under way for ("being ended", not "ended"). */
@@ -186,6 +217,7 @@ const BUSY_REASON: Record<RestartBusyBy, RestartSkipReason> = {
 interface PlanContext {
     machines: ReadonlyMap<string, MachineView>
     runningJobs: ReadonlySet<string>
+    staleJobs: ReadonlySet<string>
     resumeTargets: ReadonlySet<string>
     stopping: ReadonlySet<string>
     historyBusy: ReadonlySet<string> | HistoryBusyView
@@ -243,7 +275,10 @@ function busyByOf(session: SessionView, runningJobs: ReadonlySet<string>): Resta
  * when more than one applies: the first is the one a caller can act on — a row
  * that is not running at all is not also "busy".
  */
-function verdictOf(session: SessionView, ctx: PlanContext): { reason?: RestartSkipReason; busyBy?: RestartBusyBy } {
+function verdictOf(
+    session: SessionView,
+    ctx: PlanContext
+): { reason?: RestartSkipReason; busyBy?: RestartBusyBy; jobStale?: true } {
     if (session.active !== true) return { reason: 'not_running' }
     if (session.lifecycleState === 'archived') return { reason: 'archived' }
     if (session.flavor !== 'dsh') return { reason: 'not_dsh' }
@@ -283,7 +318,11 @@ function verdictOf(session: SessionView, ctx: PlanContext): { reason?: RestartSk
     // a dialog nobody is there to answer, with every other process waiting behind it.
     if (ctx.gate.needsByHandPermission(session.id)) return { reason: 'permission_needed' }
 
-    return busyBy === null ? {} : { busyBy }
+    // Queued — with a meter that will still say `running` after the restart. Said
+    // beside the verdict rather than as one, because nothing here would be
+    // released by taking the interruption (2026-12-11 audit, I-4).
+    const jobStale = ctx.staleJobs.has(session.id) ? { jobStale: true as const } : {}
+    return busyBy === null ? jobStale : { busyBy, ...jobStale }
 }
 
 function sortActiveAt(session: SessionView, now: number): number {
@@ -318,6 +357,7 @@ export function planRestartSessions(input: RestartPlanInput): RestartPlan {
     const ctx: PlanContext = {
         machines,
         runningJobs: input.runningJobs,
+        staleJobs: input.staleJobs,
         resumeTargets: input.resumeTargets,
         stopping: input.stopping,
         historyBusy: input.historyBusy,
@@ -338,6 +378,7 @@ export function planRestartSessions(input: RestartPlanInput): RestartPlan {
     const byReason: Record<string, number> = {}
     let queued = 0
     let skipped = 0
+    let staleJobs = 0
     let truncated = false
 
     for (const session of sessions) {
@@ -365,6 +406,10 @@ export function planRestartSessions(input: RestartPlanInput): RestartPlan {
         queued += 1
         const decision: RestartDecision = { sessionId: session.id, machineId, status: 'queued' }
         if (verdict.busyBy !== undefined) decision.busyBy = verdict.busyBy
+        if (verdict.jobStale === true) {
+            decision.jobStale = true
+            staleJobs += 1
+        }
         decisions.push(decision)
 
         const candidate: RestartCandidate = { sessionId: session.id, machineId, flavor: session.flavor ?? '' }
@@ -383,7 +428,7 @@ export function planRestartSessions(input: RestartPlanInput): RestartPlan {
     return {
         candidates,
         decisions,
-        counts: { total: decisions.length, queued, skipped, byReason },
+        counts: { total: decisions.length, queued, skipped, byReason, staleJobs },
         truncated,
     }
 }

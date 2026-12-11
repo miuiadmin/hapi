@@ -112,6 +112,8 @@ export function usePwaUpdate() {
     const [needRefresh, setNeedRefresh] = useState(false)
     const updateSWRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null)
     const cleanupRef = useRef<(() => void) | null>(null)
+    /** The registration the browser gave us: what `checkForUpdate` asks, and what the interval in `setupRegistrationUpdateChecks` asks. */
+    const registrationRef = useRef<ServiceWorkerRegistration | null>(null)
 
     useEffect(() => {
         const updateSW = registerSW({
@@ -124,6 +126,7 @@ export function usePwaUpdate() {
             onRegistered(registration) {
                 cleanupRef.current?.()
                 cleanupRef.current = null
+                registrationRef.current = registration ?? null
 
                 if (!registration) {
                     return
@@ -142,6 +145,7 @@ export function usePwaUpdate() {
             cleanupRef.current?.()
             cleanupRef.current = null
             updateSWRef.current = null
+            registrationRef.current = null
         }
     }, [])
 
@@ -149,5 +153,29 @@ export function usePwaUpdate() {
         void requestPwaUpdateReload(updateSWRef.current)
     }, [])
 
-    return { needRefresh, reload }
+    /**
+     * Asks the browser whether the hub has a build newer than this page — now,
+     * rather than at the next hourly check.
+     *
+     * The deploy this page is for ends with a `systemctl restart`, and "did it
+     * take?" is a question nobody could answer from the page: the interval is an
+     * hour and there is no other way in (2026-12-11 audit, W4). A found update
+     * reaches the page through `needRefresh` as any other does, so this only
+     * needs to say whether one was found. Best-effort: a browser without a
+     * registration, or an update that could not be asked for, answers `false`
+     * rather than throwing into a settings page.
+     */
+    const checkForUpdate = useCallback(async (): Promise<boolean> => {
+        const registration = registrationRef.current
+            ?? await navigator.serviceWorker?.getRegistration?.().catch(() => undefined)
+        if (!registration) return false
+        try {
+            await registration.update()
+            return registration.waiting !== null || registration.installing !== null
+        } catch {
+            return false
+        }
+    }, [])
+
+    return { needRefresh, reload, checkForUpdate }
 }

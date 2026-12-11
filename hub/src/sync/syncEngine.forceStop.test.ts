@@ -658,4 +658,53 @@ describe('SyncEngine.forceStopSession', () => {
         expect(h.engine.listSessionTasks(target.id)[0]).toMatchObject({ id: task.id, state: 'paused', pending: false, runCount: 0 })
         h.engine.stop()
     })
+
+    /**
+     * `hapi job run` is spawned under the agent's shell with `stdio: 'inherit'`, so the runner's tree-kill takes the
+     * supervisor with it: the terminal PATCH that would end the meter is never sent, and the row said `running` for the
+     * rest of the hub's run. The stop used to cut that work without asking and without leaving a receipt
+     * (2026-12-11 audit, I-2: this is where the production row came from).
+     */
+    it('killed: the job meter the kill took with it is settled, and its wake is not delivered', async () => {
+        const h = harness()
+        const target = h.running('killed-with-job')
+        h.setAbortAnswer(nobodyThere(target.id))
+        h.leaveRoom(target.id)
+        h.store.sessionJobs.upsert(target.id, 'r11s-hub', {
+            label: 'R11s VM 控制 hub HTTP:8080',
+            status: 'running',
+            wakeOnTerminal: true,
+            wakePrompt: 'the job finished'
+        }, Date.now() - 1_000)
+
+        expect(await h.engine.forceStopSession(target.id, { kill: true })).toMatchObject({ outcome: 'killed' })
+
+        expect(h.store.sessionJobs.get(target.id, 'r11s-hub')).toMatchObject({
+            status: 'failed',
+            detail: 'stopped with its session'
+        })
+        // The wake is for a job that finished, not for one that was cut: nothing resumes the session the stop just ended.
+        expect(h.store.sessionJobs.listPendingTerminalWakes()).toEqual([])
+        h.engine.stop()
+    })
+
+    it('killed: a meter whose supervisor reported during the kill keeps its row, for nothing was cut', async () => {
+        const h = harness()
+        const target = h.running('killed-racing-job')
+        h.setAbortAnswer(nobodyThere(target.id))
+        h.leaveRoom(target.id)
+        h.store.sessionJobs.upsert(target.id, 'live', { label: 'Live', status: 'running' }, Date.now() - 1_000)
+        const read = h.store.sessionJobs.get(target.id, 'live')!
+        h.setStopAnswer(async () => {
+            // Still there: it heartbeats while the runner is ending the process, and the CAS on the heartbeat it read
+            // before the kill is what decides whether the settlement is the truth.
+            h.store.sessionJobs.patch(target.id, 'live', { expectedRunId: read.runId }, Date.now())
+            return 'stopped'
+        })
+
+        expect(await h.engine.forceStopSession(target.id, { kill: true })).toMatchObject({ outcome: 'killed' })
+
+        expect(h.store.sessionJobs.get(target.id, 'live')!.status).toBe('running')
+        h.engine.stop()
+    })
 })
