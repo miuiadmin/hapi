@@ -1,6 +1,8 @@
 import Foundation
 
-/// The hub's clock, sampled from a response that carried `serverTime`
+/// The hub's clock, sampled from a response that carried it — the
+/// `X-Hapi-Server-Time` header (``headerName``, on a `200` and a `304` alike) or,
+/// from a hub that predates the header, the envelope's `serverTime`
 /// (`GET /api/sessions?jobStates=true`, `GET /api/sessions/:id/jobs`).
 ///
 /// Heartbeat instants belong to the hub, not to the device: a phone whose wall
@@ -11,7 +13,7 @@ import Foundation
 /// rather than compared against the device's wall clock.
 ///
 /// Mirrors web `HubClock` (`web/src/lib/hubClock.ts`): a sample pairs the hub's
-/// `serverTime` with the device's monotonic uptime at the moment the response was
+/// instant with the device's monotonic uptime at the moment the response was
 /// read, and samples are ordered by request start so a response to an older
 /// in-flight request cannot overwrite a newer observation.
 ///
@@ -25,9 +27,41 @@ import Foundation
 /// that ages it turns negative — a `now()` *before* the heartbeats already read,
 /// which keeps a dead meter pulsing and can never let a `live` verdict expire.
 /// Such a sample is therefore dropped rather than aged (see
-/// `Sample.isOnCurrentBoot`), and the wall clock answers until the next
-/// `serverTime` arrives.
+/// `Sample.isOnCurrentBoot`), and the wall clock answers until the next clock
+/// sample arrives.
 public struct HubClock: Equatable, Sendable {
+    /// The response header that carries the hub's clock on the session-list
+    /// answers — on the `200` **and** on the `304` (hub `HUB_CLOCK_HEADER`,
+    /// `hub/src/web/listJobState.ts`, exposed to browser origins by the hub's
+    /// CORS `exposeHeaders`).
+    ///
+    /// It exists because a `304` has no body: the envelope's `serverTime` — the
+    /// field that says which instant the rows' deadlines are measured on — is
+    /// missing from exactly the answers a polling client gets most often. A
+    /// client that sampled bodies alone would keep ageing the verdicts from the
+    /// last full body it saw, so a `live` meter whose deadline has passed would
+    /// keep reading `live` for as long as the hub kept answering `304`.
+    public static let headerName = "X-Hapi-Server-Time"
+
+    /// The hub epoch milliseconds in a ``headerName`` value, or `nil` when there
+    /// is nothing to sample: absent, empty, not a whole number, or not a
+    /// millisecond count (`0` included).
+    ///
+    /// `nil` is not a sample. A caller that read an unreadable header as `0`
+    /// would move the hub's clock into the past and freeze every verdict
+    /// measured on it — worse than the sample it already holds, which keeps
+    /// ageing on measured time.
+    public static func clockMs(headerValue: String?) -> Int? {
+        guard let trimmed = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        // Digits only: `Int(_:)` would also take `+12` and a leading-minus value.
+        guard trimmed.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        guard let ms = Int(trimmed), ms > 0 else { return nil }
+        return ms
+    }
+
     public struct Sample: Equatable, Sendable {
         /// The hub's `serverTime` (epoch ms) at the moment the response was read.
         public var hubMs: Int

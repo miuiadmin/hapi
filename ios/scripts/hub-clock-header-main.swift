@@ -1,0 +1,266 @@
+// Runnable harness for the hub clock on the wire (`X-Hapi-Server-Time`).
+//
+// `swift test` cannot run in this repo: Command Line Tools ships no
+// `swift-testing` module, so the SPM test targets do not build here
+// (`xcodebuild` is blocked on an unaccepted Xcode licence). This harness
+// compiles the *real* `SessionListStore` above the real `HapiClient` module and
+// drives it through `refresh()` — only the HTTP transport is scripted, so no
+// hub, no network, no disk snapshot, and the `URLCache` is genuinely absent.
+//
+// What it pins (the same three rules `HubClockHeaderTests` and
+// `SessionListStoreTests` state with `swift test`):
+//   1. an answer that carries the header is sampled — including a `304`, which
+//      has no body and therefore no `serverTime` (hub v29.265+);
+//   2. a header from an older in-flight read does not move the clock backwards;
+//   3. an answer with no readable header is not a sample at all;
+// and, because a sample taken out of `URLCache`'s own copy of an older answer
+// would be just as frozen as one taken from an older body, that the list read
+// asks past the cache (`reloadIgnoringLocalCacheData`).
+//
+// Run: bash ios/scripts/hub-clock-header.sh
+
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import HapiClient
+import HapiProtocol
+
+// MARK: - Scripted transport
+
+/// Answers every request from a FIFO of stubbed responses, recording what was
+/// asked. `holdNextRequest()` parks exactly one exchange until
+/// `releaseHeldRequest()`, which is how two overlapping reads are ordered by
+/// *start* here without a real network.
+actor ScriptedPerformer: HTTPPerforming {
+    private var requests: [URLRequest] = []
+    private var queue: [(status: Int, body: Data, headers: [String: String])] = []
+    private var holdArmed = false
+    private var held: CheckedContinuation<Void, Never>?
+
+    func enqueue(json: String, status: Int = 200, headers: [String: String] = [:]) {
+        queue.append((status, Data(json.utf8), headers))
+    }
+
+    func holdNextRequest() {
+        holdArmed = true
+    }
+
+    /// Waits until the held exchange has arrived and is parked.
+    func waitUntilHeld() async {
+        while held == nil {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
+    func releaseHeldRequest() {
+        held?.resume()
+        held = nil
+    }
+
+    var recordedRequests: [URLRequest] { requests }
+
+    func perform(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        // Popped before any hold, so a parked exchange never takes the next
+        // call's stub.
+        let stub = queue.isEmpty ? (200, Data("{}".utf8), [String: String]()) : queue.removeFirst()
+        if holdArmed {
+            holdArmed = false
+            await withCheckedContinuation { continuation in
+                held = continuation
+            }
+        }
+        guard let url = request.url,
+              let response = HTTPURLResponse(
+                  url: url,
+                  statusCode: stub.0,
+                  httpVersion: "HTTP/1.1",
+                  headerFields: stub.2
+              ) else {
+            throw URLError(.badURL)
+        }
+        return (stub.1, response)
+    }
+}
+
+// MARK: - Fixtures
+
+private let hubURLString = "https://hub.test"
+/// The instant a body would carry and the instant a header carries. They differ
+/// by a minute so "which one was sampled" is answerable.
+private let hubNow = 1_700_000_000_000
+private let headerNow = hubNow + 60_000
+
+private func makeJWT(exp: Int) -> String {
+    func b64(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+    let payload = "{\"uid\":1,\"ns\":\"default\",\"exp\":\(exp)}"
+    return "eyJhbGciOiJIUzI1NiJ9.\(b64(Data(payload.utf8))).c2ln"
+}
+
+@MainActor
+private func makeStore() -> (performer: ScriptedPerformer, store: SessionListStore) {
+    let performer = ScriptedPerformer()
+    let baseURL = URL(string: hubURLString)!
+    let credentials = InMemoryCredentialStore()
+    try? credentials.store(HubCredentials(
+        hubUrl: hubURLString,
+        accessToken: "access-token",
+        jwt: makeJWT(exp: 1_700_000_000 + 4 * 3600)
+    ))
+    let auth = AuthManager(
+        baseURL: baseURL,
+        credentialStore: credentials,
+        performer: performer,
+        now: { Date(timeIntervalSince1970: 1_700_000_000) }
+    )
+    let api = APIClient(baseURL: baseURL, authManager: auth, performer: performer)
+    return (performer, SessionListStore(api: api))
+}
+
+/// One list row, and the envelope's own clock (`serverTime`) — present on a
+/// `200` from a hub that sends both, absent from every `304`.
+private func listJSON(rowIds: [String], serverTime: Int?) -> String {
+    let rows = rowIds.map { id in
+        """
+        {"id":"\(id)","active":false,"thinking":false,"activeAt":0,"updatedAt":0,\
+        "metadataVersion":0,"agentStateVersion":0,"todosUpdatedAt":0,\
+        "pendingRequestsCount":0,"pendingRequestKinds":[],"pendingRequests":[],\
+        "backgroundTaskCount":0,"futureScheduledMessageCount":0}
+        """
+    }
+    let envelope = rows.joined(separator: ",")
+    if let serverTime {
+        return "{\"sessions\":[\(envelope)],\"serverTime\":\(serverTime)}"
+    }
+    return "{\"sessions\":[\(envelope)]}"
+}
+
+// MARK: - Harness
+
+@main
+enum HubClockHeaderHarness {
+    static func main() async {
+        let failures = await run()
+        guard failures.isEmpty else {
+            print("FAIL  hub-clock-header  \(failures.count) disagreement(s)")
+            for failure in failures {
+                print("       | \(failure)")
+            }
+            exit(1)
+        }
+        print("PASS  hub-clock-header  the list read samples X-Hapi-Server-Time (200 and 304), drops an older one, and never samples an absent one")
+        exit(0)
+    }
+
+    @MainActor
+    private static func run() async -> [String] {
+        var failures: [String] = []
+
+        // ── The header itself: digits only, and never a sample of `0`.
+        if HubClock.clockMs(headerValue: "\(hubNow)") != hubNow {
+            failures.append("clockMs did not read \(hubNow): \(String(describing: HubClock.clockMs(headerValue: "\(hubNow)")))")
+        }
+        for unreadable in [nil, "", "  ", "soon", "0", "1.5", "-1", "+12", "1e3"] as [String?] {
+            if let read = HubClock.clockMs(headerValue: unreadable) {
+                failures.append("clockMs read \(read) out of \(unreadable ?? "nil")")
+            }
+        }
+
+        // ── 1. The list read samples the header, and it wins over the body.
+        var (performer, store) = makeStore()
+        await performer.enqueue(
+            json: listJSON(rowIds: ["s1"], serverTime: hubNow),
+            headers: [HubClock.headerName: "\(headerNow)"]
+        )
+        do {
+            try await store.refresh()
+        } catch {
+            return failures + ["refresh over a 200 with a header failed: \(error)"]
+        }
+        if store.hubClock.sample?.hubMs != headerNow {
+            failures.append("the header was not sampled (sample = \(String(describing: store.hubClock.sample)), header said \(headerNow), body said \(hubNow))")
+        }
+        let asked = await performer.recordedRequests.first
+        if let asked, !(asked.url?.absoluteString.contains("jobStates=true") ?? false) {
+            failures.append("the list read did not opt into the verdict: \(asked.url?.absoluteString ?? "<none>")")
+        }
+        if asked?.cachePolicy != .reloadIgnoringLocalCacheData {
+            failures.append("the list read still goes through URLCache (\(String(describing: asked?.cachePolicy))): a revalidated 304 would hand it a stored 200 with the stored clock")
+        }
+
+        // ── 2. A 304 is an answer: no body, no error, the rows stay, the clock moves.
+        (performer, store) = makeStore()
+        await performer.enqueue(json: listJSON(rowIds: ["s1"], serverTime: hubNow))
+        do {
+            try await store.refresh()
+        } catch {
+            return failures + ["the seeding refresh failed: \(error)"]
+        }
+        let rowsBefore = store.sessions.map(\.id)
+        let revisionBefore = store.listRevision
+        let later = headerNow + 30_000
+        await performer.enqueue(json: "", status: 304, headers: [HubClock.headerName: "\(later)"])
+        do {
+            try await store.refresh()
+        } catch {
+            failures.append("a 304 was treated as an error: \(error)")
+            return failures
+        }
+        if store.sessions.map(\.id) != rowsBefore {
+            failures.append("a 304 replaced the rows with \(store.sessions.map(\.id))")
+        }
+        if store.listRevision != revisionBefore {
+            failures.append("a 304 moved listRevision")
+        }
+        if store.hubClock.sample?.hubMs != later {
+            failures.append("the clock of a 304 was not sampled (sample = \(String(describing: store.hubClock.sample)), the header said \(later))")
+        }
+
+        // ── 3. An answer with no readable header is not a sample.
+        (performer, store) = makeStore()
+        await performer.enqueue(
+            json: listJSON(rowIds: ["s1"], serverTime: nil),
+            headers: [HubClock.headerName: "soon"]
+        )
+        do {
+            try await store.refresh()
+        } catch {
+            return failures + ["refresh over an unreadable header failed: \(error)"]
+        }
+        if store.hubClock.sample != nil {
+            failures.append("an unreadable header became a sample: \(String(describing: store.hubClock.sample))")
+        }
+        if store.sessions.map(\.id) != ["s1"] {
+            failures.append("the rows of that answer did not land: \(store.sessions.map(\.id))")
+        }
+
+        // ── 4. A slow read that started *first* cannot move the clock back.
+        (performer, store) = makeStore()
+        await performer.holdNextRequest()
+        await performer.enqueue(json: listJSON(rowIds: ["slow"], serverTime: nil), headers: [HubClock.headerName: "\(hubNow)"])
+        await performer.enqueue(json: listJSON(rowIds: ["fast"], serverTime: nil), headers: [HubClock.headerName: "\(headerNow)"])
+        let slow = Task { try? await store.refresh() }
+        await performer.waitUntilHeld()
+        let fast = Task { try? await store.refresh() }
+        await fast.value
+        if store.hubClock.sample?.hubMs != headerNow {
+            failures.append("the newer read was not sampled first: \(String(describing: store.hubClock.sample))")
+        }
+        await performer.releaseHeldRequest()
+        await slow.value
+        if store.hubClock.sample?.hubMs != headerNow {
+            failures.append("an older in-flight read moved the hub clock back to \(String(describing: store.hubClock.sample?.hubMs)), the newer one said \(headerNow)")
+        }
+        if store.sessions.map(\.id) != ["fast"] {
+            failures.append("an older in-flight read replaced the newer rows with \(store.sessions.map(\.id))")
+        }
+
+        return failures
+    }
+}

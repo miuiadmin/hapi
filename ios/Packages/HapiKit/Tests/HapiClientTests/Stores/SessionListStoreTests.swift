@@ -90,6 +90,57 @@ struct SessionListStoreTests {
         #expect(row.jobState(nowMs: 1_700_000_000_001) == .stale)
     }
 
+    /// The clock rides the **header** now (hub v29.265+): the list read is
+    /// conditional, so the hub answers `304`s — which have no body — and
+    /// `serverTime` is missing from exactly the answers that repeat most.
+    @Test func refreshSamplesTheClockFromTheHeaderAndAsksPastTheURLCache() async throws {
+        let (performer, store) = try makeStore()
+        await performer.enqueue(
+            json: try jobVerdictResponseJSON(hubNow: 1_700_000_000_000),
+            headers: [HubClock.headerName: "1700000009000"]
+        )
+        try await store.refresh()
+
+        // The header wins over the body's `serverTime`: it is the clock the `304` will also carry.
+        #expect(store.hubClock.sample?.hubMs == 1_700_000_009_000)
+        // `URLCache` would otherwise rebuild a stored `200` — the *stored* headers with it — out of a revalidation's
+        // `304`, and the sample would be the clock of the last full body instead of this answer's.
+        let policy = await performer.requests.last?.cachePolicy
+        #expect(policy == .reloadIgnoringLocalCacheData, "the list read must not be answered out of URLCache: \(String(describing: policy))")
+    }
+
+    /// A `304` is the answer a conditional read asked for: no body, no error —
+    /// the rows held are still the hub's truth, and its header is this answer's
+    /// clock.
+    @Test func a304KeepsTheRowsAndStillMovesTheClock() async throws {
+        let (performer, store) = try makeStore()
+        await performer.enqueue(json: try jobVerdictResponseJSON(hubNow: 1_700_000_000_000))
+        try await store.refresh()
+        let rows = store.sessions.map(\.id)
+        let revision = store.listRevision
+
+        await performer.enqueue(status: 304, json: "", headers: [HubClock.headerName: "1700000030000"])
+        try await store.refresh()
+
+        #expect(store.sessions.map(\.id) == rows, "a 304 carries no body: the rows held are still the hub's truth")
+        #expect(store.listRevision == revision)
+        #expect(store.hubClock.sample?.hubMs == 1_700_000_030_000, "the clock of the 304 itself, which only a header can carry")
+    }
+
+    /// An answer carrying no readable clock is not a sample: the device's wall
+    /// clock keeps answering, as it does for a hub older than the header.
+    @Test func anAnswerWithoutAReadableClockLeavesTheClockUnsampled() async throws {
+        let (performer, store) = try makeStore()
+        await performer.enqueue(
+            json: try sessionsResponseJSON(storeSummary("s1")),
+            headers: [HubClock.headerName: "soon"]
+        )
+        try await store.refresh()
+
+        #expect(store.hubClock.sample == nil, "an unreadable header must not become a sample")
+        #expect(store.sessions.map(\.id) == ["s1"], "the rows still land")
+    }
+
     /// Both keys survive every rebuild path the store owns: a full `Session`
     /// event, and a patch that leaves the projection alone. A patch that
     /// *replaces* the projection drops the verdict with it.

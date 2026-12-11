@@ -221,6 +221,25 @@ included: a sample frozen at the last `200` under-ages the row, and a `live` ver
 has passed keeps reading `live` for as long as the hub keeps answering `304`. `Date` is not a
 substitute — its resolution is one second and it is not guaranteed to be the hub's clock.
 
+**Who reads it (2026-12-12).** Every client that ages a verdict, in the one place each reads its
+answers:
+
+- **web** — its single fetch wrapper (`request`, `web/src/api/client.ts`) samples the header before
+  any status branch, so a `304` refreshes the clock exactly as a `200` does. A `304` is an answer
+  and not an error: the wrapper returns the bytes the caller already holds (`onNotModified`), and
+  nothing in web sends `If-None-Match` yet — the header is what that branch exists for.
+- **iOS** — `SessionListStore.refresh()` (`HapiClient.listSessionsAnswer` →
+  `HubClock.clockMs(headerValue:)`), header first, the body's `serverTime` only as the fallback for
+  a hub older than the header, and a `304` keeps the rows the store holds while still moving the
+  clock. That read sets `URLRequest.cachePolicy = .reloadIgnoringLocalCacheData` for exactly this
+  reason: a `URLCache` that revalidates behind the app's back rebuilds a stored `200` — with the
+  *stored* headers — out of a `304`, handing the sample the clock of the last full body, which is
+  the freeze this header removes.
+- **Android** — not yet: it does not opt into `jobStates` and asks `GET /sessions/:id/jobs` for the
+  word ([list job verdict](#list-job-verdict)), which is not one of the three conditional surfaces
+  above, so it never sees this header — nor the freeze, since that read carries `serverTime` in a
+  body it always gets.
+
 **Caching.** An opted-in response is **not** promised to be cacheable. It is a snapshot taken on a
 clock: the same row bytes answer `live` now and `stale` later, so no intermediary — and no client
 cache — may serve a stored opted-in body as if it were still current, and a `304` means only *"the
@@ -234,7 +253,10 @@ Requests that do not send `If-None-Match` are unaffected — they always get the
 three surfaces: a heartbeat that moves a live deadline answers `200` with the *new*
 `attachedJobLiveUntil` (and a moving `ETag`), a request with nothing changed answers `304` with an
 empty body and an `X-Hapi-Server-Time` newer than the body of the `200` before it, and a verdict
-expired by the clock alone answers `200` with `stale` / `null`.
+expired by the clock alone answers `200` with `stale` / `null`. The clients' half is pinned where
+they read it: `web/src/api/client.hubClockHeader.test.ts` (a `304`'s header is adopted, an older
+read's header is dropped, an absent or unreadable one is no sample at all) and
+`ios/scripts/hub-clock-header.sh` for the same three rules against the real `SessionListStore`.
 
 ### Sessions — lifecycle
 

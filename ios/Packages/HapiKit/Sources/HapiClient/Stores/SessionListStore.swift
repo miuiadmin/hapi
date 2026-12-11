@@ -57,13 +57,15 @@ public protocol SessionListStoring: AnyObject {
         observation: SessionJobObservation
     ) async throws
 
-    /// The hub's clock, sampled from the last response that carried
-    /// `serverTime` (`?jobStates=true` list reads, `/jobs` reads).
+    /// The hub's clock, sampled from the last answer that carried it — the
+    /// `X-Hapi-Server-Time` header of a `?jobStates=true` list read (which a
+    /// `304` carries too), or `serverTime` in the body of a hub older than the
+    /// header, or a `/jobs` read.
     ///
     /// Heartbeat instants belong to the hub: every job predicate a view or a
     /// model evaluates must be handed `hubClock.now()`, never `Date()`. Without
     /// a sample it answers with the device's wall clock — the pre-v29.256
-    /// behaviour, kept only for hubs that never send `serverTime`.
+    /// behaviour, kept only for hubs that never send a clock at all.
     var hubClock: HubClock { get }
 }
 
@@ -117,7 +119,10 @@ public final class SessionListStore: SessionListStoring {
     /// UI) can use it where the reference asserts object identity.
     public private(set) var listRevision = 0
 
-    /// The hub's clock, sampled from every response that carries `serverTime`.
+    /// The hub's clock, sampled from every answer that carries one: the
+    /// `X-Hapi-Server-Time` header of the list read (`200` **and** `304` — a
+    /// `304` has no body, so the header is all it has), or the envelope's
+    /// `serverTime` from a hub that predates the header.
     /// Job predicates (`SessionSummary.jobState(nowMs:)`) are evaluated on it,
     /// never on `Date()`: a device a few minutes off must not age a live meter
     /// into a record. Observing here (rather than in each view) keeps one
@@ -209,13 +214,24 @@ public final class SessionListStore: SessionListStoring {
         // one this client re-derives from the raw projection with its own clock
         // (2026-12-11 audit, A). A hub that predates the switch ignores the
         // unknown query, and those rows fall back to the shared predicate.
-        let response = try await api.listSessionsResponse(jobStates: true)
+        let answer = try await api.listSessionsAnswer(jobStates: true)
         // A later-started refresh already applied fresher server truth.
         guard generation > lastAppliedRefresh else { return }
         lastAppliedRefresh = generation
-        if let serverTime = response.serverTime {
+        // The header first: this read is conditional, so the hub answers `304`s,
+        // and a `304` has no body — `serverTime` is missing from exactly the
+        // answers that repeat most. Sampling the body alone would leave the
+        // clock frozen at the last full body it came in, aging `live` verdicts
+        // that had already expired. A hub older than the header still answers
+        // `serverTime`, which is why the fallback stays.
+        if let headerClock = answer.headerClockMs {
+            hubClock.observe(hubMs: headerClock, order: clockOrder)
+        } else if let serverTime = answer.response?.serverTime {
             hubClock.observe(hubMs: serverTime, order: clockOrder)
         }
+        // A `304`: the rows held are still the hub's truth and the clock above was
+        // this answer's own. Nothing to apply.
+        guard let response = answer.response else { return }
         // A user-input SSE patch can overtake an in-flight REST snapshot.
         let cachedRows = Dictionary(uniqueKeysWithValues: sessions.map { ($0.id, $0) })
         let reconciled = response.sessions.map { row in

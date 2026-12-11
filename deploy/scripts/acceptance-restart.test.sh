@@ -7,10 +7,12 @@
 # that starts a run are all found here, offline, with a fake `curl` on PATH (2026-12-11 audit, C).
 #
 # The stub answers from a fixture directory, one file per (method, path), slugged `METHOD_path_with_underscores`:
-# `<slug>.code` + `<slug>.body`, or `<slug>.queue` — a list of body files, one consumed per call (that is how "the
-# run of the moment before / after" and the restart poll are expressed; the last entry is not consumed, so a
-# repeated call keeps answering). Every call it serves is appended to a `calls` file, so a scenario can also assert
-# what was *not* sent — that a refused option never reaches the hub.
+# `<slug>.code` + `<slug>.body` + `<slug>.headers`, or a queue per part — `<slug>.cqueue` (statuses), `<slug>.queue`
+# (body files), `<slug>.hqueue` (header files) — one line consumed per call (that is how "the run of the moment
+# before / after", the restart poll, and the `200`→`304` of a conditional request are expressed; the last entry is
+# not consumed, so a repeated call keeps answering). Every call it serves is appended to a `calls` file, and every
+# header it sent to a `headers` file, so a scenario can also assert what was *not* sent — that a refused option never
+# reaches the hub, and that `If-None-Match` does.
 #
 # CI: yes — `.github/workflows/test.yml`, job `core`, step "Deploy acceptance
 # script self-test (fake hub, offline)" (`timeout-minutes: 10`). It lives in that
@@ -35,19 +37,28 @@ make_stub() {
     STUB_DIR="$(mktemp -d "${TMPDIR:-/tmp}/acceptance-stub.XXXXXX")"
     cat > "$STUB_DIR/curl" <<'STUB'
 #!/usr/bin/env bash
-# A curl that answers from files: `$FAKE_ROOT/<slug>.code` + `.body`, or `.queue` (a list of body files, the first
-# consumed per call, the last one kept so a repeated call keeps answering). Every call is recorded.
+# A curl that answers from files: `$FAKE_ROOT/<slug>.code` + `.body` + `.headers`, or a queue per part —
+# `<slug>.cqueue` (statuses), `<slug>.queue` (body files), `<slug>.hqueue` (header files) — one line consumed per
+# call, the last one kept so a repeated call keeps answering. Three queues instead of one because a conditional
+# request changes all three at once: the same rows come back `200` with a body and then `304` with none and a newer
+# clock. Every call is recorded (`calls`), and so is every header it sent (`headers`), so a scenario can also assert
+# what did *not* reach the hub.
 set -uo pipefail
 root="${FAKE_ROOT:?}"
 out=""
 url=""
 method="GET"
+dump=""
 while [ $# -gt 0 ]; do
     case "$1" in
         -o) out="$2"; shift 2 ;;
+        -D) dump="$2"; shift 2 ;;
         -w) shift 2 ;;
         -X) method="$2"; shift 2 ;;
-        -H) case "${2:-}" in Authorization:*) printf 'auth %s\n' "${2#Authorization: Bearer }" >> "${FAKE_STATE:?}/calls" ;; esac; shift 2 ;;
+        -H)
+            printf 'header %s\n' "${2:-}" >> "${FAKE_STATE:?}/headers"
+            case "${2:-}" in Authorization:*) printf 'auth %s\n' "${2#Authorization: Bearer }" >> "${FAKE_STATE:?}/calls" ;; esac
+            shift 2 ;;
         --max-time | --data-binary) shift 2 ;;
         -*) shift ;;
         *) url="$1"; shift ;;
@@ -57,16 +68,35 @@ path="/${url#*://*/}"
 printf '%s %s\n' "$method" "$path" >> "${FAKE_STATE:?}/calls"
 
 slug="$(printf '%s%s' "$method" "$path" | tr '/' '_' | tr -d '?&=')"
-body_file="$root/$slug.body"
-if [ -f "$root/$slug.queue" ]; then
-    body_file="$(head -n 1 "$root/$slug.queue")"
-    lines="$(wc -l < "$root/$slug.queue" | tr -d ' ')"
+
+# One line of a queue, consumed: the last line stays, so a call after the queue is spent keeps answering.
+pop() { # file -> first line
+    local file="$1" first lines
+    first="$(head -n 1 "$file")"
+    lines="$(wc -l < "$file" | tr -d ' ')"
     if [ "${lines:-0}" -gt 1 ]; then
-        tail -n +2 "$root/$slug.queue" > "$root/$slug.queue.tmp" && mv "$root/$slug.queue.tmp" "$root/$slug.queue"
+        tail -n +2 "$file" > "$file.tmp" && mv "$file.tmp" "$file"
     fi
-fi
+    printf '%s' "$first"
+}
+
+body_file="$root/$slug.body"
+if [ -f "$root/$slug.queue" ]; then body_file="$(pop "$root/$slug.queue")"; fi
 code="404"
-[ -f "$root/$slug.code" ] && code="$(cat "$root/$slug.code")"
+if [ -f "$root/$slug.cqueue" ]; then
+    code="$(pop "$root/$slug.cqueue")"
+elif [ -f "$root/$slug.code" ]; then
+    code="$(cat "$root/$slug.code")"
+fi
+header_file=""
+if [ -f "$root/$slug.hqueue" ]; then
+    header_file="$(pop "$root/$slug.hqueue")"
+elif [ -f "$root/$slug.headers" ]; then
+    header_file="$root/$slug.headers"
+fi
+if [ -n "$dump" ]; then
+    if [ -n "$header_file" ] && [ -f "$header_file" ]; then cp "$header_file" "$dump"; else : > "$dump"; fi
+fi
 if [ -n "$out" ]; then
     if [ -f "$body_file" ]; then cp "$body_file" "$out"; else : > "$out"; fi
 else
@@ -84,11 +114,14 @@ new_case() {
     FAKE_ROOT="$FIX/root"
     FAKE_STATE="$FIX/state"
     CALLS="$FAKE_STATE/calls"
+    HEADERS="$FAKE_STATE/headers"
     mkdir -p "$FAKE_ROOT" "$FAKE_STATE"
     : > "$CALLS"
+    : > "$HEADERS"
     fixture_health
     fixture_page
     fixture_list
+    fixture_conditional_surfaces
     fixture_plan
     fixture_current_before_after '{"current":null}' '{"current":null}'
 }
@@ -96,6 +129,9 @@ new_case() {
 fixture() { # slug code body
     printf '%s' "$2" > "$FAKE_ROOT/$1.code"
     printf '%s' "$3" > "$FAKE_ROOT/$1.body"
+    # A fixed answer for a slug replaces any queue that stood for it, and any headers it came with: a scenario that
+    # rewrites a path means the whole path, not its first line.
+    rm -f "$FAKE_ROOT/$1.queue" "$FAKE_ROOT/$1.cqueue" "$FAKE_ROOT/$1.hqueue" "$FAKE_ROOT/$1.headers"
 }
 
 fixture_health() {
@@ -165,10 +201,11 @@ LIST_ROW_S1='"id":"s1","updatedAt":1,"attachedJob":{"key":"import","label":"Impo
 LIST_ROW_S2='"id":"s2","updatedAt":2,"attachedJob":{"key":"sync","label":"Sync","status":"running","heartbeatAt":1699999700000,"latestRunningHeartbeatAt":1699999700000,"startedAt":5,"updatedAt":6},"attachedJobUpdatedAt":4'
 LIST_S1_VERDICT='"attachedJobState":"stale","attachedJobLiveUntil":null'
 LIST_S2_VERDICT='"attachedJobState":"live","attachedJobLiveUntil":1700000600000'
+LIST_OPTED="{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
 
 fixture_list() { # the two answers a correct hub gives
     fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
-    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture_opted_reads "$LIST_OPTED"
 }
 
 # A hub that honours the opt-in on every row but forgets the deadline on the one row that needs it: `stale` and
@@ -176,7 +213,7 @@ fixture_list() { # the two answers a correct hub gives
 # reads as work for as long as the client keeps it.
 fixture_list_without_deadline() {
     fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
-    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\"}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture_opted_reads "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\"}],\"serverTime\":$LIST_SERVER_TIME}"
 }
 
 # A hub that grew the field and dropped the switch: the un-opted-in answer a shipped client reads now carries two
@@ -184,14 +221,14 @@ fixture_list_without_deadline() {
 # something nobody asked for, this is the failure the whole two-phase release exists to prevent.
 fixture_list_leaking_verdict() {
     fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
-    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture_opted_reads "$LIST_OPTED"
 }
 
 # A hub whose deadline is a string: the number is right, its type is not, and every comparison a client makes
 # against it is a comparison against nothing.
 fixture_list_deadline_as_string() {
     fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
-    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\",\"attachedJobLiveUntil\":\"1700000600000\"}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture_opted_reads "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\",\"attachedJobLiveUntil\":\"1700000600000\"}],\"serverTime\":$LIST_SERVER_TIME}"
 }
 
 # A hub that measures the deadline on one clock and reports another — here the deadline is a plausible-looking
@@ -199,16 +236,113 @@ fixture_list_deadline_as_string() {
 # integer, and the verdict a client caches would still be wrong for the next two weeks.
 fixture_list_deadline_off_clock() {
     fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
-    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\",\"attachedJobLiveUntil\":1700900000000}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture_opted_reads "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,\"attachedJobState\":\"live\",\"attachedJobLiveUntil\":1700900000000}],\"serverTime\":$LIST_SERVER_TIME}"
 }
 
 # A hub whose two answers about the same session disagree: the list row says the record is stale, `…/jobs` says
 # the same row is live work. One of them is the answer the delete route will act on, and the client is holding it.
 fixture_list_contradicting_jobs() {
     fixture GET_api_sessions 200 "{\"sessions\":[{$LIST_ROW_S1},{$LIST_ROW_S2}],\"serverTime\":$LIST_SERVER_TIME}"
-    fixture GET_api_sessionsjobStatestrue 200 "{\"sessions\":[{$LIST_ROW_S1,$LIST_S1_VERDICT},{$LIST_ROW_S2,$LIST_S2_VERDICT}],\"serverTime\":$LIST_SERVER_TIME}"
+    fixture_opted_reads "$LIST_OPTED"
     # Same projection as the list row, so no heartbeat moved between the two reads.
     fixture GET_api_sessions_s1_jobs 200 "{\"jobs\":[{\"key\":\"import\",\"label\":\"Import\",\"status\":\"running\",\"heartbeatAt\":1,\"startedAt\":1,\"updatedAt\":1}],\"primary\":{\"key\":\"import\",\"label\":\"Import\",\"status\":\"running\",\"heartbeatAt\":1,\"startedAt\":1,\"updatedAt\":1},\"primaryState\":\"live\",\"serverTime\":1700000000000}"
+}
+
+# ---- the conditional request ------------------------------------------------------------------------------------
+#
+# The list is polled, so its answer is four things at once: the body, the validator that saves the body, and — on the
+# `304` that saves it — the clock, which cannot ride the body because a `304` has none. One run reads that path three
+# times: `list-job-states` once, then `conditional-request` twice (the `200` that names the validator, the repeat
+# that must come back empty with the clock moved on). Every scenario queues all three, so a hub that lies about one
+# of them is the only thing that changes.
+COND_CLOCK=1700000000000
+COND_ETAG='W/"cond-list"'
+
+answer() { # name code body clock etag — one whole answer, under a name of its own
+    printf '%s' "$2" > "$FAKE_ROOT/$1.code"
+    printf '%s' "$3" > "$FAKE_ROOT/$1.body"
+    {
+        printf 'HTTP/1.1 %s\r\n' "$2"
+        printf 'Content-Type: application/json; charset=UTF-8\r\n'
+        printf 'Cache-Control: no-cache\r\n'
+        if [ -n "${5:-}" ]; then printf 'ETag: %s\r\n' "$5"; fi
+        if [ -n "${4:-}" ]; then printf 'X-Hapi-Server-Time: %s\r\n' "$4"; fi
+        printf '\r\n'
+    } > "$FAKE_ROOT/$1.headers"
+    return 0
+}
+
+# The three readings of `GET /api/sessions?jobStates=true`, in the order a run makes them. The first two are the
+# same rows and the same validator; the third is the `304` — no body, the clock 2 s later. A scenario that changes
+# the list's bytes changes the first two.
+fixture_opted_reads() { # opted-body [third-code] [third-body] [third-clock] [third-etag]
+    local body="$1" third_code="${2:-304}" third_body="${3:-}" third_clock="${4:-$((COND_CLOCK + 2000))}"
+    local third_etag="${5:-$COND_ETAG}"
+    answer cond-list-1 200 "$body" "$COND_CLOCK" "$COND_ETAG"
+    answer cond-list-2 200 "$body" "$COND_CLOCK" "$COND_ETAG"
+    answer cond-list-3 "$third_code" "$third_body" "$third_clock" "$third_etag"
+    printf '200\n200\n%s\n' "$third_code" > "$FAKE_ROOT/GET_api_sessionsjobStatestrue.cqueue"
+    printf '%s\n%s\n%s\n' "$FAKE_ROOT/cond-list-1.headers" "$FAKE_ROOT/cond-list-2.headers" "$FAKE_ROOT/cond-list-3.headers" \
+        > "$FAKE_ROOT/GET_api_sessionsjobStatestrue.hqueue"
+    printf '%s\n%s\n%s\n' "$FAKE_ROOT/cond-list-1.body" "$FAKE_ROOT/cond-list-2.body" "$FAKE_ROOT/cond-list-3.body" \
+        > "$FAKE_ROOT/GET_api_sessionsjobStatestrue.queue"
+}
+
+# A search is a read shaped as a POST: one answer with a validator, and — for a repeat that carries that validator —
+# the same answer again, `200`, never a `304`.
+fixture_search() {
+    answer cond-search-1 200 '{"results":[],"hasPotentiallyIncompleteResults":false}' '' "$COND_ETAG"
+    answer cond-search-2 200 '{"results":[],"hasPotentiallyIncompleteResults":false}' '' "$COND_ETAG"
+    printf '200\n200\n' > "$FAKE_ROOT/POST_api_sessions_content-search.cqueue"
+    printf '%s\n%s\n' "$FAKE_ROOT/cond-search-1.headers" "$FAKE_ROOT/cond-search-2.headers" \
+        > "$FAKE_ROOT/POST_api_sessions_content-search.hqueue"
+    printf '%s\n%s\n' "$FAKE_ROOT/cond-search-1.body" "$FAKE_ROOT/cond-search-2.body" \
+        > "$FAKE_ROOT/POST_api_sessions_content-search.queue"
+}
+
+# The cold-start seed of the same rows, with the same validator.
+BOOTSTRAP_BODY='{"sessions":[],"machines":[],"features":{},"serverTime":1700000000000}'
+
+fixture_bootstrap() {
+    answer cond-bootstrap 200 "$BOOTSTRAP_BODY" "$COND_CLOCK" "$COND_ETAG"
+    answer GET_api_bootstrapjobStatestrue 200 "$BOOTSTRAP_BODY" "$COND_CLOCK" "$COND_ETAG"
+}
+
+fixture_conditional_surfaces() { # the two paths the step reads besides the list
+    fixture_search
+    fixture_bootstrap
+}
+
+# A hub that grew a validator and never answers `304`: every poll is answered as if `If-None-Match` had not been
+# sent. Nothing is wrong with the body or the clock — the saving the header exists for never happens.
+fixture_opted_repeat_is_200() {
+    fixture_opted_reads "$LIST_OPTED" 200 "$LIST_OPTED"
+}
+
+# A hub whose `304` freezes the clock at the instant of the `200` it replaced. This is the failure the whole step
+# exists for: the sample is taken as current, so every deadline the client holds ages against a stopped clock.
+fixture_opted_repeat_frozen_clock() {
+    fixture_opted_reads "$LIST_OPTED" 304 '' "$COND_CLOCK"
+}
+
+# A `304` that carries a body: a second answer, older than the one the caller kept, from a status that promises
+# there is no answer at all.
+fixture_opted_repeat_with_body() {
+    fixture_opted_reads "$LIST_OPTED" 304 "$LIST_OPTED"
+}
+
+# A hub that answers a POST `304` because the validator matched: "the effect you asked for already stands" is a
+# promise a read-shaped POST cannot make, and a caller that believes it skips work it never did.
+fixture_search_answers_304() {
+    fixture_search
+    printf '200\n304\n' > "$FAKE_ROOT/POST_api_sessions_content-search.cqueue"
+}
+
+# The list has a validator and the bootstrap seed does not: the first paint of every open pays the whole body, so
+# the poll that matters is only half revalidated.
+fixture_bootstrap_without_etag() {
+    answer cond-bootstrap 200 "$BOOTSTRAP_BODY" "$COND_CLOCK" ''
+    answer GET_api_bootstrapjobStatestrue 200 "$BOOTSTRAP_BODY" "$COND_CLOCK" ''
 }
 
 # ---- running ----------------------------------------------------------------------------------------------------
@@ -266,17 +400,35 @@ expect_rc 0
 expect_in_output "PASS  health" "health passes"
 expect_in_output "PASS  page" "the served bundle is this build"
 expect_in_output "PASS  list-job-states" "the list's verdict is gated, coherent and on the hub's clock"
+expect_in_output "PASS  conditional-request" "the conditional repeat is a 304 with a newer clock and no body"
+expect_in_output "clock 1700000000000→1700000002000" "the step's own line prints both instants"
 expect_in_output "PASS  plan-dry-run" "the plan adds up"
 expect_in_output "PASS  dry-run-starts" "a dry run started nothing"
 expect_in_output "PASS  session-jobs" "the meters answer"
 expect_in_output "PASS  restart-session" "one session restarted and came back"
-expect_in_output "RESULT pass=7 fail=0 skip=0" "the summary counts 7 passes"
+expect_in_output "RESULT pass=8 fail=0 skip=0" "the summary counts 8 passes"
 # The dry run is a POST; the only other write is the single restart that was asked for by name.
 if [ "$(grep -c 'POST /api/maintenance/sessions/restart-all' "$CALLS")" = "1" ] \
     && [ "$(grep -c 'POST /api/sessions/s1/restart' "$CALLS")" = "1" ]; then
     pass "one dry run, one named restart, no other write"
 else
     fail "unexpected writes: $(tr '\n' ';' < "$CALLS")"
+fi
+# The round's opening complaint was that the hub sent `X-Hapi-Server-Time` and `grep If-None-Match` found nothing:
+# the header only matters if something asks conditionally. A run makes that request twice — the list's repeat and
+# the search's — and both carry the validator the hub itself handed out.
+if [ "$(grep -c 'If-None-Match' "$HEADERS")" = "2" ]; then
+    pass "two conditional requests, each with the hub's own validator"
+else
+    fail "If-None-Match was sent $(grep -c 'If-None-Match' "$HEADERS") time(s): $(tr '\n' ';' < "$HEADERS")"
+fi
+# …and the step that makes them changes nothing: besides the token exchange, of the four POSTs in the run two are
+# the dry run and the restart that were asked for by name, and two are searches — a search changes nothing.
+if [ "$(grep '^POST ' "$CALLS" | grep -vc '^POST /api/auth$')" = "4" ] \
+    && [ "$(grep -c '^POST /api/sessions/content-search$' "$CALLS")" = "2" ]; then
+    pass "four POSTs besides the exchange: the dry run, the named restart, two searches"
+else
+    fail "the run made $(grep '^POST ' "$CALLS" | grep -vc '^POST /api/auth$') POST(s) besides the exchange: $(grep '^POST ' "$CALLS" | tr '\n' ';')"
 fi
 
 echo "scenario: the token comes out of a settings file, not out of argv"
@@ -350,7 +502,7 @@ expect_rc 1
 # running row is work or a leftover — which is the whole bug. Not a PASS, not a SKIP.
 expect_in_output "FAIL  session-jobs" "a missing primaryState fails the step"
 expect_in_output "no primaryState" "the reason names the missing field"
-expect_in_output "RESULT pass=4 fail=1 skip=2" "one failure, and the steps after it were not guessed"
+expect_in_output "RESULT pass=5 fail=1 skip=2" "one failure, and the steps after it were not guessed"
 
 echo "scenario: primaryState with a value no client knows"
 new_case
@@ -379,7 +531,7 @@ expect_rc 1
 # removes. Absent is a FAIL, not a SKIP (2026-12-11 audit, C).
 expect_in_output "FAIL  session-jobs" "a missing serverTime fails the step"
 expect_in_output "no serverTime" "the reason names the missing clock"
-expect_in_output "RESULT pass=4 fail=1 skip=2" "one failure, and the steps after it were not guessed"
+expect_in_output "RESULT pass=5 fail=1 skip=2" "one failure, and the steps after it were not guessed"
 
 echo "scenario: a list that always carries the verdict, switch or no switch"
 new_case
@@ -437,12 +589,64 @@ expect_rc 1
 expect_in_output "FAIL  list-job-states" "two answers about one row fail the step"
 expect_in_output "the same verdict, answered two ways" "the reason says what disagrees"
 
+echo "scenario: a hub that answers the conditional repeat with a full body"
+new_case
+fixture_opted_repeat_is_200
+run_script --token t --no-web
+expect_rc 1
+# The validator is there and the pairing never happens: the hub treats `If-None-Match` as if it had not been sent,
+# so the saving the header exists for is never taken, and the clock in the header is read by nobody.
+expect_in_output "FAIL  conditional-request" "a hub that never answers 304 fails the step"
+expect_in_output "answered 200, not 304" "the reason names the status it got"
+
+echo "scenario: a 304 whose clock is frozen at the instant of the 200"
+new_case
+fixture_opted_repeat_frozen_clock
+run_script --token t --no-web
+expect_rc 1
+# The step's whole reason for existing. A `304` has no body, so this header is the only clock on the answer; one
+# that repeats the previous instant is taken as current by whoever samples it, and every deadline the client holds
+# ages against a stopped clock — a `live` row reading `live` long past the deadline it was given.
+expect_in_output "FAIL  conditional-request" "a frozen clock on the 304 fails the step"
+expect_in_output "not newer than the 200's" "the reason prints both instants"
+
+echo "scenario: a 304 that carries a body"
+new_case
+fixture_opted_repeat_with_body
+run_script --token t --no-web
+expect_rc 1
+# A status that promises "no answer" and then sends one: a client that parses it reads a second, older list, from
+# the answer that was supposed to save it the body.
+expect_in_output "FAIL  conditional-request" "a 304 with a body fails the step"
+expect_in_output "byte(s) of body" "the reason says the body was there and how big"
+
+echo "scenario: a POST answered 304 because the validator matched"
+new_case
+fixture_search_answers_304
+run_script --token t --no-web
+expect_rc 1
+# `304` on a POST means "the effect you asked for already stands". No read-shaped POST here can promise that, and a
+# caller that believes it skips work it never did — so a hub that extrapolates the safe-method rule to POST is the
+# failure this half of the step exists for.
+expect_in_output "FAIL  conditional-request" "a POST answered 304 fails the step"
+expect_in_output "a POST carrying If-None-Match was answered 304" "the reason says what a 304 on a POST would mean"
+
+echo "scenario: a bootstrap seed with no validator"
+new_case
+fixture_bootstrap_without_etag
+run_script --token t --no-web
+expect_rc 1
+# The list revalidates and the cold start does not: the first paint of every open pays the whole body, and the
+# `304` the list answers is only half of the poll that matters.
+expect_in_output "FAIL  conditional-request" "a seed without an ETag fails the step"
+expect_in_output "bootstrap seed carries no ETag" "the reason names the answer that has no validator"
+
 echo "scenario: the build is not the one that was asked for"
 new_case
 run_script --token t --expect-version v-other
 expect_rc 1
 expect_in_output "FAIL  health" "a version mismatch fails"
-expect_in_output "RESULT pass=4 fail=1 skip=2" "one failure, and nothing after it was guessed"
+expect_in_output "RESULT pass=5 fail=1 skip=2" "one failure, and nothing after it was guessed"
 
 echo "scenario: the plan's counts do not add up"
 new_case
@@ -515,9 +719,10 @@ run_script
 expect_rc 0
 expect_in_output "PASS  health" "health needs no token"
 expect_in_output "SKIP  list-job-states" "the list step says what it is missing"
+expect_in_output "SKIP  conditional-request" "so does the conditional request — nothing is asked without a token"
 expect_in_output "SKIP  plan-dry-run" "the plan step says what it is missing"
 expect_in_output "SKIP  restart-session" "so does the restart"
-expect_in_output "RESULT pass=2 fail=0 skip=5" "two public steps, five skips"
+expect_in_output "RESULT pass=2 fail=0 skip=6" "two public steps, six skips"
 if grep -q '/api/' "$CALLS"; then
     fail "/api was called without a token: $(tr '\n' ';' < "$CALLS")"
 else
@@ -554,6 +759,9 @@ first_rc=$RC
 fixture_current_body '{"current":null}'
 fixture_jobs
 fixture_restart_ok
+# The run reads `GET /api/sessions?jobStates=true` three times (the list once, the conditional request twice), so a
+# second run needs its own three readings — a hub re-rolled for the second run is what "green twice" means.
+fixture_opted_reads "$LIST_OPTED"
 run_script --token t --session s1 --restart-session s1
 if [ "$first_rc" = "0" ] && [ "$RC" = "0" ]; then
     pass "re-runnable: green twice"

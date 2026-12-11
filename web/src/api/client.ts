@@ -1,4 +1,4 @@
-import { HubClock } from '@/lib/hubClock'
+import { HUB_CLOCK_HEADER, HubClock, parseHubClockHeader } from '@/lib/hubClock'
 import { getConfiguredEndpointPool, isTransportFailureStatus, type EndpointPool } from '@/lib/endpointPool'
 import type {
     AttachedJob,
@@ -408,7 +408,22 @@ export type RequestSignalOptions = {
  * as it takes, for what may legitimately take longer: a body still on its way up, a large export,
  * or a process to start.
  */
-export type ApiRequestInit = RequestInit & { timeoutMs?: number | null }
+export type ApiRequestInit = RequestInit & {
+    timeoutMs?: number | null
+    /**
+     * What to answer when the hub replies `304 Not Modified` — the bytes the
+     * caller already holds, since a `304` carries none.
+     *
+     * A `304` is only ever the answer to a conditional read (the caller set
+     * `If-None-Match`), and this wrapper keeps no cache of its own: the bytes a
+     * `304` says are unchanged live with the caller, so the caller is the one
+     * who can produce them. Nothing in this client sends `If-None-Match` yet —
+     * the hub's ETag work runs ahead of its clients — so no call site is in
+     * that position today; the clock sample a `304` carries is taken for every
+     * answer, with or without this.
+     */
+    onNotModified?: () => unknown
+}
 
 type Wait = {
     /** The signal the request goes out with; none when there is nothing to abort it for. */
@@ -893,6 +908,44 @@ export class ApiClient {
         this.noteTransportResponse(origin, status)
     }
 
+    /**
+     * Records the hub clock an answer carried in its header — `true` when the
+     * answer carried a readable one.
+     *
+     * The answer to "what time is it on the hub" rides the header rather than the
+     * body because a `304` has no body: the three list surfaces emit it on both
+     * `200` and `304` (`hubClockHeaders`), and the CORS `exposeHeaders` lets this
+     * origin read it. Every other route sends nothing here, and an answer without
+     * it is not a sample — `HubClock.now()` then keeps ageing the last real one
+     * (or, with none at all, answers with the device clock, as before).
+     *
+     * The order was reserved before the request went out, so a `304` to an older
+     * in-flight read is dropped by `HubClock.observe` instead of replacing a
+     * newer sample with a smaller instant — the sample is never moved *back* to a
+     * time the hub has already passed.
+     */
+    private observeHubClockHeader(value: string | null, order: number): boolean {
+        const epoch = parseHubClockHeader(value)
+        if (epoch === undefined) return false
+        this.hubClock.observe(epoch, order)
+        return true
+    }
+
+    /**
+     * The body's `serverTime`, for hubs that predate the header. Header first:
+     * the two describe the same instant, and the header is the one that survives
+     * a `304`.
+     *
+     * Nothing is sampled from a body that has no numeric `serverTime` — most
+     * answers, and every answer whose shape this client does not own.
+     */
+    private observeHubClockBody(payload: unknown, order: number): void {
+        if (payload === null || typeof payload !== 'object') return
+        const serverTime = (payload as { serverTime?: unknown }).serverTime
+        if (typeof serverTime !== 'number' || !Number.isFinite(serverTime)) return
+        this.hubClock.observe(serverTime, order)
+    }
+
     private buildUrl(path: string, transportOrigin?: string | null): string {
         const origin = transportOrigin !== undefined ? transportOrigin : this.getActiveTransportOrigin()
         if (!origin) {
@@ -911,8 +964,9 @@ export class ApiClient {
         attempt: number = 0,
         overrideToken?: string | null
     ): Promise<T> {
-        // `timeoutMs` is for this method and not for fetch.
-        const { timeoutMs, signal, ...rest } = init ?? {}
+        // `timeoutMs` is for this method and not for fetch; `onNotModified` is the caller's own answer to a
+        // `304` and never goes on the wire.
+        const { timeoutMs, signal, onNotModified, ...rest } = init ?? {}
         const method = (rest.method ?? 'GET').toUpperCase()
         const changesSomething = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE'
         const waitMs = timeoutMs !== undefined
@@ -941,11 +995,28 @@ export class ApiClient {
         // error thrown for that answer says nothing the status has not said, and told again it made one request two failures.
         let failureNoted = false
         try {
+            // The clock order is reserved before the request goes out, so two overlapping reads are ordered by
+            // start: a `304` to the older one cannot land on top of a newer sample (the rule `HubClock.observe`
+            // enforces against the order it is handed).
+            const clockOrder = this.hubClock.beginSample()
             const res = await fetchThroughAuthProxy(this.buildUrl(path, requestOrigin), {
                 ...rest,
                 headers,
                 ...(wait.signal ? { signal: wait.signal } : {})
             })
+            // Sampled before any status branch, because a `304` is where the header matters most: it has no body,
+            // so the header is the only clock it carries, and a client that sampled bodies alone would age the
+            // hub's verdicts from the last full body it saw. `200` samples here too; a route without the header
+            // (most of them) is not a sample at all.
+            const sampledFromHeader = this.observeHubClockHeader(res.headers.get(HUB_CLOCK_HEADER), clockOrder)
+            if (res.status === 304) {
+                // An answer, not a failure — and deliberately not routed through the `!res.ok` branch below, which
+                // would throw `HTTP 304` at a caller that asked for a conditional read and got exactly what it asked
+                // for. The body is the caller's to produce (`onNotModified`); without one there is nothing honest to
+                // return, and `undefined` is still better than a fabricated body.
+                this.noteTransportResponse(requestOrigin, res.status)
+                return onNotModified ? onNotModified() as T : undefined as T
+            }
             if (res.status === 401) {
                 this.noteTransportResponse(requestOrigin, res.status)
                 wait.stopWaiting()
@@ -973,7 +1044,12 @@ export class ApiClient {
             }
 
             this.noteTransportResponse(requestOrigin, res.status)
-            return await res.json() as T
+            const payload = await res.json() as T
+            // The header wins when both are there: it is the clock of *this* answer, and the only one a `304` has.
+            // The body's `serverTime` stays readable for one reason — a hub older than the header still answers it,
+            // and those hubs are why `HubClock.now()` has a fallback at all.
+            if (!sampledFromHeader) this.observeHubClockBody(payload, clockOrder)
+            return payload
         } catch (error) {
             // A browser rejects an aborted fetch with its own AbortError; the wait running out is told apart here.
             const thrown = wait.gaveUp() ? new ApiTimeoutError(method, waitMs as number) : error
@@ -1149,10 +1225,9 @@ export class ApiClient {
         if (options?.jobStates) params.set('jobStates', 'true')
         const search = params.toString()
         const query = search ? `?${search}` : ''
-        const sample = this.hubClock.beginSample()
-        const response = await this.request<SessionsResponse>(`/api/sessions${query}`, { signal: options?.signal })
-        if (response.serverTime !== undefined) this.hubClock.observe(response.serverTime, sample)
-        return response
+        // The clock comes with the answer, and `request` is where every answer is
+        // read (`X-Hapi-Server-Time` first, so a `304` still refreshes it).
+        return await this.request<SessionsResponse>(`/api/sessions${query}`, { signal: options?.signal })
     }
 
     async getScratchlistSessionIds(options?: { signal?: AbortSignal }): Promise<string[]> {
@@ -3193,11 +3268,14 @@ export class ApiClient {
         /** Hub clock, present when the seed asked for job verdicts. */
         serverTime?: number
     }> {
-        const sample = this.hubClock.beginSample()
         // `jobStates`: seed the first paint with the hub's own busy/clearable
         // answer (same opt-in as GET /sessions) instead of leaving the list to
         // derive it until the standalone GET lands.
-        const response = await this.request<{
+        //
+        // The clock of this answer is sampled in `request` like every other one
+        // (`X-Hapi-Server-Time`, so a `304` still refreshes it); the body's
+        // `serverTime` is still on the answer for callers that read it.
+        return await this.request<{
             sessions: unknown[]
             machines: MachinesResponse['machines']
             features: {
@@ -3207,8 +3285,6 @@ export class ApiClient {
             voiceBackend: { backend: string | null; backends: string[] }
             serverTime?: number
         }>('/api/bootstrap?jobStates=true', options)
-        if (response.serverTime !== undefined) this.hubClock.observe(response.serverTime, sample)
-        return response
     }
 
     async patchFeatures(patch: { githubPrAwareness?: boolean }): Promise<{

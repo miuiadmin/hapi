@@ -8,6 +8,23 @@ public enum SessionsListOrder: String, Sendable {
     case updatedAt
 }
 
+/// One answer to `GET /api/sessions`: the envelope the rows come in, and the
+/// hub clock of *this* answer read from its headers
+/// (`HubClock.headerName`) — the only place the clock survives a `304`.
+public struct SessionsListAnswer: Sendable {
+    /// The envelope, or `nil` for a `304 Not Modified`: the answer has no body,
+    /// and the rows the caller already holds are still the hub's truth.
+    public let response: SessionsResponse?
+    /// Hub epoch ms from `HubClock.headerName`, `nil` when the answer carried
+    /// no readable one (a hub older than the header).
+    public let headerClockMs: Int?
+
+    public init(response: SessionsResponse?, headerClockMs: Int?) {
+        self.response = response
+        self.headerClockMs = headerClockMs
+    }
+}
+
 /// Session list, detail, and lifecycle endpoints
 /// (`docs/api/client-contract/rest.md`).
 extension APIClient {
@@ -33,11 +50,53 @@ extension APIClient {
 
     /// `GET /api/sessions` with the envelope — the `serverTime` sample the
     /// rows' deadlines are aged against is part of the answer, not of the rows.
+    ///
+    /// The rows, not the clock: a `304` has no bytes for this signature to
+    /// return, so an unconditional read that met one ends as the status error it
+    /// is (nothing in this client sends `If-None-Match`, so none does). Callers
+    /// that age verdicts want the clock of every answer — including the bodyless
+    /// one — and use ``listSessionsAnswer``.
     public func listSessionsResponse(
         limit: Int? = nil,
         order: SessionsListOrder? = nil,
         jobStates: Bool = false
     ) async throws -> SessionsResponse {
+        guard let response = try await listSessionsAnswer(limit: limit, order: order, jobStates: jobStates).response else {
+            throw APIError(status: 304)
+        }
+        return response
+    }
+
+    /// `GET /api/sessions` with the envelope **and** the clock its headers carry.
+    ///
+    /// The envelope's `serverTime` is outside the ETag source, so the hub's
+    /// answers to this read are conditional and repeat as `304`s — which have no
+    /// body. The clock therefore rides `HubClock.headerName` on every answer, and
+    /// this is where it is read: ``SessionsListAnswer/headerClockMs`` is the
+    /// sample, `serverTime` is the fallback a hub that predates the header still
+    /// answers.
+    ///
+    /// `304` is a status here, not an error (`notModifiedIsAnAnswer`), and the
+    /// answer then carries no envelope at all — the rows the caller holds are
+    /// still the hub's truth, and only the clock has moved.
+    ///
+    /// **Why `.reloadIgnoringLocalCacheData`.** The hub serves this read
+    /// `Cache-Control: no-cache` with an `ETag`, which is an invitation to
+    /// `URLCache` to store the body and revalidate it behind the app's back. On
+    /// a revalidation that comes back `304`, the framework rebuilds the stored
+    /// `200` and hands it over — with the *stored* headers, so the clock this
+    /// read would sample is the one from the last full body, and every verdict
+    /// measured on it stays frozen at that instant. That is the bug this header
+    /// exists to remove, arriving through the cache instead of the hub. This
+    /// policy makes the answer this exchange's own: a `304` reaches the caller
+    /// with its own headers instead of being merged into a cached `200`. The
+    /// body is fetched on every poll, which is what happens today anyway — no
+    /// client sends `If-None-Match` yet, so there is no body to save.
+    public func listSessionsAnswer(
+        limit: Int? = nil,
+        order: SessionsListOrder? = nil,
+        jobStates: Bool = false
+    ) async throws -> SessionsListAnswer {
         var query: [URLQueryItem] = []
         if let limit {
             query.append(URLQueryItem(name: "limit", value: String(limit)))
@@ -48,7 +107,21 @@ extension APIClient {
         if jobStates {
             query.append(URLQueryItem(name: "jobStates", value: "true"))
         }
-        return try await request(.get, "/api/sessions", query: query)
+        let (data, response) = try await send(
+            .get,
+            path: "/api/sessions",
+            query: query,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            notModifiedIsAnAnswer: true
+        )
+        let clock = HubClock.clockMs(headerValue: response.value(forHTTPHeaderField: HubClock.headerName))
+        guard response.statusCode != 304 else {
+            return SessionsListAnswer(response: nil, headerClockMs: clock)
+        }
+        return SessionsListAnswer(
+            response: try HapiJSON.decoder.decode(SessionsResponse.self, from: data),
+            headerClockMs: clock
+        )
     }
 
     /// `GET /api/sessions/:id`.

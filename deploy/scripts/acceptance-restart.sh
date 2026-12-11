@@ -12,6 +12,10 @@
 #                      an opted-in answer has one, its deadline is an integer on the hub's own clock that
 #                      agrees with `primaryState`, and an answer that did not ask carries neither key — so a hub
 #                      can be upgraded before the clients that read it, and their answer does not move
+#   conditional-request  the list answers a validator, and a conditional repeat comes back `304` with **no body**
+#                      and a *newer* `X-Hapi-Server-Time` in the header — a `304` has no body, so the clock cannot
+#                      ride `serverTime`, and a frozen sample taken as current keeps a `live` row reading `live`
+#                      past its deadline. A `POST` is never answered `304`, and the bootstrap seed has a validator
 #   plan-dry-run       the batch plan is answerable, its counts add up, and it says what it would do
 #   dry-run-starts     a dry run starts nothing — the run of the moment is the one it was before
 #   session-jobs       one session's job meters answer in the shape the page reads — `jobs` a list,
@@ -21,7 +25,8 @@
 # Read-only, except for the one step that was asked for: `POST /sessions/:id/restart` for the session named with
 # `--restart-session`. The default run writes nothing at all (`--dry-run` states that promise); a restart of *many*
 # is a `dryRun` and nothing else — this script has no way to start one, and says so rather than accepting an option
-# it would go on to ignore.
+# it would go on to ignore. `conditional-request` makes GETs and two `POST /sessions/content-search` calls, a search
+# that changes nothing: the POST is there to ask what a POST is answered, not to write.
 #
 # Every step prints PASS / FAIL / SKIP, and any FAIL is a non-zero exit — so "green" is a fact about the build, not
 # about who read the screen. Run it twice in a row; a step that only passes once is a step that passes by accident.
@@ -247,6 +252,49 @@ PY
 now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
 
 needs_token() { [ -n "$TOKEN" ]; }
+
+is_uint() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+# One request whose *response headers* are kept beside its body (`$out.hdr`).
+#
+# `request` above keeps the body, which is all a JSON step needs. The clock is not in the body on the answer this
+# script has to measure: a `304` has none. `-D` writes the headers whatever the status is, so the same invocation
+# reads a 200 and a 304, and `payload` is `-` when the method takes none. Anything after it goes to curl as it is
+# (`-H 'If-None-Match: …'`), which is how the conditional repeat is made.
+request_headers() { # method path outfile payload|- [curl args...] -> prints the status code
+    local method="$1" path="$2" out="$3" payload="$4"
+    shift 4
+    local url code
+    local -a auth args
+    auth=()
+    if [ -n "$TOKEN" ]; then auth=(-H "Authorization: Bearer $TOKEN"); fi
+    url="$URL$path"
+    args=(-sS --max-time "$TIMEOUT" -o "$out" -D "$out.hdr" -w '%{http_code}')
+    if [ "$method" != "GET" ]; then
+        args+=(-X "$method" -H 'Content-Type: application/json' --data-binary "$payload")
+    fi
+    code="$(curl "${args[@]}" "${auth[@]+"${auth[@]}"}" "${@+"$@"}" "$url" 2>"$out.err")" || code="000"
+    [ -n "$code" ] || code="000"
+    printf '%s' "$code"
+}
+
+# A response header by name, case-insensitively (an HTTP/2 answer arrives lower-cased, and the build this measures
+# is served over h2), the last match wins (a proxy's interim answer first). Empty when it was not sent.
+read_header() { # hdrfile name -> value
+    python3 - "$1" "$2" <<'PYHDR'
+import sys
+value = ''
+try:
+    with open(sys.argv[1], encoding='latin-1') as handle:
+        for line in handle:
+            name, sep, rest = line.partition(':')
+            if sep and name.strip().lower() == sys.argv[2].lower():
+                value = rest.strip()
+except OSError:
+    pass
+print(value)
+PYHDR
+}
 
 # ---- steps ------------------------------------------------------------------------------------------------------
 
@@ -497,6 +545,129 @@ step_list_job_states() {
     fi
 }
 
+# ---- the conditional request ------------------------------------------------------------------------------------
+#
+# A `304` has no body, so `serverTime` — the clock the job verdicts and their deadlines are measured on — cannot
+# come with it. It rides a header (`HUB_CLOCK_HEADER` in `hub/src/web/listJobState.ts`), on the `200` *and* on the
+# `304`. A client samples that header per answer (`HubClock`), and it can only keep its deadlines honest if the
+# `304` carries a *newer* clock than the `200` it replaced: a frozen header is worse than no header at all, because
+# the stale instant is taken as current, and a `live` row whose deadline has passed keeps reading `live` for as
+# long as the hub keeps answering `304`.
+#
+# The header's name is a literal on purpose: this script measures a *deployed* build, so it must not reach into the
+# source it is checking.
+readonly HUB_CLOCK_HEADER='X-Hapi-Server-Time'
+
+step_conditional_request() {
+    local list='/api/sessions?jobStates=true'
+    local first="$WORK/cond-1.json" repeat="$WORK/cond-2.json"
+    local search="$WORK/cond-search.json" search_repeat="$WORK/cond-search-2.json"
+    local seed="$WORK/cond-bootstrap.json"
+    local code post_code etag clock_first clock_repeat pairs=0 attempts=0
+
+    if ! needs_token; then
+        skip "conditional-request" "no --token: the list is behind /api"
+        return
+    fi
+
+    # (1) The list answers a validator, and says what its own clock is. Without an ETag a client has nothing to
+    # revalidate with, so every poll pays a full body and the clock header is never read at all.
+    #
+    # (2) The same request again, with the validator it just gave: `304`, no body, and a clock that has moved on.
+    #
+    # The pair is tried a few times, for two reasons that are not failures. A session heartbeating between the two
+    # reads moves `attachedJob` — which is *in* the validator on purpose — so the repeat is then a correct `200`
+    # that must carry the moved deadline. And the two reads can land in the same millisecond, so a `304` still
+    # carrying the `200`'s clock is waited on rather than called frozen. A hub that ignores `If-None-Match` answers
+    # every pair with `200`, and that is what the FAIL below says.
+    while :; do
+        pairs=$((pairs + 1))
+        code="$(request_headers GET "$list" "$first" -)"
+        if [ "$code" != "200" ]; then
+            fail "conditional-request" "GET /sessions?jobStates=true answered $code: $(why "$code" "$first")"
+            return
+        fi
+        etag="$(read_header "$first.hdr" 'ETag')"
+        clock_first="$(read_header "$first.hdr" "$HUB_CLOCK_HEADER")"
+        if [ -z "$etag" ]; then
+            fail "conditional-request" "the list carries no ETag — there is nothing to revalidate with, so every poll is a full body and the clock header is never read"
+            return
+        fi
+        if ! is_uint "$clock_first"; then
+            fail "conditional-request" "the 200 carries no $HUB_CLOCK_HEADER (read '${clock_first}') — the clock is not on the answer at all"
+            return
+        fi
+        attempts=0
+        while :; do
+            code="$(request_headers GET "$list" "$repeat" - -H "If-None-Match: $etag")"
+            attempts=$((attempts + 1))
+            clock_repeat="$(read_header "$repeat.hdr" "$HUB_CLOCK_HEADER")"
+            [ "$code" = "304" ] || break
+            if is_uint "$clock_repeat" && [ "$clock_repeat" -gt "$clock_first" ]; then break; fi
+            [ "$attempts" -lt 5 ] || break
+            sleep 0.2
+        done
+        if [ "$code" = "304" ]; then break; fi
+        [ "$pairs" -lt 3 ] || break
+        sleep 0.5
+    done
+    if [ "$code" != "304" ]; then
+        fail "conditional-request" "the conditional repeat answered $code, not 304, on each of ${pairs} pair(s) of reads — the validator the hub just gave does not match its own answer (a row heartbeating between two reads does this once; never in ${pairs} tries): $(why "$code" "$repeat")"
+        return
+    fi
+    if [ -s "$repeat" ]; then
+        fail "conditional-request" "the 304 carries $(wc -c < "$repeat" | tr -d ' ') byte(s) of body — a 304 has none, and a client that parses this one reads a second answer older than the one it kept"
+        return
+    fi
+    if ! is_uint "$clock_repeat"; then
+        fail "conditional-request" "the 304 carries no $HUB_CLOCK_HEADER — a 304 has no body, so the clock is the header or it is lost on exactly the answers that repeat most"
+        return
+    fi
+    if [ "$clock_repeat" -le "$clock_first" ]; then
+        fail "conditional-request" "the 304's clock is $clock_repeat, not newer than the 200's $clock_first — a frozen sample taken as current keeps a live row reading live past its deadline"
+        return
+    fi
+
+    # (3) A `POST` is never answered `304`: "the effect you asked for already stands" is not something a POST route
+    # here can promise, and a caller that reads a 304 as "done" would skip work it never did. The route used is
+    # `POST /sessions/content-search`, a search — a read shaped as a POST, which is why it is the one POST this step
+    # makes. Nothing in this step creates, changes or deletes anything.
+    code="$(request_headers POST /api/sessions/content-search "$search" '{"query":"acceptance-restart","limit":5}')"
+    if [ "$code" != "200" ]; then
+        fail "conditional-request" "POST /sessions/content-search answered $code: $(why "$code" "$search")"
+        return
+    fi
+    etag="$(read_header "$search.hdr" 'ETag')"
+    if [ -z "$etag" ]; then
+        fail "conditional-request" "POST /sessions/content-search carries no ETag, so the one question this step asks about a POST cannot be asked"
+        return
+    fi
+    post_code="$(request_headers POST /api/sessions/content-search "$search_repeat" \
+        '{"query":"acceptance-restart","limit":5}' -H "If-None-Match: $etag")"
+    if [ "$post_code" = "304" ]; then
+        fail "conditional-request" "a POST carrying If-None-Match was answered 304 — that tells the caller the effect it asked for already stands, which no read-shaped POST here can promise"
+        return
+    fi
+    if [ "$post_code" != "200" ]; then
+        fail "conditional-request" "the conditional POST answered $post_code, neither 200 nor 304: $(why "$post_code" "$search_repeat")"
+        return
+    fi
+
+    # (4) The cold-start seed of the same rows answers a validator too (`/bootstrap`), or the first paint of every
+    # open pays the whole body — the list's `304` would only be half of the poll that matters.
+    code="$(request_headers GET '/api/bootstrap?jobStates=true' "$seed" -)"
+    if [ "$code" != "200" ]; then
+        fail "conditional-request" "GET /bootstrap?jobStates=true answered $code: $(why "$code" "$seed")"
+        return
+    fi
+    if [ -z "$(read_header "$seed.hdr" 'ETag')" ]; then
+        fail "conditional-request" "the bootstrap seed carries no ETag — the cold start pays a full body on every open, so the list's revalidation is only half of the poll that matters"
+        return
+    fi
+
+    pass "conditional-request" "304 with an empty body, clock ${clock_first}→${clock_repeat} (+$((clock_repeat - clock_first))ms); POST answered ${post_code}, never 304; the seed has a validator (read only)"
+}
+
 # The run of the moment, as the page asks for it on open. Prints "<code> <runId or empty>".
 read_current() { # outfile
     local body="$1" code run
@@ -681,6 +852,7 @@ printf 'acceptance-restart: %s build=%s\n' "$URL" "${EXPECT_VERSION:-<whatever i
 step_health
 if [ "$CHECK_WEB" = "1" ]; then step_page; else skip "page" "--no-web"; fi
 step_list_job_states
+step_conditional_request
 step_plan_dry_run
 step_session_jobs
 step_restart_session

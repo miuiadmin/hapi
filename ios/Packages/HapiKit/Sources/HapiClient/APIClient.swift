@@ -221,17 +221,32 @@ public final class APIClient: Sendable {
     /// One authenticated exchange with the 401 → refresh → retry-once rule
     /// (`docs/api/client-contract/auth.md`). Throws ``APIError`` for non-2xx
     /// statuses and propagates ``AuthError`` when re-auth is impossible.
+    ///
+    /// `cachePolicy` overrides the session's (see the session list read, which
+    /// must not be answered out of `URLCache`'s store).
+    ///
+    /// `notModifiedIsAnAnswer` lets a `304` through as a status rather than
+    /// throwing it: a `304` is the answer a conditional read asked for, not a
+    /// failure (RFC 9110 §15.4.5), and it has no body — which is precisely why
+    /// the clock it carries rides a header (`HubClock.headerName`). Only the
+    /// session list read asks for it, because only that status carries
+    /// something this client uses and no body it could decode.
     func send(
         _ method: HTTPMethod,
         path: String,
         query: [URLQueryItem] = [],
         bodyData: Data? = nil,
         contentType: String? = "application/json",
-        authenticated: Bool = true
+        authenticated: Bool = true,
+        cachePolicy: URLRequest.CachePolicy? = nil,
+        notModifiedIsAnAnswer: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
         let url = try HubRequestURL.make(baseURL: baseURL, path: path, query: query)
         var request = URLRequest(url: url)
         request.httpMethod = method.rawValue
+        if let cachePolicy {
+            request.cachePolicy = cachePolicy
+        }
         if let bodyData {
             request.httpBody = bodyData
             if let contentType {
@@ -241,7 +256,7 @@ public final class APIClient: Sendable {
 
         guard authenticated else {
             let (data, response) = try await performer.perform(request)
-            try Self.validate(status: response.statusCode, data: data)
+            try Self.validate(status: response.statusCode, data: data, notModifiedIsAnAnswer: notModifiedIsAnAnswer)
             return (data, response)
         }
 
@@ -262,11 +277,12 @@ public final class APIClient: Sendable {
             }
         }
 
-        try Self.validate(status: response.statusCode, data: data)
+        try Self.validate(status: response.statusCode, data: data, notModifiedIsAnAnswer: notModifiedIsAnAnswer)
         return (data, response)
     }
 
-    private static func validate(status: Int, data: Data) throws {
+    private static func validate(status: Int, data: Data, notModifiedIsAnAnswer: Bool = false) throws {
+        if notModifiedIsAnAnswer && status == 304 { return }
         guard (200..<300).contains(status) else {
             throw APIError(status: status, responseBody: data)
         }

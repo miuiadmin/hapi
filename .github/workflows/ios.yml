@@ -43,21 +43,26 @@ jobs:
                   swift --version
             - name: Run HapiKit package tests
               run: swift test --package-path ios/Packages/HapiKit
-            # The two session-job harnesses. They exist because `swift test` is not
-            # the only way a machine can be short of a test framework, and because
-            # each pins a rule the package tests assert only through a fixture:
-            # the fixture pair (Swift `AttachedJob` vs `shared/src/sessionJobs.ts`)
-            # and the list's `?jobStates=true` carry/age rules (real
-            # `SessionListModel`, scripted transport). Both are serial steps in this
-            # one job — nothing here starts a hub, a simulator or a service — so they
-            # run after the build they reuse and are bounded individually; a hang
-            # names itself instead of holding the job to its 30-minute cap.
+            # The three harnesses. They exist because `swift test` is not the only
+            # way a machine can be short of a test framework, and because each pins
+            # a rule the package tests assert only through a fixture: the fixture
+            # pair (Swift `AttachedJob` vs `shared/src/sessionJobs.ts`), the list's
+            # `?jobStates=true` carry/age rules (real `SessionListModel`, scripted
+            # transport), and the clock the list read samples from its headers
+            # (`X-Hapi-Server-Time`, the only clock a `304` carries). All are serial
+            # steps in this one job — nothing here starts a hub, a simulator or a
+            # service — so they run after the build they reuse and are bounded
+            # individually; a hang names itself instead of holding the job to its
+            # 30-minute cap.
             - name: Session-job liveness conformance (Swift port vs shared fixture)
               timeout-minutes: 10
               run: bash ios/scripts/session-jobs-fixture.sh
             - name: Session list job verdict (real store, scripted transport)
               timeout-minutes: 15
               run: bash ios/scripts/session-list-job-states.sh
+            - name: Hub clock header (real store, scripted transport)
+              timeout-minutes: 10
+              run: bash ios/scripts/hub-clock-header.sh
 
     ios-simulator:
         runs-on: xcode-27

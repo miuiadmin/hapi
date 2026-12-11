@@ -1,3 +1,41 @@
+/**
+ * The response header that carries the hub clock of the answer it rides on.
+ *
+ * Defined on the hub as `HUB_CLOCK_HEADER` (`hub/src/web/listJobState.ts`),
+ * emitted by `hubClockHeaders(now)` on `GET /sessions`, `GET /bootstrap` and
+ * both shapes of `GET|POST /sessions/content-search` — and exposed to this
+ * origin by the hub's CORS `exposeHeaders`. The literal is repeated rather than
+ * imported because `web` does not depend on `hub/src`; `hubClock.test.ts` pins
+ * the string, so a rename cannot land on one side only.
+ *
+ * Why a header at all: those answers are conditional (`ETag` + `304`), and a
+ * `304` has **no body** — so `serverTime`, the field the payload carries for
+ * the same purpose, is missing on exactly the answers a polling client gets
+ * most often. A client that sampled bodies only would keep ageing the hub's
+ * job verdicts from the last full body it happened to see.
+ */
+export const HUB_CLOCK_HEADER = 'X-Hapi-Server-Time'
+
+/**
+ * The hub's epoch milliseconds in a `HUB_CLOCK_HEADER` value, or `undefined`
+ * when there is nothing to sample: absent, empty, non-numeric, fractional,
+ * negative — and `0`, which no hub clock ever reads.
+ *
+ * `undefined` is not a sample: a caller that treats an unreadable header as
+ * `0` (or as `NaN`, which `HubClock.observe` ignores but `now()` would hand
+ * out) would move the hub's clock into the past and freeze every verdict
+ * measured on it. Refusing is the only safe reading.
+ */
+export function parseHubClockHeader(value: string | null | undefined): number | undefined {
+    if (value === null || value === undefined) return undefined
+    const trimmed = value.trim()
+    // Digits only: `Number()` would take '1e3', ' 12 ', '0x10' and '1.5' too.
+    if (!/^\d+$/.test(trimmed)) return undefined
+    const epoch = Number(trimmed)
+    if (!Number.isSafeInteger(epoch) || epoch <= 0) return undefined
+    return epoch
+}
+
 /** Heartbeat timestamps belong to the Hub, not the phone's wall clock. */
 export class HubClock {
     private order = 0
