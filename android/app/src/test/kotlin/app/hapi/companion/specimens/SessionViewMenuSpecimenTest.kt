@@ -83,64 +83,68 @@ class SessionViewMenuSpecimenTest {
     )
 
     /**
-     * The menu over the default view, measured (light). Its box is 508 tall —
-     * 5 in, a 28px heading, three 36px rows, a 9px hairline, a 28px heading,
-     * five rows, the hairline, the 28px heading of the machines, three rows,
-     * 5 out — and its rows hold what the web's hold: 10px in at the sides, a
-     * 16px slot for the check, the label 8px after it; the date row's chevron
-     * ends 8px inside; a machine's count 6px after its name, on its baseline.
+     * The sort and filter menu over the default view, measured (light). P7c put
+     * it in a centred dialog: the surface is 412 − 14 at either side wide, 16dp
+     * of padding inside, and the rows keep the web's measures — a 28dp heading,
+     * three 36dp rows, a 9dp hairline, a 28dp heading, five rows, the hairline,
+     * the machines' 28dp heading, three rows — with a 16dp check slot, the
+     * label 8dp after it; the date row's chevron ends 8dp inside; a machine's
+     * count 6dp after its name, on its baseline.
      */
     @Test
-    fun theMenuIsTheWebMenu() {
+    fun theMenuIsTheCentredDialogAndItsRowsKeepTheWebMeasures() {
         val choices = Choices()
         show(state(), choices)
-        val menu = tag("hapi-view-menu")
-        assertClose(0.dp, menu.left, "the menu's box is the whole of its window")
-        assertClose(508.dp, menu.height(), "5 + 28 + 3×36 + 9 + 28 + 5×36 + 9 + 28 + 3×36 + 5")
-        // `w-max`: as wide as its widest row — "ref-mach" and its count here — and no wider. The web's
-        // is 143.5; its Latin glyphs (shot on a Mac's system font) run a little wider than Roboto's.
-        assertTrue(menu.width().value in 120f..160f, "the menu wraps its widest row: was ${menu.width()}")
-        assertClose(0.dp, menu.top, "…from the top of its window")
+        val dialog = tag("hapi-dialog")
+        assertClose(14.dp, dialog.left, "the dialog keeps 14dp from the window's edge")
+        assertClose(412.dp - 28.dp, dialog.width(), "…at either side")
+        assertClose(dialog.left, 412.dp - dialog.right, "centred across the window")
+
+        val menu = tag("session-view-menu")
+        assertClose(dialog.left + 16.dp, menu.left, "the rows start inside the dialog's 16dp padding")
+        assertClose(dialog.width() - 32.dp, menu.width(), "and take the rest of its width")
+        // 28 + 3×36 + 9 + 28 + 5×36 + 9 + 28 + 3×36 = 498 of rows.
+        assertClose(498.dp, menu.height(), "28 + 3×36 + 9 + 28 + 5×36 + 9 + 28 + 3×36")
 
         val heading = box("排序方式")
-        assertClose(5.dp + 12.dp, heading.left, "the heading 12px inside the box's 5px")
+        assertClose(menu.left + 12.dp, heading.left, "the heading 12dp inside the rows")
         // A CJK glyph box at 12px is taller than its 16px line and centered on it, so the text's box is judged by its middle.
-        assertClose(5.dp + 8.dp + 8.dp, (heading.top + heading.bottom) / 2, "a 16px line 8px under the box's top")
+        assertClose(menu.top + 8.dp + 8.dp, (heading.top + heading.bottom) / 2, "a 16px line 8px under the rows' top")
         val lastMessage = tag("session-sort-last-message")
-        assertClose(5.dp + 28.dp, lastMessage.top, "the first row right under the heading")
+        assertClose(menu.top + 28.dp, lastMessage.top, "the first row right under the heading")
         assertClose(36.dp, lastMessage.height(), "rows are 36px tall")
-        assertClose(5.dp, lastMessage.left, "a row is 5px in; the heading's text 12px further")
+        assertClose(menu.left, lastMessage.left, "a row starts at the rows' edge; the heading's text 12dp further")
         val created = tag("session-sort-created")
         assertClose(36.dp, created.top - lastMessage.top, "rows touch")
         val activeFirst = tag("session-active-first")
         assertClose(72.dp, activeFirst.top - lastMessage.top, "the third row")
 
         val show = box("显示")
-        // 5 + 28 + 108 + 9 = 150 for the second heading's row; a 16px line 8px lower.
-        assertClose(150.dp + 8.dp + 8.dp, (show.top + show.bottom) / 2, "the second heading after its rows and the hairline")
-        assertClose(178.dp, tag("session-status-all").top, "its first row")
-        assertClose(286.dp, tag("session-unread-only").top, "the fourth")
+        // 28 + 108 + 9 = 145 for the second heading; a 16px line 8px lower.
+        assertClose(menu.top + 145.dp + 8.dp + 8.dp, (show.top + show.bottom) / 2, "the second heading after its rows and the hairline")
+        assertClose(menu.top + 173.dp, tag("session-status-all").top, "its first row")
+        assertClose(menu.top + 281.dp, tag("session-unread-only").top, "the fourth")
         val date = tag("session-date-filter")
-        assertClose(322.dp, date.top, "the date row")
+        assertClose(menu.top + 317.dp, date.top, "the date row")
         assertClose(36.dp, date.height(), "36px like the others")
         val dateLabel = box("日期")
-        assertClose(39.dp, dateLabel.left, "10px in, the 16px slot, 8px")
-        assertClose(39.dp, (box("全部会话")).left, "every label lines up")
+        assertClose(menu.left + 34.dp, dateLabel.left, "10px in, the 16px slot, 8px")
+        assertClose(menu.left + 34.dp, (box("全部会话")).left, "every label lines up")
 
-        // 178 + 5×36 + 9 + 28 = 395 for the first machine row.
+        // 173 + 5×36 + 9 + 28 = 390 for the first machine row.
         val all = tag("session-machine-all")
-        assertClose(395.dp, all.top, "the machines' first row: the hairline, their heading, then the rows")
+        assertClose(menu.top + 390.dp, all.top, "the machines' first row: the hairline, their heading, then the rows")
         val allLabel = box("全部")
-        assertClose(395.dp + 8.dp, allLabel.top, "8px under the row's top, at the top of its two-line slot")
+        assertClose(menu.top + 390.dp + 8.dp, allLabel.top, "8px under the row's top, at the top of its two-line slot")
         assertClose(6.dp, box("(42)").left - allLabel.right, "the count 6px after the name")
         assertClose(36.dp, all.height(), "36px without a second line")
 
         // A machine's row, with Latin in it: the name, then its count on the same baseline.
         val mach = tag("session-machine-ref-machine")
         assertEquals(listOf("ref-mach", "(31)"), texts("session-machine-ref-machine"))
-        assertClose(395.dp + 36.dp, mach.top, "the next machine under the first")
+        assertClose(menu.top + 390.dp + 36.dp, mach.top, "the next machine under the first")
         val machLabel = box("ref-mach")
-        assertClose(39.dp, machLabel.left, "lined up with every other label")
+        assertClose(menu.left + 34.dp, machLabel.left, "lined up with every other label")
         val machCount = box("(31)")
         assertClose(6.dp, machCount.left - machLabel.right, "the count 6px after the name")
         // A 12/16 line starts 3px lower than a 14/20 one when the two share a baseline (the web's: 593 and 596).
@@ -162,11 +166,12 @@ class SessionViewMenuSpecimenTest {
         show(state(sort = SessionListSort.Created), choices)
         compose.onNodeWithTag("session-sort-created").assertIsSelected()
         compose.onNodeWithTag("session-sort-last-message").assertIsNotSelected()
-        // 395 + 3×36 + 9: the hairline, then the row.
+        // 390 + 3×36 + 9: the hairline, then the row.
+        val menu = tag("session-view-menu")
         val reset = tag("session-view-reset")
-        assertClose(512.dp, reset.top, "the reset row after the machines")
-        assertClose(39.dp, box("恢复默认").left, "it keeps the check slot, empty, so it lines up")
-        assertClose(553.dp, tag("hapi-view-menu").height(), "…and the box is 45px taller for it")
+        assertClose(menu.top + 507.dp, reset.top, "the reset row after the machines")
+        assertClose(menu.left + 34.dp, box("恢复默认").left, "it keeps the check slot, empty, so it lines up")
+        assertClose(498.dp + 45.dp, menu.height(), "…and the rows are 45px taller for it")
 
         compose.onNodeWithTag("session-unread-only").performClick()
         assertEquals(true, choices.unread)
@@ -182,7 +187,7 @@ class SessionViewMenuSpecimenTest {
         compose.onNodeWithTag("session-view-reset").performClick()
         assertEquals(1, choices.resets)
         // The menu is the caller's to close, and it stayed.
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        compose.onNodeWithTag("session-view-menu").assertIsDisplayed()
     }
 
     /**
@@ -234,14 +239,14 @@ class SessionViewMenuSpecimenTest {
         show(state(), choices)
         compose.onNodeWithTag("session-date-filter").performClick()
         compose.onNodeWithTag("hapi-date-picker").assertIsDisplayed()
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        compose.onNodeWithTag("session-view-menu").assertIsDisplayed()
         compose.onNodeWithTag("date-picker-day-${today - 6}").performClick()
         assertEquals(1, choices.clears, "a start on its own means there is no range")
         compose.onNodeWithTag("hapi-date-picker").assertIsDisplayed()
         compose.onNodeWithTag("date-picker-day-$today").performClick()
         assertEquals(today - 6L to today, choices.range)
         compose.onNodeWithTag("hapi-date-picker").assertDoesNotExist()
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        compose.onNodeWithTag("session-view-menu").assertIsDisplayed()
     }
 
     /** The picker's Clear empties the range, takes its own button away (there is no start to clear) and stays open. */
@@ -292,7 +297,8 @@ class SessionViewMenuSpecimenTest {
         show(state(), Choices(), menuOpen = false)
         compose.onNodeWithTag("home-hub-button").performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        // P7c: the hub switch is a centred dialog too, its rows named by the tag.
+        compose.onNodeWithTag("home-hub-menu").assertIsDisplayed()
         compose.onNodeWithText("退出登录").assertIsDisplayed()
         captureScreenRoboImage("build/outputs/roborazzi/specimens/hub-menu-light.png")
     }

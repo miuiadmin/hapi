@@ -54,6 +54,7 @@ import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonSize
 import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiChoiceDialog
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMenuItem
@@ -370,16 +371,19 @@ private fun WorkdirSelect(
             tint = tokens.fg,
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 12.dp).size(16.dp),
         )
-        HapiDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-            (listOf(CodexImportLogic.ALL_WORKDIR_FILTER) + options).forEach { option ->
-                HapiMenuItem(
-                    text = { Text(if (option == CodexImportLogic.ALL_WORKDIR_FILTER) allLabel else option, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    onClick = {
-                        expanded = false
-                        onSelect(option)
-                    },
-                    checked = option == selected,
-                )
+        // P7c: the workdir filter is a centred choice dialog.
+        if (expanded && enabled) {
+            HapiChoiceDialog(onDismissRequest = { expanded = false }, tag = "codex-workdir-menu") {
+                (listOf(CodexImportLogic.ALL_WORKDIR_FILTER) + options).forEach { option ->
+                    HapiMenuItem(
+                        text = { Text(if (option == CodexImportLogic.ALL_WORKDIR_FILTER) allLabel else option, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        onClick = {
+                            expanded = false
+                            onSelect(option)
+                        },
+                        checked = option == selected,
+                    )
+                }
             }
         }
     }

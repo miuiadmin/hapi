@@ -41,7 +41,7 @@ import app.hapi.protocol.catalog.CopilotAgentMode
 import app.hapi.protocol.catalog.ModelCatalog
 import app.hapi.protocol.catalog.PermissionMode
 import app.hapi.protocol.catalog.PermissionModes
-import app.hapi.companion.ui.components.HapiBottomSheet
+import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 import app.hapi.companion.ui.components.HapiTextField
@@ -73,6 +73,13 @@ import kotlinx.coroutines.launch
  * flavor. Pickers apply optimistically through the ViewModel
  * ([ChatViewModel.setPermissionMode] & co.); a flavor without a known catalog
  * simply hides that section (web parity).
+ *
+ * P7c: a centred dialog (was a bottom sheet). This is the one surface here
+ * that can run long — five sections of rows — and the dialog's body is the
+ * height cap that keeps it reachable: three quarters of the window at most,
+ * scrolled inside, with the title row and ✕ of the sheet kept as the content
+ * draws them. The sheet's own bottom sheet chrome — a 16dp top radius and a
+ * scrim that stops at the status bar — is what the app is retiring.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -105,21 +112,25 @@ fun SessionConfigSheet(
     // its own catalogs ([ChatViewModel.loadModelOptions] dedupes per flavor).
     LaunchedEffect(config.flavor) { onLoadModelOptions() }
 
-    HapiBottomSheet(onDismissRequest = onDismiss) {
-        SessionConfigSheetContent(
-            config = config,
-            contextUsage = contextUsage,
-            onSetPermissionMode = onSetPermissionMode,
-            onSetModel = onSetModel,
-            onSetEffort = onSetEffort,
-            onSetServiceTier = onSetServiceTier,
-            onSwitchToRemote = onSwitchToRemote,
-            onShowMoreModels = onShowMoreModels,
-            onSetPiModel = onSetPiModel,
-            onSetCollaborationMode = onSetCollaborationMode,
-            onSetCopilotAgentMode = onSetCopilotAgentMode,
-        )
-    }
+    HapiAlertDialog(
+        onDismissRequest = onDismiss,
+        showCloseButton = false,
+        content = {
+            SessionConfigSheetContent(
+                config = config,
+                contextUsage = contextUsage,
+                onSetPermissionMode = onSetPermissionMode,
+                onSetModel = onSetModel,
+                onSetEffort = onSetEffort,
+                onSetServiceTier = onSetServiceTier,
+                onSwitchToRemote = onSwitchToRemote,
+                onShowMoreModels = onShowMoreModels,
+                onSetPiModel = onSetPiModel,
+                onSetCollaborationMode = onSetCollaborationMode,
+                onSetCopilotAgentMode = onSetCopilotAgentMode,
+            )
+        },
+    )
 }
 
 @Composable
@@ -142,10 +153,11 @@ internal fun SessionConfigSheetContent(
     onSetCopilotAgentMode: (CopilotAgentMode) -> Unit = {},
 ) {
     val context = LocalContext.current
+    // The dialog's body owns the scroll (P7c): the sections run long enough to
+    // need one, and two nested scrolls would leave the outer one dead.
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),

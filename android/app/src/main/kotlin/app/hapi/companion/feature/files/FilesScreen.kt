@@ -102,9 +102,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupPositionProvider
-import androidx.compose.ui.window.PopupProperties
 import app.hapi.companion.R
 import app.hapi.companion.feature.chat.ChatHeader
 import app.hapi.companion.feature.chat.ChatHeaderUi
@@ -118,6 +115,7 @@ import app.hapi.companion.ui.components.HapiActionMenuAt
 import app.hapi.companion.ui.components.HapiActionMenuGap
 import app.hapi.companion.ui.components.HapiActionMenuHeading
 import app.hapi.companion.ui.components.HapiActionMenuItem
+import app.hapi.companion.ui.components.HapiChoiceDialog
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMenuAnchor
 import app.hapi.companion.ui.components.HapiPageHeader
@@ -827,19 +825,6 @@ private fun SearchBox(query: String, onQueryChange: (String) -> Unit, modifier: 
     )
 }
 
-/** Web `Popover side="bottom" align="end" sideOffset={6} collisionPadding={8}`: under its button, the two ends in line, 6 under it. */
-private class EndBelowPosition(private val gap: Int, private val margin: Int) : PopupPositionProvider {
-    override fun calculatePosition(
-        anchorBounds: IntRect,
-        windowSize: IntSize,
-        layoutDirection: LayoutDirection,
-        popupContentSize: IntSize,
-    ): IntOffset = IntOffset(
-        x = (anchorBounds.right - popupContentSize.width).coerceIn(margin, maxOf(margin, windowSize.width - popupContentSize.width - margin)),
-        y = (anchorBounds.bottom + gap).coerceAtMost(maxOf(margin, windowSize.height - popupContentSize.height - margin)),
-    )
-}
-
 /**
  * The sort button set into the search box's end (`flex w-10 shrink-0 self-stretch … rounded-r-md
  * rounded-l-sm`): 40 wide and as tall as the box, the 18px sort glyph in the hint color. Its menu
@@ -850,7 +835,6 @@ private fun SortButton(sort: DirectorySort, onChange: (DirectorySort) -> Unit) {
     val tokens = MaterialTheme.hapiTokens
     val label = stringResource(R.string.files_sort)
     var expanded by remember { mutableStateOf(false) }
-    val position = with(LocalDensity.current) { remember { EndBelowPosition(6.dp.roundToPx(), 8.dp.roundToPx()) } }
     Box {
         Box(
             Modifier
@@ -863,14 +847,11 @@ private fun SortButton(sort: DirectorySort, onChange: (DirectorySort) -> Unit) {
         ) {
             Icon(SortGlyph, contentDescription = null, tint = tokens.hint, modifier = Modifier.size(18.dp))
         }
-        // `Popup` has no `expanded` of its own: not composed is closed.
+        // P7c: a centred choice dialog — the same rows as the popup that hung
+        // off the button's corner, where the app's other choices are made.
         if (expanded) {
-            Popup(
-                onDismissRequest = { expanded = false },
-                properties = PopupProperties(focusable = true),
-                popupPositionProvider = position,
-            ) {
-                SortPopover(sort) {
+            HapiChoiceDialog(onDismissRequest = { expanded = false }, tag = "files-sort-menu") {
+                SortPopoverRows(sort) {
                     expanded = false
                     onChange(it)
                 }
@@ -879,21 +860,15 @@ private fun SortButton(sort: DirectorySort, onChange: (DirectorySort) -> Unit) {
     }
 }
 
-/** `z-50 w-48 rounded-md border bg p-2 shadow-lg`: the sort menu — a heading, three fields, a line, two directions. */
+/**
+ * The sort menu's rows — a heading, three fields, a line, two directions —
+ * inside the dialog that now hosts them (P7c; it was a `z-50 w-48` popover
+ * box of its own). The rows keep their wording and their 32dp height.
+ */
 @Composable
-private fun SortPopover(sort: DirectorySort, onChange: (DirectorySort) -> Unit) {
+private fun SortPopoverRows(sort: DirectorySort, onChange: (DirectorySort) -> Unit) {
     val tokens = MaterialTheme.hapiTokens
-    val shape = RoundedCornerShape(6.dp)
-    Column(
-        Modifier
-            .testTag("files-sort-menu")
-            .width(192.dp)
-            .shadow(8.dp, shape)
-            .clip(shape)
-            .background(tokens.bg, shape)
-            .border(1.dp, tokens.border, shape)
-            .padding(8.dp),
-    ) {
+    Column(Modifier.fillMaxWidth().padding(8.dp)) {
         // `px-2 pb-1 text-xs font-semibold text-[var(--app-hint)]`
         Text(
             text = stringResource(R.string.files_sort_by),

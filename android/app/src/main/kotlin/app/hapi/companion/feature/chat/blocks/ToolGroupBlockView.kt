@@ -3,7 +3,6 @@ package app.hapi.companion.feature.chat.blocks
 import android.content.res.Resources
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -31,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -335,20 +335,32 @@ private fun GroupToolRow(
         }
     }
     val durationMs = toolDurationMs(tool.tool, now)
-    // (The border takes a pixel of the box, as a CSS border does; and the
-    // row is only as tall as its content — a Material clickable surface would
-    // make it 48px for the finger.)
+    // (The row is only as tall as its content — a Material clickable surface
+    // would make it 48px for the finger.)
+    //
+    // The press belongs to the row, not to the box around it: `clickable` above
+    // the Surface drew its ripple over the whole rectangle, square-cornered and
+    // running out past the hairline, so pressing a rounded card flashed a
+    // rectangle. Inside the Surface the indication is clipped to the card's own
+    // corner and the row is inset by the border, so the press is a rounded,
+    // inset mark that leaves the geometry alone.
+    val rowShape = RoundedCornerShape(ToolGroupRowRadius)
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = rowShape,
         color = tokens.bg,
-        modifier = cardModifier
-            .fillMaxWidth()
-            .border(1.dp, tokens.border, RoundedCornerShape(16.dp))
-            .padding(1.dp)
-            .clickable(role = Role.Button, onClick = onClick),
+        border = BorderStroke(1.dp, tokens.border),
+        modifier = cardModifier.fillMaxWidth(),
     ) {
         Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            Modifier
+                .fillMaxWidth()
+                // The hairline keeps its pixel of the box, as it did when it was a
+                // border modifier on the row itself: the content is inset by it.
+                .padding(1.dp)
+                .clip(ToolGroupRowPressShape)
+                .clickable(role = Role.Button, onClick = onClick)
+                .testTag("tool-group-row-press-${tool.id}")
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -423,6 +435,18 @@ private fun codexActionLabels(tool: ToolCallBlock, resources: Resources): List<P
         }
     }
 
+/** A group row's corner, as the web draws it (`rounded-[16px]`). */
+internal val ToolGroupRowRadius = 16.dp
+
+/** The row's press: the card's corner a hair inside it, so the hairline stays clean. */
+internal val ToolGroupRowPressRadius = ToolGroupRowRadius - 1.dp
+
+/** The clip the row's press is drawn inside ([ToolGroupRowPressRadius]). */
+internal val ToolGroupRowPressShape = RoundedCornerShape(ToolGroupRowPressRadius)
+
+/** An exploration line's press corner (web `rounded-lg`). */
+private val ExplorationRowPressShape = RoundedCornerShape(10.dp)
+
 private fun basename(value: String): String =
     value.replace('\\', '/').split('/').filter { it.isNotEmpty() }.lastOrNull() ?: value
 
@@ -432,6 +456,9 @@ private fun ExplorationRow(name: String, detail: String?, modifier: Modifier = M
     Row(
         modifier
             .fillMaxWidth()
+            // The same rule the group's own rows follow: the press is rounded and
+            // stays inside the row instead of painting a square over the card.
+            .clip(ExplorationRowPressShape)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.Top,

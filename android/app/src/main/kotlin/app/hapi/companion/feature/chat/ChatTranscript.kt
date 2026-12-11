@@ -41,7 +41,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -470,16 +469,19 @@ internal fun ChatTranscript(
     // card of its own; prose is what a streaming fence can still be writing
     // (P7a — the markdown pass reads the same set to hold an unclosed mermaid
     // fence at its source). Nothing is live once the turn ends.
-    val streamingBlocks = remember(state.blocks, state.header.thinking) {
+    //
+    // Keyed on the id rather than on the block list: a token arrives as a new
+    // list holding the same live block, and the set it names has not changed.
+    val liveTailId = remember(state.blocks, state.header.thinking) {
         if (!state.header.thinking) {
-            emptySet()
+            null
         } else {
             state.blocks.lastOrNull()
                 ?.takeIf { it is AgentReasoningBlock || it is AgentTextBlock }
-                ?.let { setOf(it.stableId) }
-                .orEmpty()
+                ?.stableId
         }
     }
+    val streamingBlocks = remember(liveTailId) { liveTailId?.let(::setOf) ?: emptySet() }
     val heights = remember(state.sessionId) { mutableMapOf<String, Int>() }
     // The history row's own height, as last laid out (the 1px anchor while it draws nothing).
     var historyHeight by remember(state.sessionId) { mutableIntStateOf(0) }
@@ -962,9 +964,15 @@ internal fun ChatTranscript(
                 // The located row is the only one a search word paints and the
                 // only one that reports where its painted word landed.
                 val rowSearch = targetSearch?.takeIf { targetRow?.key == row.key }
+                // Remembered, not rebuilt: a lambda per composition would be a new
+                // value for a static local, which invalidates this row's whole
+                // subtree every time the thread recomposes (a token, a report).
+                val rowWordAnchor = remember(row.key, rowSearch) {
+                    if (rowSearch == null) null else { y: Float -> wordAnchorY = y }
+                }
                 CompositionLocalProvider(
                     LocalSearchMatch provides rowSearch,
-                    LocalSearchWordAnchor provides if (rowSearch == null) null else { y: Float -> wordAnchorY = y },
+                    LocalSearchWordAnchor provides rowWordAnchor,
                 ) {
                 rowState.SaveableStateProvider(row.key) {
                     // The web stacks the parts of one message with nothing between
@@ -1316,20 +1324,10 @@ private fun PullToLoadIndicator(phase: PullToLoadPhase, modifier: Modifier = Mod
  */
 @Composable
 private fun TranscriptScrollBar(listState: LazyListState, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    // The fade's clock — the only state this composable writes.
     var lastMovementAt by remember(listState) { mutableLongStateOf(-SCROLL_BAR_FADE_MS) }
     var nowMs by remember(listState) { mutableLongStateOf(0L) }
-    val thumb by produceState<ScrollBarThumb?>(null, listState) {
-        snapshotFlow {
-            val info = listState.layoutInfo
-            val first = info.visibleItemsInfo.firstOrNull() ?: return@snapshotFlow null
-            scrollBarThumb(
-                firstVisibleIndex = first.index,
-                firstVisibleOffsetFraction = listState.firstVisibleItemScrollOffset.toFloat() / first.size.coerceAtLeast(1),
-                visibleCount = info.visibleItemsInfo.size,
-                totalCount = info.totalItemsCount,
-            )
-        }.collect { value = it }
-    }
     LaunchedEffect(listState) {
         snapshotFlow {
             Triple(
@@ -1348,15 +1346,26 @@ private fun TranscriptScrollBar(listState: LazyListState, modifier: Modifier = M
             }
         }
     }
-    val current = thumb ?: return
-    val alpha = scrollBarAlpha(nowMs, lastMovementAt, listState.isScrollInProgress)
-    if (alpha <= 0f) return
-    val tokens = MaterialTheme.hapiTokens
+    // Where the thumb is and how visible it is are read in the DRAW pass, from
+    // the list's own layout info: on every scroll frame `layoutInfo` changes, and
+    // a read in composition turned each of those frames into a recomposition, a
+    // re-measure and a re-place of this mark — on the frames least able to pay
+    // for it. Read while drawing, a scroll frame only redraws it.
     Box(
-        modifier.drawBehind {
+        modifier = modifier.drawBehind {
+            val info = listState.layoutInfo
+            val first = info.visibleItemsInfo.firstOrNull() ?: return@drawBehind
+            val alpha = scrollBarAlpha(nowMs, lastMovementAt, listState.isScrollInProgress)
+            if (alpha <= 0f) return@drawBehind
+            val thumb = scrollBarThumb(
+                firstVisibleIndex = first.index,
+                firstVisibleOffsetFraction = listState.firstVisibleItemScrollOffset.toFloat() / first.size.coerceAtLeast(1),
+                visibleCount = info.visibleItemsInfo.size,
+                totalCount = info.totalItemsCount,
+            ) ?: return@drawBehind
             val line = 3.dp.toPx()
-            val top = size.height * current.topFraction
-            val height = size.height * current.heightFraction
+            val top = size.height * thumb.topFraction
+            val height = size.height * thumb.heightFraction
             drawRoundRect(
                 color = tokens.fg,
                 topLeft = Offset(size.width - line, top),

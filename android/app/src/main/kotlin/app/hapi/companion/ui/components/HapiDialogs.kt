@@ -21,14 +21,10 @@ import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SheetState
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
@@ -271,30 +267,49 @@ fun HapiDialogConfirmButton(
 }
 
 /**
- * [ModalBottomSheet] on the dialog surface. The web's sheets were not
- * measured yet; the surface is the dialog token and the top radius an
- * estimate.
+ * A menu of choices — the sort & filter view, the hub switcher, a picker's
+ * list — drawn as a centred dialog (P7c).
+ *
+ * The app used to open these as popups anchored under the button that opened
+ * them ([HapiMenuSurface] in a `Popup`): on a phone the menu then hangs off
+ * one corner of a tall screen, its rows are narrower than the thumb expects,
+ * and two of them (the sort & filter menu and the hub switcher) were the only
+ * surfaces in the app that did not come up in the middle where the operator
+ * was already looking. A centred dialog is the platform's own idiom for "pick
+ * one of these", and it is what every other surface here already is
+ * ([HapiAlertDialog]).
+ *
+ * The rows are the menu's own ([HapiMenuItem], [HapiMenuHeading],
+ * [HapiMenuSeparator], [HapiMenuDetailItem]), so the wording, the check marks
+ * and the colours did not move: only the frame did. The body is the dialog's
+ * content slot — at most three quarters of the window, scrolled inside it — and
+ * there is no row of buttons: the choice *is* the answer, and a tap outside or
+ * back dismisses.
+ *
+ * [tag], when given, names the column of rows (the surface itself is
+ * `hapi-dialog`), which is what a test measures.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun HapiBottomSheet(
+fun HapiChoiceDialog(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
-    sheetState: SheetState = rememberModalBottomSheetState(),
-    tonalElevation: Dp = 0.dp,
+    tag: String? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val tokens = MaterialTheme.hapiTokens
-    ModalBottomSheet(
+    HapiAlertDialog(
         onDismissRequest = onDismissRequest,
         modifier = modifier,
-        sheetState = sheetState,
-        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
-        containerColor = tokens.dialogBg,
-        contentColor = tokens.fg,
-        tonalElevation = tonalElevation,
-    ) {
-        DisableDialogWindowAnimation()
-        content()
-    }
+        // No title and no close button: the menu's own section headings are what
+        // the rows are grouped by, and the scrim, the back gesture and a tap
+        // outside are the three ways out a menu has ever had.
+        showCloseButton = false,
+        content = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (tag != null) Modifier.testTag(tag) else Modifier),
+                content = content,
+            )
+        },
+    )
 }

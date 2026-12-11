@@ -92,7 +92,7 @@ import app.hapi.companion.ui.components.HapiButtonVariant
 import app.hapi.companion.ui.components.HapiDialogConfirmButton
 import app.hapi.companion.ui.components.HapiDialogDismissButton
 
-import app.hapi.companion.ui.components.HapiBottomSheet
+import app.hapi.companion.ui.components.HapiAlertDialog
 
 
 /**
@@ -545,6 +545,11 @@ private fun AttachmentThumb(
 /**
  * Edit sheet: text field + attachment strip (any-type file picker, remove,
  * spinner while a file imports/uploads) + Delete for existing entries + Save.
+ *
+ * P7c: a centred dialog (was a bottom sheet). It is a form, not a menu — the
+ * one sheet whose content is an editor — and a dialog is where the rest of the
+ * app's forms live; the sheet's chrome (16dp top radius, a scrim that stopped
+ * at the status bar) is retired with it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -567,7 +572,10 @@ private fun ScratchlistEditorSheet(
         ActivityResultContracts.OpenDocument(),
     ) { uri -> uri?.let(onAddAttachment) }
 
-    HapiBottomSheet(onDismissRequest = onDismiss) {
+    HapiAlertDialog(
+        onDismissRequest = onDismiss,
+        showCloseButton = false,
+        content = {
         Column(modifier = Modifier.padding(horizontal = 16.dp)) {
             Text(
                 text = stringResource(
@@ -639,7 +647,8 @@ private fun ScratchlistEditorSheet(
             }
             Spacer(modifier = Modifier.height(24.dp))
         }
-    }
+        },
+    )
 }
 
 // ----------------------------------------------------------------- viewer --

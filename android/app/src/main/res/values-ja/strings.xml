@@ -294,6 +294,32 @@
     <string name="settings_hub_health">ステータス: %1$s · プロトコル v%2$d</string>
     <string name="settings_hub_unreachable">Hub に接続できません。タップして再試行してください。</string>
 
+    <!-- アップデート確認（アプリについて画面）：配布リポジトリの公開リリース -->
+    <string name="settings_about_update_title">アプリの更新</string>
+    <string name="settings_about_update_current">インストール済み</string>
+    <string name="settings_about_update_check">アップデートを確認</string>
+    <string name="settings_about_update_check_again">再確認</string>
+    <string name="settings_about_update_checking">リリース情報を確認しています…</string>
+    <string name="settings_about_update_latest">最新バージョンです。</string>
+    <string name="settings_about_update_available">新しいバージョン %1$s があります</string>
+    <string name="settings_about_update_download">ダウンロード</string>
+    <string name="settings_about_update_downloading">ダウンロード中… %1$d%%</string>
+    <string name="settings_about_update_downloading_size">ダウンロード中… %1$s</string>
+    <string name="settings_about_update_ready">バージョン %1$s をダウンロードしました。インストールすると更新が完了します。</string>
+    <string name="settings_about_update_install">インストール</string>
+    <string name="settings_about_update_retry">再試行</string>
+    <string name="settings_about_update_unknown_sources">このアプリにはパッケージのインストールがまだ許可されていません。開く設定で「この提供元を許可」をオンにしてから、もう一度「インストール」をタップしてください。</string>
+    <string name="settings_about_update_no_installer">この端末にはダウンロードしたパッケージをインストールできるアプリがありません。</string>
+    <string name="settings_about_update_error_offline">ネットワークがありません。接続を確認して再試行してください。</string>
+    <string name="settings_about_update_error_rate_limited">GitHub がこの端末からのリクエストを制限しています。しばらくしてから再試行してください。</string>
+    <string name="settings_about_update_error_no_release">公開されているリリースがまだありません。</string>
+    <string name="settings_about_update_error_no_asset">このリリースにはインストール可能な APK がありません。</string>
+    <string name="settings_about_update_error_malformed">リリース情報を読み取れませんでした。</string>
+    <string name="settings_about_update_error_http">リリース情報が HTTP %1$d を返しました。</string>
+    <string name="settings_about_update_error_checksum_mismatch">ダウンロードしたファイルが公開されたチェックサムと一致しません。</string>
+    <string name="settings_about_update_error_checksum_missing">このリリースにはファイルのチェックサムがありません。</string>
+    <string name="settings_about_update_error_storage">ダウンロードしたファイルをこの端末に保存できませんでした。</string>
+
     <!-- Usage dashboard -->
     <string name="settings_usage">使用量</string>
     <string name="settings_shortcuts_title">キーボードショートカット</string>

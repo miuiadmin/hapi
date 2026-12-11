@@ -80,6 +80,7 @@ import app.hapi.companion.feature.sessions.modelUnavailableReason
 import app.hapi.companion.ui.components.AgentFlavorIcon
 import app.hapi.companion.ui.components.HapiButton
 import app.hapi.companion.ui.components.HapiButtonVariant
+import app.hapi.companion.ui.components.HapiChoiceDialog
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMenuHeading
@@ -628,24 +629,28 @@ private fun FormSelect(
             paddingStart = paddingStart,
             modifier = Modifier.testTag("new-session-select"),
         )
-        HapiDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-            options.forEachIndexed { index, option ->
-                // A list the hub's catalog answered names each model's gateway (web `<optgroup>`): the name heads its rows.
-                val group = option.group
-                if (group != null && group != options.getOrNull(index - 1)?.group) {
-                    HapiMenuHeading(group)
+        // P7c: the rows come up as a centred dialog — the form's own pickers
+        // are the same choice list as every other picker in the app.
+        if (expanded && enabled) {
+            HapiChoiceDialog(onDismissRequest = { expanded = false }, tag = "new-session-select-menu") {
+                options.forEachIndexed { index, option ->
+                    // A list the hub's catalog answered names each model's gateway (web `<optgroup>`): the name heads its rows.
+                    val group = option.group
+                    if (group != null && group != options.getOrNull(index - 1)?.group) {
+                        HapiMenuHeading(group)
+                    }
+                    // A row that cannot be picked says why in its label, as the web's `label (reason)`.
+                    val reason = if (option.enabled) null else modelUnavailableReason(context, option.unavailableReason)
+                    HapiMenuItem(
+                        text = { Text(if (reason != null) "${option.label} ($reason)" else option.label) },
+                        onClick = {
+                            expanded = false
+                            onSelect(option.value)
+                        },
+                        checked = option.value == selected,
+                        enabled = option.enabled,
+                    )
                 }
-                // A row that cannot be picked says why in its label, as the web's `label (reason)`.
-                val reason = if (option.enabled) null else modelUnavailableReason(context, option.unavailableReason)
-                HapiMenuItem(
-                    text = { Text(if (reason != null) "${option.label} ($reason)" else option.label) },
-                    onClick = {
-                        expanded = false
-                        onSelect(option.value)
-                    },
-                    checked = option.value == selected,
-                    enabled = option.enabled,
-                )
             }
         }
     }

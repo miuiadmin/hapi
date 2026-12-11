@@ -57,6 +57,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -66,6 +68,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -97,6 +100,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -217,6 +221,7 @@ import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import app.hapi.companion.feature.chat.tasks.TaskMaker
 import app.hapi.companion.feature.chat.tasks.TaskPickerBridge
@@ -1520,9 +1525,11 @@ internal fun ChatScreen(
                         )
                     }
                     // Collapsed-by-default live summary; null when the session has
-                    // no goal, todos, subagents or background terminals.
+                    // no goal, todos, subagents or background terminals. Keyed on the
+                    // session: the fold is one reader's per conversation, and a
+                    // session switch must not leave the next one open.
                     state.sessionStatus?.let { status ->
-                        SessionStatusPanel(status = status)
+                        key(state.sessionId) { SessionStatusPanel(status = status) }
                     }
                     // The hub's record of the last model error the agent hit (web
                     // `ModelErrorBanner`, where the web puts it: under the status
@@ -1588,7 +1595,7 @@ internal fun ChatScreen(
                         // Web's `sessionNotFound` look: the one sentence, a spinner
                         // turning while it is read; never the failure state's Retry.
                         sessionNotFound -> SessionNotFound()
-                        state.isInitialLoading && !showWaitingWithHistoryNotice -> InitialLoading()
+                        state.isInitialLoading && !showWaitingWithHistoryNotice -> ChatSkeleton()
                         loadFailed && !showWaitingWithHistoryNotice -> LoadFailed(
                             retrying = state.loadRetrying,
                             onRetry = viewModel::retry,
@@ -1702,7 +1709,11 @@ internal fun ChatScreen(
         onEdit = viewModel::editQueuedMessage,
         onCancel = viewModel::cancelQueuedMessage,
         composerHeight = with(density) { composerStripHeight.toDp() },
-        modifier = Modifier.fillMaxSize().padding(top = with(density) { (headerHeight + noticesHeight).toDp() }),
+        // Read in the layout pass, not in composition: what sits above this
+        // overlay (the header, the notices — the session-status fold among them)
+        // grows and shrinks, and a padding read here would recompose the whole
+        // page once per frame of that animation.
+        modifier = Modifier.topInset { headerHeight + noticesHeight }.fillMaxSize(),
         operationPending = queuedOperationPending,
     )
     }
@@ -3007,21 +3018,129 @@ private fun DegradedBanner(@androidx.annotation.StringRes warningRes: Int, onRet
 
 // ----------------------------------------------------------------- states --
 
+/**
+ * The first page's placeholder (web `SessionChat`'s skeleton, redrawn for this
+ * layout): the shapes the conversation is about to have, in the places it will
+ * have them — an assistant's paragraph lines, a card, the reader's own bubble on
+ * the right, a code block with its own header — rather than a spinner in the
+ * middle of an empty screen.
+ *
+ * Nothing moves. A turning indicator says "wait" and nothing else; a still
+ * sketch of the page that is coming says what is arriving, and the reader's eye
+ * is already where the first row will be when it lands. The whole thing fades in
+ * once (no shimmer, no pulse) so that it appears as a page settling rather than
+ * as a flash of grey, and it is one accessibility node — "Loading messages…" —
+ * because none of these boxes is anything to read.
+ */
 @Composable
-private fun InitialLoading() {
+internal fun ChatSkeleton(modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    val colors = MaterialTheme.hapi
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val fade by animateFloatAsState(
+        targetValue = if (shown) 1f else 0f,
+        animationSpec = tween(durationMillis = SKELETON_FADE_MS),
+        label = "chat-skeleton-fade",
+    )
+    val loading = stringResource(R.string.chat_loading_messages)
+    // The transcript's own box: 12dp at either side, the first message 12 under
+    // the top (TRANSCRIPT_VERTICAL_PADDING_DP), messages 12 apart.
     Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .fillMaxSize()
+            .alpha(fade)
+            .semantics(mergeDescendants = true) { contentDescription = loading }
+            .testTag("chat-skeleton"),
     ) {
-        CircularProgressIndicator()
-        Spacer(modifier = Modifier.size(12.dp))
-        Text(
-            text = stringResource(R.string.chat_loading_messages),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp).padding(top = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            // An assistant paragraph: three lines, the last one short.
+            SkeletonLines(widths = listOf(0.94f, 0.88f, 0.52f), color = tokens.subtleBg, tag = "chat-skeleton-lines")
+            // A tool card: its 20dp plate, a title line and two body lines.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("chat-skeleton-card")
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(tokens.subtleBg)
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SkeletonBar(widthFraction = 0.34f, height = 11.dp, color = colors.divider)
+                SkeletonBar(widthFraction = 0.78f, height = 9.dp, color = colors.divider.copy(alpha = 0.6f))
+                SkeletonBar(widthFraction = 0.6f, height = 9.dp, color = colors.divider.copy(alpha = 0.6f))
+            }
+            // The reader's own message: a bubble on the right, two thirds wide.
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth(0.66f)
+                        .testTag("chat-skeleton-bubble")
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(tokens.chatUserBg)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SkeletonBar(widthFraction = 0.9f, height = 9.dp, color = tokens.chatUserFg.copy(alpha = 0.25f))
+                    SkeletonBar(widthFraction = 0.55f, height = 9.dp, color = tokens.chatUserFg.copy(alpha = 0.25f))
+                }
+            }
+            // A code block: a header bar on its own fill, then three code lines in
+            // the monospace rhythm.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("chat-skeleton-code")
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.codeBackground),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.codeHeaderBackground)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    SkeletonBar(widthFraction = 0.22f, height = 9.dp, color = colors.codeHeaderForeground.copy(alpha = 0.4f))
+                }
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SkeletonBar(widthFraction = 0.62f, height = 9.dp, color = colors.divider)
+                    SkeletonBar(widthFraction = 0.84f, height = 9.dp, color = colors.divider)
+                    SkeletonBar(widthFraction = 0.44f, height = 9.dp, color = colors.divider)
+                }
+            }
+            // One more paragraph: the agent's answer under the card.
+            SkeletonLines(widths = listOf(0.9f, 0.72f), color = tokens.subtleBg, tag = "chat-skeleton-lines-2")
+        }
     }
+}
+
+/** How long the skeleton takes to fade in: a settle, not an entrance. */
+internal const val SKELETON_FADE_MS = 220
+
+/** Paragraph lines of the skeleton — the widths of a paragraph's lines, as fractions. */
+@Composable
+private fun SkeletonLines(widths: List<Float>, color: Color, tag: String) {
+    Column(Modifier.testTag(tag), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        widths.forEach { width -> SkeletonBar(widthFraction = width, height = 12.dp, color = color) }
+    }
+}
+
+/** One placeholder line: a rounded bar, never shorter than a word. */
+@Composable
+private fun SkeletonBar(widthFraction: Float, height: Dp, color: Color) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth(widthFraction)
+            .height(height)
+            .clip(RoundedCornerShape(height / 2))
+            .background(color),
+    )
 }
 
 /**

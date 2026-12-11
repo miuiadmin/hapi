@@ -50,6 +50,7 @@ import app.hapi.companion.feature.sessions.SessionListViewModel
 import app.hapi.companion.ui.components.AgentFlavorIcon
 import app.hapi.companion.ui.components.HapiMenuItem
 
+import app.hapi.companion.ui.components.HapiChoiceDialog
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiAlertDialog
 import app.hapi.companion.ui.components.HapiButtonVariant
@@ -126,13 +127,18 @@ fun ShareScreen(
                             Text(Uri.parse(hubUrl).authority ?: hubUrl, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.widthIn(max = 160.dp))
                         }
-                        HapiDropdownMenu(expanded = hubMenu, onDismissRequest = { hubMenu = false }) {
-                            pairedHubs.forEach { hub ->
-                                HapiMenuItem(
-                                    text = { Text(Uri.parse(hub).authority ?: hub) },
-                                    checked = hub == hubUrl,
-                                    onClick = { hubMenu = false; onSwitchHub(hub) },
-                                )
+                        // P7c: the hub switch is a centred dialog, the same
+                        // one the home header opens — the share picker is the
+                        // other place a hub is chosen, and both should look alike.
+                        if (hubMenu) {
+                            HapiChoiceDialog(onDismissRequest = { hubMenu = false }, tag = "share-hub-menu") {
+                                pairedHubs.forEach { hub ->
+                                    HapiMenuItem(
+                                        text = { Text(Uri.parse(hub).authority ?: hub) },
+                                        checked = hub == hubUrl,
+                                        onClick = { hubMenu = false; onSwitchHub(hub) },
+                                    )
+                                }
                             }
                         }
                     }

@@ -181,24 +181,32 @@ class ComposerDictationSendTest {
     }
 
     @Test
-    fun `a recording take shows a round Send beside the primary that ends the take into a send`() {
+    fun `a recording take shows a small Send capsule beside the primary that ends the take into a send`() {
         mount(ComposerUiState(text = "typed meanwhile", isSending = false, canSteer = false), dictation = DictationState.Recording(startedAtMs = 0))
 
-        // Web: `ml-1 h-8 w-8 rounded-full self-center` — a 32px circle 4 before the primary block.
-        val round = roundSend().assertIsDisplayed().assertIsEnabled().assert(labelIs("Send"))
-        val roundRect = round.fetchSemanticsNode().boundsInRoot
+        // P7c: a 56×48 capsule 4dp before the primary — the web's 32dp disc
+        // grew into the 48dp tap target the platform asks for, and kept the
+        // composer card's own 20dp corner instead of a full circle.
+        val capsule = roundSend().assertIsDisplayed().assertIsEnabled().assert(labelIs("Send"))
+        val capsuleRect = capsule.fetchSemanticsNode().boundsInRoot
         val primaryRect = primary().fetchSemanticsNode().boundsInRoot
         val density = compose.density
         val gapPx = with(density) { 4.dp.toPx() }
-        val sizePx = with(density) { 32.dp.toPx() }
+        val widthPx = with(density) { 56.dp.toPx() }
+        val heightPx = with(density) { 48.dp.toPx() }
         assertTrue(
-            kotlin.math.abs((primaryRect.left - roundRect.right) - gapPx) <= 1f,
-            "a 4px gap before the primary (ml-1), was ${with(density) { (primaryRect.left - roundRect.right).toDp() }}",
+            kotlin.math.abs((primaryRect.left - capsuleRect.right) - gapPx) <= 1f,
+            "a 4px gap before the primary, was ${with(density) { (primaryRect.left - capsuleRect.right).toDp() }}",
         )
-        assertTrue(kotlin.math.abs((roundRect.right - roundRect.left) - sizePx) <= 1f, "32 wide: ${roundRect.right - roundRect.left}px")
-        assertTrue(kotlin.math.abs((roundRect.bottom - roundRect.top) - sizePx) <= 1f, "32 tall: ${roundRect.bottom - roundRect.top}px")
+        assertTrue(kotlin.math.abs((capsuleRect.right - capsuleRect.left) - widthPx) <= 1f, "56 wide: ${capsuleRect.right - capsuleRect.left}px")
+        assertTrue(kotlin.math.abs((capsuleRect.bottom - capsuleRect.top) - heightPx) <= 1f, "48 tall: ${capsuleRect.bottom - capsuleRect.top}px")
+        // The two sends share a bottom edge, level with the toolbar row above them.
+        assertTrue(
+            kotlin.math.abs(capsuleRect.bottom - primaryRect.bottom) <= 1f,
+            "the capsule and the primary end on the same line",
+        )
 
-        round.performClick()
+        capsule.performClick()
 
         assertEquals(1, dictationSends)
         assertEquals(0, toggles)

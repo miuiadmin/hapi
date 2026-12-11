@@ -145,7 +145,6 @@ import app.hapi.companion.ui.components.HapiActionMenuAt
 import app.hapi.companion.ui.components.HapiActionMenuGap
 import app.hapi.companion.ui.components.HapiActionMenuHeading
 import app.hapi.companion.ui.components.HapiActionMenuItem
-import app.hapi.companion.ui.components.HapiBottomSheet
 import app.hapi.companion.ui.components.rememberLoopFraction
 import app.hapi.companion.ui.components.rememberPulseAlpha
 import app.hapi.companion.ui.components.rememberSpinnerTurns
@@ -2493,11 +2492,11 @@ internal fun PendingRequestsTooltip(waiting: PendingToolTooltip, kind: RequestKi
  * mode's count, when something is pending.
  * @property todos todos still to do, "2/5" by a bulb; all done shows nothing.
  * @property scheduledCount messages waiting to be sent at their hour: the
- * clock mark, in the detailed status mode only.
+ * clock mark, in either status mode (P7c).
  * @property nextScheduledAt when the soonest of those fires (web
  * `SessionRowSummary`'s schedule tooltip); null when the hub did not say.
  * @property tasks repeat or queued tasks the hub runs: the repeat mark, in
- * the detailed status mode only.
+ * either status mode (P7c).
  * @property nextTaskRunAt when the soonest of those runs (web
  * `formatTaskTooltipDetail`); null when the hub did not say.
  */
@@ -2514,7 +2513,7 @@ internal data class SessionRowMarks(
     val tasks: Int,
     val nextTaskRunAt: Long?,
 ) {
-    /** At rest, unread is a dot in the foreground color — unless a request mark stands in its place. */
+    /** At rest, unread is a dot in the theme's success green — unless a request mark stands in its place. */
     val unreadDot: Boolean get() = !running && emphasizeUnread && requestKind == null
 }
 
@@ -2544,12 +2543,17 @@ internal fun sessionRowMarks(row: SessionRowUi, detailedStatus: Boolean, inRunni
         pendingWord = requestKind != null && !urgent && !inRunningSection,
         pendingCount = if (!explained && pendingSomething) summary.pendingRequestsCount else 0,
         todos = summary.todoProgress?.takeIf { it.completed != it.total },
-        scheduledCount = if (detailedStatus) summary.futureScheduledMessageCount else 0,
-        // The mark says when the next one fires only where it is drawn (the
-        // detailed status mode), like the counts above and the web's tooltip.
-        nextScheduledAt = if (detailedStatus) summary.nextScheduledAt else null,
-        tasks = if (detailedStatus) summary.activeTaskCount else 0,
-        nextTaskRunAt = if (detailedStatus) summary.nextTaskRunAt else null,
+        // P7c: a schedule the operator set and a task the hub runs are state,
+        // not explanation — the row says so in both status modes, so a session
+        // with something waiting to fire can be found without turning a display
+        // setting on first (the web gates both on its detailed mode; the mark
+        // itself keeps the web's words and timing, see [SessionRowHeaderLine]).
+        scheduledCount = summary.futureScheduledMessageCount,
+        // The mark says when the next one fires: the soonest instant the hub
+        // reported, in the tooltip and in the spoken description alike.
+        nextScheduledAt = summary.nextScheduledAt,
+        tasks = summary.activeTaskCount,
+        nextTaskRunAt = summary.nextTaskRunAt,
     )
 }
 
@@ -2945,6 +2949,21 @@ internal fun sessionRowSelectedBackground(tokens: HapiTokenSet): Color = tokens.
 internal fun sessionRowSelectedHint(tokens: HapiTokenSet): Color =
     tokens.fg.copy(alpha = 0.75f).compositeOver(tokens.bg)
 
+/**
+ * The unread dot's fill — P7c: the theme's success green, where the web (and
+ * this row until 2026-12-12) paints the foreground colour.
+ *
+ * The web's black dot is the same ink as the title beside it, so at a glance it
+ * reads as decoration, and on the dark canvas it disappears into it. Green is
+ * the language the rest of the row already speaks for presence
+ * ([PresenceBadge]'s working mark and waiting ring), so "the agent answered and
+ * I have not read it" is the same colour everywhere. Both ends of the theme
+ * carry it: `#15803D` (green-700) on the light canvas, `#4ADE80` (green-400) on
+ * the dark — each the token's own value, not a mixed one, which is why the
+ * light and dark themes both stay legible.
+ */
+internal fun sessionUnreadDotColor(tokens: HapiTokenSet): Color = tokens.badgeSuccessText
+
 /** The agent's glyph in a 24px box (or 16px when [compact]), in the foreground color, its presence mark on the corner. */
 @Composable
 private fun AgentIconWithPresence(
@@ -3020,10 +3039,16 @@ internal fun PresenceBadge(presence: SessionPresence, modifier: Modifier = Modif
  * barely differed (2026-12-03, the user's call). Here there are three:
  *
  * - unread, at rest: bold in the foreground, the one strength at its fullest;
- * - read, connected: regular at [RESTING_ALPHA], much lighter than the unread
- *   title, so the unread rows stand out at a glance;
+ * - read, connected: regular at [RESTING_ALPHA] — the session is running, so
+ *   its name is worth reading; the step down to the unread title is carried by
+ *   the weight and by [OFFLINE_ALPHA] below it, not by washing the name out;
  * - not connected: lighter still ([OFFLINE_ALPHA]), and bold at the read
  *   strength when it is unread (an unconnected session can have been left unread).
+ *
+ * The two ends moved apart on 2026-12-12 (the operator's call): a sleeping
+ * session is a row to skip, so its grey drops another notch, while a session
+ * that is up and working is a row to read, so its name comes up to nearly the
+ * foreground. The gap between them is what the list is scanned by.
  */
 internal data class SessionTitleLook(val fontWeight: FontWeight, val alpha: Float)
 
@@ -3034,11 +3059,22 @@ internal fun sessionTitleLook(active: Boolean, emphasizeUnread: Boolean): Sessio
     else -> SessionTitleLook(FontWeight.Normal, OFFLINE_ALPHA)
 }
 
-/** A read session's title: this much of the foreground colour (light theme: the secondary text's own grey, `#757982`). */
-internal const val RESTING_ALPHA = 0.58f
+/**
+ * A read, connected session's title: this much of the foreground colour. The
+ * web's `text-[var(--app-fg)]` is the full one; on a phone that reads as ink
+ * at rest, so the row keeps a little of the canvas in it — 72% (2026-12-12,
+ * was 58%) keeps the running name clearly darker than the sleeping one
+ * ([OFFLINE_ALPHA]) without pretending a read row is unread.
+ */
+internal const val RESTING_ALPHA = 0.72f
 
-/** A session that is not connected: this much of it (the web halves it). */
-internal const val OFFLINE_ALPHA = 0.38f
+/**
+ * A session that is not connected (asleep, offline, archived): this much of
+ * the foreground colour. 28% (2026-12-12, was 38% — which was the web's
+ * half further dimmed) drops it one more notch, so the row recedes the way a
+ * session nobody is in should.
+ */
+internal const val OFFLINE_ALPHA = 0.28f
 
 /**
  * The first line of a row (web `session-row-header`): the title, then 8px
@@ -3266,8 +3302,9 @@ private fun SessionRowHeaderLine(
                     modifier = Modifier.size(14.dp).rotate(angle).testTag("session-activity"),
                 )
             } else if (marks.unreadDot) {
-                // At rest, unread is an 8px dot in the foreground color.
-                Box(Modifier.size(8.dp).background(tokens.fg, CircleShape).testTag("session-unread"))
+                // At rest, unread is an 8px dot in the theme's success green
+                // ([sessionUnreadDotColor]).
+                Box(Modifier.size(8.dp).background(sessionUnreadDotColor(tokens), CircleShape).testTag("session-unread"))
             }
             // A reopen in flight takes the time's place (web
             // `SessionRowSummary` `restoring`): the row itself says what is

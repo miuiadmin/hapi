@@ -75,6 +75,7 @@ import app.hapi.companion.feature.sessions.SessionSearchMode
 import app.hapi.companion.ui.components.FueCalloutPopup
 import app.hapi.companion.ui.components.FueCalloutTexts
 import app.hapi.companion.ui.components.FueDot
+import app.hapi.companion.ui.components.HapiChoiceDialog
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiMotion
 import app.hapi.companion.ui.components.HapiIcons
@@ -273,8 +274,19 @@ internal fun HomeTopBar(
                     } else {
                         Box {
                             filterButton()
-                            // Opened 4px under the button (`mt-1`), centered on it.
-                            HapiDropdownMenu(expanded = viewMenuOpen, onDismissRequest = { onViewMenuDismiss?.invoke() }) { viewMenu() }
+                            // P7c: the sort & filter menu comes up as a centred
+                            // dialog, not a popup 4px under the button (`mt-1`). A
+                            // twelve-row menu under a 36dp glyph hangs off the
+                            // header's corner and its last rows fall under the
+                            // navigation bar; the dialog is where the rest of the
+                            // app's choices are made, and the same rows — same
+                            // wording, same checks — are what it shows.
+                            if (viewMenuOpen) {
+                                HapiChoiceDialog(
+                                    onDismissRequest = { onViewMenuDismiss?.invoke() },
+                                    tag = "session-view-menu",
+                                ) { viewMenu() }
+                            }
                         }
                     }
                     onNewSession?.let { open ->
@@ -689,25 +701,29 @@ private fun SearchMatchModeButton(
                 modifier = Modifier.size(14.dp).rotate(if (open) 180f else 0f),
             )
         }
-        HapiDropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            HapiMenuItem(
-                text = { Text(stringResource(R.string.sessions_search_scope_default)) },
-                checked = mode == SessionSearchMatchMode.DEFAULT,
-                onClick = {
-                    open = false
-                    onSelect(SessionSearchMatchMode.DEFAULT)
-                },
-                modifier = Modifier.testTag("home-search-match-default"),
-            )
-            HapiMenuItem(
-                text = { Text(stringResource(R.string.sessions_search_scope_exclude)) },
-                checked = excluding,
-                onClick = {
-                    open = false
-                    onSelect(SessionSearchMatchMode.EXCLUDE)
-                },
-                modifier = Modifier.testTag("home-search-match-exclude"),
-            )
+        // P7c: two choices, centred — the same dialog idiom as the sort menu
+        // beside it, not a popup under a 22dp chevron.
+        if (open) {
+            HapiChoiceDialog(onDismissRequest = { open = false }, tag = "home-search-match-menu") {
+                HapiMenuItem(
+                    text = { Text(stringResource(R.string.sessions_search_scope_default)) },
+                    checked = mode == SessionSearchMatchMode.DEFAULT,
+                    onClick = {
+                        open = false
+                        onSelect(SessionSearchMatchMode.DEFAULT)
+                    },
+                    modifier = Modifier.testTag("home-search-match-default"),
+                )
+                HapiMenuItem(
+                    text = { Text(stringResource(R.string.sessions_search_scope_exclude)) },
+                    checked = excluding,
+                    onClick = {
+                        open = false
+                        onSelect(SessionSearchMatchMode.EXCLUDE)
+                    },
+                    modifier = Modifier.testTag("home-search-match-exclude"),
+                )
+            }
         }
     }
 }
@@ -736,38 +752,42 @@ private fun HubMenu(
                 )
             },
         )
-        HapiDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-            HapiMenuHeading(stringResource(R.string.home_switch_hub))
-            pairedHubs.forEach { hub ->
+        // P7c: a centred dialog, not a popup under the gear — the same switch,
+        // with the hubs as rows down the middle of the screen.
+        if (menuOpen) {
+            HapiChoiceDialog(onDismissRequest = { menuOpen = false }, tag = "home-hub-menu") {
+                HapiMenuHeading(stringResource(R.string.home_switch_hub))
+                pairedHubs.forEach { hub ->
+                    HapiMenuItem(
+                        // One line, like every row of the web's menus; a long address is cut with an ellipsis.
+                        text = { Text(Uri.parse(hub).authority ?: hub, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        checked = hub == activeHubUrl,
+                        modifier = Modifier.semantics { selected = hub == activeHubUrl },
+                        onClick = {
+                            menuOpen = false
+                            if (hub != activeHubUrl) onSwitchHub(hub)
+                        },
+                    )
+                }
                 HapiMenuItem(
-                    // One line, like every row of the web's menus; a long address is cut with an ellipsis.
-                    text = { Text(Uri.parse(hub).authority ?: hub, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    checked = hub == activeHubUrl,
-                    modifier = Modifier.semantics { selected = hub == activeHubUrl },
-                    onClick = {
-                        menuOpen = false
-                        if (hub != activeHubUrl) onSwitchHub(hub)
-                    },
+                    text = { Text(stringResource(R.string.home_pair_another)) },
+                    leadingIcon = { Icon(HapiIcons.Plus, contentDescription = null) },
+                    onClick = { menuOpen = false; onPairAnotherHub() },
+                )
+                HapiMenuSeparator()
+                if (onOpenSettings != null) {
+                    HapiMenuItem(
+                        text = { Text(stringResource(R.string.home_settings)) },
+                        leadingIcon = { Icon(HapiIcons.Settings, contentDescription = null) },
+                        onClick = { menuOpen = false; onOpenSettings() },
+                    )
+                }
+                HapiMenuItem(
+                    text = { Text(stringResource(R.string.home_sign_out)) },
+                    destructive = true,
+                    onClick = { menuOpen = false; onSignOut() },
                 )
             }
-            HapiMenuItem(
-                text = { Text(stringResource(R.string.home_pair_another)) },
-                leadingIcon = { Icon(HapiIcons.Plus, contentDescription = null) },
-                onClick = { menuOpen = false; onPairAnotherHub() },
-            )
-            HapiMenuSeparator()
-            if (onOpenSettings != null) {
-                HapiMenuItem(
-                    text = { Text(stringResource(R.string.home_settings)) },
-                    leadingIcon = { Icon(HapiIcons.Settings, contentDescription = null) },
-                    onClick = { menuOpen = false; onOpenSettings() },
-                )
-            }
-            HapiMenuItem(
-                text = { Text(stringResource(R.string.home_sign_out)) },
-                destructive = true,
-                onClick = { menuOpen = false; onSignOut() },
-            )
         }
     }
 }

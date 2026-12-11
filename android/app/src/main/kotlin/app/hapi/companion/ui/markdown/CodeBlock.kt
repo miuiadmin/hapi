@@ -109,6 +109,12 @@ private const val COLLAPSE_CHAR_THRESHOLD = 1800
 private const val COLLAPSE_PREVIEW_MIN_LINES = 24
 private const val COLLAPSE_PREVIEW_MAX_CHARS = 2_400
 
+/** The block's corners: rounded like the surfaces around it, a shade softer than a browser chip. */
+private val CodeBlockRadius = 14.dp
+
+/** The code's own top and bottom padding, and the gutter's — they must match or the numbers drift from their lines. */
+private val CodeBodyVertical = 14.dp
+
 /** The gutter's `px-3` (`getCodeGutterTrack`: Nch + 1.5rem). */
 private val GUTTER_PADDING = 24.dp
 
@@ -313,7 +319,7 @@ fun CodeBlock(
     Box(modifier) {
         Column(
             modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(CodeBlockRadius))
                 .background(colors.codeBackground),
         ) {
             // web: the bar above the code — `pl-[22px] pr-[10px] py-2`: an 11px
@@ -326,7 +332,7 @@ fun CodeBlock(
                     .testTag("code-header")
                     .fillMaxWidth()
                     .background(colors.codeHeaderBackground)
-                    .padding(start = 22.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                    .padding(start = 22.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -387,7 +393,7 @@ fun CodeBlock(
                             .heightIn(min = oneLine)
                             // web: `pl-4 pr-8 pt-3 pb-3` (Markdown: `pr-4`) — the
                             // gutter carries the left padding, the code the right.
-                            .padding(top = 12.dp, bottom = 12.dp),
+                            .padding(top = CodeBodyVertical, bottom = CodeBodyVertical),
                     ) {
                         for (line in wrapped) {
                             Row(modifier = Modifier.fillMaxWidth()) {
@@ -441,7 +447,7 @@ fun CodeBlock(
                                     .testTag("code-gutter")
                                     .widthIn(min = gutterWidth(bodyStyle, maxOf(digits(startLine + renderedLines - 1), 3)))
                                     .background(colors.codeHeaderBackground)
-                                    .padding(top = 12.dp, bottom = 12.dp, start = 8.dp, end = 12.dp),
+                                    .padding(top = CodeBodyVertical, bottom = CodeBodyVertical, start = 8.dp, end = 12.dp),
                             )
                             Text(
                                 text = highlightedCode(renderedCode, language, textColor),
@@ -450,7 +456,7 @@ fun CodeBlock(
                                 color = textColor,
                                 modifier = Modifier
                                     .heightIn(min = oneLine)
-                                    .padding(start = 16.dp, end = codeEndPadding, top = 12.dp, bottom = 12.dp),
+                                    .padding(start = 16.dp, end = codeEndPadding, top = CodeBodyVertical, bottom = CodeBodyVertical),
                             )
                         }
                     }

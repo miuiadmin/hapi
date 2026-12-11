@@ -1,6 +1,8 @@
 package app.hapi.companion.feature.sessions
 
 import androidx.compose.ui.text.font.FontWeight
+import app.hapi.companion.ui.theme.HapiTokensDark
+import app.hapi.companion.ui.theme.HapiTokensLight
 import app.hapi.protocol.wire.AttachedJob
 import app.hapi.protocol.wire.LastModelError
 import app.hapi.protocol.wire.SessionSummary
@@ -134,13 +136,19 @@ class SessionRowTest {
     }
 
     @Test
-    fun `detailed status alone shows scheduled messages and tasks`() {
-        val detailed = sessionRowMarks(row(summary(scheduled = 2, tasks = 1)), detailedStatus = true, inRunningSection = false)
-        assertEquals(2, detailed.scheduledCount)
-        assertEquals(1, detailed.tasks)
-        val standard = sessionRowMarks(row(summary(scheduled = 2, tasks = 1)), detailedStatus = false, inRunningSection = false)
-        assertEquals(0, standard.scheduledCount)
-        assertEquals(0, standard.tasks)
+    fun `scheduled messages and tasks show in both status modes`() {
+        // P7c: the clock and the repeat sign are state, not explanation — they
+        // are the same in the standard mode as in the detailed one, so a
+        // session with something waiting to fire is marked either way.
+        for (detailedStatus in listOf(true, false)) {
+            val marks = sessionRowMarks(
+                row(summary(scheduled = 2, tasks = 1)),
+                detailedStatus = detailedStatus,
+                inRunningSection = false,
+            )
+            assertEquals(2, marks.scheduledCount, "scheduled count, detailed=$detailedStatus")
+            assertEquals(1, marks.tasks, "task count, detailed=$detailedStatus")
+        }
     }
 
     // ------------------------------------------------ P6q: mark timing --
@@ -159,14 +167,15 @@ class SessionRowTest {
         assertEquals(now + 5 * minute, detailed.nextScheduledAt)
         assertEquals(now + 2 * 60 * minute, detailed.nextTaskRunAt)
 
-        // The standard status mode draws neither mark, so it carries neither time.
+        // The standard status mode draws the same marks, so it carries the same
+        // times (P7c: the gating was removed; the tooltip's content did not move).
         val standard = sessionRowMarks(
             row(summary(scheduled = 3, tasks = 2).copy(nextScheduledAt = now, nextTaskRunAt = now)),
             detailedStatus = false,
             inRunningSection = false,
         )
-        assertNull(standard.nextScheduledAt)
-        assertNull(standard.nextTaskRunAt)
+        assertEquals(now, standard.nextScheduledAt)
+        assertEquals(now, standard.nextTaskRunAt)
     }
 
     @Test
@@ -302,5 +311,29 @@ class SessionRowTest {
 
         assertTrue(unreadOnline.alpha > readOnline.alpha, "Unread must stand out sharply over read")
         assertTrue(readOnline.alpha > readOffline.alpha, "Offline must sit visibly lighter than read")
+    }
+
+    @Test
+    fun `the two ends of the title are pulled apart`() {
+        // P7c (2026-12-12): a running session's name comes up to nearly the ink
+        // of an unread one, and a sleeping session's drops another notch — the
+        // list is scanned by that gap, so it is pinned rather than left to the
+        // constants' comments.
+        assertTrue(RESTING_ALPHA >= 0.70f, "a running, read title is nearly the foreground: $RESTING_ALPHA")
+        assertTrue(OFFLINE_ALPHA <= 0.30f, "a sleeping title is one notch lighter still: $OFFLINE_ALPHA")
+        assertTrue(RESTING_ALPHA - OFFLINE_ALPHA >= 0.40f, "and the two are far apart: ${RESTING_ALPHA - OFFLINE_ALPHA}")
+    }
+
+    @Test
+    fun `the unread dot wears the theme's success green`() {
+        // P7c: it was the foreground colour — the same ink as the title beside
+        // it, which read as decoration in the light theme and vanished in the
+        // dark one. Both themes carry a green, and it is the token's own value.
+        val light = HapiTokensLight
+        val dark = HapiTokensDark
+        assertEquals(light.badgeSuccessText, sessionUnreadDotColor(light))
+        assertEquals(dark.badgeSuccessText, sessionUnreadDotColor(dark))
+        assertTrue(sessionUnreadDotColor(light) != light.fg, "not the title's ink")
+        assertTrue(sessionUnreadDotColor(dark) != dark.fg, "not the title's ink")
     }
 }

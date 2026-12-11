@@ -113,14 +113,15 @@ class StreamingProseBlocksTest {
 
     @Test
     fun `the seam gap is the gap the split took out`() {
-        // Paragraph to paragraph: the unsplit render gives `max(10dp, 10dp)`, the
-        // split gives nothing (each side drops its own outer margin).
-        assertDp(10.dp, streamingSeamGap("First paragraph", "Second paragraph"))
-        // Paragraph to list: the web's `p + ul` margin is 13.6dp, and the list
-        // keeps its own 10dp top margin when it is a block of its own.
-        assertDp(3.6.dp, streamingSeamGap("First paragraph", "- one\n- two"))
+        // Paragraph to paragraph: the unsplit render gives `max(12dp, 12dp)` (the
+        // reading gap this client uses), the split gives nothing (each side drops
+        // its own outer margin).
+        assertDp(12.dp, streamingSeamGap("First paragraph", "Second paragraph"))
+        // Paragraph to list: the break before a block of its own is 16dp, and the
+        // split side already carries the paragraph's 12dp bottom margin.
+        assertDp(4.dp, streamingSeamGap("First paragraph", "- one\n- two"))
         // A fence has no margins of its own; the paragraph after it keeps its 10dp.
-        assertDp(10.dp, streamingSeamGap("```\ncode\n```", "After"))
+        assertDp(12.dp, streamingSeamGap("```\ncode\n```", "After"))
         // A list followed by a paragraph: the list's bottom margin survives the
         // split as the block's own trailing padding.
         assertDp(0.dp, streamingSeamGap("- one\n- two", "After"))

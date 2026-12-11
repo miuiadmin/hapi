@@ -229,15 +229,22 @@ fun Markdown(text: String, modifier: Modifier = Modifier, preserveSoftBreaks: Bo
     // `**` markers in the bubble for a frame. Agent prose is the streaming text
     // and keeps the cache.
     val cache = LocalMarkdownRenderCache.current.takeUnless { preserveSoftBreaks }
+    // A live revision is parsed but not published ([MarkdownRenderCache]): the
+    // settled rows around it keep their slots instead of being evicted by the
+    // hundreds of documents one streaming message produces.
+    val streamingNow = LocalMarkdownStreaming.current.isStreaming
     val parsed = if (cache == null) {
         remember(text) { prepareDocument(text) }
     } else {
-        // Ready hits have no placeholder frame when a LazyColumn cell returns.
+        // Ready hits have no placeholder frame when a LazyColumn cell returns,
+        // and cost no parse: the producer below answers from the cache for them.
         // A miss retains the previous revision until background parsing settles.
-        val prepared by produceState(cache.cached(text), text, cache) {
-            value = withContext(Dispatchers.Default) { cache.document(text) }
+        val ready = cache.cached(text)
+        val prepared by produceState(ready, text, cache, streamingNow) {
+            value = cache.cached(text)
+                ?: withContext(Dispatchers.Default) { cache.document(text, publish = !streamingNow) }
         }
-        cache.cached(text) ?: prepared
+        ready ?: prepared
     }
     // The reading style is the theme's body token (the web's chat text,
     // 15/28), scaled by the display setting like every other reading surface.
@@ -250,15 +257,24 @@ fun Markdown(text: String, modifier: Modifier = Modifier, preserveSoftBreaks: Bo
     // viewer is not dismissed by the text growing under it.
     val media = LocalChatMedia.current
     val gallery = remember { MarkdownImageGalleryState() }
-    val galleryEntries = remember(parsed, media) {
-        parsed?.let {
-            markdownImageEntries(
-                document = it.document,
-                hubMediaUrl = media.hubMediaUrl,
-                hasAuthedLoader = media.imageLoader != null,
-                hasWorkspaceReader = media.readWorkspaceImageContent != null,
-            )
-        }.orEmpty()
+    // A block of prose — almost every block of a conversation — carries no
+    // image, and says so for free: the ordinals were assigned once by the parse,
+    // so an empty map means the document walk below (and the gallery state it
+    // would allocate) is not needed at all.
+    val carriesImages = parsed?.imageOrdinals?.isNotEmpty() == true
+    val galleryEntries = remember(parsed, media, carriesImages) {
+        if (!carriesImages) {
+            emptyList()
+        } else {
+            parsed?.let {
+                markdownImageEntries(
+                    document = it.document,
+                    hubMediaUrl = media.hubMediaUrl,
+                    hasAuthedLoader = media.imageLoader != null,
+                    hasWorkspaceReader = media.readWorkspaceImageContent != null,
+                )
+            }.orEmpty()
+        }
     }
     // Workspace-src pictures of this segment, read once for the viewer when it
     // opens: the placeholders already painted these bytes, and the viewer pages
@@ -404,11 +420,25 @@ internal fun imageOrdinals(document: Node): Map<Node, Int> {
 // ── Block rendering ──────────────────────────────────────────────────────────
 
 /**
- * The blocks of [parent], as far apart as the web's margins leave them
- * (`markdown-text.tsx`): each block's own margins, the larger of two
- * neighbours' touching margins, none above the first. A list item's own text
- * is bare markup there, so a paragraph that is an item's only block has no
- * margins of its own.
+ * The blocks of [parent], at the distances this client reads best at.
+ *
+ * The spacing is Android's, not the web's: a browser stacks blocks by collapsing
+ * CSS margins (`my-2.5`, `my-6`, the `p + ul` special case), which leaves a
+ * paragraph 10px from its neighbour and a heading almost touching the text it
+ * titles. A phone held closer, at a larger relative text size, wants the opposite
+ * — air between paragraphs, and a heading that owns the block under it. So:
+ *
+ * * two blocks are [MarkdownMetrics.TextGap] apart, whichever kinds they are;
+ * * text followed by a list, a quote or a table keeps a slightly wider
+ *   [MarkdownMetrics.TextToBlockGap], the break the browser's `p + ul` rule was
+ *   reaching for;
+ * * a heading closes the gap itself ([HeadingMetrics.bottom]): what follows a
+ *   title is its own section, and the title hugs it;
+ * * the document's first block starts flush and its last one drops the bottom
+ *   margin, so a message's text does not float in its bubble.
+ *
+ * A list item's own text is bare markup, so a paragraph that is an item's only
+ * block has no margins of its own.
  */
 @Composable
 private fun MarkdownBlockChildren(
@@ -417,7 +447,7 @@ private fun MarkdownBlockChildren(
     inListItem: Boolean,
     preserveSoftBreaks: Boolean = false,
 ) {
-    // "Loose" items — more than one paragraph — wrap each in a `<p>` on the web too.
+    // "Loose" items — more than one paragraph — wrap each in a `<p>` too.
     val looseItem = inListItem && parent.children().count { it is Paragraph } > 1
     val children = parent.children().toList()
     children.forEachIndexed { index, node ->
@@ -429,17 +459,22 @@ private fun MarkdownBlockChildren(
         } else {
             val above = children[index - 1]
             val below = blockMargins(above, looseItem, first = false, last = false).bottom
-            // `.aui-md :where(p + ul, p + ol, p + blockquote, p + .aui-md-table-wrapper)`.
-            if (!inListItem && above is Paragraph &&
-                (node is BulletList || node is OrderedList || node is BlockQuote || node is TableBlock)
-            ) {
-                13.6.dp
-            } else {
-                maxOf(below, own.top)
+            when {
+                // A title owns what follows it.
+                above is Heading -> below
+                // Text, then a block that starts a new shape: a hair more room.
+                !inListItem && above is Paragraph &&
+                    (node is BulletList || node is OrderedList || node is BlockQuote || node is TableBlock) ->
+                    MarkdownMetrics.TextToBlockGap
+                else -> maxOf(below, own.top)
             }
         }
+        // A list inside an item steps in past its parent's marker, so a level is
+        // a level the reader can see; the parent's own text keeps the item's
+        // indent at every depth.
+        val nestedListInset = if (inListItem && (node is BulletList || node is OrderedList)) NestedListInset else 0.dp
         key(node) {
-            Box(Modifier.padding(top = gap)) {
+            Box(Modifier.padding(top = gap, start = nestedListInset)) {
                 MarkdownBlock(node, parsed, inListItem, preserveSoftBreaks)
             }
         }
@@ -448,25 +483,94 @@ private fun MarkdownBlockChildren(
 
 private fun Node.children(): Sequence<Node> = generateSequence(firstChild) { it.next }
 
-/** A block's CSS margins on the web, top and bottom. */
+/** A block's own margins, top and bottom. */
 private class BlockMargins(val top: Dp, val bottom: Dp)
 
-/** `my-2.5`, `mt-4`, `my-3`… of the web's markdown elements; the first and last children lose the paragraph's. */
+/**
+ * The vertical rhythm of a markdown message on a phone. Every number here is a
+ * reading decision, not a transcription: the web's values are margin pairs a
+ * browser collapses (10, 13.6, 16), and this client lays blocks out one under
+ * the other at a fixed distance instead.
+ */
+internal object MarkdownMetrics {
+    /** Between two blocks of prose. */
+    val TextGap = 12.dp
+
+    /** Between text and a block that starts a shape of its own (list, quote, table). */
+    val TextToBlockGap = 16.dp
+
+    /** Between two items of one list. */
+    val ListItemGap = 8.dp
+
+    /** Around a quote or a table. */
+    val BlockGap = 14.dp
+
+    /** Around a horizontal rule — a rule wants air on both sides to read as a break. */
+    val RuleGap = 20.dp
+
+    /** Around a display formula. */
+    val MathGap = 16.dp
+}
+
+/** A block's own margins; the first and last children lose the paragraph's. */
 private fun blockMargins(node: Node, inLooseItem: Boolean = false, first: Boolean = false, last: Boolean = false): BlockMargins = when (node) {
-    // A tight item's text is not wrapped in a `<p>` there, so it has no margins.
+    // A tight item's text is not wrapped in a `<p>`, so it has no margins of its own.
     is Paragraph -> if (!inLooseItem && node.parent is ListItem) {
         BlockMargins(0.dp, 0.dp)
     } else {
-        BlockMargins(if (first) 0.dp else 10.dp, if (last) 0.dp else 10.dp)
+        BlockMargins(if (first) 0.dp else MarkdownMetrics.TextGap, if (last) 0.dp else MarkdownMetrics.TextGap)
     }
-    is Heading -> BlockMargins(if (first) 0.dp else when (node.level) { 1, 2 -> 16.dp; 3, 4 -> 12.dp; else -> 10.dp }, 0.dp)
-    is BulletList, is OrderedList -> BlockMargins(10.dp, 10.dp)
-    is BlockQuote, is TableBlock -> BlockMargins(12.dp, 12.dp)
-    is ThematicBreak -> BlockMargins(16.dp, 16.dp)
-    is MathBlockNode -> BlockMargins(14.4.dp, 14.4.dp)
-    // Code blocks and raw HTML have no margins of their own (`aui-md-pre-wrapper`).
+    is Heading -> headingMetrics(node.level).let { metrics ->
+        BlockMargins(if (first) 0.dp else metrics.top, if (last) 0.dp else metrics.bottom)
+    }
+    is BulletList, is OrderedList -> BlockMargins(MarkdownMetrics.TextGap, MarkdownMetrics.TextGap)
+    is BlockQuote, is TableBlock -> BlockMargins(MarkdownMetrics.BlockGap, MarkdownMetrics.BlockGap)
+    is ThematicBreak -> BlockMargins(MarkdownMetrics.RuleGap, MarkdownMetrics.RuleGap)
+    is MathBlockNode -> BlockMargins(MarkdownMetrics.MathGap, MarkdownMetrics.MathGap)
+    // Code blocks and raw HTML carry their own box, with no margin of their own.
     else -> BlockMargins(0.dp, 0.dp)
 }
+
+/**
+ * What one heading level is on this client, as multiples of the reading text it
+ * sits in: a size, a line, a weight, a tracking, and the room above and below it.
+ *
+ * Relative on purpose. The reading text is the theme's body token — 15/28, and
+ * whatever the reader's display setting scaled it to — so a heading measured
+ * against it grows with that setting instead of staying at one size while the
+ * prose around it changes. The scale itself is this client's, not the browser's:
+ * the first three levels are larger than the body (the web's are a 16px root's
+ * 1.05/1.0/0.95, and an h4 at 0.92em is smaller than the text it introduces),
+ * the last three stay readable at a phone's distance, and the room under each is
+ * small so a title reads as belonging to the section it opens.
+ */
+internal class HeadingMetrics(
+    /** The size, as a multiple of the body's [androidx.compose.ui.text.TextStyle.fontSize]. */
+    val sizeScale: Float,
+    /** The line, as a multiple of the body's line height. */
+    val lineScale: Float,
+    val fontWeight: FontWeight,
+    val letterSpacing: TextUnit,
+    val top: Dp,
+    val bottom: Dp,
+)
+
+internal fun headingMetrics(level: Int): HeadingMetrics = when (level.coerceIn(1, 6)) {
+    1 -> HeadingMetrics(1.4f, 1f, FontWeight.SemiBold, (-0.02).em, 24.dp, 8.dp)
+    2 -> HeadingMetrics(1.2f, 0.93f, FontWeight.SemiBold, (-0.015).em, 20.dp, 6.dp)
+    3 -> HeadingMetrics(1.1f, 0.857f, FontWeight.SemiBold, (-0.005).em, 18.dp, 5.dp)
+    4 -> HeadingMetrics(1f, 0.786f, FontWeight.SemiBold, 0.sp, 16.dp, 4.dp)
+    5 -> HeadingMetrics(0.933f, 0.714f, FontWeight.SemiBold, 0.sp, 14.dp, 3.dp)
+    else -> HeadingMetrics(0.867f, 0.643f, FontWeight.SemiBold, 0.01.sp, 12.dp, 3.dp)
+}
+
+/** [level]'s size for a body of [bodySizeSp] — what [headingStyle] computes. */
+internal fun headingFontSizeSp(level: Int, bodySizeSp: Float = 15f): Float =
+    bodySizeSp * headingMetrics(level).sizeScale
+
+/** [level]'s line for a body line of [bodyLineSp] — what [headingStyle] computes. */
+internal fun headingLineHeightSp(level: Int, bodyLineSp: Float = 28f): Float =
+    bodyLineSp * headingMetrics(level).lineScale
 
 @Composable
 private fun MarkdownBlock(
@@ -539,49 +643,56 @@ private fun MarkdownBlock(
 
 @Composable
 private fun headingStyle(level: Int): TextStyle {
-    // Web: h1 `text-[1.05rem]`, h2 `text-base` (which brings its own 24px line),
-    // h3 0.95rem, h4 0.92rem, h5 0.9rem, h6 0.88rem — all semibold on the body's
-    // 28px line otherwise, h1 and h2 tracked -0.01em.
+    // The scale is [headingMetrics] — this client's own, sized for a phone held
+    // at reading distance rather than for the browser's 16px root. The body's
+    // other properties (family, colour, line-box handling) are kept.
     val base = LocalTextStyle.current
-    val rem = 16.sp
+    val metrics = headingMetrics(level)
+    val bodySize = base.fontSize.takeIf { it.isSp } ?: 15.sp
+    val bodyLine = base.lineHeight.takeIf { it.isSp } ?: 28.sp
     return base.copy(
-        fontSize = when (level) {
-            1 -> rem * 1.05f
-            2 -> rem
-            3 -> rem * 0.95f
-            4 -> rem * 0.92f
-            5 -> rem * 0.9f
-            else -> rem * 0.88f
-        },
-        lineHeight = if (level == 2) rem * 1.5f else base.lineHeight,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = if (level <= 2) (-0.01).em else base.letterSpacing,
+        fontSize = bodySize * metrics.sizeScale,
+        lineHeight = bodyLine * metrics.lineScale,
+        fontWeight = metrics.fontWeight,
+        letterSpacing = metrics.letterSpacing,
     )
 }
 
+/**
+ * A quote: a bar down its left side with the words on a tinted plate. The bar is
+ * thick enough to read as a mark at phone distance (4dp, not a hairline), the
+ * plate's own corners are rounded on the trailing edge only ([QuoteRadius]), and
+ * the words keep the body's line — a quote is read, not skimmed, so it does not
+ * shrink.
+ */
 @Composable
 private fun MarkdownBlockQuote(node: BlockQuote, parsed: ParsedMarkdown, preserveSoftBreaks: Boolean = false) {
     val colors = MaterialTheme.hapi
     Row(
         modifier = Modifier
             .height(IntrinsicSize.Min)
-            // web: `rounded-r-2xl` behind a 3px bar, `px-4 py-3`; `my-3` is the caller's.
-            .clip(RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp))
+            .clip(RoundedCornerShape(topEnd = QuoteRadius, bottomEnd = QuoteRadius))
             .background(colors.blockquoteBackground),
     ) {
         Box(
             Modifier
-                .width(3.dp)
+                .width(QuoteBarWidth)
                 .fillMaxHeight()
                 .background(colors.blockquoteBar),
         )
         CompositionLocalProvider(LocalContentColor provides colors.blockquoteForeground) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
                 MarkdownBlockChildren(node, parsed, inListItem = false, preserveSoftBreaks = preserveSoftBreaks)
             }
         }
     }
 }
+
+/** The quote plate's trailing corners (the bar keeps the leading edge square). */
+private val QuoteRadius = 14.dp
+
+/** The quote's leading bar: a mark, not a hairline. */
+private val QuoteBarWidth = 4.dp
 
 @Composable
 private fun MarkdownList(
@@ -590,8 +701,9 @@ private fun MarkdownList(
     parsed: ParsedMarkdown,
     preserveSoftBreaks: Boolean = false,
 ) {
-    // web: `[&>li]:mt-1.5` — 6px between two items, none above the first.
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    // Items are further apart than a browser puts them (6px): at 12/16 lines a
+    // phone's touch targets and the wrapped text of one item run together.
+    Column(verticalArrangement = Arrangement.spacedBy(MarkdownMetrics.ListItemGap)) {
         var index = (list as? OrderedList)?.markerStartNumber ?: 1
         var item = list.firstChild
         while (item != null) {
@@ -686,6 +798,12 @@ private fun MarkdownListItem(
     }
 }
 
+/**
+ * A list nested in an item steps in this much further: the parent's marker and
+ * the child's disc would otherwise line up on the same column.
+ */
+private val NestedListInset = 4.dp
+
 /** Web `pl-6` on `ul` / `ol`: where a list item's text starts, at every level. */
 private val ListIndent = 24.dp
 
@@ -721,6 +839,12 @@ private fun HtmlBlockFallback(literal: String) {
 
 private class TableRowModel(val isHeader: Boolean, val cells: List<TableCell>)
 
+/** A table's plate, rounded like the code blocks around it. */
+private val TableRadius = 14.dp
+
+/** The hairline between two rows of a table. */
+private val TableRuleThickness = 1.dp
+
 @Composable
 private fun MarkdownTable(table: TableBlock, parsed: ParsedMarkdown, preserveSoftBreaks: Boolean = false) {
     val colors = MaterialTheme.hapi
@@ -728,14 +852,15 @@ private fun MarkdownTable(table: TableBlock, parsed: ParsedMarkdown, preserveSof
     if (rows.isEmpty()) return
     val columnCount = rows.maxOf { it.cells.size }
 
-    // web: `my-3 rounded-xl bg-[var(--app-md-table-bg)]`, filling the message width.
-    // The container's width is read outside the scroller, whose constraints are unbounded.
-    // `my-3` is the caller's (the margins around blocks).
+    // The table's plate fills the message width, its corners rounded like a code
+    // block's, and the grid inside it scrolls sideways when a column is wide.
+    // The container's width is read outside the scroller, whose constraints are
+    // unbounded; the margins around blocks are the caller's.
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         val fillWidth = maxWidth
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
+                .clip(RoundedCornerShape(TableRadius))
                 .background(colors.tableBackground)
                 .horizontalScroll(rememberScrollState()),
         ) {
@@ -781,7 +906,8 @@ private fun TableGrid(
     fillWidth: Dp,
     preserveSoftBreaks: Boolean = false,
 ) {
-    // web cells: `px-3 py-2 text-sm` (the header row semibold).
+    // A cell is 14/20 in 12dp of side padding and 10 above and below: a little
+    // more air than the browser's 8, because a two-line cell on a phone needs it.
     val cellStyle = LocalTextStyle.current.copy(fontSize = 14.sp, lineHeight = 20.sp)
     Layout(
         content = {
@@ -791,12 +917,21 @@ private fun TableGrid(
                         .layoutId("bg:$r")
                         .background(if (row.isHeader) colors.tableHeaderBackground else colors.tableBackground),
                 )
+                // A hairline between rows, and a heavier one under the header:
+                // without them a wide table's rows are one wall of text.
+                if (r < rows.lastIndex) {
+                    Box(
+                        Modifier
+                            .layoutId("rule:$r")
+                            .background(if (row.isHeader) colors.divider else colors.divider.copy(alpha = 0.6f)),
+                    )
+                }
                 row.cells.forEachIndexed { c, cell ->
                     val alignment = cell.alignment
                     Box(
                         modifier = Modifier
                             .layoutId("cell:$r:$c")
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         contentAlignment = when (alignment) {
                             TableCell.Alignment.CENTER -> Alignment.TopCenter
                             TableCell.Alignment.RIGHT -> Alignment.TopEnd
@@ -822,11 +957,13 @@ private fun TableGrid(
         val cellCap = 320.dp.roundToPx()
         val cells = Array(rows.size) { arrayOfNulls<Measurable>(columnCount) }
         val backgrounds = arrayOfNulls<Measurable>(rows.size)
+        val rules = arrayOfNulls<Measurable>(rows.size)
         for (measurable in measurables) {
             val id = measurable.layoutId as String
             val parts = id.split(':')
             when (parts[0]) {
                 "bg" -> backgrounds[parts[1].toInt()] = measurable
+                "rule" -> rules[parts[1].toInt()] = measurable
                 "cell" -> cells[parts[1].toInt()][parts[2].toInt()] = measurable
             }
         }
@@ -864,12 +1001,17 @@ private fun TableGrid(
         val backgroundPlaceables = Array(rows.size) { r ->
             backgrounds[r]?.measure(Constraints.fixed(tableWidth, rowHeights[r]))
         }
+        val ruleThickness = TableRuleThickness.roundToPx().coerceAtLeast(1)
+        val rulePlaceables = Array(rows.size) { r ->
+            rules[r]?.measure(Constraints.fixed(tableWidth, ruleThickness))
+        }
 
         val tableHeight = rowHeights.sum()
         layout(tableWidth, tableHeight) {
             var y = 0
             for (r in rows.indices) {
                 backgroundPlaceables[r]?.place(0, y)
+                rulePlaceables[r]?.place(0, y + rowHeights[r] - ruleThickness)
                 var x = 0
                 for (c in 0 until columnCount) {
                     placeables[r][c]?.place(x, y)
@@ -1200,10 +1342,16 @@ private class InlineContext(
     /** The image's handle: the document-wide ordinal, else this run's own count. */
     fun ordinalOf(node: Node): Int = imageOrdinals[node] ?: nextImageOrdinal()
 
+    /**
+     * A link reads as a link at a glance: the theme's link colour, semibold (a
+     * CJK glyph at Medium is indistinguishable from the text around it), and
+     * underlined — colour alone is not enough for a reader with a colour vision
+     * deficiency, and the underline is also what a tap target looks like.
+     */
     val linkStyles = TextLinkStyles(
         style = SpanStyle(
             color = colors.link,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             textDecoration = TextDecoration.Underline,
         ),
     )

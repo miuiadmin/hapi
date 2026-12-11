@@ -39,6 +39,7 @@ import app.hapi.companion.R
 import app.hapi.companion.feature.passkey.passkeyIssueText
 import app.hapi.companion.feature.settings.AppLanguage
 import app.hapi.companion.feature.settings.languageLabel
+import app.hapi.companion.ui.components.HapiChoiceDialog
 import app.hapi.companion.ui.components.HapiDropdownMenu
 import app.hapi.companion.ui.components.HapiIcons
 import app.hapi.companion.ui.components.HapiMenuItem
@@ -182,26 +183,30 @@ private fun PairingLanguageSwitcher(
             Spacer(modifier = Modifier.width(6.dp))
             Text(text = languageLabel(language), style = MaterialTheme.typography.labelLarge)
         }
-        HapiDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 4.dp)
-                    .testTag("pairing-language-title"),
-            )
-            for (option in PairingLanguages) {
-                HapiMenuItem(
-                    text = { Text(languageLabel(option)) },
-                    onClick = {
-                        expanded = false
-                        // The same choice twice is a no-op: no generation bump, no recreation.
-                        if (option != language) onSelectLanguage(option)
-                    },
-                    checked = option == language,
-                    modifier = Modifier.testTag("pairing-language-${option.storageKey}"),
+        // P7c: four languages are a centred choice dialog, the same idiom as
+        // every other picker in the app.
+        if (expanded) {
+            HapiChoiceDialog(onDismissRequest = { expanded = false }, tag = "pairing-language-menu") {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 4.dp)
+                        .testTag("pairing-language-title"),
                 )
+                for (option in PairingLanguages) {
+                    HapiMenuItem(
+                        text = { Text(languageLabel(option)) },
+                        onClick = {
+                            expanded = false
+                            // The same choice twice is a no-op: no generation bump, no recreation.
+                            if (option != language) onSelectLanguage(option)
+                        },
+                        checked = option == language,
+                        modifier = Modifier.testTag("pairing-language-${option.storageKey}"),
+                    )
+                }
             }
         }
     }

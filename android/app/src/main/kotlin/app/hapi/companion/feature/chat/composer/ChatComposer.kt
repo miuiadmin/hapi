@@ -899,28 +899,19 @@ internal fun ChatComposer(
                                 }
                             }
                             // Web `ComposerButtons.tsx`: `isDictation && isConnected &&
-                            // dictationCanDirectSend` draws a 32px round Send beside the
-                            // primary (`ml-1 self-center h-8 w-8 rounded-full bg-black` —
-                            // its 4px margin sits between the two here, where the primary
-                            // is the one at the row's end).
+                            // dictationCanDirectSend` draws a small Send beside the
+                            // primary (`ml-1 self-center h-8 w-8 rounded-full bg-black`)
+                            // — its 4dp margin sits between the two here, where the
+                            // primary is the one at the row's end. P7c: a 56×48 capsule
+                            // on the composer's own 20dp corner instead of the web's
+                            // 32dp disc, so the target is the 48dp a thumb is promised
+                            // (see [ComposerSecondarySendWidth]).
                             if (dictationCanDirectSend) {
-                                Box(
-                                    modifier = Modifier
-                                        .padding(end = 4.dp)
-                                        .align(Alignment.CenterVertically),
-                                ) {
-                                    ComposerToolButton(
-                                        iconRes = 0,
-                                        icon = HapiIcons.Send,
-                                        contentDescription = stringResource(R.string.chat_composer_send),
-                                        onClick = { dictateSend() },
-                                        enabled = !state.isSending && !state.isImportingShare,
-                                        iconSize = 16.dp,
-                                        container = MaterialTheme.hapiTokens.button,
-                                        tint = MaterialTheme.hapiTokens.buttonText,
-                                        tag = "composer-dictation-send",
-                                    )
-                                }
+                                ComposerSecondarySend(
+                                    onClick = { dictateSend() },
+                                    enabled = !state.isSending && !state.isImportingShare,
+                                    modifier = Modifier.align(Alignment.Bottom),
+                                )
                             }
                             PrimaryActionButton(
                                 state = state,
@@ -932,6 +923,11 @@ internal fun ChatComposer(
                                 onSend = { submit() },
                                 onSendSteer = { submit(steer = true) },
                                 onAbort = onAbort,
+                                // Both sit on the card's bottom edge, level with the
+                                // toolbar row above it, where the thumb already is.
+                                modifier = Modifier
+                                    .align(Alignment.Bottom)
+                                    .padding(end = 8.dp, bottom = 8.dp),
                             )
                         }
                     }
@@ -980,6 +976,34 @@ internal fun ChatComposer(
 
 private val ComposerCornerRadius = 20.dp
 private val ComposerCardShape = RoundedCornerShape(ComposerCornerRadius)
+
+/**
+ * The primary action's measures (P7c): the web's 64dp width, and a height that
+ * does not follow the card — 48dp, the smallest tap target the platform's
+ * guidance allows, so the send key never grows into a slab under a tall draft.
+ */
+private val ComposerPrimaryWidth = 64.dp
+private val ComposerPrimaryHeight = 48.dp
+
+/**
+ * The round Send that sits beside the primary while a take records — a capsule
+ * now (P7c). Two shapes were on the table:
+ *
+ * - **an ellipse** (`CircleShape`, what the web draws: `h-8 w-8 rounded-full`):
+ *   a 32dp disc, 16dp of target — under the 48dp a thumb is promised, and
+ *   visually a *status* dot rather than a button, which is exactly what the
+ *   stop mark it stands beside already looks like;
+ * - **a capsule** (`RoundedCornerShape(ComposerCornerRadius)`, the composer
+ *   card's own 20dp): the same corner language as the card and the primary it
+ *   sits next to, and — at 56×48 — 8dp less wide than the primary, so it still
+ *   reads as the smaller, secondary way to send.
+ *
+ * The capsule wins: in a row of two sends, the shape has to say "same
+ * family, less weight", and a disc says "indicator". Its box is the target, so
+ * the tap area is the 56×48, not the glyph.
+ */
+private val ComposerSecondarySendWidth = 56.dp
+private val ComposerSecondarySendHeight = 48.dp
 
 /** The collapsed editor's ceiling: six lines, then it scrolls inside itself. */
 private const val DEFAULT_COMPOSER_MAX_LINES = 6
@@ -1897,6 +1921,51 @@ private fun MicButton(onToggle: () -> Unit) {
     )
 }
 
+/**
+ * The second Send beside a Stop (web `ComposerButtons.tsx`'s round
+ * `dictationCanDirectSend` button, P7c): a 56×48 capsule on the composer
+ * card's own 20dp corner, in the theme's primary pair (`bg-black text-white`),
+ * with the web's 16px arrow. It keeps the web's 4dp gap before the primary and
+ * sits on the same bottom edge, so the two read as one control cluster; the
+ * whole capsule is the target, which is the 48dp the platform asks for (the
+ * web's 32dp disc was under it).
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ComposerSecondarySend(onClick: () -> Unit, enabled: Boolean = true, modifier: Modifier = Modifier) {
+    val tokens = MaterialTheme.hapiTokens
+    val label = stringResource(R.string.chat_composer_send)
+    Box(
+        contentAlignment = Alignment.BottomCenter,
+        modifier = modifier
+            .testTag("composer-dictation-send")
+            .padding(end = 4.dp, bottom = 8.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .width(ComposerSecondarySendWidth)
+                .height(ComposerSecondarySendHeight)
+                .clip(RoundedCornerShape(ComposerCornerRadius))
+                .background(tokens.button)
+                .graphicsLayer { alpha = if (enabled) 1f else DisabledOpacity }
+                .combinedClickable(enabled = enabled, onClick = onClick)
+                .semantics(mergeDescendants = true) {
+                    contentDescription = label
+                    role = Role.Button
+                    if (!enabled) disabled()
+                },
+        ) {
+            Icon(
+                imageVector = HapiIcons.Send,
+                contentDescription = null,
+                tint = tokens.buttonText,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
 // ---------------------------------------------------------------- actions --
 
 /**
@@ -1994,11 +2063,16 @@ private fun PrimaryActionButton(
     var steerMenuOpen by remember { mutableStateOf(false) }
     val face = composerPrimaryFace(state, gate, dictation, voiceCall)
     val tokens = MaterialTheme.hapiTokens
-    // web `unifiedButtonSizeClass(true)`: 64px wide and the card's full height,
-    // flush with the card's right edge. Off (no text, sending, or a running
-    // session, whose stop is a toolbar button) it is #c0c0c0 at half opacity
-    // with a white glyph; every live face but the scratchlist park is the
-    // theme's `bg-black text-white` button pair.
+    // P7c: the primary is a capsule, not the card's whole right edge. The web
+    // stretches it (`h-full min-h-14 w-16 rounded-none rounded-r-[20px]`), so a
+    // six-line draft or the expanded editor turned the send key into a 64×300
+    // slab with a 16px arrow lost in the middle of it. Here it keeps the web's
+    // 64dp width and stops at 48dp — the smallest a thumb is asked to hit —
+    // and the card's own 20dp corner (`ComposerCornerRadius`), so it reads as
+    // the same family as the surface it sits in rather than as a stripe.
+    // Off (no text, sending, or a running session, whose stop is a toolbar
+    // button) it is #c0c0c0 at half opacity with a white glyph; every live face
+    // but the scratchlist park is the theme's `bg-black text-white` pair.
     val fill = when (face) {
         ComposerPrimaryFace.Sending, ComposerPrimaryFace.Disabled -> Color(0xFFC0C0C0).copy(alpha = 0.5f)
         ComposerPrimaryFace.ScratchlistSend -> ScratchlistAmber
@@ -2039,8 +2113,9 @@ private fun PrimaryActionButton(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .fillMaxHeight()
-                .width(64.dp)
+                .width(ComposerPrimaryWidth)
+                .height(ComposerPrimaryHeight)
+                .clip(RoundedCornerShape(ComposerCornerRadius))
                 .background(fill)
                 .testTag("composer-primary")
                 .combinedClickable(

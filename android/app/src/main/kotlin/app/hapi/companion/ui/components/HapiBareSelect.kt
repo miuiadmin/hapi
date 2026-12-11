@@ -72,16 +72,19 @@ internal fun HapiBareSelect(
             tint = if (color == Color.Unspecified) tokens.fg else color,
             modifier = Modifier.align(Alignment.CenterEnd).padding(end = 12.dp).size(16.dp).alpha(if (enabled) 1f else 0.5f),
         )
-        HapiDropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
-            (listOfNotNull(first) + options).forEach { (value, label) ->
-                HapiMenuItem(
-                    text = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    onClick = {
-                        expanded = false
-                        onSelect(value)
-                    },
-                    checked = value == selected,
-                )
+        // P7c: the options come up as a centred dialog, like every other picker.
+        if (expanded && enabled) {
+            HapiChoiceDialog(onDismissRequest = { expanded = false }, tag = "$tag-menu") {
+                (listOfNotNull(first) + options).forEach { (value, label) ->
+                    HapiMenuItem(
+                        text = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        onClick = {
+                            expanded = false
+                            onSelect(value)
+                        },
+                        checked = value == selected,
+                    )
+                }
             }
         }
     }

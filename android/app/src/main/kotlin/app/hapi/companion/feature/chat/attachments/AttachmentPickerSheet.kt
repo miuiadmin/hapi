@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -28,16 +27,19 @@ import app.hapi.companion.ui.components.HapiDocGlyph
 import app.hapi.companion.ui.components.HapiImageGlyph
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.companion.ui.theme.hapi
-import app.hapi.companion.ui.components.HapiBottomSheet
+import app.hapi.companion.ui.components.HapiChoiceDialog
 
 
 /**
- * The composer "+" sheet (B-M3f): attachment sources. The launchers (photo
+ * The composer "+" picker (B-M3f): attachment sources. The launchers (photo
  * picker / TakePicture / OpenDocument) live in the screen — this is pure
  * chrome. A fourth "paste from clipboard" row (paste-to-attach) renders only
  * when the caller passes both [clipboardLabel] and [onPasteFromClipboard].
+ *
+ * P7c: a centred dialog (was a bottom sheet). Four rows are a choice, not a
+ * form, and a sheet pinned to the bottom edge put them under the navigation
+ * bar with nothing above them.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AttachmentPickerSheet(
     onDismiss: () -> Unit,
@@ -48,25 +50,23 @@ fun AttachmentPickerSheet(
     clipboardLabel: String? = null,
     onPasteFromClipboard: (() -> Unit)? = null,
 ) {
-    HapiBottomSheet(onDismissRequest = onDismiss) {
-        Column(modifier = Modifier.padding(bottom = 20.dp)) {
-            Text(
-                text = stringResource(R.string.chat_picker_title),
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.hapi.hint,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+    HapiChoiceDialog(onDismissRequest = onDismiss, tag = "attachment-picker-dialog") {
+        Text(
+            text = stringResource(R.string.chat_picker_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.hapi.hint,
+            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+        )
+        PickerRow(icon = HapiImageGlyph, label = stringResource(R.string.chat_picker_photos), onClick = { onDismiss(); onPickPhotos() })
+        PickerRow(icon = HapiCameraGlyph, label = stringResource(R.string.chat_picker_camera), onClick = { onDismiss(); onTakePhoto() })
+        PickerRow(icon = HapiDocGlyph, label = stringResource(R.string.chat_picker_files), onClick = { onDismiss(); onPickFiles() })
+        if (clipboardLabel != null && onPasteFromClipboard != null) {
+            PickerRow(
+                icon = HapiClipboardGlyph,
+                label = stringResource(R.string.chat_picker_clipboard),
+                detail = clipboardLabel,
+                onClick = { onDismiss(); onPasteFromClipboard() },
             )
-            PickerRow(icon = HapiImageGlyph, label = stringResource(R.string.chat_picker_photos), onClick = { onDismiss(); onPickPhotos() })
-            PickerRow(icon = HapiCameraGlyph, label = stringResource(R.string.chat_picker_camera), onClick = { onDismiss(); onTakePhoto() })
-            PickerRow(icon = HapiDocGlyph, label = stringResource(R.string.chat_picker_files), onClick = { onDismiss(); onPickFiles() })
-            if (clipboardLabel != null && onPasteFromClipboard != null) {
-                PickerRow(
-                    icon = HapiClipboardGlyph,
-                    label = stringResource(R.string.chat_picker_clipboard),
-                    detail = clipboardLabel,
-                    onClick = { onDismiss(); onPasteFromClipboard() },
-                )
-            }
         }
     }
 }

@@ -312,6 +312,32 @@
     <string name="settings_hub_health">Статус: %1$s · протокол v%2$d</string>
     <string name="settings_hub_unreachable">Хаб недоступен — нажмите, чтобы повторить.</string>
 
+    <!-- Проверка обновлений (страница «О программе»): публичные релизы репозитория -->
+    <string name="settings_about_update_title">Обновления приложения</string>
+    <string name="settings_about_update_current">Установлено</string>
+    <string name="settings_about_update_check">Проверить обновления</string>
+    <string name="settings_about_update_check_again">Проверить снова</string>
+    <string name="settings_about_update_checking">Проверяем список релизов…</string>
+    <string name="settings_about_update_latest">Установлена последняя версия.</string>
+    <string name="settings_about_update_available">Доступна версия %1$s</string>
+    <string name="settings_about_update_download">Скачать</string>
+    <string name="settings_about_update_downloading">Загрузка… %1$d%%</string>
+    <string name="settings_about_update_downloading_size">Загрузка… %1$s</string>
+    <string name="settings_about_update_ready">Версия %1$s загружена. Установите её, чтобы завершить обновление.</string>
+    <string name="settings_about_update_install">Установить</string>
+    <string name="settings_about_update_retry">Повторить</string>
+    <string name="settings_about_update_unknown_sources">Android пока не разрешает этому приложению устанавливать пакеты. Включите «Разрешить из этого источника» в открывшихся настройках и нажмите «Установить» снова.</string>
+    <string name="settings_about_update_no_installer">На этом устройстве нет приложения, способного установить загруженный пакет.</string>
+    <string name="settings_about_update_error_offline">Нет сети — проверьте подключение и повторите.</string>
+    <string name="settings_about_update_error_rate_limited">GitHub ограничивает запросы с этого устройства. Повторите позже.</string>
+    <string name="settings_about_update_error_no_release">Опубликованных релизов пока нет.</string>
+    <string name="settings_about_update_error_no_asset">В этом релизе нет устанавливаемого APK.</string>
+    <string name="settings_about_update_error_malformed">Не удалось прочитать сведения о релизе.</string>
+    <string name="settings_about_update_error_http">Сервис релизов ответил HTTP %1$d.</string>
+    <string name="settings_about_update_error_checksum_mismatch">Загруженный файл не совпадает с опубликованной контрольной суммой.</string>
+    <string name="settings_about_update_error_checksum_missing">В этом релизе нет контрольной суммы для файла.</string>
+    <string name="settings_about_update_error_storage">Не удалось сохранить загруженный файл на этом устройстве.</string>
+
     <!-- Usage dashboard -->
     <string name="settings_usage">Использование</string>
     <string name="settings_shortcuts_title">Сочетания клавиш</string>

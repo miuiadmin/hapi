@@ -273,12 +273,15 @@ class CodeSpecimenTest {
         near(row.bottom + 8.dp, header.top, "the code block 8px under the row")
         near(row.left, header.left, "as wide as the row")
         near(row.right, header.right, "as wide as the row")
-        near(32.5.dp, header.h(), "a 16.5px label with 8px above and below: no buttons to make it taller")
+        // P7c: the header keeps 10px above and below its label instead of the
+        // browser's 8 — a 32.5dp strip is a squeeze on a phone, and its own line
+        // box no longer reads as separated from the code under it.
+        near(10.dp * 2 + 16.5.dp, header.h(), "a 16.5px label with 10px above and below: no buttons to make it taller")
         val label = text("TERMINAL OUTPUT")
         near(header.left + 22.dp, label.left, "the label 22px in")
         near(header.midY(), label.midY(), "the label on the header's middle")
         near(header.bottom, body.top, "the body straight under the header")
-        near(12.dp + 16.dp * 10 + 12.dp, body.h(), "ten lines of the output")
+        near(14.dp + 16.dp * 10 + 14.dp, body.h(), "ten lines of the output, 14px above and below")
         near(body.bottom + 12.dp, card.bottom, "12px under the body")
         near(header.left, gutter.left, "the gutter starts at the block's edge")
         // 0.6em a digit at 12px is 7.2px; the platform rounds each glyph's advance (22px at 3x), so a pixel either way.
@@ -323,11 +326,11 @@ class CodeSpecimenTest {
         val header = inDialog(hasTestTag("code-header"))
         near(title.bottom + 12.dp, header.top, "the code 12px under the title")
         near(16.dp, box.right - header.right, "16px inside the box")
-        near(38.dp, header.h(), "a 16.5px label between two 22px buttons")
+        near(10.dp * 2 + 22.dp, header.h(), "a 16.5px label between two 22px buttons, 10px above and below")
         val copy = inDialog(hasContentDescription(strings.getString(R.string.chat_copy_full_content)))
         near(header.right - 10.dp, copy.right, "the copy button at the header's end")
         val body = inDialog(hasTestTag("code-body"))
-        near(12.dp + 16.dp * 34 + 12.dp, body.h(), "the whole output: 34 lines, not cut")
+        near(14.dp + 16.dp * 34 + 14.dp, body.h(), "the whole output: 34 lines, not cut")
         near(16.dp, box.bottom - body.bottom, "16px under the body, and no row of buttons")
         compose.onNodeWithTag("hapi-dialog-close").performClick()
         assertTrue(compose.onAllNodesWithTag("hapi-dialog").fetchSemanticsNodes().isEmpty(), "closed")
@@ -347,7 +350,7 @@ class CodeSpecimenTest {
         val note = tag("code-truncated")
         near(body.bottom - 8.dp, note.bottom, "the note 8px above the cut")
         near(body.midX(), note.midX(), "centred")
-        near(12.dp + 16.dp + 12.dp, partOf("whole", "code-body").h(), "a short block is not cut")
+        near(14.dp + 16.dp + 14.dp, partOf("whole", "code-body").h(), "a short block is not cut")
     }
 
     @Test
@@ -366,8 +369,8 @@ class CodeSpecimenTest {
         // 0.6em a digit at 12px is 7.2px; the platform rounds each glyph's advance, so a pixel either way.
         assertTrue(abs((7.2.dp * 3 + 24.dp).value - three.w().value) < 0.5f, "three digits at the least, and 12px at either side: ${three.w()}")
         assertTrue(abs((three.w() + 7.2.dp).value - four.w().value) < 0.5f, "a fourth digit makes it one digit wider: ${three.w()} → ${four.w()}")
-        near(12.dp + 16.dp * 2 + 12.dp, partOf("closed", "code-body").h(), "two lines: the newline after `b` ends the second, it does not start a third")
-        near(12.dp + 16.dp + 12.dp, partOf("nothing", "code-body").h(), "a block of one empty line is one line tall")
+        near(14.dp + 16.dp * 2 + 14.dp, partOf("closed", "code-body").h(), "two lines: the newline after `b` ends the second, it does not start a third")
+        near(14.dp + 16.dp + 14.dp, partOf("nothing", "code-body").h(), "a block of one empty line is one line tall")
     }
 
     /** The web's colours, not the highlighter's own theme: red keywords, blue constants, purple names — no orange. */

@@ -295,6 +295,11 @@ internal fun markdownImageFileName(url: String, alt: String): String {
  * Android stand-in for the web's shared-`galleryId` DOM scan. Ordinals count
  * every image node (the walker's own counter), so a degraded image leaves a
  * gap instead of shifting the ids of the ones after it.
+ *
+ * A caller that already knows the document carries no image at all skips this
+ * entirely ([Markdown] reads `imageOrdinals`, built once per parse): the walk
+ * is one visit per node, and the overwhelming majority of a conversation's
+ * blocks are prose.
  */
 internal fun markdownImageEntries(
     document: Node,
@@ -302,6 +307,7 @@ internal fun markdownImageEntries(
     hasAuthedLoader: Boolean = false,
     hasWorkspaceReader: Boolean = false,
 ): List<MarkdownImageEntry> {
+    MarkdownGalleryWalks.record()
     val entries = mutableListOf<MarkdownImageEntry>()
     var ordinal = 0
     fun walk(from: Node?) {
@@ -341,6 +347,25 @@ internal fun markdownImageEntries(
     }
     walk(document)
     return entries
+}
+
+/**
+ * Test seam: how many image walks a markdown segment has run. One walk is one
+ * visit per node of the parsed document, so a transcript of prose blocks that
+ * skip the walk is measurably cheaper to lay out than one that does not.
+ */
+internal object MarkdownGalleryWalks {
+    private val count = java.util.concurrent.atomic.AtomicLong()
+
+    fun record() {
+        count.incrementAndGet()
+    }
+
+    fun reset() {
+        count.set(0)
+    }
+
+    fun total(): Long = count.get()
 }
 
 /**
@@ -463,6 +488,9 @@ internal val LocalMarkdownImageAspects = staticCompositionLocalOf { DefaultMarkd
 
 // ── Inline content assembly ──────────────────────────────────────────────────
 
+/** A markdown picture's corners — the same rounding the code blocks and tables around it use. */
+private val MarkdownImageRadius = 14.dp
+
 /** Width used when the incoming constraints are unbounded (intrinsic measurement). */
 private val INLINE_IMAGE_UNBOUNDED_WIDTH = 320.dp
 
@@ -574,7 +602,7 @@ private fun WorkspaceImageBoxPlaceholder(modifier: Modifier) {
     Box(
         modifier = modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(MarkdownImageRadius))
             .background(MaterialTheme.hapi.codeBackground),
     )
 }
@@ -594,7 +622,7 @@ private fun WorkspaceImageLinkFallback(spec: MarkdownInlineImageSpec, modifier: 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(MarkdownImageRadius))
             .background(colors.codeBackground)
             .then(if (clickable) Modifier.clickable { handler.onUrl(spec.url, decision) } else Modifier),
         contentAlignment = Alignment.Center,
@@ -642,7 +670,7 @@ private fun MarkdownImageBox(
                 is AsyncImagePainter.State.Error -> Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(MarkdownImageRadius))
                         .background(colors.codeBackground)
                         .clickable { attempt += 1 },
                     contentAlignment = Alignment.Center,
@@ -657,7 +685,7 @@ private fun MarkdownImageBox(
                 is AsyncImagePainter.State.Success -> SubcomposeAsyncImageContent(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(MarkdownImageRadius))
                         // Only a picture that loaded is a preview trigger (the
                         // web disables its button until `onLoad` too).
                         .then(
@@ -668,7 +696,7 @@ private fun MarkdownImageBox(
                 else -> Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(MarkdownImageRadius))
                         .background(colors.codeBackground),
                 )
             }

@@ -2,6 +2,7 @@ package app.hapi.companion.di
 
 import android.content.Context
 import androidx.datastore.preferences.preferencesDataStore
+import app.hapi.companion.BuildConfig
 import app.hapi.companion.fcm.AppBadgeNotifier
 import app.hapi.companion.fcm.RegisterDeviceWorker
 import app.hapi.companion.feature.directorybrowser.DataStoreDirectoryBrowserPrefs
@@ -42,6 +43,8 @@ import app.hapi.companion.feature.settings.LanguagePrefs
 import app.hapi.companion.feature.settings.PushNotificationPrefs
 import app.hapi.companion.feature.settings.SessionHeaderMetadata
 import app.hapi.companion.feature.settings.SettingsBackupGateway
+import app.hapi.companion.feature.settings.SystemUpdateInstaller
+import app.hapi.companion.feature.settings.UpdateInstaller
 import app.hapi.companion.feature.settings.ThemePrefs
 import app.hapi.companion.feature.sessions.SessionListOrderPrefs
 import app.hapi.companion.feature.sessions.SessionBadgeCounter
@@ -54,6 +57,8 @@ import app.hapi.companion.feature.share.ShareInbox
 import app.hapi.companion.feature.share.SharedInput
 import java.io.File
 import app.hapi.data.push.EncryptedPrefsPushIdentityStore
+import app.hapi.data.update.UpdateChecker
+import app.hapi.data.update.UpdateDownloader
 import app.hapi.data.store.MachineLabelStore
 import app.hapi.data.push.PushIdentityManager
 import app.hapi.data.push.PushMessageDecoder
@@ -481,6 +486,45 @@ class AppGraph(context: Context) {
                 api.passkeyLoginVerify(response)
         }
     }
+
+    // ------------------------------------------------------ click-to-update --
+
+    /**
+     * Bare client for the public release feed (GitHub REST + asset download):
+     * no hub, no credentials, IPv4-first DNS like the pairing client (the same
+     * dual-stack stall applies to `api.github.com`). The read timeout is the
+     * download's, so it is generous; the connect timeout is the check's.
+     */
+    private val updateHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dns(app.hapi.data.net.Ipv4PreferredDns.INSTANCE)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    /** The release feed's own name for this client — GitHub wants a UA, and a bare one is anonymous. */
+    private val updateUserAgent: String =
+        "hapi-android/${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+
+    /**
+     * "Is a later build published?" — compared on the asset name's trailing
+     * version code against this build's, which is exactly what the installer
+     * would enforce (About → App updates).
+     */
+    val updateChecker: UpdateChecker = UpdateChecker(
+        client = updateHttpClient,
+        currentVersionCode = BuildConfig.VERSION_CODE,
+        userAgent = updateUserAgent,
+    )
+
+    /** Streams a release APK into `cache/updates/` and refuses it unless the published checksum matches. */
+    val updateDownloader: UpdateDownloader = UpdateDownloader(
+        client = updateHttpClient,
+        downloadsDir = File(appContext.cacheDir, "updates"),
+        userAgent = updateUserAgent,
+    )
+
+    /** The system side of the last step: `content://` grant out, package installer in. */
+    val updateInstaller: UpdateInstaller = SystemUpdateInstaller(appContext)
 
     // ------------------------------------------------------------ push (B-M4a) --
 

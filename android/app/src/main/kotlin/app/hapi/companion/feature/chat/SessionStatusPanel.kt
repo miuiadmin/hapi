@@ -1,8 +1,15 @@
 package app.hapi.companion.feature.chat
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -31,8 +38,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
@@ -94,15 +105,26 @@ internal fun SessionStatusPanel(
     status: SessionStatusData,
     modifier: Modifier = Modifier,
 ) {
+    // A fold of its own, kept across the status updates that arrive while it is
+    // open (and across a rotation): every update is a new `status`, and a fold
+    // that reset with it would slam shut under the reader's finger.
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val nowMs = rememberNowMillis(status.hasLiveElapsed)
+    val fold = animateFloatAsState(
+        targetValue = if (expanded) 1f else 0f,
+        animationSpec = tween(durationMillis = StatusFoldMillis),
+        label = "session-status-fold",
+    )
 
     val tokens = MaterialTheme.hapiTokens
     // The border takes a pixel of the box, as a CSS border does.
     val shape = RoundedCornerShape(6.dp)
+    val foldState = stringResource(
+        if (expanded) R.string.chat_reasoning_state_expanded else R.string.chat_reasoning_state_collapsed,
+    )
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .testTag("session-status-panel")
             .padding(start = 12.dp, end = 12.dp, top = 12.dp)
             .clip(shape)
             .background(tokens.subtleBg)
@@ -113,7 +135,13 @@ internal fun SessionStatusPanel(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded }
+                .toggleable(
+                    value = expanded,
+                    role = Role.Button,
+                    onValueChange = { expanded = it },
+                )
+                .semantics { stateDescription = foldState }
+                .testTag("session-status-toggle")
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -122,7 +150,8 @@ internal fun SessionStatusPanel(
                 style = HapiTypography.wholeLines(MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold)),
                 color = tokens.fg,
             )
-            // web: `ml-auto text-[10px] text-[hint]`, turned over once open.
+            // web: `ml-auto text-[10px] text-[hint]`, turned over once open. The
+            // turn is animated with the fold, so the two read as one motion.
             Text(
                 text = "▼",
                 style = MarkerStyle,
@@ -130,19 +159,45 @@ internal fun SessionStatusPanel(
                 modifier = Modifier
                     .weight(1f)
                     .wrapContentWidth(Alignment.End)
-                    .rotate(if (expanded) 180f else 0f),
+                    .rotate(fold.value * 180f),
             )
         }
-        if (expanded) {
-            HorizontalDivider(color = tokens.border)
-            StatusSections(status = status, nowMs = nowMs)
+        // The body is animated open, not swapped in: an `if` here made the box
+        // jump by its whole height in one frame — the thread below it, and the
+        // reader's place in it, with it — and re-composed every row of the body
+        // from nothing on each toggle. `AnimatedVisibility` keeps the body
+        // composed on the way in and out, so the sections keep their state and
+        // the height grows with the gesture.
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = StatusFoldMillis),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(animationSpec = tween(durationMillis = StatusFoldMillis / 2)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = StatusFoldMillis),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(animationSpec = tween(durationMillis = StatusFoldMillis / 2)),
+        ) {
+            Column(Modifier.testTag("session-status-body")) {
+                HorizontalDivider(color = tokens.border)
+                StatusSections(status = status)
+            }
         }
     }
 }
 
+/** How long the fold takes to open or close: one gesture, no more. */
+internal const val StatusFoldMillis = 180
+
 /**
  * One-second clock shared by every elapsed label; stands still (and costs
  * nothing) while no row is live.
+ *
+ * Read from inside the open body only: while the fold is closed there is
+ * nothing on screen reading a clock, and a panel that recomposed itself once a
+ * second behind a closed fold would be the reason a scrolled conversation is
+ * never quite still.
  */
 @Composable
 private fun rememberNowMillis(hasLiveElapsed: Boolean): Long {
@@ -161,15 +216,18 @@ private fun rememberNowMillis(hasLiveElapsed: Boolean): Long {
 private enum class StatusSectionKind { GOAL, TASKS, SUBAGENTS, TERMINALS }
 
 @Composable
-private fun StatusSections(status: SessionStatusData, nowMs: Long) {
-    val sections = listOfNotNull(
-        StatusSectionKind.GOAL.takeIf { status.goal != null },
-        StatusSectionKind.TASKS.takeIf { status.tasks.isNotEmpty() },
-        StatusSectionKind.SUBAGENTS.takeIf { status.subagents.isNotEmpty() },
-        StatusSectionKind.TERMINALS.takeIf {
-            status.terminals.isNotEmpty() || status.undiscoveredTerminalCount > 0
-        },
-    )
+private fun StatusSections(status: SessionStatusData) {
+    val nowMs = rememberNowMillis(status.hasLiveElapsed)
+    val sections = remember(status) {
+        listOfNotNull(
+            StatusSectionKind.GOAL.takeIf { status.goal != null },
+            StatusSectionKind.TASKS.takeIf { status.tasks.isNotEmpty() },
+            StatusSectionKind.SUBAGENTS.takeIf { status.subagents.isNotEmpty() },
+            StatusSectionKind.TERMINALS.takeIf {
+                status.terminals.isNotEmpty() || status.undiscoveredTerminalCount > 0
+            },
+        )
+    }
     val halfWindow = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.height.toDp() } * 0.5f
 
     BoxWithConstraints(

@@ -312,6 +312,32 @@
     <string name="settings_hub_health">Status: %1$s · protocol v%2$d</string>
     <string name="settings_hub_unreachable">Hub unreachable — tap to retry.</string>
 
+    <!-- Update check (About page): the fork's public release feed -->
+    <string name="settings_about_update_title">App updates</string>
+    <string name="settings_about_update_current">Installed</string>
+    <string name="settings_about_update_check">Check for update</string>
+    <string name="settings_about_update_check_again">Check again</string>
+    <string name="settings_about_update_checking">Checking the release feed…</string>
+    <string name="settings_about_update_latest">You are on the latest version.</string>
+    <string name="settings_about_update_available">Version %1$s is available</string>
+    <string name="settings_about_update_download">Download</string>
+    <string name="settings_about_update_downloading">Downloading… %1$d%%</string>
+    <string name="settings_about_update_downloading_size">Downloading… %1$s</string>
+    <string name="settings_about_update_ready">Version %1$s is downloaded. Install it to finish.</string>
+    <string name="settings_about_update_install">Install</string>
+    <string name="settings_about_update_retry">Retry</string>
+    <string name="settings_about_update_unknown_sources">Android has not allowed this app to install packages. Turn on “Allow from this source” in the settings this opens, then tap Install again.</string>
+    <string name="settings_about_update_no_installer">No app on this device can install the downloaded package.</string>
+    <string name="settings_about_update_error_offline">No network — check the connection and retry.</string>
+    <string name="settings_about_update_error_rate_limited">GitHub is limiting requests from this device. Try again later.</string>
+    <string name="settings_about_update_error_no_release">The release feed publishes no release yet.</string>
+    <string name="settings_about_update_error_no_asset">This release publishes no installable APK.</string>
+    <string name="settings_about_update_error_malformed">The release feed could not be read.</string>
+    <string name="settings_about_update_error_http">The release feed answered HTTP %1$d.</string>
+    <string name="settings_about_update_error_checksum_mismatch">The downloaded file does not match its published checksum.</string>
+    <string name="settings_about_update_error_checksum_missing">This release publishes no checksum for the file.</string>
+    <string name="settings_about_update_error_storage">The download could not be saved on this device.</string>
+
     <!-- Usage dashboard -->
     <string name="settings_usage">Usage</string>
     <string name="settings_shortcuts_title">Keyboard shortcuts</string>

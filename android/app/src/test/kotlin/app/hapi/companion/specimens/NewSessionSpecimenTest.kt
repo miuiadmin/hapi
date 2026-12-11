@@ -306,7 +306,7 @@ class NewSessionSpecimenTest {
         assertEquals(5, compose.onAllNodesWithTag("new-session-radio", useUnmergedTree = true).fetchSemanticsNodes().size)
     }
 
-    /** A select opens its rows under itself, the chosen one marked; a row's touch picks it. Browse, Cancel and Create each do their one thing. */
+    /** A select opens its rows in a centred dialog (P7c), the chosen one marked; a row's touch picks it. Browse, Cancel and Create each do their one thing. */
     @Test
     fun theControlsAnswer() {
         val calls = Calls()
@@ -318,7 +318,7 @@ class NewSessionSpecimenTest {
         )
         select(0).performClick()
         compose.waitForIdle()
-        compose.onNodeWithTag("hapi-view-menu", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithTag("new-session-select-menu", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("Studio Mac (darwin) · CLI 0.36.7").performClick()
         compose.waitForIdle()
         assertEquals("studio", calls.machine)

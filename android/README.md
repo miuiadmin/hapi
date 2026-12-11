@@ -50,10 +50,20 @@ pairing and what each platform leaves to the web.
   microphone with an empty draft, Stop while a take records, a spinner while
   it starts or transcribes (Send waits, web `transcribingRef`). While a take
   records and no chip, schedule or scratchlist mode stands in the way
-  (`dictationDirectSendEligible`), a round Send sits beside it: that one ends
+  (`dictationDirectSendEligible`), a small Send sits beside it: that one ends
   the take and sends draft + transcript as one message through
   `sendVoiceMessage` (web `stopAndSend`, `DictationEvent.SendTranscript`); a
   take that fails hands the draft back into a composer that stayed empty.
+  Both are **capsules** (P7c), not the web's fills and discs: the primary is
+  64×48dp — the web stretches it over the card's whole height
+  (`h-full min-h-14 w-16 rounded-none rounded-r-[20px]`), so a six-line draft
+  or the expanded editor turned the send key into a 64×300 slab — and the
+  second Send is 56×48dp, where the web's is a 32dp disc under the platform's
+  48dp tap target. Both round on the composer card's own 20dp
+  (`ComposerCornerRadius`), so the pair reads as one control cluster in the
+  surface they sit in; a disc said "status", which is what the Stop beside it
+  already is. They share the card's bottom edge, 8dp in, level with the
+  toolbar row.
 - **Background actions:** FCM permission Allow/Deny and inline Reply enqueue
   WorkManager jobs. Workers resolve paired hubs using stored credentials,
   without requiring a foreground `HubGraph`. Firebase-free builds skip push.
@@ -1588,19 +1598,51 @@ The new-session page is the web's form (batch 42; `router.tsx`'s
 ## Connection status and home filters
 
 The web client's menus and dialogs live in `ui/components/HapiMenus.kt`,
-`HapiDialogs.kt`, `HapiButtons.kt` and `HapiTextField.kt`. A menu is one of the
-web's two kinds — an **action menu** (8dp corners, a "More actions" heading,
-40dp rows with an 18dp glyph: a session's long-press, a group's ⋮, the
-session header's ⋮, files) or a **view menu** (12dp corners, 36dp rows with a
-16dp check slot: sort & filter, machines) — opened under what it belongs to
-by `HapiDropdownMenu` / `HapiActionMenu` / `HapiActionMenuAt`, as wide as its
-widest row and never wider than the screen less 16dp; a chosen row is in the
-link color, a destructive one red. A dialog is the web's
-`components/ui/dialog.tsx`: the screen's width less 24dp, a centered title, a
-round close button, and buttons at the end of a row (`HapiButton`: filled,
-secondary, outline, destructive). `PopupSpecimenTest`, `HapiMenuPositionTest`,
-`SessionViewMenuSpecimenTest`, `HapiDatePickerTest` and
-`HapiDateRangePickerSpecimenTest` measure them against the web's screenshots.
+`HapiDialogs.kt`, `HapiButtons.kt` and `HapiTextField.kt`. A dialog is the
+web's `components/ui/dialog.tsx` (`HapiAlertDialog`): the screen's width less
+24dp (14dp at either side under the 512dp cap), a centered title, a round
+close button, and buttons at the end of a row (`HapiButton`: filled,
+secondary, outline, destructive).
+
+**P7c: one floating idiom — the centred dialog.** Every surface that is a
+*choice* is a centred dialog now, and its rows are the menu's own
+(`HapiMenuItem` / `HapiMenuHeading` / `HapiMenuSeparator` /
+`HapiMenuDetailItem`), so the wording, the check marks and the colours did not
+move — only the frame:
+
+- the **sort & filter** view menu and the **hub switch** (home header), the
+  share picker's hub switch, the pairing language list, the search-scope
+  toggle, the new-session form's selects and the codex workdir filter, the
+  files sort menu and the generic `HapiBareSelect` — all `HapiChoiceDialog`,
+  a `HapiAlertDialog` with no title and no ✕ whose body is the rows;
+- the four **bottom sheets** — the composer's attachment picker, the
+  conversation outline, the session config and the scratchlist editor — are
+  centred dialogs too, and `HapiBottomSheet` is gone. A sheet that covers the
+  bottom half of the phone puts its first row under the thumb and its last
+  under the navigation bar, and its 16dp top radius and status-bar-stop scrim
+  were the only surfaces in the app with that shape.
+
+Three exceptions stay, and each is a shape a centred dialog cannot be:
+
+- **Fullscreen surfaces** — the zoomable image viewer, the expanded composer,
+  the bot-ledger window, the HTML file preview, and the right-anchored
+  `ThreadSidePanel` (the pending/scheduled panel, which is full-height and
+  opens *over* the conversation you are reading);
+- **Action sheets** (操作表) — a **action menu** (8dp corners, a "More
+  actions" heading, 40dp rows with an 18dp glyph) opened at the finger that
+  long-pressed: a session row, a group header, a file row, the session
+  header's ⋮, the composer's send-vs-steer long press — plus the
+  `FueCallout` explainers and the composer's status-bar popovers, which point
+  at the thing they explain. These stay anchored popups
+  (`HapiActionMenu` / `HapiActionMenuAt`), because the anchor *is* the
+  subject;
+- **Inline autocompletes** — the directory suggestion panel under the
+  new-session path field, and the `@`/`/`/`$` composer suggestions, which are
+  part of the field you are typing in.
+
+`PopupSpecimenTest`, `HapiMenuPositionTest`, `SessionViewMenuSpecimenTest`,
+`HapiDatePickerTest` and `HapiDateRangePickerSpecimenTest` measure them against
+the web's screenshots; the dialog conversions pin their own geometry there.
 
 The chat subtitle reserves its height. **Reconnecting · Tap to retry** appears
 after four continuous foreground seconds of outage; retry/backoff transitions
@@ -1665,17 +1707,24 @@ Each row is 40dp tall: the agent icon (24dp) carries the web's presence mark
 (one per state) — a solid green, breathing, while work runs (a turn, background
 tasks, or tool work the hub sees in the transcript tail), a green ring when
 connected and waiting, a power mark when stopped or archived — then the title
-(14/20; semibold when unread and at rest, half strength when the session is not
-connected), the marks after it (an amber, pinging dot for a model error not
-recovered from; the hand or speech-bubble icon for a permission or an answer
-the row waits for, with the word "pending" in the standard **Status mode**;
-in the detailed mode the marks alone, plus a clock for scheduled messages and
-a repeat sign for tasks the hub runs), and what trails: todos as
-`bulb 2/5` (nothing once all are done), `pending n` (standard mode), a spinner
-while work runs (blue when the row is unread, the hint color otherwise) or else
-an 8dp dot when unread, and the time in the web's words — `just now`, `6m ago`,
-`1d ago`, and the date `2026/11/16` past a week; unread at rest makes it
-semibold in the link color. With Active first on and no search, a stopped
+(14/20; semibold at full strength when unread and at rest, 72% of the
+foreground when the session is running and read, 28% when it is not connected
+— P7c pulled the two ends apart, so a sleeping row recedes a further notch and
+a running one comes up to nearly the ink of an unread title), the marks after
+it (an amber, pinging dot for a model error not recovered from; the hand or
+speech-bubble icon for a permission or an answer the row waits for, with the
+word "pending" in the standard **Status mode**; a clock for scheduled messages
+and a repeat sign for tasks the hub runs, in **both** status modes — P7c
+dropped that gate, because a schedule the operator set is state, not
+explanation, and the mark keeps the web's words and timing either way), and
+what trails: todos as `bulb 2/5` (nothing once all are done), `pending n`
+(standard mode), a spinner while work runs (blue when the row is unread, the
+hint color otherwise) or else an 8dp dot in the theme's success green when
+unread (P7c: it was the foreground colour, which read as decoration in the
+light theme and vanished into the dark canvas — green is the presence language
+the rest of the row already speaks), and the time in the web's words — `just
+now`, `6m ago`, `1d ago`, and the date `2026/11/16` past a week; unread at
+rest makes it semibold in the link color. With Active first on and no search, a stopped
 session shows when it stopped. A running [attached job](../docs/guide/session-jobs.md)
 has a line of its own under the title in the web's two spans: `· 40% · 12/30
 files · 3h 9m` (or `18 files left`), and, once no heartbeat has come for 15

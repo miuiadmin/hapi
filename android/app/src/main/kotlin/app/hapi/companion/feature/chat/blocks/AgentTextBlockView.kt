@@ -52,7 +52,9 @@ import app.hapi.companion.feature.chat.LocalChatInteractions
 import app.hapi.companion.feature.chat.LocalChatSettings
 import app.hapi.companion.ui.markdown.LocalMarkdownStreaming
 import app.hapi.companion.ui.markdown.Markdown
+import app.hapi.companion.ui.markdown.MarkdownMetrics
 import app.hapi.companion.ui.markdown.MarkdownStreaming
+import app.hapi.companion.ui.markdown.headingMetrics
 import app.hapi.protocol.markdown.MarkdownTransforms
 import app.hapi.protocol.markdown.MathBlockNode
 import org.commonmark.ext.gfm.tables.TableBlock
@@ -80,6 +82,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
@@ -95,8 +98,15 @@ import app.hapi.companion.feature.chat.searchMatchRanges
  * `reasoning.tsx` `status.type === 'running'`). The transcript names the
  * assistant's trailing reasoning part here while its turn is on; nothing is
  * listed once the turn ends.
+ *
+ * A *dynamic* local, not a static one, and deliberately: a static local has no
+ * readers, so every change of its value invalidates the whole subtree under the
+ * provider — and this value moves with every streamed block of a running turn,
+ * which would recompose every row of the thread (the reader's long, scrolled
+ * conversation included) on each update. Dynamically, only the blocks that ask
+ * are recomposed, and only when the set they ask about actually differs.
  */
-internal val LocalStreamingBlocks = staticCompositionLocalOf<Set<String>> { emptySet() }
+internal val LocalStreamingBlocks = compositionLocalOf<Set<String>> { emptySet() }
 
 /**
  * The word a search jump carried and where it first hits the located message
@@ -278,21 +288,22 @@ fun AgentTextBlockView(block: AgentTextBlock, modifier: Modifier = Modifier) {
 internal fun streamingSeamGap(previous: String, next: String): Dp {
     val above = lastBlockOf(previous) ?: return 0.dp
     val below = firstBlockOf(next) ?: return 0.dp
-    val unsplit = if (above is Paragraph &&
-        (below is BulletList || below is OrderedList || below is BlockQuote || below is TableBlock)
-    ) {
-        // `.aui-md :where(p + ul, p + ol, p + blockquote, p + .aui-md-table-wrapper)`.
-        ParagraphListGap
-    } else {
-        maxOf(blockMargin(above, first = false, last = false).second, blockMargin(below, first = false, last = false).first)
+    val unsplit = when {
+        // A title owns the block under it (MarkdownBlockChildren).
+        above is Heading -> blockMargin(above, first = false, last = false).second
+        // Text, then a block that starts a shape of its own.
+        above is Paragraph &&
+            (below is BulletList || below is OrderedList || below is BlockQuote || below is TableBlock) ->
+            MarkdownMetrics.TextToBlockGap
+        else -> maxOf(
+            blockMargin(above, first = false, last = false).second,
+            blockMargin(below, first = false, last = false).first,
+        )
     }
     // What the two separate `Markdown` calls contribute on their own.
     val split = blockMargin(above, first = false, last = true).second + blockMargin(below, first = true, last = false).first
     return (unsplit - split).coerceAtLeast(0.dp)
 }
-
-/** The web's `p + ul/ol/blockquote/table` margin: `ParagraphListGap`. */
-private val ParagraphListGap = 13.6.dp
 
 /**
  * A block's own CSS margins, top and bottom — `Markdown.blockMargins`' table.
@@ -300,13 +311,16 @@ private val ParagraphListGap = 13.6.dp
  * nothing else does.
  */
 private fun blockMargin(node: Node, first: Boolean, last: Boolean): Pair<Dp, Dp> = when (node) {
-    is Paragraph -> (if (first) 0.dp else 10.dp) to (if (last) 0.dp else 10.dp)
-    is Heading -> (if (first) 0.dp else when (node.level) { 1, 2 -> 16.dp; 3, 4 -> 12.dp; else -> 10.dp }) to 0.dp
-    is BulletList, is OrderedList -> 10.dp to 10.dp
-    is BlockQuote, is TableBlock -> 12.dp to 12.dp
-    is ThematicBreak -> 16.dp to 16.dp
-    is MathBlockNode -> 14.4.dp to 14.4.dp
-    // Code blocks and raw HTML have no margins of their own (`aui-md-pre-wrapper`).
+    is Paragraph -> (if (first) 0.dp else MarkdownMetrics.TextGap) to
+        (if (last) 0.dp else MarkdownMetrics.TextGap)
+    is Heading -> headingMetrics(node.level).let { metrics ->
+        (if (first) 0.dp else metrics.top) to (if (last) 0.dp else metrics.bottom)
+    }
+    is BulletList, is OrderedList -> MarkdownMetrics.TextGap to MarkdownMetrics.TextGap
+    is BlockQuote, is TableBlock -> MarkdownMetrics.BlockGap to MarkdownMetrics.BlockGap
+    is ThematicBreak -> MarkdownMetrics.RuleGap to MarkdownMetrics.RuleGap
+    is MathBlockNode -> MarkdownMetrics.MathGap to MarkdownMetrics.MathGap
+    // Code blocks and raw HTML carry their own box, with no margin of their own.
     else -> 0.dp to 0.dp
 }
 

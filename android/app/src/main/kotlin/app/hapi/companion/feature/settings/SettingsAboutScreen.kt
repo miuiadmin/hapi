@@ -63,6 +63,20 @@ internal fun SettingsAboutScreen(gateway: SettingsBackupGateway, onBack: () -> U
     LaunchedEffect(about) { about.load() }
     val hubBuild by about.hubBuild.collectAsState()
 
+    // The updater talks to the fork's public release feed, not to the hub: no
+    // pairing needed, and asking is the user's own tap (About → App updates).
+    val updates = remember(hubUrl) {
+        UpdateCheckViewModel(
+            currentVersionCode = BuildConfig.VERSION_CODE,
+            currentVersionName = BuildConfig.VERSION_NAME,
+            scope = scope,
+            check = { graph.updateChecker.check() },
+            download = { update, onProgress -> graph.updateDownloader.download(update, onProgress) },
+            install = { apk -> graph.updateInstaller.install(apk) },
+        )
+    }
+    val updateState by updates.state.collectAsState()
+
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         busy = true
@@ -109,6 +123,15 @@ internal fun SettingsAboutScreen(gateway: SettingsBackupGateway, onBack: () -> U
         busy = busy,
         error = error,
         hubBuild = hubBuild,
+        update = UpdatePanel(
+            state = updateState,
+            currentVersion = updates.currentVersion,
+            onCheck = updates::checkForUpdate,
+            onDownload = updates::downloadUpdate,
+            onInstall = updates::installUpdate,
+            onRetry = updates::retry,
+            onOpenInstallSettings = { graph.updateInstaller.openUnknownSourcesSettings() },
+        ),
         onExportBackup = {
             error = null
             try {
@@ -137,6 +160,8 @@ internal fun SettingsAboutContent(
     error: Int? = null,
     /** What `/health` said the hub is; [AboutHubBuild.Unknown] draws the stand-in rather than the app's own version. */
     hubBuild: AboutHubBuild = AboutHubBuild.Unknown,
+    /** The "check for update" card; null leaves it out (a preview or a test that is only about transfers). */
+    update: UpdatePanel? = null,
 ) {
     SettingsPage(
         title = stringResource(R.string.settings_section_about),
@@ -160,6 +185,9 @@ internal fun SettingsAboutContent(
             SettingsDivider()
             PrivacyPolicyLink()
         }
+        // The app's own upgrade path: the fork publishes APKs to a public release
+        // feed, and this build compares their version code with its own.
+        if (update != null) SettingsUpdateSection(update)
         SettingsSection(title = null) {
             SettingsRow(
                 label = stringResource(R.string.settings_about_backup_title),

@@ -96,9 +96,13 @@ class ComposerSpecimenTest {
         assertEquals(32.dp, scratch.bottom - scratch.top, "scratchlist height")
         assertEquals(scratch.top, box("composer-attach").top, "circles share a top edge")
         assertEquals(scratch.top, box("composer-abort").top, "circles share a top edge")
-        // The send block is 64 wide at the card's right edge (412 - 16 - 64);
-        // the row ends 8 inside it, the dictation button 32 before that.
-        assertEquals(292.dp, box("composer-dictate").left)
+        // The send is a 64×48 capsule 8dp in from the card's right edge (P7c:
+        // it was a 64-wide block filling the card's height); the row ends 8
+        // inside that, the dictation button 32 before it.
+        assertEquals(284.dp, box("composer-dictate").left)
+        val primary = box("composer-primary")
+        assertEquals(64.dp, primary.right - primary.left, "the send capsule is 64 wide")
+        assertEquals(48.dp, primary.bottom - primary.top, "and 48 tall — a tall draft no longer stretches it")
         // At rest the abort button is there and dimmed, as on the web.
         compose.onNodeWithContentDescription("Abort").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Attach file").assertIsEnabled()
