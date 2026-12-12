@@ -26,6 +26,7 @@ class UsageQuotaStoreTest {
         val quotaReads = mutableListOf<Boolean>()
         val store = UsageQuotaStore(
             scope = this,
+            nowMs = { testScheduler.currentTime },
             loadQuotas = {
                 quotaReads += it
                 UsageQuotasResponse(emptyList())
@@ -72,6 +73,7 @@ class UsageQuotaStoreTest {
         var writes = 0
         val store = UsageQuotaStore(
             scope = this,
+            nowMs = { testScheduler.currentTime },
             loadQuotas = { UsageQuotasResponse(emptyList()) },
             loadHubSettings = {
                 when (reads++) {
@@ -114,6 +116,7 @@ class UsageQuotaStoreTest {
         var puts = 0
         val store = UsageQuotaStore(
             scope = this,
+            nowMs = { testScheduler.currentTime },
             loadQuotas = { UsageQuotasResponse(emptyList()) },
             loadHubSettings = { settings(true) },
             updateHubSettings = {

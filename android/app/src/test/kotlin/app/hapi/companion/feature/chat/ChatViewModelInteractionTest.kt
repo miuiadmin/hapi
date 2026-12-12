@@ -19,6 +19,7 @@ import app.hapi.companion.feature.chat.attachments.PrepareResult
 import app.hapi.companion.feature.share.PendingShare
 import app.hapi.companion.feature.share.SharedFile
 import app.hapi.companion.feature.share.SharedFileStatus
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.feature.sessions.DialogRefusal
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
@@ -782,7 +783,7 @@ private class InteractionHarness(
         baseUrl = "http://hub.test",
         transport = sseTransport,
         tokenProvider = { "jwt" },
-        scope = scope,
+        scope = scope, nowMs = JvmClock.monotonicMs,
     )
     /** Watched stopped sends: the hub is asked after a second, and again after two and five. */
     val stopped = stoppedSends ?: if (withStoppedSends) AbortedSends(

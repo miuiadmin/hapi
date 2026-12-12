@@ -9,6 +9,7 @@ import app.hapi.protocol.wire.SessionRestartOutcomes
 import app.hapi.protocol.wire.SessionRestartResponse
 import app.hapi.protocol.wire.SessionRestartRun
 import app.hapi.protocol.wire.SessionRestartRunStates
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.feature.settings.SingleRestartStage
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -62,7 +63,7 @@ class ChatViewModelP6qTest {
                 baseUrl = "http://hub.test",
                 transport = ScriptedTransport(listOf("ok")),
                 tokenProvider = { "credential" },
-                scope = scope,
+                scope = scope, nowMs = JvmClock.monotonicMs,
             )
             viewModel = ChatViewModel(
                 sessionId = SESSION_ID,
@@ -213,7 +214,7 @@ class ChatViewModelP6qTest {
                 baseUrl = "http://hub.test",
                 transport = ScriptedTransport(listOf("ok")),
                 tokenProvider = { "credential" },
-                scope = harness.scope,
+                scope = harness.scope, nowMs = JvmClock.monotonicMs,
             ),
             syncTargets = StoreSyncTargets(harness.backing, FakeMachineStore(), harness.scope, harness.messageWindows),
             scope = harness.scope,

@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat
 
+import app.hapi.companion.testing.JvmClock
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MessageWindowStores
@@ -52,7 +53,7 @@ class ChatViewModelInactiveCheckingTest {
             baseUrl = "http://hub.test",
             transport = ScriptedTransport(listOf("ok")),
             tokenProvider = { "credential" },
-            scope = scope,
+            scope = scope, nowMs = JvmClock.monotonicMs,
         )
         val viewModel = ChatViewModel(
             sessionId = SID,

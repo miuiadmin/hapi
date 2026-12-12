@@ -117,7 +117,29 @@ class HubGraph(
     telemetryDevice: TelemetryDeviceWire = TelemetryDeviceWire(id = "test-device", kind = "berry", origin = "direct"),
     /** Client build label for telemetry batches; defaults to a placeholder (tests). */
     telemetryAppVersion: String = "unknown",
-    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    /**
+     * **The one monotonic reading this graph measures elapsed time on.** Everything
+     * under this hub derives from it: [hubClock]'s samples (web `ApiClient.hubClock`),
+     * [sseEngine]'s idle deadlines, [usageQuotaStore]'s two stale windows and the
+     * background-eviction threshold below. One source, so a sample stamped with one
+     * reading and aged with another cannot happen (see `MonotonicClock` property 2).
+     *
+     * It is a boot uptime in milliseconds that counts through deep sleep
+     * ([app.hapi.data.clock.MonotonicClock] — `SystemClock.elapsedRealtime()`, not
+     * `System.nanoTime()`, which stops while the CPU sleeps and would make a night in
+     * Doze look like a few minutes of background time).
+     *
+     * **Required, with no default.** It used to default to
+     * `System.nanoTime() / 1_000_000`: a *second* monotonic domain at the assembly
+     * point, so [hubClock] (whose own default read `elapsedRealtime`) aged samples in
+     * one domain while this class measured background time in the other. And the
+     * mockable `android.jar` answers `0` for an inherited Android reading in a JVM test
+     * (which is what `unitTests.isReturnDefaultValues` used to allow — it is gone from
+     * both modules now): monotonic and standing still, so a forgotten wiring site would
+     * be green in tests and frozen on device. `AppGraph` names
+     * `MonotonicClock::nowMs`; `ClockWiringTest` fails if the wiring drifts.
+     */
+    private val nowMs: () -> Long,
 ) : Closeable {
 
     /** Child of nothing on purpose: cancelled explicitly in [close]. */
@@ -143,7 +165,10 @@ class HubGraph(
      * buckets and its stale-job judgement all read [HubClock.now] rather than the phone's wall
      * clock, which a time zone or an NTP step can put hours away from the hub's.
      */
-    val hubClock: HubClock = HubClock()
+    val hubClock: HubClock = HubClock(
+        wallMs = System::currentTimeMillis,
+        monotonicMs = nowMs,
+    )
 
     val session: HubSession = HubSession(
         hubUrl = normalizedPrimaryUrl,
@@ -182,6 +207,9 @@ class HubGraph(
         transport = sseTransport,
         tokenProvider = SessionTokenProvider(session, credentialStore),
         scope = scope,
+        // The same reading as [hubClock]: a connection's idle age and a hub sample's
+        // age are measured on one timeline, so "stale" means the same thing in both.
+        nowMs = nowMs,
         onConnectionClosed = { _, subscriptionId -> visibilityReporter.onClose(subscriptionId) },
         onUnsubscribed = visibilityReporter::onUnsubscribe,
         onTransportSuccess = { endpoint ->
@@ -245,7 +273,7 @@ class HubGraph(
     val sessionStore: SessionStore = SessionStore(session.api, scope, snapshotDir)
 
     /** Usage quota cache + hub setting (agentQuotaAutoRefresh), per Web stale times. */
-    val usageQuotaStore: UsageQuotaStore = UsageQuotaStore(session.api, scope)
+    val usageQuotaStore: UsageQuotaStore = UsageQuotaStore(session.api, scope, nowMs)
 
     /**
      * Per-session scratchlist cache (B-M4d), refetched when a session patch

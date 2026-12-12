@@ -163,13 +163,20 @@ android {
     testOptions {
         // Robolectric specimens resolve fonts, drawables and strings.
         unitTests.isIncludeAndroidResources = true
-        // `MonotonicClock` (and every clock default that reads it) asks Android for
-        // the boot uptime, `SystemClock.elapsedRealtime()`. The mockable
-        // `android.jar` throws on framework calls it does not stub, so without this
-        // every JVM test that keeps the production clock default dies inside a
-        // coroutine with a `RuntimeException` out of `SystemClock`. The tests that
-        // measure elapsed time pass their own reading; the rest see a standing zero.
-        unitTests.isReturnDefaultValues = true
+        // No `unitTests.isReturnDefaultValues`: it used to be on, to keep a JVM test
+        // that reached `SystemClock.elapsedRealtime()` through the *production clock
+        // default* from dying with "not mocked" — and what it did instead was answer
+        // `0`, i.e. a monotonic clock standing still, so `HubGraph`'s forgotten
+        // `HubClock()` and every "idle for 45 s" rule were green without measuring
+        // anything.
+        //
+        // Both halves of that trap are gone: the clocks are required parameters now
+        // (HubClock, SseEngine, UsageQuotaStore, HubGraph), and a JVM test that is not
+        // about time passes `JvmClock.monotonicMs` (a real `System.nanoTime()` reading,
+        // `src/test/.../testing/JvmClock.kt`) instead of the Android-backed
+        // `MonotonicClock`. Robolectric specimens implement `SystemClock` themselves, so
+        // they never needed the switch either. A framework call a test should not be
+        // making must now fail loudly rather than read zero.
         unitTests.all { test ->
             // Gradle gives a test JVM 512 MB unless told otherwise. The suite
             // now draws real bitmaps for the share-card tests, and the last

@@ -47,7 +47,19 @@ data class ConnectionFailure(
 /** Transport state is separate from the ordered, cursor-bearing message stream. */
 data class ConnectionState(
     val phase: Phase = Phase.Idle,
-    val outageStartedAtMs: Long? = null,
+    /**
+     * When the current outage started, on **the engine's own clock** — `SystemClock.elapsedRealtime()`
+     * (boot uptime, which counts through deep sleep), the one [SseEngine] is built with.
+     *
+     * The name says which clock on purpose (2026-12-12 audit, C). This is a *duration origin*, not an
+     * instant a page can compare with its own `now`: [SseEngine]'s `reconnectNotice` /
+     * [reconnectOutageNotice] subtract it from that same clock, and every other reader must first
+     * convert it to its own domain (e.g. by stamping the moment it learned the outage began).
+     * Subtracting it from a hub epoch or a wall clock is not a duration at all: the grace comes out
+     * decades old (so a fallback asks at once) or decades long (so a `delay` never returns) — the
+     * one bug this field's old name invited.
+     */
+    val outageStartedAtUptimeMs: Long? = null,
     /**
      * The failure behind the current/last outage, for banner labeling.
      * Cleared on the next successful handshake; retained (invisible) while
@@ -68,7 +80,7 @@ data class NetworkRoute(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 fun Flow<ConnectionState>.reconnectNotice(nowMs: () -> Long): Flow<Boolean> = transformLatest { state ->
-    val start = state.outageStartedAtMs
+    val start = state.outageStartedAtUptimeMs
     if (start == null || state.phase == ConnectionState.Phase.Suspended) {
         emit(false)
     } else {
@@ -102,7 +114,7 @@ data class OutageNotice(val failure: ConnectionFailure?)
 @OptIn(ExperimentalCoroutinesApi::class)
 fun Flow<ConnectionState>.reconnectOutageNotice(nowMs: () -> Long): Flow<OutageNotice?> =
     transformLatest { state ->
-        val start = state.outageStartedAtMs
+        val start = state.outageStartedAtUptimeMs
         if (start == null || state.phase == ConnectionState.Phase.Suspended) {
             emit(null)
         } else {

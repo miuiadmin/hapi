@@ -30,6 +30,7 @@ import app.hapi.companion.feature.chat.SESSION_ID
 import app.hapi.companion.feature.chat.ScriptedTransport
 import app.hapi.companion.feature.chat.detailSession
 import app.hapi.companion.feature.chat.summary
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.ui.components.HapiToastHostState
 import app.hapi.companion.ui.components.HapiToastTimer
 import app.hapi.companion.ui.components.LocalHapiToasts
@@ -324,7 +325,7 @@ class SessionBotHomeChatUiTest {
             ChatViewModel(
                 sessionId = SESSION_ID, api = api, sessionStore = store, machineStore = machines,
                 lastSeenStore = lastSeen, messageWindows = windows, scope = scope,
-                sseEngine = SseEngine("https://fixture.example.test", ScriptedTransport(listOf("ok")), { "fixture" }, scope),
+                sseEngine = SseEngine("https://fixture.example.test", ScriptedTransport(listOf("ok")), { "fixture" }, scope, nowMs = JvmClock.monotonicMs),
                 syncTargets = StoreSyncTargets(store, machines, scope, windows), botStore = bots, botApi = botApi,
             )
         } else null

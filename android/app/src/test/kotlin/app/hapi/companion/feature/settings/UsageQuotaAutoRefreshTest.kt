@@ -13,6 +13,7 @@ import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.data.store.UsageQuotaStore
 import app.hapi.protocol.wire.AgentQuotaAccount
@@ -153,7 +154,7 @@ class UsageQuotaAutoRefreshTest {
             scope = scope,
             loadQuotas = loadQuotas,
             loadHubSettings = loadHubSettings,
-            updateHubSettings = updateHubSettings,
+            updateHubSettings = updateHubSettings, nowMs = JvmClock.monotonicMs,
         )
         val viewModel = UsageViewModel(
             gateway = { _, _ -> SAMPLE_USAGE_SUMMARY },

@@ -71,6 +71,7 @@ import app.hapi.data.auth.EncryptedPrefsCredentialStore
 import app.hapi.data.auth.HubRegistry
 import app.hapi.data.auth.HubRegistryStorage
 import app.hapi.data.auth.HubUrls
+import app.hapi.data.clock.MonotonicClock
 import app.hapi.data.push.ApiPushDeviceGateway
 import app.hapi.data.push.DeviceRegistrar
 import app.hapi.data.push.PushActionRunner
@@ -661,6 +662,14 @@ class AppGraph(context: Context) {
                 sessionExportFormatStore = sessionExportFormatStore,
                 telemetryDevice = telemetryDeviceIdentity.device(),
                 telemetryAppVersion = telemetryVersion,
+                // The single production monotonic source, named here rather than
+                // inherited from a default: a boot uptime that counts through deep
+                // sleep (`MonotonicClock` — `SystemClock.elapsedRealtime()`). Every
+                // clock under this graph (hub samples, SSE idle deadlines, quota cache
+                // windows, background eviction) reads this one reading, and a test that
+                // forgets to wire its own gets a compile error instead of a silent zero
+                // (`ClockWiringTest`).
+                nowMs = MonotonicClock::nowMs,
             ).also { graph ->
                 // A hub activated while backgrounded must not burn retries.
                 if (!isForeground) graph.setLifecycleForeground(false)

@@ -748,6 +748,22 @@ class SessionListViewModel(
      */
     private val sseState: StateFlow<ConnectionState> =
         connectionState.stateIn(scope, SharingStarted.Eagerly, ConnectionState())
+    /**
+     * When the current outage began, **on this page's clock** ([nowMs]), or null while the stream is up.
+     *
+     * The engine hands out its own instant (`ConnectionState.outageStartedAtUptimeMs`, boot uptime on
+     * `elapsedRealtime`, which is the only clock a socket's staleness may be measured with because it
+     * counts through deep sleep). That number is a duration origin in the engine's domain and nothing
+     * else, so it is never compared with anything here (2026-12-12 audit, C): subtracting it from the
+     * hub epoch this page draws ages with produced a grace that was decades past — the fallback asked
+     * the hub inside the 30 s blink it exists to wait out, and the wake stamp
+     * ([foregroundResumedAt], also this page's clock) could not repair a comparison between two
+     * origins. The instant is therefore taken once, here, on the clock the grace is measured with: the
+     * first state that reports an outage stamps it, and a connected (or never-connected) stream clears
+     * it. A page created in the middle of an outage starts its grace then — later than the outage did,
+     * which can only delay a read nobody is owed yet.
+     */
+    private val outageStartedHereMs = MutableStateFlow<Long?>(null)
     private val connectionStatus = delayedConnectionStatus(sseState)
         .stateIn(scope, SharingStarted.Eagerly, null)
 
@@ -1154,6 +1170,9 @@ class SessionListViewModel(
         }
         // The list's REST fallback while the stream is down (P6s): one collector, gated on the screen, the
         // foreground and the length of the outage — so a list nobody is looking at never asks by itself.
+        // The outage's start is stamped on this page's clock first (2026-12-12 audit, C), so the grace and the
+        // reading it is measured against come from one clock.
+        scope.launch { sseState.collect { state -> stampOutageOnThisClock(state) } }
         scope.launch { fallbackPoll() }
         // The machine pick (web `hapi-session-list-machine-filter`): restored
         // before the first list is built, so a list the operator narrowed
@@ -1607,6 +1626,21 @@ class SessionListViewModel(
     }
 
     /**
+     * Takes the outage's start on this page's own clock, once per outage: see [outageStartedHereMs].
+     *
+     * The engine's `outageStartedAtUptimeMs` is only read for *whether* there is an outage — is it non-null —
+     * never for *when*: a number on another clock answers neither question about this one.
+     */
+    private fun stampOutageOnThisClock(state: ConnectionState) {
+        val outage = state.phase != ConnectionState.Phase.Connected && state.outageStartedAtUptimeMs != null
+        if (!outage) {
+            outageStartedHereMs.value = null
+            return
+        }
+        if (outageStartedHereMs.value == null) outageStartedHereMs.value = nowMs()
+    }
+
+    /**
      * The list's own polling while the SSE pipe is down — the one thing this
      * page asks for when no stream carries the answer ([SessionListFallbackPoll]).
      *
@@ -1616,22 +1650,30 @@ class SessionListViewModel(
      * one with a session connected or thinking. Nothing here touches the
      * indicator — a fallback read is not a pull-to-refresh, and a spinner that
      * appeared by itself every ten seconds would read as the list being broken.
+     *
+     * The outage's start is read from [outageStartedHereMs], **this page's** stamp, and never from the
+     * engine's `outageStartedAtUptimeMs` (2026-12-12 audit, C): the engine's instant is measured on its
+     * own monotonic clock (boot uptime, which is what a socket's staleness must be measured with), while
+     * every clock in this method — the grace, the wake stamp, [nowMs] — is the page's (the hub's epoch
+     * once it has a sample). The two subtracted give no duration at all: read as-is, the grace was
+     * decades past, so the fallback asked the hub inside the 30 s blink it exists to wait out.
      */
     private suspend fun fallbackPoll() {
         data class Inputs(
             val active: Boolean,
             val foreground: Boolean,
-            val connection: ConnectionState,
+            val connected: Boolean,
+            /** When this page learned the outage began, on this page's clock; null while the stream is up. */
+            val outageStartedAt: Long?,
             val resumedAt: Long,
         )
-        combine(screenActive, appForeground, sseState, foregroundResumedAt) { active, foreground, connection, resumedAt ->
-            Inputs(active, foreground, connection, resumedAt)
+        combine(screenActive, appForeground, sseState, outageStartedHereMs, foregroundResumedAt) { active, foreground, connection, outageHere, resumedAt ->
+            Inputs(active, foreground, connection.phase == ConnectionState.Phase.Connected, outageHere, resumedAt)
         }
             .distinctUntilChanged()
             .collectLatest { inputs ->
-                val connected = inputs.connection.phase == ConnectionState.Phase.Connected
-                val outageStartedAt = inputs.connection.outageStartedAtMs
-                if (outageStartedAt == null || !inputs.active || !inputs.foreground || connected) return@collectLatest
+                val outageStartedAt = inputs.outageStartedAt
+                if (outageStartedAt == null || !inputs.active || !inputs.foreground || inputs.connected) return@collectLatest
                 // The grace counts from the wake as well: a page that comes back to a stream that has been down for
                 // hours does not owe the hub a second read a moment after its own catch-up one.
                 val startedAt = maxOf(outageStartedAt, inputs.resumedAt)
@@ -1641,7 +1683,7 @@ class SessionListViewModel(
                 while (SessionListFallbackPoll.shouldPoll(
                         screenActive = inputs.active,
                         foreground = inputs.foreground,
-                        connected = connected,
+                        connected = inputs.connected,
                         outageStartedAtMs = startedAt,
                         nowMs = nowMs(),
                     )

@@ -43,6 +43,7 @@ import app.hapi.companion.feature.sessions.ApiSessionExportFetcher
 import app.hapi.companion.feature.sessions.SessionExportFormatStore
 import app.hapi.companion.feature.sessions.SessionExportSupport
 import app.hapi.companion.feature.sessions.SessionListViewModel
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.data.api.HapiApi
 import app.hapi.data.auth.AuthEvents
@@ -133,7 +134,7 @@ class NavigationExportWiringTest {
     fun `hubs own distinct export fetchers and share the app format preference`() {
         fun hub(url: String, store: SessionExportFormatStore?) = HubGraph(
             hubUrl = url, credentialStore = InMemoryCredentialStore(), authEvents = AuthEvents { _, _ -> },
-            context = context, sessionExportFormatStore = store,
+            context = context, sessionExportFormatStore = store, nowMs = JvmClock.monotonicMs,
         )
         // No credentials: HubGraph's SSE token provider cannot open a live connection.
         val appStore = appGraph.value.sessionExportFormatStore
@@ -225,7 +226,7 @@ class NavigationExportWiringTest {
         val chat = ChatViewModel(
             sessionId = CHAT_SESSION, api = api, sessionStore = sessions, machineStore = machines,
             lastSeenStore = lastSeen, messageWindows = windows, scope = scope,
-            sseEngine = SseEngine(HUB_URL, ScriptedTransport(listOf("ok")), { "synthetic" }, scope),
+            sseEngine = SseEngine(HUB_URL, ScriptedTransport(listOf("ok")), { "synthetic" }, scope, nowMs = JvmClock.monotonicMs),
             syncTargets = StoreSyncTargets(sessions, machines, scope, windows),
         )
         val registryOwner = object : ActivityResultRegistryOwner {

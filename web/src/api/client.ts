@@ -3542,6 +3542,15 @@ export class ApiClient {
      * `primary.status` — `live` work, a `stale` record to clear, or `none`.
      * Nothing is swept before DELETE /sessions/:id: that route asks the live
      * question itself and answers 409 `attached_job_running`.
+     *
+     * This is not a display read: it is the erasure criterion, and its one caller
+     * is `DeleteSessionDialog`, which asks it when it opens and offers to erase a
+     * leftover record only for `stale` (2026-12-12 audit, B — Android's
+     * `SessionStore.clearStaleAttachedJobs` is the same rule at the same moment).
+     * So the answer must never be served from a cache: it holds for an instant,
+     * computed on the hub's clock, and the client never recomputes it — a device
+     * whose clock is off would otherwise agree with itself about a meter the hub
+     * is still writing.
      */
     async listSessionJobs(sessionId: string, options?: { signal?: AbortSignal }): Promise<{
         jobs: AttachedJob[]

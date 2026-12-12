@@ -110,11 +110,11 @@ class SseEngineTest {
         h.awaitOpen().fail(503)
         h.awaitOpen().fail(503)
         runCurrent()
-        val outage = h.engine.connectionState(key).value.outageStartedAtMs
+        val outage = h.engine.connectionState(key).value.outageStartedAtUptimeMs
         assertEquals(0L, outage)
         h.engine.requestReconnect(key)
         h.awaitOpen()
-        assertEquals(outage, h.engine.connectionState(key).value.outageStartedAtMs)
+        assertEquals(outage, h.engine.connectionState(key).value.outageStartedAtUptimeMs)
     }
 
     @Test

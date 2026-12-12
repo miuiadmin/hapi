@@ -117,7 +117,12 @@ describe('MachinePathPolicy', () => {
             const root = join(base, 'root')
             const home = join(base, 'home')
             const elsewhere = join(base, 'elsewhere')
-            await Promise.all([mkdir(root), mkdir(home), mkdir(elsewhere), mkdir(join(home, '.hapi'), { recursive: true })])
+            // Sequential, not `Promise.all`: `mkdir(home)` and the recursive `mkdir(home/.hapi)` race, and when the
+            // recursive one wins, the plain one fails with EEXIST — a red that says nothing about path policy
+            // (2026-12-12, twice on loaded runners). Parent first, then the child that assumes it exists.
+            await mkdir(root)
+            await mkdir(elsewhere)
+            await mkdir(join(home, '.hapi'), { recursive: true })
             const botHomes = join(home, '.hapi', 'bots')
             await mkdir(botHomes, { recursive: true })
             await symlink(elsewhere, join(botHomes, 'link'))

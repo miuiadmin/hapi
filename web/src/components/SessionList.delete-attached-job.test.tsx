@@ -2,7 +2,8 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, type ApiClient } from '@/api/client'
-import type { AttachedJob } from '@hapi/protocol'
+import type { AttachedJob, AttachedJobPrimaryState } from '@hapi/protocol'
+import { isAttachedJobStale } from '@/lib/attachedJob'
 import type { SessionSummary } from '@/types/api'
 import { I18nProvider } from '@/lib/i18n-context'
 import { HubClock } from '@/lib/hubClock'
@@ -41,13 +42,23 @@ function makeSession(overrides: Partial<SessionSummary> & { id: string }): Sessi
     }
 }
 
+/** The hub's own word for a job projection — the delete confirm acts on this and nothing else. */
+function primaryStateOf(jobs: AttachedJob[]): AttachedJobPrimaryState {
+    const running = jobs.find((job) => job.status === 'running')
+    if (!running) return 'none'
+    return isAttachedJobStale(running) ? 'stale' : 'live'
+}
+
 function setup(
     sessions: SessionSummary[],
     options: { jobs?: AttachedJob[]; deleteSession?: () => Promise<void>; clock?: false } = {}
 ) {
     const calls: string[] = []
     const jobs = options.jobs ?? []
-    const listSessionJobs = vi.fn(async () => { calls.push('list'); return { jobs, primary: jobs.find((job) => job.status === 'running') ?? null } })
+    const listSessionJobs = vi.fn(async () => {
+        calls.push('list')
+        return { jobs, primary: jobs.find((job) => job.status === 'running') ?? null, primaryState: primaryStateOf(jobs) }
+    })
     const deleteSessionJob = vi.fn(async (_id: string, key: string) => { calls.push(`clear:${key}`); return { ok: true as const } })
     const deleteSession = vi.fn(async () => { calls.push('delete'); await (options.deleteSession ?? (async () => {}))() })
     const api = { listSessionJobs, deleteSessionJob, deleteSession, getMachines: vi.fn(async () => ({ machines: [] })) } as unknown as ApiClient
@@ -96,31 +107,38 @@ describe('SessionList row delete with a running attached job', () => {
         const dialog = openDeleteDialog()
 
         expect(within(dialog).getByText(`${plainDescription} ${en['dialog.delete.attachedJob']}`)).toBeInTheDocument()
-        expect(state.listSessionJobs).not.toHaveBeenCalled()
+        // The confirm asks the hub before it offers anything (2026-12-12 audit, B): `live` is work in
+        // progress, so there is no erase to offer and the hub's 409 names the meter instead.
+        await waitFor(() => expect(state.listSessionJobs).toHaveBeenCalledWith(SESSION_ID, { signal: expect.anything() }))
+        expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument()
 
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
 
         await waitFor(() => expect(state.deleteSession).toHaveBeenCalledOnce())
         expect(state.deleteSession).toHaveBeenCalledWith(SESSION_ID)
-        expect(state.listSessionJobs).not.toHaveBeenCalled()
         expect(state.deleteSessionJob).not.toHaveBeenCalled()
-        expect(state.calls).toEqual(['delete'])
+        expect(state.calls).toEqual(['list', 'delete'])
         await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
     })
 
-    it('keeps the plain copy when the row\'s job stopped reporting', async () => {
+    it('offers the leftover the hub named when the row\'s job stopped reporting', async () => {
         // A zombie row no longer makes the hub refuse the delete (v29.248), so the copy must not promise a
-        // refusal that will not come — and nothing is cleared on the way in either.
-        const state = setup([makeSession({ id: SESSION_ID, attachedJob: zombieJob('import'), attachedJobUpdatedAt: 1 })])
+        // refusal that will not come. The record is still the hub's to name: `primaryState = stale` is the
+        // one word that licenses erasing it, and the confirm asks for that word before it offers the box
+        // (2026-12-12 audit, B).
+        const state = setup([makeSession({ id: SESSION_ID, attachedJob: zombieJob('import'), attachedJobUpdatedAt: 1 })],
+            { jobs: [zombieJob('import')] })
         const dialog = openDeleteDialog()
 
         expect(within(dialog).getByText(plainDescription)).toBeInTheDocument()
         expect(within(dialog).queryByText(en['dialog.delete.attachedJob']!)).not.toBeInTheDocument()
+        expect(await within(dialog).findByRole('checkbox')).toBeChecked()
 
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
 
         await waitFor(() => expect(state.deleteSession).toHaveBeenCalledOnce())
-        expect(state.calls).toEqual(['delete'])
+        expect(state.deleteSessionJob).toHaveBeenCalledWith(SESSION_ID, 'import')
+        expect(state.calls).toEqual(['list', 'clear:import', 'delete'])
     })
 
     it('keeps the plain copy and a plain delete when no job is running', async () => {
@@ -133,7 +151,8 @@ describe('SessionList row delete with a running attached job', () => {
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
 
         await waitFor(() => expect(state.deleteSession).toHaveBeenCalledOnce())
-        expect(state.listSessionJobs).not.toHaveBeenCalled()
+        await waitFor(() => expect(state.listSessionJobs).toHaveBeenCalledWith(SESSION_ID, { signal: expect.anything() }))
+        expect(within(dialog).queryByRole('checkbox')).not.toBeInTheDocument()
         expect(state.deleteSessionJob).not.toHaveBeenCalled()
     })
 
@@ -146,7 +165,7 @@ describe('SessionList row delete with a running attached job', () => {
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
 
         await waitFor(() => expect(state.deleteSession).toHaveBeenCalledOnce())
-        expect(state.listSessionJobs).not.toHaveBeenCalled()
+        expect(state.deleteSessionJob).not.toHaveBeenCalled()
     })
 
     it('shows the readable conflict copy instead of the raw 409 when the row did not show the job', async () => {
@@ -164,8 +183,7 @@ describe('SessionList row delete with a running attached job', () => {
         await waitFor(() => expect(within(dialog).getByText(en['dialog.delete.attachedJobConflict'])).toBeInTheDocument())
         expect(within(dialog).queryByText(/HTTP 409/)).not.toBeInTheDocument()
         expect(screen.getByRole('dialog')).toBe(dialog)
-        // The operator was never told about a job, so nothing is cleared.
-        expect(state.listSessionJobs).not.toHaveBeenCalled()
+        // The hub answered `none` for this session, so there was no entry to offer and nothing was cleared.
         expect(state.deleteSessionJob).not.toHaveBeenCalled()
     })
 
@@ -181,7 +199,9 @@ describe('SessionList row delete with a running attached job', () => {
     it('picks up a job that lands on the row while the dialog is open', async () => {
         const client = new QueryClient({ defaultOptions: { mutations: { retry: false }, queries: { retry: false } } })
         const deleteSession = vi.fn(async () => {})
-        const listSessionJobs = vi.fn(async () => ({ jobs: [runningJob('export')], primary: runningJob('export') }))
+        const listSessionJobs = vi.fn(async () => ({
+            jobs: [runningJob('export')], primary: runningJob('export'), primaryState: 'live' as const
+        }))
         const deleteSessionJob = vi.fn(async () => ({ ok: true as const }))
         const api = { deleteSession, listSessionJobs, deleteSessionJob } as unknown as ApiClient
         // Same reason as `setup`: a claim needs the hub's clock, and these two cases render their own tree.
@@ -211,7 +231,7 @@ describe('SessionList row delete with a running attached job', () => {
         await waitFor(() => expect(within(dialog).getByText(/long-running job/)).toBeInTheDocument())
         fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
         await waitFor(() => expect(deleteSession).toHaveBeenCalledOnce())
-        expect(listSessionJobs).not.toHaveBeenCalled()
+        expect(listSessionJobs).toHaveBeenCalled()
         expect(deleteSessionJob).not.toHaveBeenCalled()
     })
 })

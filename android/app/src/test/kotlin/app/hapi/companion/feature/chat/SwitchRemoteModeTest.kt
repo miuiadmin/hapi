@@ -9,6 +9,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import app.hapi.companion.feature.sessions.DialogRefusal
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.ui.theme.HapiTheme
 import app.hapi.data.api.ApiError
 import app.hapi.data.sse.SseEngine
@@ -112,7 +113,7 @@ class SwitchRemoteModeTest {
             baseUrl = "http://hub.test",
             transport = ScriptedTransport(listOf("ok")),
             tokenProvider = { "jwt" },
-            scope = scope,
+            scope = scope, nowMs = JvmClock.monotonicMs,
         )
         val viewModel = ChatViewModel(
             sessionId = SESSION_ID,

@@ -68,14 +68,33 @@ package app.hapi.data.clock
  * date or a time of day keeps using the device's zone on these epoch values.
  */
 class HubClock(
-    /** The device's wall clock, epoch milliseconds. */
-    private val wallMs: () -> Long = System::currentTimeMillis,
+    /**
+     * The device's wall clock, epoch milliseconds.
+     *
+     * Required, like [monotonicMs] even though a JVM test could have kept
+     * `System::currentTimeMillis` honestly: one constructor that asks for both
+     * readings is one place to look for "which clock is this?", and a caller that
+     * has to name its wall clock has already read the KDoc that says why the
+     * monotonic one must not be left to a default.
+     */
+    private val wallMs: () -> Long,
     /**
      * A monotonic boot uptime in milliseconds: counts through deep sleep, never
      * steps within one boot, and restarts at zero on the next boot
      * ([MonotonicClock] — not `System.nanoTime()`, see the class KDoc).
+     *
+     * **No default, on purpose.** A default here is a default that a forgetful
+     * assembly point inherits silently: `HubGraph` used to say `HubClock()`, and the
+     * mockable `android.jar` answers `0` for `SystemClock.elapsedRealtime()` in a JVM
+     * test — monotonic, standing still, so every test that measured elapsed time
+     * through the inherited default passed without measuring anything. (That is what
+     * `unitTests.isReturnDefaultValues` used to paper over; the switch is gone from
+     * both `:core:data` and `:app` now, so an unwired framework call throws instead of
+     * reading zero.) A required parameter turns a forgotten wiring site into a compile
+     * error, and the one production site names [MonotonicClock] explicitly (`HubGraph`,
+     * asserted by `ClockWiringTest`).
      */
-    private val monotonicMs: () -> Long = MonotonicClock::nowMs,
+    private val monotonicMs: () -> Long,
 ) {
     private class Sample(val epochMs: Long, val receivedAtMs: Long, val order: Long)
 

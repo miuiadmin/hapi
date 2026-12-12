@@ -5,6 +5,7 @@ import app.hapi.companion.feature.chat.attachments.ComposerDraftAttachment
 import app.hapi.companion.feature.chat.attachments.PreparedAttachment
 import app.hapi.companion.feature.chat.composer.AttachmentDrafts
 import app.hapi.companion.feature.chat.composer.ChatDrafts
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.feature.chat.composer.ComposerDraftSnapshots
 import app.hapi.data.api.ApiError
 import app.hapi.data.api.ChatSessionApi
@@ -390,7 +391,7 @@ private class DraftsHarness(
         baseUrl = "http://hub.test",
         transport = okTransport(),
         tokenProvider = { "jwt" },
-        scope = scope,
+        scope = scope, nowMs = JvmClock.monotonicMs,
     )
     var localIdCounter = 0
     val viewModel = ChatViewModel(

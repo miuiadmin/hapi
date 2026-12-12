@@ -1,5 +1,6 @@
 package app.hapi.companion.feature.chat
 
+import app.hapi.companion.testing.JvmClock
 import app.hapi.companion.feature.sessions.ChatOpenTarget
 import app.hapi.data.sse.SseEngine
 import app.hapi.data.store.LastSeenStore
@@ -492,7 +493,7 @@ class ChatViewModelInSessionMatchesTest {
                 baseUrl = "http://hub.test",
                 transport = ScriptedTransport(listOf("ok")),
                 tokenProvider = { "jwt" },
-                scope = scope,
+                scope = scope, nowMs = JvmClock.monotonicMs,
             ),
             syncTargets = StoreSyncTargets(sessionStore, FakeMachineStore(), scope, messageWindows),
             scope = scope,

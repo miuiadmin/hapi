@@ -2022,9 +2022,9 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     // tiann/hapi#1404, then 2026-12-11 audit (A): the sentence is only true of a *live* meter. Since v29.248 the
     // session delete asks by the same criterion (a heartbeat inside `ATTACHED_JOB_STALE_MS`), so a `running` row
     // whose supervisor is gone no longer blocks anything — the hub cascades it, and naming it here would warn
-    // about a refusal that will not come. Nothing is cleared first either way: the hub's live guard (409
-    // `attached_job_running`, `?confirm=live` to override) is the only thing that may end a meter, and a sweep here
-    // would do it behind the operator.
+    // about a refusal that will not come. The leftover question ("may that record be erased?") is the hub's, asked
+    // by `DeleteSessionDialog` when it opens (`GET /sessions/:id/jobs`'s `primaryState`): only `stale` shows the
+    // erase box, and the job route's own live guard backs it (2026-12-12 audit, B).
     const hubClock = useHubClock()
     // "Busy" is the hub's answer for this row, aged on the hub's clock — the
     // list reads it with `?jobStates=true` (`attachedJobState`), so the sentence
@@ -2042,7 +2042,7 @@ function SidebarDeleteDialog({ target, sessions, api, onClose }: {
     }
     return (
         <Suspense fallback={null}>
-            <DeleteSessionDialog isOpen sessionId={session.id} onClose={onClose}
+            <DeleteSessionDialog isOpen sessionId={session.id} api={api} onClose={onClose}
                 description={`${t('dialog.delete.description', { name: getSessionTitle(session) })}${liveAttachedJob
                     ? ` ${t('dialog.delete.attachedJob')}`
                     : ''}${botHomeChat.deleteWarning

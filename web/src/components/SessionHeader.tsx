@@ -376,9 +376,10 @@ export function SessionHeader(props: {
     // The detail `session` carries no attached job; the list row does, and the hub refuses to delete
     // while a *live* one outlives the session (heartbeat inside `ATTACHED_JOB_STALE_MS` — the same
     // criterion the hub's delete asks by since v29.248). A zombie row is named by nobody and blocks
-    // nothing: the hub cascades it. Nothing is cleared before the delete either: the job route's own
-    // live guard (409 `attached_job_running`, `?confirm=live` to override) is the only thing that may
-    // end a meter (2026-12-11 audit, A).
+    // nothing: the hub cascades it. Whether a leftover record may be erased is not decided here and
+    // not read from this row either — the delete confirm asks the hub (`GET /sessions/:id/jobs`'s
+    // `primaryState`, `DeleteSessionDialog`) and offers the erase only for `stale`, so this copy never
+    // promises a sweep that the gate would refuse (2026-12-12 audit, B).
     const hubClock = useHubClock()
     const jobRow = useSessionListJobRow(session.id)
     // "Busy" is the hub's answer, aged on the hub's clock: `live` while the
@@ -824,6 +825,7 @@ export function SessionHeader(props: {
             <DeleteSessionDialog
                 isOpen={deleteOpen}
                 sessionId={session.id}
+                api={api}
                 onClose={() => setDeleteOpen(false)}
                 description={deleteDescription}
                 onConfirm={handleDelete}

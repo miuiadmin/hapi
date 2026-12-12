@@ -349,7 +349,7 @@ class SessionListViewModelTest {
         assertNull(viewModel.uiState.value.connectionStatus, "A quick reconnect never flashes")
 
         // Connecting → Backoff keeps the outage clock running.
-        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtMs = 0)
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtUptimeMs = 0)
         advanceTimeBy(600)
         runCurrent()
         assertEquals(HomeConnectionStatus.Reconnecting, viewModel.uiState.value.connectionStatus)
@@ -2565,10 +2565,13 @@ class SessionListViewModelTest {
         val entryRead = sessions.refreshes()
         assertEquals(1, entryRead, "the entry reads the list once")
 
-        // The stream drops: nothing is asked while the outage could still be a blink.
+        // The stream drops: nothing is asked while the outage could still be a blink. The stamp is the *engine's*
+        // (its own monotonic clock) and only its presence is read: the page takes its own instant from `nowMs`
+        // (`outageStartedHereMs`), which is why this value no longer has to be on the scheduler's timeline — see
+        // `the fallback's grace is measured on the page's clock, not the engine's`.
         connection.value = ConnectionState(
             ConnectionState.Phase.Backoff,
-            outageStartedAtMs = testScheduler.currentTime,
+            outageStartedAtUptimeMs = testScheduler.currentTime,
         )
         advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS - 1)
         runCurrent()
@@ -2592,6 +2595,38 @@ class SessionListViewModelTest {
     }
 
     @Test
+    fun `the fallback's grace is measured on the page's clock, not the engine's`() = runTest {
+        // Two clocks, six orders of magnitude apart, and both of them real: the engine stamps its outage on the
+        // monotonic boot uptime (`elapsedRealtime`, a few hundred thousand ms after a boot), while this page draws
+        // every age with the hub's epoch (`HubClock`, ~1.76e12). Subtracting one from the other is not a duration —
+        // `now - startedAt` came out ~1.76e12 ms, so the grace read as decades past and the fallback asked the hub
+        // immediately, inside the 30 s blink it exists to wait out. The page has to stamp the outage on its own
+        // clock (2026-12-12 audit, C); the engine's number only says *that* an outage started.
+        val bootUptime = 1_234_567L
+        val hubEpoch = 1_760_000_000_000L
+        val connection = MutableStateFlow(ConnectionState(ConnectionState.Phase.Connected))
+        val (viewModel, sessions) = buildViewModel(connection = connection, nowMs = { hubEpoch + testScheduler.currentTime })
+        runCurrent()
+        sessions.set(summary("s1", active = true))
+        viewModel.start()
+        runCurrent()
+        // The page has been up for a while before anything goes wrong: an instant taken at construction, or a
+        // comparison between the two origins, is what would make the grace look already spent.
+        advanceTimeBy(5_000)
+        runCurrent()
+        assertEquals(1, sessions.refreshes(), "the entry reads the list once")
+
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtUptimeMs = bootUptime)
+        advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS - 1)
+        runCurrent()
+        assertEquals(1, sessions.refreshes(), "30 s on the page's clock is the grace, not a difference between two origins")
+
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(2, sessions.refreshes())
+    }
+
+    @Test
     fun `a quiet list waits fifteen seconds between asks`() = runTest {
         val connection = MutableStateFlow(ConnectionState(ConnectionState.Phase.Connected))
         val (viewModel, sessions) = buildViewModel(connection = connection, nowMs = { testScheduler.currentTime })
@@ -2601,7 +2636,7 @@ class SessionListViewModelTest {
         runCurrent()
         val entryRead = sessions.refreshes()
 
-        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtMs = testScheduler.currentTime)
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtUptimeMs = testScheduler.currentTime)
         advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS)
         runCurrent()
         assertEquals(entryRead + 1, sessions.refreshes())
@@ -2624,7 +2659,7 @@ class SessionListViewModelTest {
         val entryRead = sessions.refreshes()
 
         viewModel.onBackground()
-        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtMs = testScheduler.currentTime)
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtUptimeMs = testScheduler.currentTime)
         advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS * 3)
         runCurrent()
         assertEquals(entryRead, sessions.refreshes(), "a page nobody is looking at does not poll")
@@ -2652,7 +2687,7 @@ class SessionListViewModelTest {
         sessions.set(summary("s1", active = true))
         viewModel.start()
         runCurrent()
-        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtMs = testScheduler.currentTime)
+        connection.value = ConnectionState(ConnectionState.Phase.Backoff, outageStartedAtUptimeMs = testScheduler.currentTime)
         advanceTimeBy(SessionListFallbackPoll.LIST_FALLBACK_AFTER_MS)
         runCurrent()
         val afterGrace = sessions.refreshes()

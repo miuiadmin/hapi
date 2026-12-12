@@ -2,6 +2,12 @@ export const queryKeys = {
     sessions: ['sessions'] as const,
     scratchlistSessionIds: ['scratchlist-session-ids'] as const,
     session: (sessionId: string) => ['session', sessionId] as const,
+    /**
+     * The session's attached jobs as the hub answers them (`GET /sessions/:id/jobs`), `primaryState`
+     * included. Read by the delete confirm before it offers to erase a stale record — a verdict, so
+     * never served from a cache.
+     */
+    sessionJobs: (sessionId: string) => ['session-jobs', sessionId] as const,
     messages: (sessionId: string) => ['messages', sessionId] as const,
     sessionTasks: (sessionId: string) => ['session-tasks', sessionId] as const,
     /** Under `sessionTasks(sessionId)`, so a task change refreshes the history too. */

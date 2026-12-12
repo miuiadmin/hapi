@@ -648,6 +648,8 @@ export default {
   'dialog.delete.scratchlist.other': '这也将删除 {n} 条草稿清单条目。',
   'dialog.delete.attachedJob': '该会话的长时间任务仍在报送心跳。任务结束前，hub 不会删除这个会话。',
   'dialog.delete.attachedJobConflict': '未删除：该会话的后台任务仍在报送心跳。等它结束后再删除会话。',
+  'dialog.delete.clearStaleJob': '同时删除残留的后台任务记录“{job}”——它的监督进程已停止报送心跳，hub 只把它当作遗留记录。',
+  'dialog.delete.clearStaleJobs': '同时删除 {n} 条残留的后台任务记录——它们的监督进程都已停止报送心跳，hub 只把它们当作遗留记录。',
   'dialog.delete.confirm': '删除',
   'dialog.delete.confirming': '删除中…',
   'dialog.delete.waitingForArchive': '等待归档完成…',

@@ -1,7 +1,6 @@
 package app.hapi.data.store
 
 import app.hapi.data.api.ApiError
-import app.hapi.data.clock.MonotonicClock
 import app.hapi.data.api.HapiApi
 import app.hapi.protocol.wire.HubSettings
 import app.hapi.protocol.wire.UpdateHubSettingsRequest
@@ -43,13 +42,25 @@ class UsageQuotaStore(
     private val loadQuotas: suspend (refresh: Boolean) -> UsageQuotasResponse,
     private val loadHubSettings: suspend () -> HubSettings,
     private val updateHubSettings: suspend (UpdateHubSettingsRequest) -> HubSettings,
-    nowMs: () -> Long = { MonotonicClock.nowMs() },
+    /**
+     * The monotonic reading the two stale windows are measured on — a boot uptime in
+     * milliseconds (`MonotonicClock`, or the test scheduler's virtual clock).
+     *
+     * Required: as a default it was silently inherited, and the mockable `android.jar`
+     * answers `0` for it in a JVM test (the switch that allowed that,
+     * `unitTests.isReturnDefaultValues`, is gone from both modules), so a forgotten
+     * wiring site read as "never stale" in every test and "cache is always fresh" on a
+     * device whose readings were never wired (`HubGraph` names the source,
+     * `ClockWiringTest`).
+     */
+    nowMs: () -> Long,
 ) {
-    constructor(api: HapiApi, scope: CoroutineScope) : this(
+    constructor(api: HapiApi, scope: CoroutineScope, nowMs: () -> Long) : this(
         scope = scope,
         loadQuotas = api::getUsageQuotas,
         loadHubSettings = api::getHubSettings,
         updateHubSettings = api::updateHubSettings,
+        nowMs = nowMs,
     )
 
     private val quotaQuery = Query(UsageQuotaSnapshotState(), 60_000L, nowMs)

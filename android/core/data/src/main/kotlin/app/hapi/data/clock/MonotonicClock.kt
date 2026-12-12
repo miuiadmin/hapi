@@ -28,12 +28,22 @@ import android.os.SystemClock
  *    sample instead of ageing it (`HubClock` KDoc, `HubClockTest`).
  *
  * It is read through an injectable `() -> Long` everywhere it is used
- * ([HubClock], `SseEngine`, `UsageQuotaStore`), so tests drive elapsed time by
- * hand; this object is only the production default. (A JVM unit test has no
- * Android runtime: the mockable `android.jar` answers `0` for it — see
- * `unitTests.isReturnDefaultValues` in `core/data/build.gradle.kts` — which is
- * monotonic but standing still, and why a test that measures elapsed time
- * passes its own reading.)
+ * ([HubClock], `SseEngine`, `UsageQuotaStore`, `HubGraph`), and **that parameter
+ * has no default in any of them**: tests drive elapsed time by hand, and the one
+ * production assembly point (`HubGraph` in `:app`) names this object explicitly.
+ * A default was the bug this replaced — a forgetful wiring site kept it, and a
+ * JVM unit test has no Android runtime, so the mockable `android.jar` answered
+ * `0` for every reading: monotonic, standing still, and every assertion about
+ * elapsed time passed without any time elapsing. (`unitTests.isReturnDefaultValues`
+ * is what let it answer instead of throwing; neither `:core:data` nor `:app` sets it
+ * any more, and this object is the reason they can afford not to: tests hand in their
+ * own reading or `JvmClock`'s `System.nanoTime()`, never a framework default.) A
+ * required parameter makes the omission a compile error (asserted by
+ * `ClockWiringTest` in `:app`).
+ *
+ * This object is the only writer of [nowMs] in production; nothing else should
+ * call `SystemClock.elapsedRealtime()` directly, or the two readings become two
+ * domains again (property 2).
  */
 object MonotonicClock {
     /** Milliseconds since boot, sleep included (`CLOCK_BOOTTIME`). */
