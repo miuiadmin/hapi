@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { HubClock } from '@/lib/hubClock'
-import { sessionJobState } from '@/lib/attachedJob'
+import { sessionJobState, type SessionJobVerdictFields } from '@/lib/attachedJob'
 
 /**
  * A verdict is a *claim*, not a derivation: this client may only say "live" or "stale" when it holds the hub's
@@ -9,7 +9,9 @@ import { sessionJobState } from '@/lib/attachedJob'
  * meter became a zombie (device fast) or a dead one kept pulsing (device slow). v29.271 fixed this on iOS and
  * Android; these are the same three answers for web.
  */
-const row = { attachedJob: { key: 'k', label: 'k', status: 'running', heartbeatAt: 1_000, startedAt: 0, updatedAt: 1 }, attachedJobUpdatedAt: 1 }
+const row: SessionJobVerdictFields = {
+    attachedJob: { key: 'k', label: 'k', status: 'running', heartbeatAt: 1_000, startedAt: 0, updatedAt: 1 },
+}
 
 describe('a verdict without the hub clock', () => {
     it('makes no claim at all — not live, not stale, not none', () => {
