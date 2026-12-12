@@ -2,7 +2,24 @@ name: android
 
 on:
     push:
+        # `stack` is this fork's delivery branch: every release — the rolling
+        # `latest` and the pinned `vNN-stack` tags, both shipped with the two
+        # signed APKs in build.yml — is built from it, so this gate has to run
+        # where the release comes from. Until now it only ran on the frozen
+        # legacy `main`, which is why the instrumented transcript audit had never
+        # run on a delivered commit.
+        #
+        # What keeps this from running on every push is the `paths` filter
+        # below, not the branch list: a push to `stack` that touches nothing in
+        # it starts no job here. Pull requests are unchanged — `pull_request`
+        # has no branch filter, so a PR *into* `stack` already ran this.
+        #
+        # When verifying: the daily sync-upstream merge pushes `stack` with
+        # GITHUB_TOKEN, and GitHub does not start workflows from that token's
+        # pushes — a sync-only advance runs nothing here, by design. This fires
+        # on pushes a person makes (merging a branch or a PR).
         branches:
+            - stack
             - main
         paths:
             - 'android/**'
@@ -11,16 +28,28 @@ on:
             # (core:protocol) reads it beside the TS module that owns it, so a change to
             # the file — or to the TS predicate it is written against — must re-run the
             # protocol tests that compare the Kotlin port with it.
-            - 'shared/src/sessionJobs.fixtures.json'
-            - 'shared/src/sessionJobs.ts'
+            # Every hand-ported wire module lives here, not just the job one: a
+            # change to `schemas.ts`, `apiTypes.ts`, `sessionSummary.ts`,
+            # `modelCatalog.ts` or `sessionTasks.ts` edits the contract the Kotlin
+            # and Swift ports were copied from, and both ports have tests that say
+            # so by name. Listing two files let those changes open a gate-free PR.
+            - 'shared/src/**'
             - '.github/workflows/android.yml'
     pull_request:
         paths:
             - 'android/**'
             - 'shared/fixtures/**'
-            - 'shared/src/sessionJobs.fixtures.json'
-            - 'shared/src/sessionJobs.ts'
+            # Every hand-ported wire module lives here, not just the job one: a
+            # change to `schemas.ts`, `apiTypes.ts`, `sessionSummary.ts`,
+            # `modelCatalog.ts` or `sessionTasks.ts` edits the contract the Kotlin
+            # and Swift ports were copied from, and both ports have tests that say
+            # so by name. Listing two files let those changes open a gate-free PR.
+            - 'shared/src/**'
             - '.github/workflows/android.yml'
+    # On demand, so the gate can be shown to fire on `stack` without inventing a
+    # push: `gh workflow run android.yml --ref stack`. Also the way to re-run the
+    # instrumented audit after an emulator-image or toolchain change.
+    workflow_dispatch:
 
 permissions:
     contents: read

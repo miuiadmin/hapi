@@ -753,10 +753,11 @@ class SessionListViewModel(
      *
      * The engine hands out its own instant (`ConnectionState.outageStartedAtUptimeMs`, boot uptime on
      * `elapsedRealtime`, which is the only clock a socket's staleness may be measured with because it
-     * counts through deep sleep). That number is a duration origin in the engine's domain and nothing
-     * else, so it is never compared with anything here (2026-12-12 audit, C): subtracting it from the
-     * hub epoch this page draws ages with produced a grace that was decades past — the fallback asked
-     * the hub inside the 30 s blink it exists to wait out, and the wake stamp
+     * counts through deep sleep). That number is an outage's identity in the engine's domain and
+     * nothing else — no code subtracts it (the engine's own notice flows time their grace with a
+     * `delay`, 2026-12-12 audit, B) — so it is never compared with anything here (audit, C):
+     * subtracting it from the hub epoch this page draws ages with produced a grace that was decades
+     * past — the fallback asked the hub inside the 30 s blink it exists to wait out, and the wake stamp
      * ([foregroundResumedAt], also this page's clock) could not repair a comparison between two
      * origins. The instant is therefore taken once, here, on the clock the grace is measured with: the
      * first state that reports an outage stamps it, and a connected (or never-connected) stream clears

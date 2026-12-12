@@ -109,11 +109,12 @@ sealed interface EngineEvent {
  * rather than one that looks idle for a minute.
  *
  * That clock is the engine's own, and the instants it publishes live in it: `ConnectionState.outageStartedAtUptimeMs`
- * is read back only by [reconnecting] and [reconnectOutageNotice], both of which are handed this same [nowMs]. A
- * consumer on another clock — a page drawing ages with the hub's epoch, say — has to convert it to its own domain
- * before measuring anything with it; subtracting two origins yields a number that is not a duration, which is how a
- * page's 30 s grace came out decades old and its fallback asked the hub inside the blink it exists to wait out
- * (2026-12-12 audit, C).
+ * is an outage's **identity** on that clock and nobody's operand — [reconnecting] and [connectionOutageNotice] use
+ * it only to tell "still this outage" from "a new one", and each times its own 2 s visible grace with a `delay`
+ * instead of subtracting. That is why neither notice takes a clock at all (2026-12-12 audit, B): the previous
+ * signature — "hand me your reading and I'll subtract my stamp" — was an invitation to subtract two origins, which
+ * is how a page's 30 s grace came out decades old and its fallback asked the hub inside the blink it exists to wait
+ * out (audit, C). A consumer that wants an *age* stamps the moment it learned the outage began, on its own clock.
  *
  * [nowMs] has no default **on purpose**. As a default it was a silent one: a JVM
  * test inherited `MonotonicClock`, the mockable `android.jar` answered `0` for every
@@ -219,17 +220,17 @@ class SseEngine(
 
     fun connectionState(key: SseSubscriptionKey): StateFlow<ConnectionState> = subscription(key).state.asStateFlow()
 
-    fun reconnecting(key: SseSubscriptionKey) = connectionState(key).reconnectNotice(nowMs)
+    /** The reconnecting banner's delayed visibility; it takes no clock (class KDoc, audit B). */
+    fun reconnecting(key: SseSubscriptionKey) = connectionState(key).reconnectNotice()
 
     /**
-     * [reconnectOutageNotice] on this engine's own clock (the grace compares
-     * against `outageStartedAtUptimeMs`, which this engine stamped) — banner
-     * visibility/reason labeling must not mix clocks. An auth-side outage
-     * (token refresh keeps failing before any transport attempt) surfaces as
-     * [OutageNotice] with a null failure: visible, reason unknown.
+     * The same grace with the reason attached, for a banner that labels the outage. No clock is
+     * handed over: the notice times the grace itself, so nothing here can be subtracted from a
+     * reading on another domain. An auth-side outage (token refresh keeps failing before any
+     * transport attempt) surfaces as [OutageNotice] with a null failure: visible, reason unknown.
      */
     fun connectionOutageNotice(key: SseSubscriptionKey): Flow<OutageNotice?> =
-        connectionState(key).reconnectOutageNotice(nowMs)
+        connectionState(key).reconnectOutageNotice()
 
     /**
      * True while [key]'s pipe has completed its handshake — the Android twin of

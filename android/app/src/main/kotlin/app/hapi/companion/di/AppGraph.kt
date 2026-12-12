@@ -56,6 +56,7 @@ import app.hapi.companion.feature.share.ShareHandoff
 import app.hapi.companion.feature.share.ShareInbox
 import app.hapi.companion.feature.share.SharedInput
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 import app.hapi.data.push.EncryptedPrefsPushIdentityStore
 import app.hapi.data.update.UpdateChecker
 import app.hapi.data.update.UpdateDownloader
@@ -643,8 +644,19 @@ class AppGraph(context: Context) {
     /** Sequential by construction: only the [start] collector calls this. */
     private suspend fun swapActiveHub(activeHubUrl: String?, fallbackUrls: List<String> = emptyList()) {
         val previous = mutableActiveHubGraph.value
+        // Every pending snapshot lands *before* the scope that owns the debounce is cancelled:
+        // [HubGraph.close] cancels `HubGraph.scope`, and a write still inside its 500 ms window
+        // would die with it — the same loss the background flush exists to prevent.
+        if (previous != null) {
+            try {
+                previous.flushPersistence()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // A failed snapshot write only costs the next cold start.
+            }
+        }
         previous?.lastSeenStore?.flushPersistence()
-        previous?.messageWindows?.flush()
         previous?.close()
         mutableActiveHubGraph.value = activeHubUrl?.let { hubUrl ->
             HubGraph(
@@ -729,11 +741,35 @@ class AppGraph(context: Context) {
      * Process lifecycle input (`ProcessLifecycleOwner` via `HapiApp`):
      * forwarded to the active hub's SSE engine (retry deferral / stale-socket
      * rebuild) and visibility reporter (`POST /api/visibility`).
+     *
+     * Going to the background also writes the hub's pending snapshots
+     * ([HubGraph.setLifecycleForeground] → `HubGraph.flushPersistence`): the session list's
+     * `sessions.json` may be up to one debounce (500 ms) behind the last state change, and a
+     * process swiped away inside that window restores the list as it was *before* it (2026-12-12
+     * audit, A — iOS flushes from `enterBackground()`, Android had no caller at all).
      */
     fun setForeground(foreground: Boolean) {
         isForeground = foreground
         mutableActiveHubGraph.value?.setLifecycleForeground(foreground)
         if (foreground) refreshBadgeEnvironment()
+    }
+
+    /**
+     * Writes the active hub's pending snapshots now — the low-memory half of the background flush,
+     * called from `HapiApp.onTrimMemory` / `onLowMemory`, where the process may be reaped before
+     * the next lifecycle event ever arrives.
+     */
+    fun flushPersistence() {
+        val hub = mutableActiveHubGraph.value ?: return
+        scope.launch {
+            try {
+                hub.flushPersistence()
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                // A failed snapshot write only costs the next cold start.
+            }
+        }
     }
 
     private companion object {

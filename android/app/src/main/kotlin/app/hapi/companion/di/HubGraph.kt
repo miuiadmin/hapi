@@ -36,6 +36,7 @@ import app.hapi.data.sse.SyncTargets
 import app.hapi.data.sse.VisibilityReporter
 import app.hapi.data.store.AgyCatalogAnnouncements
 import app.hapi.data.store.BotStore
+import app.hapi.data.store.JsonSnapshotStore
 import app.hapi.data.store.LastSeenStore
 import app.hapi.data.store.MachineLabelStore
 import app.hapi.data.store.MachineStore
@@ -140,6 +141,12 @@ class HubGraph(
      * `MonotonicClock::nowMs`; `ClockWiringTest` fails if the wiring drifts.
      */
     private val nowMs: () -> Long,
+    /**
+     * How long [SessionStore]'s summary snapshot may hold a state change before it writes it
+     * (default: the 500 ms debounce). Only tests set it — held open, so the only write they can
+     * observe is [flushPersistence], the flush the background transition is asserted to perform.
+     */
+    private val sessionSnapshotDebounceMs: Long = JsonSnapshotStore.DEFAULT_DEBOUNCE_MS,
 ) : Closeable {
 
     /** Child of nothing on purpose: cancelled explicitly in [close]. */
@@ -270,7 +277,12 @@ class HubGraph(
     /** Per-hub snapshot root (filesDir — survives cache pressure). */
     private val snapshotDir: File = File(File(context.filesDir, "hubs"), dirNameFor(session.hubUrl))
 
-    val sessionStore: SessionStore = SessionStore(session.api, scope, snapshotDir)
+    val sessionStore: SessionStore = SessionStore(
+        api = session.api,
+        scope = scope,
+        snapshotDir = snapshotDir,
+        snapshotDebounceMs = sessionSnapshotDebounceMs,
+    )
 
     /** Usage quota cache + hub setting (agentQuotaAutoRefresh), per Web stale times. */
     val usageQuotaStore: UsageQuotaStore = UsageQuotaStore(session.api, scope, nowMs)
@@ -589,9 +601,35 @@ class HubGraph(
         visibilityReporter.setForeground(foreground)
         lastSeenStore.setForeground(foreground)
         if (!foreground) {
-            scope.launch { messageWindows.flush() }
+            // The summary list's snapshot is on a debounce, and this is the moment the process may be
+            // swiped away inside that window (iOS has flushed from `enterBackground()` all along).
+            scope.launch {
+                try {
+                    flushPersistence()
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // A failed snapshot write only costs the next cold start.
+                }
+            }
         }
         if (foreground) configureReadState()
+    }
+
+    /**
+     * Writes every per-hub snapshot a debounce still holds: the session list (the one that matters
+     * here — a process killed inside the 500 ms window restores the list as it was *before* the last
+     * change), machine names, and the open chat's message windows.
+     *
+     * Called from three production moments, all of them "the process may not get another turn":
+     * [setLifecycleForeground]`(false)` (the app went behind something), [AppGraph.flushPersistence]
+     * from `HapiApp.onTrimMemory`/`onLowMemory`, and [AppGraph.swapActiveHub] before this graph is
+     * closed and its scope cancelled. Suspend, so a caller that can wait (a hub switch) waits.
+     */
+    suspend fun flushPersistence() {
+        sessionStore.flushPersistence()
+        machineStore.flushPersistence()
+        messageWindows.flush()
     }
 
     /**

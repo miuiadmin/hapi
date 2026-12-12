@@ -224,6 +224,12 @@ class SessionStore(
     private val scope: CoroutineScope,
     snapshotDir: File? = null,
     private val refreshBatchMs: Long = REFRESH_BATCH_MS,
+    /**
+     * How long [snapshot] holds a state change before writing it. The default is the debounce SSE
+     * bursts are collapsed into; a test that holds it open proves the write it sees came from an
+     * explicit [flushPersistence] (the background flush), not from the timer.
+     */
+    snapshotDebounceMs: Long = JsonSnapshotStore.DEFAULT_DEBOUNCE_MS,
 ) : SessionDetailStore {
 
     private val snapshot: JsonSnapshotStore<List<SessionSummary>>? = snapshotDir?.let { dir ->
@@ -231,6 +237,7 @@ class SessionStore(
             file = File(dir, "sessions.json"),
             serializer = ListSerializer(SessionSummary.serializer()),
             scope = scope,
+            debounceMs = snapshotDebounceMs,
         )
     }
 
@@ -284,7 +291,17 @@ class SessionStore(
         }
     }
 
-    /** Forces the debounced snapshot to disk (app background / tests). */
+    /**
+     * Forces the debounced snapshot to disk.
+     *
+     * **This is the only writer that beats the debounce**, and it has exactly one production caller
+     * path: `HubGraph.flushPersistence()` — reached from the process going to the background
+     * (`ProcessLifecycleOwner` → `HapiApp.onStop` → `AppGraph.setForeground(false)`), from a
+     * low-memory warning, and from a hub switch. Without it the 500 ms debounce is the only thing
+     * between the last state change and `sessions.json`, so a process swiped away inside that window
+     * restores the list as it was *before* the change (2026-12-12 audit, A: iOS has flushed from
+     * `enterBackground()` all along and Android had no caller at all).
+     */
     suspend fun flushPersistence() {
         snapshot?.flush()
     }
