@@ -63,6 +63,38 @@ public struct APIError: Error, Equatable, Sendable {
         self.message = parsed.message
     }
 
+    /// The body's `code` field — the hub's machine discriminator, and the only
+    /// part of this error a caller may branch on.
+    ///
+    /// ``code`` cannot answer that question: when a hub names no `code`, it
+    /// carries the body's `error` *sentence* instead (the `parseErrorCode`
+    /// fallback above). That is the right thing to log and the wrong thing to
+    /// switch on — a sentence is prose, and matching prose against a code is how
+    /// a refusal gets the words of a different refusal. `nil` here means what it
+    /// says: this hub named no code, and the caller's generic path is the honest
+    /// one. (Old hubs answer a bare `{error}`; so does today's, in the delete
+    /// race — `hub/src/web/routes/sessions.ts` maps a lifecycle conflict to
+    /// `c.json({ error: message }, 409)` with no `code`.)
+    ///
+    /// An error built by hand (no `body`) has nothing but its ``code`` to name,
+    /// so that is what it reports.
+    public var machineCode: String? {
+        guard let body else { return Self.named(code) }
+        guard let value = try? HapiJSON.decoder.decode(JSONValue.self, from: Data(body.utf8)),
+              let fields = value.objectValue else { return Self.named(code) }
+        if case .string(let code)? = fields["code"] { return Self.named(code) }
+        // The body has no `code` field, so ``code`` is either an explicit one
+        // from a hand-built error or the body's own sentence. A sentence is not
+        // a discriminator.
+        return code == message ? nil : Self.named(code)
+    }
+
+    /// A named code, or nothing: an empty string names no code either.
+    private static func named(_ code: String?) -> String? {
+        guard let code, !code.isEmpty else { return nil }
+        return code
+    }
+
     private static func parse(_ responseBody: Data) -> (code: String?, reasonCode: String?, message: String?) {
         guard let value = try? HapiJSON.decoder.decode(JSONValue.self, from: responseBody),
               case .object(let object) = value else {

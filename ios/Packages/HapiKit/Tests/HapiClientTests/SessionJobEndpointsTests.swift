@@ -225,12 +225,40 @@ struct SessionJobEndpointsTests {
     }
 
     /// A 409 whose body carries no `code` is not classifiable either: legacy
-    /// hubs are not guessed at.
+    /// hubs are not guessed at. Old hubs answer `{"error": …}`; so does today's
+    /// hub in the delete race (`hub/src/web/routes/sessions.ts` builds
+    /// `{ error: message }` with no code), so this is a live shape, not a relic.
     @Test func codelessConflictIsNotClassifiedAsSessionActive() throws {
         let error = APIError(status: 409, body: #"{"error":"Cannot delete active session. Archive it first."}"#)
 
         #expect(sessionDeleteConflict(error) == .other(code: nil))
         #expect(!isActiveSessionConflict(error))
+        // The bare sentence is still what the operator reads, through the
+        // caller's generic line — "unclassified" is not "unexplained".
+        #expect(error.message == "Cannot delete active session. Archive it first.")
+        #expect(sessionDeleteConflictMessage(.other(code: nil)) == nil)
+    }
+
+    /// The classification reads the body's `code` field, never `code`'s
+    /// pseudo-code fallback. A body whose *sentence* reads like one of our codes
+    /// has named no code, and `code` carrying that sentence is exactly why the
+    /// switch must not read it (web `parseErrorCode`: "fine for logging, never
+    /// for logic"). Each line below is the other side of that fence.
+    @Test func aSentenceThatReadsLikeACodeIsNotACode() throws {
+        let sentence = APIError(status: 409, body: #"{"error":"session_active"}"#)
+        #expect(sentence.code == "session_active", "the fallback still fills `code` — for logging")
+        #expect(sentence.machineCode == nil, "…but no code was named")
+        #expect(sessionDeleteConflict(sentence) == .other(code: nil))
+        #expect(!isActiveSessionConflict(sentence), "prose must not pick the act")
+
+        let attached = APIError(status: 409, body: #"{"error":"attached_job_running"}"#)
+        #expect(sessionDeleteConflict(attached) == .other(code: nil), "no job row to name anyway")
+
+        // Controls: a named code is still classified, from the wire and from a
+        // hand-built error that never had a body.
+        #expect(sessionDeleteConflict(APIError(status: 409, body: #"{"code":"session_active"}"#)) == .sessionActive)
+        #expect(sessionDeleteConflict(APIError(status: 409, code: "session_active")) == .sessionActive)
+        #expect(sessionDeleteConflict(APIError(status: 409, code: "something_new")) == .other(code: "something_new"))
     }
 
     @Test func nonConflictsAreNotConflicts() throws {

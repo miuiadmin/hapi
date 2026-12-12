@@ -50,7 +50,9 @@ public func hubErrorMessage(_ error: any Error) -> String? {
 ///   false for a live row, so a client must not offer a "clear" that erases
 ///   work.
 /// - ``other(code:)`` — a 409 this build cannot classify; the caller keeps its
-///   generic wording and the hub's own sentence.
+///   generic wording and the hub's own sentence. `code` is the hub's *machine*
+///   code, or `nil` when it named none (a body with no `code` field, which is
+///   what old hubs send) — never the body's `error` sentence.
 public enum SessionDeleteConflict: Equatable, Sendable {
     case sessionActive
     case attachedJobLive(job: AttachedJob?, canClearStale: Bool)
@@ -71,9 +73,18 @@ public enum SessionDeleteConflict: Equatable, Sendable {
 
 /// Classifies a failed session delete. Nil when the failure is not a 409 at
 /// all (transport errors, 403/404/500 keep their own handling).
+///
+/// The switch reads ``APIError/machineCode``, never ``APIError/code``: `code`
+/// falls back to the hub's `error` *sentence* when the body names no `code`
+/// (web `parseErrorCode`), and switching on a sentence is how a refusal gets
+/// the words of another. A 409 whose body has no `code` — an old hub, or this
+/// one answering `{error}` with no code — is ``SessionDeleteConflict/other(code:)``
+/// carrying `nil`: no code was named, so none is guessed. Its sentence still
+/// reaches the operator through the caller's generic line.
 public func sessionDeleteConflict(_ error: any Error) -> SessionDeleteConflict? {
     guard let apiError = error as? APIError, apiError.status == 409 else { return nil }
-    switch apiError.code {
+    let code = apiError.machineCode
+    switch code {
     case "session_active":
         return .sessionActive
     case "attached_job_running":
@@ -83,7 +94,7 @@ public func sessionDeleteConflict(_ error: any Error) -> SessionDeleteConflict? 
             canClearStale: body?.objectValue?["canClearStale"]?.boolValue == true
         )
     default:
-        return .other(code: apiError.code)
+        return .other(code: code)
     }
 }
 

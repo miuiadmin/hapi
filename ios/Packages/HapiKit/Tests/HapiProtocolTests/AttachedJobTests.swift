@@ -72,9 +72,17 @@ struct AttachedJobTests {
     @Test func livenessReadsTheNewestRunningHeartbeatInAProjection() {
         let window = AttachedJob.staleAfterMs
         var job = AttachedJob(key: "k", label: "Import", heartbeatAt: 0, startedAt: 0, updatedAt: 0)
-        // This row's own silence is what the progress line admits.
-        #expect(!job.isLive(nowMs: window), "Exactly at the window is still a report")
-        #expect(!job.isLive(nowMs: window + 1))
+        // This row's own silence is what the progress line admits, and the
+        // window is strict: `now - heartbeatAt > staleAfterMs` (`shared/src/
+        // sessionJobs.ts` `isAttachedJobStale`, the authority; the same boundary
+        // is the fixture case `exactly-fifteen-minutes-is-still-a-report` in
+        // `shared/src/sessionJobs.fixtures.json`). So the boundary belongs to the
+        // report: exactly one window is still live, one millisecond later is not.
+        // The pair is off-by-one sensitive on purpose — a `>=` anywhere in
+        // `isStale` reddens the first line, a `<` the second.
+        #expect(job.isLive(nowMs: window), "Exactly at the window is still a report")
+        #expect(!job.isStale(nowMs: window), "…and the row's own line agrees at that instant")
+        #expect(!job.isLive(nowMs: window + 1), "One millisecond past the window is a record")
         #expect(job.isStale(nowMs: window + 1))
         #expect(job.isLiveForSection(nowMs: window + 1) == false)
 
@@ -92,10 +100,14 @@ struct AttachedJobTests {
         #expect(!job.isLiveForSection(nowMs: window + 1))
         #expect(job.isStaleForSection(nowMs: window + 1))
 
-        // Only running work is live, however fresh the heartbeat.
-        job.status = .completed
+        // Only running work is live, however fresh the heartbeat. At this instant
+        // the boundary itself is live (the first assertion above), so this pair
+        // isolates `status`: same clock, same heartbeats, one field different.
+        job.status = .running
         job.latestRunningHeartbeatAt = window
-        #expect(!job.isLive(nowMs: window))
+        #expect(job.isLive(nowMs: window), "the same instant, still running: live")
+        job.status = .completed
+        #expect(!job.isLive(nowMs: window), "…the same instant, completed: a record")
         #expect(!job.isLiveForSection(nowMs: window))
     }
 

@@ -49,6 +49,39 @@ name: build
 on:
   push:
     branches: [stack]
+  # Pull requests (2026-12-12). This trigger is the fix for a gate that was never
+  # switched on, not a new test.
+  #
+  # Before this, the only TypeScript-side gate in the repository was `test.yml`,
+  # and `test.yml` is `disabled_manually` on the fork (7 of the fork's 15
+  # workflows are off; `Test` is one of them and has run once, ever). `android.yml`
+  # and `ios.yml` cover the two native ports; nothing on the PR path ran
+  # `bun run test:hub` / `test:shared` / `test:web` / `test:relay` or the deploy
+  # acceptance self-test. A red suite was therefore found by whichever build
+  # happened to run it by hand — after the merge, never before it.
+  #
+  # What a PR runs: the `tests` matrix, all three legs. `core` is typecheck +
+  # shared + hub + relay + the deploy acceptance self-test; `web` is the web
+  # suite plus the generated-`shared/fixtures` diff; `cli` is the CLI suite under
+  # a real `pwsh` image. That is the whole point of the trigger.
+  #
+  # What a PR does NOT run, and why — every one of these jobs carries a matching
+  # `if:` so it is cannot-publish rather than happens-not-to-publish:
+  #   binaries     Builds and stages the seven stripped executables. Nothing on a
+  #                PR consumes them; only `release` does.
+  #   android      Signs an APK with the fork upload keystore, which lives in repo
+  #                secrets a fork PR never receives, and whose only consumer is the
+  #                release asset. (`android.yml` already runs the unit tests and
+  #                `lintDebug` on a PR that touches the port — that is the gate
+  #                here, not a second signed build.)
+  #   android-web  Same keystore, same release asset, plus a full `web` build.
+  #   release      Publishes to the rolling `latest` / pinned `vNN-stack` tag and
+  #                needs `contents: write`. A PR must never be able to move a tag;
+  #                the tag semantics below are unchanged and stay push/dispatch-only.
+  # No `paths:` filter, on purpose and consistent with `push:` above: the matrix is
+  # the gate for every change, not only for changes that touch a directory someone
+  # remembered to list. A missed path is a gate-free PR.
+  pull_request:
   schedule:
     - cron: '43 6 * * *'
   workflow_dispatch:
@@ -62,11 +95,20 @@ permissions:
   contents: write
 
 concurrency:
-  group: build
-  cancel-in-progress: false
+  # Every event that can publish maps to the literal group `build-release`, which
+  # is the old `build` group under a new name — so the rolling `latest` release is
+  # still never written by two runs at once, and a scheduled build still waits for
+  # a manual dispatch to finish. A PR gets a group of its own (`build-refs/pull/N/merge`)
+  # so it does not sit behind a 30-minute release train, and a superseded PR run
+  # cancels itself; cancelling is off for the publishing events, as before.
+  group: build-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Release-line only (see the `pull_request:` note above): a PR never builds the
+  # seven executables, because only `release` consumes them.
   binaries:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       v: ${{ steps.ver.outputs.v }}
@@ -128,7 +170,12 @@ jobs:
           if-no-files-found: error
           path: stage/
 
+  # Release-line only: this job signs with the fork upload keystore and exists to
+  # produce the release APK asset. A PR's Android gate is `android.yml` (unit
+  # tests + `lintDebug` + the instrumented transcript audit), which needs no
+  # secrets and already runs on a PR.
   android:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -235,7 +282,10 @@ jobs:
   # the bundled static layer, which the
   # binaries job does not build, so it is built here the same way webapp.yml
   # does it.
+  # Release-line only, for the same two reasons as `android` above: the keystore
+  # secret is not there on a fork PR, and the APK is a release asset.
   android-web:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     env:
       HAPI_UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.HAPI_UPLOAD_KEYSTORE_PASSWORD }}
@@ -373,6 +423,35 @@ jobs:
         if: matrix.suite == 'core'
         run: bun run test:relay
 
+      # The self-test for the script that decides whether a *deployed* build is
+      # good (112 assertions; offline — a fake `curl` on PATH plus a fixture
+      # directory, so no hub, no token and no network; `bash` and `python3` only).
+      #
+      # Why it cannot live only in `test.yml` — the reason this step exists here:
+      # `test.yml` is `disabled_manually` on the fork and has run once, ever. A
+      # self-test in a workflow nobody starts has executed **zero** times on the
+      # delivered tree, and zero is how a step that cannot fail survives review:
+      # `SessionSummary.runningJob`, a member that has never existed, lived in
+      # `ios.yml` for two rounds because the gate that would have compiled it was
+      # switched off. This workflow runs on every push to `stack` and, since
+      # 2026-12-12, on every pull request, so neither the acceptance script nor
+      # its self-test can drift apart from the other without a red build.
+      #
+      # In the `core` leg rather than as a fourth matrix entry: it needs nothing
+      # that leg does not already have, and one `checkout && bun install` is too
+      # much to pay for ~90s of `bash`. It is also the leg that goes red first
+      # when the shared wire contract moves — the same contract the acceptance
+      # script asserts from the deployed side.
+      #
+      # `timeout-minutes: 10` against ~90s observed (61s on an M-series Mac,
+      # where process spawn is slower than on a runner): a hang here is a bug in
+      # the fixture queue, not a slow test, so it should fail rather than hold
+      # the queue.
+      - name: Deploy acceptance script self-test (fake hub, offline)
+        if: matrix.suite == 'core'
+        timeout-minutes: 10
+        run: bash deploy/scripts/acceptance-restart.test.sh
+
       - name: web
         if: matrix.suite == 'web'
         run: bun run test:web
@@ -398,8 +477,13 @@ jobs:
         if: matrix.suite == 'cli'
         run: bun run test:cli
 
+  # Release-line only. `needs:` alone would already skip this on a PR (every job
+  # it needs is skipped), but the `if:` is here so that the one job which can
+  # move the rolling `latest` / pinned `vNN-stack` tag says so in its own
+  # definition instead of inheriting the property from three other jobs' filters.
   release:
     needs: [binaries, android, android-web, tests]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
