@@ -31,23 +31,30 @@ set -uo pipefail
 readonly HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly IOS="$(cd "$HERE/.." && pwd)"
 readonly PKG="$IOS/Packages/HapiKit"
-# Where the build put things, asked of the build rather than assumed. `swift build --show-bin-path`
-# answers with whatever layout this toolchain uses — `.build/debug` on this machine, `.build/out/Products/Debug`
-# under CI's Xcode — and neither necessarily has `Modules/` or `<Target>.build/` beside it, so both are looked
-# up by name under `.build` and the bin path is only the first candidate. Two CI runs failed here while the
-# scripts passed locally, each time for a different layout reason (2026-12-12).
+# Where the build put its artifacts. `swift build --show-bin-path` answers with whatever layout this toolchain
+# uses — `.build/debug` here, `.build/out/Products/Debug` under CI's Xcode — and neither necessarily has `Modules/`
+# beside it. So the module is found by name and, when it comes back as a `.swiftmodule` *bundle* (a directory that
+# `-I` wants whole, not its parent), the bundle itself is the answer. Objects are matched by target name anywhere
+# under `.build`. Both are resolved after the build, not before it.
 find_modules_dir() {
     local candidate module
-    for candidate in "$1/Modules" "$PKG/.build/debug/Modules" "$PKG/.build/Modules"; do
+    for candidate in "$1/Modules" "$PKG/.build/debug/Modules"; do
         if [ -d "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
     done
     module="$(find "$PKG/.build" -name 'HapiClient.swiftmodule' -print -quit 2>/dev/null)"
-    if [ -n "$module" ]; then dirname "$module"; return 0; fi
+    if [ -n "$module" ]; then
+        if [ -d "$module" ]; then printf '%s' "$module"; else dirname "$module"; fi
+        return 0
+    fi
     return 1
 }
 
 find_objects() {
     find "$PKG/.build" -path "*/$1.build/*" -name '*.o' -print 2>/dev/null | LC_ALL=C sort
+}
+
+describe_build_dir() {
+    printf ' [built: %s]' "$(find "$PKG/.build" -maxdepth 3 -name '*HapiClient*' -print 2>/dev/null | head -3 | tr '\n' ' ')"
 }
 
 readonly HARNESS_BUILD="$PKG/.build/harness"
@@ -71,7 +78,7 @@ for target in HapiProtocol HapiClient; do
     done < <(find_objects "$target")
 done
 if [ "${#OBJECTS[@]}" -eq 0 ] || [ ! -d "$MODULES" ]; then
-    printf 'FAIL  hub-clock-header  no built modules under %s\n' "$BUILD_DIR"
+    printf 'FAIL  hub-clock-header  no built modules under %s' "$BUILD_DIR"; describe_build_dir; printf '\n' 
     exit 1
 fi
 
