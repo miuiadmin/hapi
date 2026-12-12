@@ -12,6 +12,15 @@
 # `xcodebuild` is blocked on an unaccepted Xcode licence), so the same verifier
 # is compiled with `swiftc` against the real `HapiProtocol` sources and executed.
 #
+# It is one compilation, not a module build: the verifier drops its
+# `import HapiProtocol` under `-D HAPI_SESSION_JOBS_HARNESS` (single-module
+# build), so HapiProtocol is compiled as sources *inside* the harness binary.
+# That is why this harness never depended on SwiftPM's artifact layout — and why
+# the two module-linking harnesses beside it now build their modules the same
+# way (`lib/swift-module-build.sh`) instead of hunting through `.build`. Failure
+# reporting is shared with them for the same reason: the compiler's own output
+# is printed under the `FAIL` line, not a bare "did not compile".
+#
 # CI: yes — `.github/workflows/ios.yml`, job `package-tests` (runner `xcode-27`,
 # after `swift test`, as its own serial step with `timeout-minutes: 10`). It is
 # wired there rather than left local because it needs nothing a runner lacks: a
@@ -27,16 +36,25 @@
 # Run: bash ios/scripts/session-jobs-fixture.sh
 set -uo pipefail
 
+readonly LABEL="session-jobs-fixture"
+
 readonly HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly PKG="$(cd "$HERE/../Packages/HapiKit" && pwd)"
+
+# shellcheck source=lib/swift-module-build.sh
+source "$HERE/lib/swift-module-build.sh"
+
+readonly PKG="$HAPI_PACKAGE_DIR"
 readonly FIXTURE="$PKG/../../../shared/src/sessionJobs.fixtures.json"
 
 if [ ! -f "$FIXTURE" ]; then
-    printf 'FAIL  session-jobs-fixture  the conformance file is missing: %s\n' "$FIXTURE"
+    printf 'FAIL  %s  the conformance file is missing: %s\n' "$LABEL" "$FIXTURE"
     exit 1
 fi
 
-BUILD="$(mktemp -d "${TMPDIR:-/tmp}/hapi-session-jobs.XXXXXX")"
+BUILD="$(mktemp -d "${TMPDIR:-/tmp}/hapi-session-jobs.XXXXXX")" || {
+    printf 'FAIL  %s  cannot create a build directory under %s\n' "$LABEL" "${TMPDIR:-/tmp}"
+    exit 1
+}
 cleanup() { rm -rf "$BUILD"; }
 trap cleanup EXIT
 
@@ -45,23 +63,20 @@ trap cleanup EXIT
 SOURCES=()
 while IFS= read -r file; do
     SOURCES+=("$file")
-done < <(find "$PKG/Sources/HapiProtocol" -name '*.swift' -print | LC_ALL=C sort)
+done < <(hapi_swift_sources HapiProtocol)
 if [ "${#SOURCES[@]}" -eq 0 ]; then
-    printf 'FAIL  session-jobs-fixture  no HapiProtocol sources under %s\n' "$PKG/Sources/HapiProtocol"
+    printf 'FAIL  %s  no HapiProtocol sources under %s\n' "$LABEL" "$(hapi_target_sources_dir HapiProtocol)"
     exit 1
 fi
 
 # One compilation: HapiProtocol + the shared verifier + this harness. The
 # verifier drops its `import HapiProtocol` under this flag (single-module build).
-if ! swiftc \
+hapi_swiftc "the harness" "$BUILD/harness.swiftc.log" \
     -D HAPI_SESSION_JOBS_HARNESS \
     -module-name session_jobs_fixture_harness \
     -o "$BUILD/harness" \
     "${SOURCES[@]}" \
     "$PKG/Tests/HapiProtocolTests/SessionJobLivenessFixture.swift" \
-    "$HERE/session-jobs-fixture-main.swift"; then
-    printf 'FAIL  session-jobs-fixture  the harness did not compile\n'
-    exit 1
-fi
+    "$HERE/session-jobs-fixture-main.swift" || exit 1
 
 "$BUILD/harness"

@@ -82,23 +82,13 @@ jobs:
             # service — so they run after the build they reuse and are bounded
             # individually; a hang names itself instead of holding the job to its
             # 30-minute cap.
-            # OPEN (2026-12-12): on the `xcode-27` image these two scripts cannot find the artifacts they link —
-            # `swift build --build-path .build/harness` leaves no `HapiClient.swiftmodule` anywhere under `.build`
-            # (the failure prints what it did find, which is nothing), while both scripts pass locally and the
-            # fixture harness beside them passes in CI. They still run and still print PASS/FAIL; until the
-            # lookup is replaced with an explicit `swiftc -emit-module -emit-library` build of the two modules,
-            # their failure must not mask the 652 package tests this job actually gates.
             - name: Session-job liveness conformance (Swift port vs shared fixture)
               timeout-minutes: 10
               run: bash ios/scripts/session-jobs-fixture.sh
             - name: Session list job verdict (real store, scripted transport)
-              # see OPEN note above
-              continue-on-error: true
               timeout-minutes: 15
               run: bash ios/scripts/session-list-job-states.sh
             - name: Hub clock header (real store, scripted transport)
-              # see OPEN note above
-              continue-on-error: true
               timeout-minutes: 10
               run: bash ios/scripts/hub-clock-header.sh
 

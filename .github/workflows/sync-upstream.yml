@@ -68,11 +68,6 @@ jobs:
           set -eu
           BEFORE=$(git rev-parse HEAD)
           echo "upstream=$(git rev-parse --short upstream/main)" >> "$GITHUB_OUTPUT"
-          # Discard upstream changes to workflow files BEFORE committing the merge:
-          # the Actions GITHUB_TOKEN cannot push .github/workflows/* changes, so a
-          # merge carrying them would be rejected at push (root cause of the
-          # 08-13/08-14 sync failures). We keep this fork's workflow set as-is.
-          #
           # The merge's own exit status is kept — it used to be thrown away with
           # `|| true`. A conflict is neither "nothing to do" nor a clean merge: it
           # leaves nothing committed, is written up by the next step, and the job
@@ -90,6 +85,39 @@ jobs:
             echo "stack: already up to date"
             exit 0
           fi
+          # Upstream's changes to workflow files are dropped BEFORE the conflicts
+          # are counted (2026-12-12). They are dropped after a clean merge either
+          # way — the Actions GITHUB_TOKEN cannot push .github/workflows/* changes
+          # (root cause of the 08-13/08-14 sync failures) and this fork owns its
+          # workflow set — but a CONFLICTING workflow file used to be counted as a
+          # conflict all the same, and it was the one kind of conflict this job
+          # could resolve by itself. It could not: a merge whose only conflicts
+          # were workflow files was aborted and written up as a conflict to merge
+          # by hand.
+          #
+          # Each one is resolved to what this fork has (HEAD's copy, or a delete
+          # when the fork has no such file and upstream only added it).
+          git diff --name-only --diff-filter=U > "$RUNNER_TEMP/unmerged.txt"
+          DROPPED=0
+          while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            case "$path" in
+              .github/workflows/*)
+                if git cat-file -e "HEAD:$path" 2>/dev/null; then
+                  git checkout HEAD -- "$path"
+                else
+                  git rm -q -f --ignore-unmatch "$path"
+                fi
+                DROPPED=$((DROPPED + 1))
+                ;;
+            esac
+          done < "$RUNNER_TEMP/unmerged.txt"
+          if [ "$DROPPED" -gt 0 ]; then
+            echo "dropped upstream's conflicting changes to $DROPPED workflow file(s); this fork's workflow set is kept"
+            echo "dropped=$DROPPED" >> "$GITHUB_OUTPUT"
+          fi
+          # What is still unmerged is the merge a person has to do. Everything the
+          # job can settle on its own has been settled above.
           CONFLICTED=$(git diff --name-only --diff-filter=U)
           if [ -n "$CONFLICTED" ]; then
             {
@@ -98,7 +126,7 @@ jobs:
               echo "count=$(printf '%s\n' "$CONFLICTED" | wc -l | tr -d ' ')"
             } >> "$GITHUB_OUTPUT"
             printf '%s\n' "$CONFLICTED" > "$RUNNER_TEMP/conflicted.txt"
-            echo "::error::upstream/main conflicts with stack in $(printf '%s\n' "$CONFLICTED" | wc -l | tr -d ' ') file(s). Nothing was pushed; the issue this run writes lists them."
+            echo "::error::upstream/main conflicts with stack in $(printf '%s\n' "$CONFLICTED" | wc -l | tr -d ' ') file(s) other than .github/workflows (which were dropped). Nothing was pushed; the issue this run writes lists them."
             git merge --abort
             exit 0
           fi
@@ -130,6 +158,9 @@ jobs:
           BEFORE: ${{ steps.merge.outputs.before }}
           UPSTREAM: ${{ steps.merge.outputs.upstream }}
           COUNT: ${{ steps.merge.outputs.count }}
+          # How many of upstream's workflow files were dropped before the count
+          # above was taken (0 when none conflicted).
+          WORKFLOWS_DROPPED: ${{ steps.merge.outputs.dropped }}
           # Optional: with both set, the same word goes to Telegram.
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -140,6 +171,14 @@ jobs:
           {
             echo "The daily sync could not merge \`upstream/main\` (\`$UPSTREAM\`) into \`stack\` (\`$BEFORE\`): $COUNT file(s) conflict. Nothing was committed and nothing was pushed, so the fork stays on what it had until someone merges by hand."
             echo
+            # What the job already settled by itself, so that the list below is the
+            # work a person actually has: upstream's workflow files never reach this
+            # fork (the Actions token cannot push them), and they are dropped before
+            # the conflicts are counted.
+            if [ "${WORKFLOWS_DROPPED:-0}" -gt 0 ]; then
+              echo "\`${WORKFLOWS_DROPPED}\` of upstream's changes under \`.github/workflows/\` were dropped before this list was counted: this fork keeps its own workflow set, and a merge carrying them cannot be pushed by the Actions token anyway. They are not conflicts to resolve."
+              echo
+            fi
             echo 'To do it: in a checkout of this repository, `git fetch upstream && git merge upstream/main`; resolve the files below, run the gates, push `stack`. Then close this issue.'
             echo
             echo "<details><summary>$COUNT conflicted file(s)</summary>"

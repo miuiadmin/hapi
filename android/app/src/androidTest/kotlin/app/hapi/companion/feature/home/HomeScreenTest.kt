@@ -135,6 +135,16 @@ class HomeScreenTest {
         }
     }
 
+    /**
+     * The sort & filter menu, as P7c draws it: a centred dialog whose rows are
+     * the node tagged `session-view-menu`. It used to be a popup anchored under
+     * the header's button and tagged `hapi-view-menu` — a node that no longer
+     * exists anywhere in the app, so `assertIsDisplayed` on it reported only
+     * "The component is not displayed!" (the same message a node that exists but
+     * is clipped gives) and read as a layout regression for three CI runs.
+     */
+    private fun openMenu() = compose.onNodeWithTag("session-view-menu")
+
     private fun label(id: Int) = context.getString(id)
     private fun openFilters() = compose.onNodeWithContentDescription(label(R.string.sessions_filters)).performClick()
     // Send a real Back event: dispatching straight to the activity skips the
@@ -222,7 +232,7 @@ class HomeScreenTest {
         sessions.sessions.value = sessions.sessions.value.map { if (it.id == "research") it.copy(active = false) else it }
         mount()
         openFilters()
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        openMenu().assertIsDisplayed()
         // The web's order: "Sort by", then "Show".
         val sort = compose.onNodeWithText(label(R.string.sessions_view_sort)).fetchSemanticsNode().positionInRoot
         val status = compose.onNodeWithText(label(R.string.sessions_view_status)).fetchSemanticsNode().positionInRoot
@@ -238,7 +248,7 @@ class HomeScreenTest {
         // A choice applies at once and the menu stays open, so several can be combined.
         compose.onNodeWithTag("session-status-archived").performClick()
         waitForChoice("Archived") { viewModel.uiState.value.rows.map { it.id } == listOf("research") }
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        openMenu().assertIsDisplayed()
         compose.onNodeWithTag("session-active-first").performClick()
         waitForChoice("Active first off") { !viewModel.uiState.value.order.activeFirst && viewModel.uiState.value.isCustomized }
         compose.onNodeWithTag("session-active-first").performClick()
@@ -252,7 +262,7 @@ class HomeScreenTest {
         waitForChoice("Reset filters") { !viewModel.uiState.value.hasActiveFilters && viewModel.uiState.value.rows.size == 3 }
         waitForChoice("Reset sort") { viewModel.uiState.value.order.isDefault }
         compose.onNodeWithTag("session-view-reset").assertDoesNotExist()
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        openMenu().assertIsDisplayed()
         compose.onNodeWithContentDescription(label(R.string.sessions_filters))
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, label(R.string.sessions_filter_all)))
     }
@@ -273,7 +283,7 @@ class HomeScreenTest {
         compose.onNodeWithText(label(R.string.sessions_machine_filter_label)).assertDoesNotExist()
         compose.onNodeWithTag("session-date-filter").assertIsDisplayed().performClick()
         compose.onNodeWithTag("hapi-date-picker").assertIsDisplayed()
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        openMenu().assertIsDisplayed()
 
         // The first day is the start; the picker waits for the end.
         compose.onNodeWithTag("date-picker-day-$first").performClick()
@@ -285,7 +295,7 @@ class HomeScreenTest {
         compose.waitUntil(10_000) { viewModel.uiState.value.dateRange != null }
         assertEquals(SessionDateRange(first, first + 1), viewModel.uiState.value.dateRange)
         compose.onNodeWithTag("hapi-date-picker").assertDoesNotExist()
-        compose.onNodeWithTag("hapi-view-menu").assertIsDisplayed()
+        openMenu().assertIsDisplayed()
 
         // Opened again over the range, Clear empties it and the picker stays.
         compose.onNodeWithTag("session-date-filter").performClick()

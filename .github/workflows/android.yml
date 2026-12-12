@@ -113,4 +113,41 @@ jobs:
                   api-level: ${{ matrix.api-level }}
                   arch: x86_64
                   disable-animations: true
-                  script: cd android && ./gradlew :app:connectedDebugAndroidTest
+                  # The logcat is taken here, not in a later step: the runner stops
+                  # (and forgets) the emulator as soon as this script exits, so by
+                  # then `adb logcat -d` has nothing to read. It goes into the module's
+                  # build dir, where the upload below picks it up.
+                  script: |
+                      set +e
+                      cd android || exit 1
+                      ./gradlew :app:connectedDebugAndroidTest
+                      STATUS=$?
+                      if [ "$STATUS" -ne 0 ]; then
+                          LOG=app/build/outputs/logcat-api${{ matrix.api-level }}.txt
+                          mkdir -p app/build/outputs
+                          adb logcat -d -v threadtime > "$LOG" 2>&1
+                          echo "wrote $LOG ($(wc -l < "$LOG") lines)"
+                      fi
+                      exit "$STATUS"
+            # 2026-12-12: the first three runs of this job failed on a real behaviour
+            # regression — the sort & filter menu became a centred dialog (P7c) and
+            # three Compose assertions still named the popup it used to be — and this
+            # job kept nothing to read it from: no report, no logcat, only three
+            # Compose assertion strings. It was written up as an infrastructure
+            # failure (`adb: device offline`, which is only emulator boot noise) and
+            # the regression stayed. What a failure archives now: the JUnit/Html
+            # report with each test's own line, and the logcat of the emulator the
+            # run drew.
+            - name: Keep the instrumented report and logcat when a test fails
+              if: failure()
+              uses: actions/upload-artifact@v4
+              with:
+                  name: transcript-layout-api${{ matrix.api-level }}
+                  path: |
+                      android/app/build/reports/androidTests/**
+                      android/app/build/outputs/androidTest-results/**
+                      android/app/build/outputs/logcat-*.txt
+                  # A failure earlier than the emulator leaves nothing here, and that
+                  # is itself the answer: the step's own log is then all there is.
+                  if-no-files-found: warn
+                  retention-days: 14
