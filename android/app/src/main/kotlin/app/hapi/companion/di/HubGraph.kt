@@ -2,6 +2,7 @@ package app.hapi.companion.di
 
 import android.content.Context
 import android.os.Build
+import androidx.annotation.RequiresApi
 import app.hapi.companion.feature.chat.composer.AttachmentDrafts
 import app.hapi.companion.feature.chat.composer.ChatDrafts
 import app.hapi.companion.feature.chat.composer.RecentSkills
@@ -783,6 +784,15 @@ internal object AnimatedImages {
      * default): one factory, the platform's animated decoder where it exists
      * and the `Movie`-based GIF decoder below it.
      */
-    fun decoderFactory(sdkInt: Int = Build.VERSION.SDK_INT): Decoder.Factory =
-        if (usesImageDecoder(sdkInt)) ImageDecoderDecoder.Factory() else GifDecoder.Factory()
+    fun decoderFactory(sdkInt: Int = Build.VERSION.SDK_INT): Decoder.Factory {
+        if (!usesImageDecoder(sdkInt)) return GifDecoder.Factory()
+        // The predicate above takes `sdkInt` so tests can ask about another level; the checker can only read a test of
+        // the platform constant, and the factory it guards is API 28. Both are true here: on a real device the
+        // parameter *is* that constant, and the second test is what makes the call legal (2026-12-12, first android
+        // gate run: `NewApi` on `Factory`).
+        return if (Build.VERSION.SDK_INT >= IMAGE_DECODER_API) imageDecoderFactory() else GifDecoder.Factory()
+    }
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun imageDecoderFactory(): Decoder.Factory = ImageDecoderDecoder.Factory()
 }

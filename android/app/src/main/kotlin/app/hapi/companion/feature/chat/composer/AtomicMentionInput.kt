@@ -2,6 +2,7 @@ package app.hapi.companion.feature.chat.composer
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -251,6 +252,11 @@ private class SessionMentionSpan(
     }
 }
 
+// `AppCompatCustomView` wants an AppCompat subclass. This one drives the platform IME, selection and span APIs
+// directly and is only ever inflated inside a Compose `AndroidView` under a Material3 theme — there is no AppCompat
+// inflater in that path, and an `AppCompatEditText` here would add an inflation dependency without changing behaviour
+// (2026-12-12, first run of the android gate: ten lint errors that had never been read).
+@SuppressLint("AppCompatCustomView")
 internal class AtomicMentionEditText(context: Context) : EditText(context) {
     var onValueChange: (ComposerInputValue) -> Unit = {}
     var onAdopted: (ComposerInputValue) -> Unit = {}

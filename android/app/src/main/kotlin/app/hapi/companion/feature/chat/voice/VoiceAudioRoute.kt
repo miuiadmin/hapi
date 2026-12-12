@@ -5,6 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import androidx.annotation.RequiresApi
 import android.os.Build
 
 /**
@@ -158,7 +159,14 @@ internal class AndroidVoiceAudioSystem(context: Context) : VoiceAudioSystem {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) restoreCommunicationDevice() else restoreSpeakerphoneSwitch()
     }
 
-    /** API 31+: pin the communication device to the built-in speaker and remember what was there. */
+    /**
+     * API 31+: pin the communication device to the built-in speaker and remember what was there.
+     *
+     * `@RequiresApi` because the checker reads annotations, not the `SDK_INT` test in the caller: without it the six
+     * communication-device calls below read as a minSdk-26 crash waiting to happen, and the only way to silence that
+     * would be to delete the guard-and-annotation pair that makes them safe (2026-12-12, the android gate's first run).
+     */
+    @RequiresApi(Build.VERSION_CODES.S)
     private fun useCommunicationDevice(): Boolean {
         val speaker = runCatching {
             audioManager.availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
@@ -168,6 +176,7 @@ internal class AndroidVoiceAudioSystem(context: Context) : VoiceAudioSystem {
     }
 
     /** API 31+: the device the call found (or the platform default) is in force again. */
+    @RequiresApi(Build.VERSION_CODES.S)
     private fun restoreCommunicationDevice() {
         val restore = previousDevice
         previousDevice = null

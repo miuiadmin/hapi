@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -411,7 +412,9 @@ class WideWorkspaceNavigationTest {
      */
     private fun hostSlot(probe: HostProbe, nav: NavHostController): @Composable (Modifier) -> Unit =
         movableContentOf<Modifier> { modifier ->
-            remember { probe.creations += 1 }
+            // `remember` returning `Unit` is the point here (run the counter once per composition), but the checker
+            // is right that it reads as an accident; `rememberUpdatedState`-style side effects want `SideEffect`.
+            SideEffect { probe.creations += 1 }
             NavHost(navController = nav, startDestination = Routes.CHAT, modifier = modifier) {
                 composable(Routes.CHAT) {
                     Box(Modifier.fillMaxSize().testTag("chat-pane")) { Text("chat") }

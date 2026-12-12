@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
+import androidx.annotation.RequiresApi
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.ui.graphics.toArgb
@@ -119,12 +120,21 @@ object ThemeStartup {
             is ThemeSchemeSource.Preset -> source.palette.background.toArgb()
             ThemeSchemeSource.Oled -> HapiTokensOled.bg.toArgb()
             is ThemeSchemeSource.Dynamic ->
-                (if (source.dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context))
-                    .background.toArgb()
+                dynamicBackground(context, source.dark).toArgb()
             ThemeSchemeSource.StaticDark -> HapiTokensDark.bg.toArgb()
             ThemeSchemeSource.StaticLight -> HapiTokensLight.bg.toArgb()
         }
     }
+
+    /**
+     * The wallpaper-derived scheme's background, API 31+ only.
+     *
+     * `resolveThemeSchemeSource` already refuses `Dynamic` below `S`, but the checker cannot see through it — so the
+     * platform calls live behind an annotated function and the branch above stays readable.
+     */
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun dynamicBackground(context: android.content.Context, dark: Boolean): androidx.compose.ui.graphics.Color =
+        if (dark) dynamicDarkColorScheme(context).background else dynamicLightColorScheme(context).background
 
     /**
      * Paints the window the first Compose frame will cover and returns the
