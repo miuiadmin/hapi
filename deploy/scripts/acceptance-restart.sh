@@ -659,7 +659,10 @@ step_conditional_request() {
         return
     fi
     if [ -s "$repeat" ]; then
-        fail "conditional-request" "the 304 carries $(wc -c < "$repeat" | tr -d ' ') byte(s) of body — a 304 has none, and a client that parses this one reads a second answer older than the one it kept"
+        # Naming the bytes, not just counting them: one live run reported ~93 KB of "304 body" against a hub that a
+        # direct probe showed answering `Content-Length: 0` with no body at all, and the count alone could not tell a
+        # hub defect from a stale file or a proxy. Whoever sees this next gets the headers and the first line.
+        fail "conditional-request" "the 304 carries $(wc -c < "$repeat" | tr -d ' ') byte(s) of body — a 304 has none, and a client that parses this one reads a second answer older than the one it kept [headers: $(tr -d '\r' < "$repeat.hdr" | tr '\n' '|' | cut -c1-300)] [first line: $(head -c 200 "$repeat" | tr '\n' ' ')]"
         return
     fi
     if ! is_uint "$clock_repeat"; then
