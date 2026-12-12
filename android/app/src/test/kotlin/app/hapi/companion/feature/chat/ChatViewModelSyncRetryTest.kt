@@ -201,7 +201,10 @@ class ChatViewModelSyncRetryTest {
         )
 
         advanceTimeBy(120_000L)
-        runCurrent()
+        // Pump, not one round: `advanceTimeBy` runs what is due *now*, and on a loaded runner the work it
+        // starts is still queued when the very next line reads the fake — the same shape as the reset wait
+        // above, which pumps for the same reason (fourth CI red of this case, 2026-12-12; green in isolation).
+        repeat(20) { runCurrent() }
         // The queries are in the message on purpose: this case has been red in CI and green here, and a count
         // alone says nothing about *which* ask appeared. The next red names it.
         assertEquals(
