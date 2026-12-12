@@ -117,18 +117,14 @@ jobs:
                   # (and forgets) the emulator as soon as this script exits, so by
                   # then `adb logcat -d` has nothing to read. It goes into the module's
                   # build dir, where the upload below picks it up.
-                  script: |
-                      set +e
-                      cd android || exit 1
-                      ./gradlew :app:connectedDebugAndroidTest
-                      STATUS=$?
-                      if [ "$STATUS" -ne 0 ]; then
-                          LOG=app/build/outputs/logcat-api${{ matrix.api-level }}.txt
-                          mkdir -p app/build/outputs
-                          adb logcat -d -v threadtime > "$LOG" 2>&1
-                          echo "wrote $LOG ($(wc -l < "$LOG") lines)"
-                      fi
-                      exit "$STATUS"
+                  # ONE line, because this action runs the script one line at a time with a fresh
+                  # `/usr/bin/sh -c` per line: a multi-line body loses `cd android` between lines and
+                  # the next line dies with `./gradlew: not found` (exit 127 — the run of 2026-12-12
+                  # failed that way, having been written as a block).
+                  #
+                  # The logcat is taken here, not in a later step: the runner stops (and forgets) the
+                  # emulator as soon as this script exits, so by then `adb logcat -d` has nothing to read.
+                  script: cd android && { ./gradlew :app:connectedDebugAndroidTest; status=$?; if [ "$status" -ne 0 ]; then mkdir -p app/build/outputs; adb logcat -d -v threadtime > "app/build/outputs/logcat-api${{ matrix.api-level }}.txt" 2>&1; echo "wrote logcat-api${{ matrix.api-level }}.txt"; fi; exit "$status"; }
             # 2026-12-12: the first three runs of this job failed on a real behaviour
             # regression — the sort & filter menu became a centred dialog (P7c) and
             # three Compose assertions still named the popup it used to be — and this
