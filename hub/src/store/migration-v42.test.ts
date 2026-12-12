@@ -250,10 +250,13 @@ describe('schema migration v41 to v42', () => {
         const dbPath = tempDatabasePath('missing')
         new Store(dbPath).close()
         const legacy = new Database(dbPath)
-        legacy.exec('DROP TABLE session_receipts;')
+        // A table this build opens and does not own: the tables it does own are
+        // adopted on the fast path (adoptSchema.ts), so they are not the ones
+        // that can still refuse a start.
+        legacy.exec('DROP TABLE session_turns;')
         legacy.close()
 
-        expect(() => new Store(dbPath)).toThrow(/missing required tables \(session_receipts\)/)
+        expect(() => new Store(dbPath)).toThrow(/missing required tables \(session_turns\)/)
         const check = new Database(dbPath)
         expect(userVersion(check)).toBe(SCHEMA_VERSION)
         check.close()

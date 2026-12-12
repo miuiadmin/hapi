@@ -337,6 +337,12 @@ internal data class DatePickerPosition(val left: Int, val top: Int, val width: I
  * allows; centered on [anchorCenter] (the list the anchor is in), or with its
  * right edge by the anchor's when there is none; never closer than [margin]
  * to an edge, never wider than the screen less twice that.
+ *
+ * The box it keeps off is what the window *shows* — [viewportWidth] ×
+ * [viewportHeight] starting at [viewportLeft], [viewportTop] — not the whole
+ * of it: an edge-to-edge window's last rows sit behind the system bars, so a
+ * panel clamped to the window's bottom has no visible margin left. The
+ * caller passes the visible display frame, in the coordinates it places in.
  */
 internal fun datePickerPosition(
     anchorTop: Int,
@@ -349,27 +355,39 @@ internal fun datePickerPosition(
     viewportHeight: Int,
     margin: Int = 8,
     gap: Int = 8,
+    viewportTop: Int = 0,
+    viewportLeft: Int = 0,
 ): DatePickerPosition {
     val width = min(pickerWidth, max(0, viewportWidth - margin * 2))
-    val maxLeft = max(margin, viewportWidth - margin - width)
+    val maxLeft = max(viewportLeft + margin, viewportLeft + viewportWidth - margin - width)
     val desiredLeft = if (anchorCenter == null) anchorRight - width else anchorCenter - width / 2
-    val left = min(maxLeft, max(margin, desiredLeft))
+    val left = min(maxLeft, max(viewportLeft + margin, desiredLeft))
     val maxHeight = min(pickerHeight, max(0, viewportHeight - margin * 2))
+    val topEdge = viewportTop
+    val bottomEdge = viewportTop + viewportHeight
     var top = anchorBottom + gap
-    if (top + maxHeight > viewportHeight - margin) {
+    if (top + maxHeight > bottomEdge - margin) {
         val above = anchorTop - maxHeight - gap
-        top = if (above >= margin) above else max(margin, viewportHeight - margin - maxHeight)
+        top = if (above >= topEdge + margin) above else max(topEdge + margin, bottomEdge - margin - maxHeight)
     }
-    return DatePickerPosition(left, top, width, maxHeight)
+    return DatePickerPosition(left, top.coerceAtLeast(topEdge), width, maxHeight)
 }
 
 /**
  * Places a nested picker using the anchor bounds relative to the attached
  * activity window, after Android has fitted its menu to the display.
+ *
+ * The vertical budget is [visibleFrame] — what the window actually shows, in
+ * the window's own coordinates — and not the `windowSize` Compose hands over:
+ * a dialog (or an edge-to-edge activity) measures the full height while its
+ * last rows lie behind the system bars, so clamping to it leaves the panel's
+ * bottom edge flush with the visible area. Narrowed to the window, the frame
+ * is only ever the smaller of the two.
  */
 internal class DatePickerPositionProvider(
     private val anchor: () -> IntRect?,
     private val density: Density,
+    private val visibleFrame: () -> IntRect? = { null },
 ) : PopupPositionProvider {
     override fun calculatePosition(
         anchorBounds: IntRect,
@@ -382,17 +400,35 @@ internal class DatePickerPositionProvider(
         // The menu's visual row is 36dp even if the anchor includes a larger touch target.
         val visualHeight = minOf(row.height, with(density) { 36.dp.roundToPx() })
         val visualTop = row.top + (row.height - visualHeight) / 2
+        // A frame that is empty or wholly outside the window says nothing: fall back to the window.
+        val frame = visibleFrame()
+            ?.let {
+                IntRect(
+                    left = it.left.coerceIn(0, windowSize.width),
+                    top = it.top.coerceIn(0, windowSize.height),
+                    right = it.right.coerceIn(0, windowSize.width),
+                    bottom = it.bottom.coerceIn(0, windowSize.height),
+                )
+            }
+            ?.takeIf { it.width > 0 && it.height > 0 }
+        val viewportLeft = frame?.left ?: 0
+        val viewportTop = frame?.top ?: 0
+        val viewportWidth = frame?.width ?: windowSize.width
+        val viewportHeight = frame?.height ?: windowSize.height
         val position = datePickerPosition(
             anchorTop = visualTop,
             anchorBottom = visualTop + visualHeight,
             anchorRight = row.right,
-            anchorCenter = windowSize.width / 2,
+            // Centered on what the window shows, as the web centers on the screen.
+            anchorCenter = viewportLeft + viewportWidth / 2,
             pickerWidth = popupContentSize.width,
             pickerHeight = popupContentSize.height,
-            viewportWidth = windowSize.width,
-            viewportHeight = windowSize.height,
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
             margin = margin,
             gap = margin,
+            viewportTop = viewportTop,
+            viewportLeft = viewportLeft,
         )
         return IntOffset(position.left, position.top)
     }
@@ -430,23 +466,32 @@ fun HapiDateRangePickerPopup(
 ) {
     val density = LocalDensity.current
     val view = LocalView.current
-    // `displayMetrics` is the whole display; the popup is clamped by the window it is positioned in
-    // (the dialog's, when the menu is a dialog), and those differ by the system-bar insets. Measuring
-    // the root view we are drawn in keeps the width/height budget and the provider's `windowSize` on
-    // the same window, so the panel can no longer be laid out larger than the space it is placed in.
-    val windowSize = remember(view) {
-        val bounds = android.graphics.Rect()
-        view.rootView.getWindowVisibleDisplayFrame(bounds)
-        IntSize(bounds.width(), bounds.height())
+    // `displayMetrics` is the whole display; the popup is placed in, and clamped by, the window it
+    // is attached to (the dialog's, when the menu is a dialog). The visible display frame is both
+    // the budget for the panel and the box the provider keeps off — the same source for both, so
+    // the panel can never be laid out larger than the space it is placed in, and a panel that has
+    // to hug the bottom keeps the 8dp margin off the last *visible* pixel rather than off a window
+    // edge that an edge-to-edge window puts behind the system bars. That frame is in screen
+    // coordinates; the provider places in the window's, so it is moved by the window's origin.
+    val visibleFrame = remember(view) {
+        val shown = android.graphics.Rect()
+        view.rootView.getWindowVisibleDisplayFrame(shown)
+        val origin = IntArray(2)
+        view.rootView.getLocationOnScreen(origin)
+        val frame = IntRect(shown.left - origin[0], shown.top - origin[1], shown.right - origin[0], shown.bottom - origin[1])
+        // Before the window is laid out the frame is empty: fall back to the window itself.
+        if (frame.width > 0 && frame.height > 0) frame else IntRect(0, 0, view.rootView.width, view.rootView.height)
     }
-    val screenWidth = windowSize.width
-    val screenHeight = windowSize.height
+    val screenWidth = visibleFrame.width
+    val screenHeight = visibleFrame.height
     val margin = with(density) { 8.dp.roundToPx() }
     val selection = remember { DateRangeSelection(currentStart, currentEnd) }
     Popup(
         onDismissRequest = onDismissRequest,
         properties = PopupProperties(focusable = false),
-        popupPositionProvider = remember(anchor, density) { DatePickerPositionProvider(anchor, density) },
+        popupPositionProvider = remember(anchor, density, visibleFrame) {
+            DatePickerPositionProvider(anchor, density) { visibleFrame }
+        },
     ) {
         val scale = rememberIosPopupScale(initialScale = 0.92f)
         HapiDateRangePickerPanel(
@@ -462,14 +507,14 @@ fun HapiDateRangePickerPopup(
                 onRangeChanged(null, null)
             },
             modifier = modifier
-                .widthIn(max = with(density) { (screenWidth - margin * 2).toDp() })
+                .widthIn(max = with(density) { max(0, screenWidth - margin * 2).toDp() })
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
                     transformOrigin = TransformOrigin(0.5f, 0f)
                 },
-            // `max-h-[calc(100dvh-1rem)]`: what is left of the screen inside the margins.
-            maxHeight = with(density) { (screenHeight - margin * 2).toDp() },
+            // `max-h-[calc(100dvh-1rem)]`: what is left of the window that shows it, inside the margins.
+            maxHeight = with(density) { max(0, screenHeight - margin * 2).toDp() },
         )
     }
 }

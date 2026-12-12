@@ -7,6 +7,7 @@ import type { SessionCache } from '../../sync/sessionCache'
 import { SyncEngine, type Session } from '../../sync/syncEngine'
 import { HUB_CLOCK_HEADER } from '../listJobState'
 import type { WebAppEnv } from '../middleware/auth'
+import { SessionDeleteConflict, SESSION_DELETE_CONFLICT_MESSAGES } from '../../sync/sessionDeleteConflict'
 import { createSessionsRoutes } from './sessions'
 
 function createSession(overrides?: Partial<Session>): Session {
@@ -369,7 +370,7 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
         function appFor(options: {
             job: AttachedJob | null
             onDelete?: () => void
-            deleteError?: string
+            deleteError?: string | Error
         }) {
             const session = createSession({ active: false })
             let deleted = false
@@ -384,6 +385,7 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
                 deleteSession: async () => {
                     deleted = true
                     options.onDelete?.()
+                    if (options.deleteError instanceof Error) throw options.deleteError
                     if (options.deleteError !== undefined) throw new Error(options.deleteError)
                 }
             } as unknown as SyncEngine
@@ -467,6 +469,103 @@ describe('session-attached jobs routes (tiann/hapi#1404)', () => {
             expect(body.job).toEqual(lateJob)
             // Both sides of the guard answer one shape — the one without `canClearStale`.
             expect(body).not.toHaveProperty('canClearStale')
+        })
+
+        /**
+         * A 409 has to carry a `code`: the clients classify refusals by it (web
+         * `parseErrorCode`, iOS `machineCode`, Android `parseErrorCode`). A 409 whose
+         * only content is a sentence lands as "uncategorised", and a word out of that
+         * sentence ("active") must never be read back as the code — the attached-job
+         * sentence is a different refusal from the active one, and the catch used to
+         * answer it without any code at all (2026-12-12 audit).
+         */
+        it('answers an active race with code session_active, not a code-less 409', async () => {
+            // active was false when the route read it; it was true by the time the
+            // data layer looked — the one race the read above cannot close.
+            const conflict = new SessionDeleteConflict(
+                'session_active',
+                SESSION_DELETE_CONFLICT_MESSAGES.session_active
+            )
+            const { app, session, deleted } = appFor({ job: null, deleteError: conflict })
+            const res = await app.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(409)
+            expect(deleted()).toBe(true)
+            const body = await res.json() as { code: string; error: string }
+            expect(body.code).toBe('session_active')
+            expect(body.error).toBe(SESSION_DELETE_CONFLICT_MESSAGES.session_active)
+            // The active refusal has no meter to name, and never offers a leftover to clear.
+            expect(body).not.toHaveProperty('job')
+            expect(body).not.toHaveProperty('canClearStale')
+        })
+
+        it('answers an attached-job race with code attached_job_running and the job', async () => {
+            const lateJob: AttachedJob = {
+                key: 'beets',
+                label: 'beets import',
+                status: 'running',
+                heartbeatAt: Date.now(),
+                startedAt: 1,
+                updatedAt: 1
+            }
+            const conflict = new SessionDeleteConflict(
+                'attached_job_running',
+                SESSION_DELETE_CONFLICT_MESSAGES.attached_job_running
+            )
+            // The route's own read found nothing live; the data layer did. Drive the
+            // race through an engine whose read is empty and whose delete throws the
+            // typed conflict the cache throws.
+            const session = createSession({ active: false })
+            const raced = new Hono<WebAppEnv>()
+            raced.use('*', async (c, next) => {
+                c.set('namespace', 'default')
+                await next()
+            })
+            let reads = 0
+            const engine = {
+                resolveSessionAccess: () => ({ ok: true as const, sessionId: session.id, session }),
+                getPrimaryLiveAttachedJob: () => (reads++ === 0 ? null : lateJob),
+                deleteSession: async () => {
+                    throw conflict
+                }
+            } as unknown as SyncEngine
+            raced.route('/api', createSessionsRoutes(() => engine))
+            const res = await raced.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(409)
+            const body = await res.json() as { code: string; error: string; job: AttachedJob }
+            expect(body.code).toBe('attached_job_running')
+            expect(body.error).toBe(SESSION_DELETE_CONFLICT_MESSAGES.attached_job_running)
+            expect(body.job).toEqual(lateJob)
+            expect(body).not.toHaveProperty('canClearStale')
+        })
+
+        it('still answers a code for a plain-Error engine, matching the sentence head not a substring', async () => {
+            // Engines that are not the cache throw plain Errors; the answer still has
+            // to carry a code, and "active" inside the attached-job sentence must not
+            // be the one that wins.
+            const { app, session } = appFor({
+                job: null,
+                deleteError: 'Cannot delete a session while an attached job is running. Complete or clear it first.'
+            })
+            const res = await app.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(409)
+            const body = await res.json() as { code: string; error: string }
+            expect(body.code).toBe('attached_job_running')
+            expect(body.error).toMatch(/attached job is running/i)
+        })
+
+        it('still answers a code for a plain-Error active refusal', async () => {
+            const { app, session } = appFor({ job: null, deleteError: 'Cannot delete active session. Archive it first.' })
+            const res = await app.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(409)
+            const body = await res.json() as { code: string }
+            expect(body.code).toBe('session_active')
+        })
+
+        it('keeps an unrelated failure a 500', async () => {
+            const { app, session } = appFor({ job: null, deleteError: 'database is locked' })
+            const res = await app.request(`http://localhost/api/sessions/${session.id}`, { method: 'DELETE' })
+            expect(res.status).toBe(500)
+            expect(await res.json()).toEqual({ error: 'database is locked' })
         })
     })
 })

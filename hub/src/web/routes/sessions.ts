@@ -55,6 +55,11 @@ import { z } from 'zod'
 import { PermissionModeSchema } from '@hapi/protocol/schemas'
 import type { SyncEngine, Session } from '../../sync/syncEngine'
 import { OPENCODE_REWIND_PENDING_MESSAGE, SessionRestartRefused } from '../../sync/syncEngine'
+import {
+    SessionDeleteConflict,
+    SESSION_DELETE_CONFLICT_MESSAGES,
+    type SessionDeleteConflictCode
+} from '../../sync/sessionDeleteConflict'
 import type { WebAppEnv } from '../middleware/auth'
 import {
     hubClockHeaders,
@@ -184,6 +189,49 @@ function uploadErrorStatus(code?: string): 400 | 404 | 409 | 413 | 500 | 503 {
         default:
             return 500
     }
+}
+
+/**
+ * The sentence a plain `Error` from a non-cache engine starts with, mapped to the
+ * code that sentence means. Prefix, not substring: `'active'` inside
+ * "Cannot delete a session while an attached job is running" must never be read as
+ * the active refusal, and the attached-job clause is tested first for the same
+ * reason. Engines that answer with `SessionDeleteConflict` never reach this.
+ */
+function sessionDeleteConflictCodeForMessage(message: string): SessionDeleteConflictCode | null {
+    if (message.startsWith('Cannot delete a session while an attached job is running')) {
+        return 'attached_job_running'
+    }
+    if (message.startsWith('Cannot delete active session')) {
+        return 'session_active'
+    }
+    return null
+}
+
+/**
+ * The single 409 body a lifecycle refusal leaves with: the guard above and the
+ * catch behind it answer the same shape, and the shape always carries the code the
+ * clients classify by (web `parseErrorCode`, iOS `machineCode`, Android
+ * `parseErrorCode`). Only the attached-job refusal names the job — the active one
+ * has no meter to show.
+ */
+function sessionDeleteConflictResponse(
+    c: Context<WebAppEnv>,
+    engine: SyncEngine,
+    sessionId: string,
+    code: SessionDeleteConflictCode,
+    message: string
+): Response {
+    if (code === 'attached_job_running') {
+        const job = engine.getPrimaryLiveAttachedJob(sessionId)
+        const body: { code: 'attached_job_running'; error: string; job?: import('@hapi/protocol').AttachedJob } = {
+            code,
+            error: message
+        }
+        if (job) body.job = job
+        return c.json(body, 409)
+    }
+    return c.json({ code, error: message } as { code: 'session_active'; error: string }, 409)
 }
 
 async function readBoundedChunkBytes(
@@ -2108,7 +2156,7 @@ export function createSessionsRoutes(
         }
 
         if (sessionResult.session.active) {
-            return c.json({ code: 'session_active', error: 'Cannot delete active session. Archive it first.' }, 409)
+            return c.json({ code: 'session_active', error: SESSION_DELETE_CONFLICT_MESSAGES.session_active }, 409)
         }
 
         // Attached jobs outlive active=false; CASCADE would erase a live meter and
@@ -2133,7 +2181,7 @@ export function createSessionsRoutes(
             return c.json({
                 code: 'attached_job_running',
                 job,
-                error: 'Cannot delete a session while an attached job is running. Complete or clear it first.'
+                error: SESSION_DELETE_CONFLICT_MESSAGES.attached_job_running
             }, 409)
         }
 
@@ -2141,19 +2189,28 @@ export function createSessionsRoutes(
             await engine.deleteSession(sessionResult.sessionId)
             return c.json({ ok: true })
         } catch (error) {
-            const message = error instanceof Error ? error.message : 'Failed to delete session'
-            // The race the read above cannot close: a job began reporting between it and
-            // the delete. Answered with the body of the guard, so a caller reads one shape
-            // whichever side answered it.
-            if (message.includes('attached job')) {
-                const liveJob = engine.getPrimaryLiveAttachedJob(sessionResult.sessionId)
-                return c.json(liveJob
-                    ? { code: 'attached_job_running', job: liveJob, error: message }
-                    : { code: 'attached_job_running', error: message }, 409)
+            // The race the read above cannot close, answered as typed conflicts
+            // rather than by reading words out of a sentence: the data layer throws
+            // `SessionDeleteConflict` for exactly the two lifecycle refusals this
+            // route guards on, so the code is the error's own (`session_active` /
+            // `attached_job_running`) and a caller reads one shape whichever side
+            // answered it — the guard's body or this one. `message.includes(...)`
+            // was both too wide (any message mentioning "active") and, for the
+            // attached-job sentence, a race between two substring tests; the clause
+            // that answers is now the error's code, attached job first because that
+            // is the more specific refusal (2026-12-12 audit).
+            if (error instanceof SessionDeleteConflict) {
+                return sessionDeleteConflictResponse(c, engine, sessionResult.sessionId, error.code, error.message)
             }
-            // Map lifecycle conflicts to 409 (active race)
-            if (message.includes('active')) {
-                return c.json({ error: message }, 409)
+            const message = error instanceof Error ? error.message : 'Failed to delete session'
+            // Engines other than the session cache (fakes, alternate hosts) still
+            // throw plain `Error`s. Match the sentence the data layer starts with —
+            // not a substring — and still answer a `code`, so no 409 leaves here
+            // without one. Attached job first: its sentence must never be read as
+            // the "active" one.
+            const legacyCode = sessionDeleteConflictCodeForMessage(message)
+            if (legacyCode) {
+                return sessionDeleteConflictResponse(c, engine, sessionResult.sessionId, legacyCode, message)
             }
             return c.json({ error: message }, 500)
         }

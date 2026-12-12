@@ -8,6 +8,7 @@ import { clampAliveTime } from './aliveTime'
 import { EventPublisher } from './eventPublisher'
 import { extractTodoWriteTodosFromMessageContent, TodosSchema } from './todos'
 import { InvalidExternalRefsError } from './externalRefErrors'
+import { SessionDeleteConflict, SESSION_DELETE_CONFLICT_MESSAGES } from './sessionDeleteConflict'
 import { resolveSessionIdleTimeoutMs, shouldClearKeepaliveIdle, shouldMarkKeepaliveIdle } from './sessionIdle'
 
 export { InvalidExternalRefsError } from './externalRefErrors'
@@ -2260,7 +2261,10 @@ export class SessionCache {
         }
 
         if (session.active) {
-            throw new Error('Cannot delete active session')
+            throw new SessionDeleteConflict(
+                'session_active',
+                SESSION_DELETE_CONFLICT_MESSAGES.session_active
+            )
         }
 
         // Live only, the same read the plan and the UI make (`getPrimaryLiveRunning`): a
@@ -2269,8 +2273,9 @@ export class SessionCache {
         // not hold the session's record for as long as it says `running` (2026-12-11
         // audit, I-8: up to sixteen minutes of "a job is running" for a job that is not).
         if (this.store.sessionJobs.getPrimaryLiveRunning(sessionId)) {
-            throw new Error(
-                'Cannot delete a session while an attached job is running. Complete or clear it first.'
+            throw new SessionDeleteConflict(
+                'attached_job_running',
+                SESSION_DELETE_CONFLICT_MESSAGES.attached_job_running
             )
         }
 

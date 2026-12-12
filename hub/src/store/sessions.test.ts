@@ -1995,4 +1995,26 @@ describe('deleteSession: the attached job that holds it back (I-8)', () => {
         expect(store.sessions.deleteSession(session.id, 'default', Date.now())).toBe(true)
         store.close()
     })
+
+    it('refuses at exactly one window of silence: stale is strictly older than the window', () => {
+        // `isAttachedJobStale` is `now - heartbeatAt > ATTACHED_JOB_STALE_MS`, so a
+        // heartbeat exactly one window old is *not* stale — `getPrimaryLiveRunning`
+        // still reports it, and the delete has to refuse. `heartbeat_at > now - window`
+        // dropped that instant on the wrong side: the two reads disagreed exactly at
+        // the boundary (2026-12-12 audit).
+        const store = makeStore()
+        const onTheLine = store.sessions.getOrCreateSession('delete-exact-window', {}, null, 'default')
+        const pastTheLine = store.sessions.getOrCreateSession('delete-past-window', {}, null, 'default')
+        const now = Date.now()
+        store.sessionJobs.upsert(onTheLine.id, 'edge', { label: 'Edge', status: 'running' }, now - STALE)
+        store.sessionJobs.upsert(pastTheLine.id, 'edge', { label: 'Edge', status: 'running' }, now - STALE - 1)
+
+        expect(store.sessions.deleteSession(onTheLine.id, 'default', now)).toBe(false)
+        expect(store.sessions.getSession(onTheLine.id)).not.toBeNull()
+
+        // One millisecond more silence and the row is a zombie the delete goes over.
+        expect(store.sessions.deleteSession(onTheLine.id, 'default', now + 1)).toBe(true)
+        expect(store.sessions.deleteSession(pastTheLine.id, 'default', now)).toBe(true)
+        store.close()
+    })
 })

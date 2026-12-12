@@ -34,6 +34,7 @@ import { TurnStore } from './turnStore'
 import { UsageStore } from './usageStore'
 import { WorkGraphStore } from './workGraphStore'
 import { TELEMETRY_TABLES_SQL, TelemetryStore } from './telemetry'
+import { MESSAGES_UNINVOKED_LOCAL_INDEX_SQL, STORE_MAINTENANCE_TABLE_SQL, adoptOwnSchema } from './adoptSchema'
 import {
     backfillMessageContentSearchLookup,
     backfillMessageContentSearchShortIndex,
@@ -510,6 +511,13 @@ export class Store {
         const currentVersion = this.getUserVersion()
 
         if (currentVersion === SCHEMA_VERSION) {
+            // The same number does not mean the same DDL: upstream's 37→42 and
+            // this one's add different tables at the same versions, so a
+            // database upstream migrated to 42 lands here with the number this
+            // build expects and none of the tables it reads. Adopt them before
+            // the check, without touching `user_version` (it is the rollback
+            // door — see adoptSchema.ts). The check below stays the door.
+            adoptOwnSchema(this.db)
             this.assertRequiredTablesPresent()
             this.ensureUsageScanParserVersion()
             this.ensureSessionJobSweepIndex()
@@ -644,6 +652,10 @@ export class Store {
      * fail later, at the first query that names it).
      */
     private finishSchemaUpgrade(versions: string): void {
+        // A step ladder ends at the number, not necessarily at this build's
+        // tables (a database resumed from an upstream fork's version runs the
+        // steps this ladder has and no others). Adopt first, then check.
+        adoptOwnSchema(this.db)
         this.assertRequiredTablesPresent()
         this.ensureUsageScanParserVersion()
         this.ensureSessionJobSweepIndex()
@@ -733,9 +745,7 @@ export class Store {
                   AND local_id IS NOT NULL
                   AND scheduled_at IS NOT NULL
                   AND delivery_state = 'queued';
-            CREATE INDEX IF NOT EXISTS idx_messages_uninvoked_local
-                ON messages(session_id, seq)
-                WHERE invoked_at IS NULL AND local_id IS NOT NULL;
+            ${MESSAGES_UNINVOKED_LOCAL_INDEX_SQL};
 
             CREATE TABLE IF NOT EXISTS message_epochs (
                 session_id TEXT PRIMARY KEY,
@@ -743,10 +753,7 @@ export class Store {
                 FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
             );
 
-            CREATE TABLE IF NOT EXISTS store_maintenance (
-                name TEXT PRIMARY KEY,
-                completed_at INTEGER NOT NULL
-            );
+            ${STORE_MAINTENANCE_TABLE_SQL}
 
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1386,11 +1393,7 @@ export class Store {
      */
     private migrateFromV27ToV28(): void {
         if (this.getMessageColumnNames().size === 0) return
-        this.db.exec(`
-            CREATE INDEX IF NOT EXISTS idx_messages_uninvoked_local
-                ON messages(session_id, seq)
-                WHERE invoked_at IS NULL AND local_id IS NOT NULL
-        `)
+        this.db.exec(MESSAGES_UNINVOKED_LOCAL_INDEX_SQL)
     }
 
     /**
@@ -1400,12 +1403,7 @@ export class Store {
      * fork's ladder when picked, exactly like v27→v28 before it.
      */
     private migrateFromV28ToV29(): void {
-        this.db.exec(`
-            CREATE TABLE IF NOT EXISTS store_maintenance (
-                name TEXT PRIMARY KEY,
-                completed_at INTEGER NOT NULL
-            )
-        `)
+        this.db.exec(STORE_MAINTENANCE_TABLE_SQL)
     }
 
     /**

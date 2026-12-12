@@ -1143,6 +1143,12 @@ export function deleteSession(db: Database, id: string, namespace: string, now: 
     // held the session's record here until the settle sweep reached it
     // (2026-12-11 audit, I-8). Its row goes with the session, which is what
     // deleting the session means.
+    //
+    // `>=`, not `>`: `isAttachedJobStale` calls a row stale only when its age is
+    // *strictly* past the window, so a heartbeat exactly one `ATTACHED_JOB_STALE_MS`
+    // old is still live work and still holds the record. `heartbeat_at > now - window`
+    // dropped that one instant on the wrong side of the line and let the delete
+    // through a meter `getPrimaryLiveRunning` was still reporting (2026-12-12 audit).
     return runInTransaction(db, () => {
         const existing = prepareCached(db,
             'SELECT 1 FROM sessions WHERE id = ? AND namespace = ?'
@@ -1150,7 +1156,7 @@ export function deleteSession(db: Database, id: string, namespace: string, now: 
         if (!existing) return false
         const blocked = prepareCached(db, `
             SELECT 1 FROM session_jobs
-            WHERE session_id = ? AND status = 'running' AND heartbeat_at > ?
+            WHERE session_id = ? AND status = 'running' AND heartbeat_at >= ?
             LIMIT 1
         `).get(id, now - ATTACHED_JOB_STALE_MS)
         if (blocked) return false

@@ -21,7 +21,9 @@ class HapiDatePickerTest {
         height: Int = 360,
         viewportWidth: Int = 400,
         viewportHeight: Int = 800,
-    ) = datePickerPosition(top, bottom, right, center, width, height, viewportWidth, viewportHeight)
+        viewportTop: Int = 0,
+        viewportLeft: Int = 0,
+    ) = datePickerPosition(top, bottom, right, center, width, height, viewportWidth, viewportHeight, viewportTop = viewportTop, viewportLeft = viewportLeft)
 
     @Test
     fun itStaysInsideTheScreenAndUnderTheRowWhenThereIsRoom() {
@@ -60,6 +62,33 @@ class HapiDatePickerTest {
     @Test
     fun theMenuDateRowOnAPhone() {
         assertEquals(DatePickerPosition(left = 62, top = 412, width = 288, maxHeight = 298), position(368, 404, 146, center = 206, height = 298, viewportWidth = 412, viewportHeight = 915))
+    }
+
+    /**
+     * `HomeFilterWindowTest`'s menu on a 320×600 window whose visible frame runs from 24 to 592:
+     * the date row is at 264…282 and the panel 298 tall, so there is no room below it (290 would
+     * end at 588) and none above (−42), and the panel hugs the bottom. The margin it keeps is the
+     * visible frame's — 592 − 8 − 298 = 286 — not the window's, 600 − 8 − 298 = 294, which puts the
+     * panel's bottom edge on the last visible pixel and leaves the 8dp gap nowhere.
+     */
+    @Test
+    fun aPanelHuggingTheBottomKeepsItsGapOffTheVisibleFrame() {
+        assertEquals(
+            DatePickerPosition(left = 16, top = 286, width = 288, maxHeight = 298),
+            position(264, 282, 240, center = 160, height = 298, viewportWidth = 320, viewportHeight = 568, viewportTop = 24),
+        )
+        // The same row with the whole window visible opens below it, as it always did.
+        assertEquals(290, position(264, 282, 240, center = 160, height = 298, viewportWidth = 320, viewportHeight = 600).top)
+    }
+
+    /** A frame inset from its window moves both clamps with it: the box it has to stay inside starts where it does. */
+    @Test
+    fun aFrameInsetFromTheWindowCarriesItsEdges() {
+        // A 320×568 frame at (24,100); the row is low enough that the panel has to hug its bottom.
+        assertEquals(
+            DatePickerPosition(left = 40, top = 362, width = 288, maxHeight = 298),
+            position(340, 358, 240, center = 184, height = 298, viewportWidth = 320, viewportHeight = 568, viewportTop = 100, viewportLeft = 24),
+        )
     }
 
     @Test
