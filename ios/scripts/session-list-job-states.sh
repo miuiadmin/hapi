@@ -36,7 +36,12 @@ readonly HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly IOS="$(cd "$HERE/.." && pwd)"
 readonly PKG="$IOS/Packages/HapiKit"
 readonly MODEL="$IOS/Hapi/Features/Sessions/SessionListModel.swift"
-readonly BUILD_DIR="$PKG/.build/debug"
+# `swift build --show-bin-path` rather than the literal `.build/debug`: that symlink is a
+# convenience of a build this machine performed, and it is absent after `swift test` has built
+# the *test* product in the same checkout — which is exactly what CI does before this script
+# runs, so the first CI run failed here with "no built modules" while it passed locally
+# (2026-12-12).
+readonly BUILD_DIR="$(swift build --package-path "$PKG" --show-bin-path 2>/dev/null || printf '%s' "$PKG/.build/debug")"
 
 if [ ! -f "$MODEL" ]; then
     printf 'FAIL  session-list-job-states  the model is missing: %s\n' "$MODEL"

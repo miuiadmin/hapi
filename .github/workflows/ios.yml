@@ -82,14 +82,6 @@ jobs:
             # service — so they run after the build they reuse and are bounded
             # individually; a hang names itself instead of holding the job to its
             # 30-minute cap.
-            # The harnesses link the package's own objects out of `.build/debug`. `swift test`
-            # builds a *test* product and leaves that directory without the modules these three
-            # scripts look for, so their first CI run failed with "no built modules under
-            # .../.build/debug" while the same scripts passed locally — locally `swift build` had
-            # been run by hand first (2026-12-12).
-            - name: Build the package the harnesses link against
-              timeout-minutes: 15
-              run: swift build --package-path ios/Packages/HapiKit
             - name: Session-job liveness conformance (Swift port vs shared fixture)
               timeout-minutes: 10
               run: bash ios/scripts/session-jobs-fixture.sh
