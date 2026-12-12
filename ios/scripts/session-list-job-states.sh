@@ -55,7 +55,8 @@ find_objects() {
     find "$PKG/.build" -path "*/$1.build/*" -name '*.o' -print 2>/dev/null | LC_ALL=C sort
 }
 
-readonly BUILD_DIR="$(swift build --package-path "$PKG" --show-bin-path 2>/dev/null || printf '%s' "$PKG/.build/debug")"
+readonly HARNESS_BUILD="$PKG/.build/harness"
+readonly BUILD_DIR="$HARNESS_BUILD/debug"
 
 if [ ! -f "$MODEL" ]; then
     printf 'FAIL  session-list-job-states  the model is missing: %s\n' "$MODEL"
@@ -64,7 +65,7 @@ fi
 
 # The real modules (and their objects) come from the package build, so the
 # harness runs against exactly what the app links.
-if ! swift build --package-path "$PKG" >/dev/null; then
+if ! swift build --package-path "$PKG" --build-path "$HARNESS_BUILD" >/dev/null; then
     printf 'FAIL  session-list-job-states  swift build --package-path %s failed\n' "$PKG"
     exit 1
 fi
