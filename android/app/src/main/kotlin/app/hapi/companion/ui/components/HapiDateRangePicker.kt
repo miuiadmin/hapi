@@ -430,8 +430,17 @@ fun HapiDateRangePickerPopup(
 ) {
     val density = LocalDensity.current
     val view = LocalView.current
-    val screenWidth = with(density) { view.resources.displayMetrics.widthPixels }
-    val screenHeight = with(density) { view.resources.displayMetrics.heightPixels }
+    // `displayMetrics` is the whole display; the popup is clamped by the window it is positioned in
+    // (the dialog's, when the menu is a dialog), and those differ by the system-bar insets. Measuring
+    // the root view we are drawn in keeps the width/height budget and the provider's `windowSize` on
+    // the same window, so the panel can no longer be laid out larger than the space it is placed in.
+    val windowSize = remember(view) {
+        val bounds = android.graphics.Rect()
+        view.rootView.getWindowVisibleDisplayFrame(bounds)
+        IntSize(bounds.width(), bounds.height())
+    }
+    val screenWidth = windowSize.width
+    val screenHeight = windowSize.height
     val margin = with(density) { 8.dp.roundToPx() }
     val selection = remember { DateRangeSelection(currentStart, currentEnd) }
     Popup(

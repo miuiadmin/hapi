@@ -17,6 +17,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -223,7 +224,13 @@ private fun DateRow(
     var pickerOpen by remember { mutableStateOf(false) }
     // Use the fitted menu position, not its requested WindowManager offset:
     // Android can move the menu to avoid system bars after Compose places it.
-    val activityDecor = LocalContext.current.findActivity()?.window?.decorView
+    //
+    // The origin is the window the row is *drawn in*, not the activity's: since the sort/filter menu
+    // became a dialog (`HapiChoiceDialog`), the row lives in the dialog's window, whose origin is inset
+    // from the activity decor by the status bar — anchoring to the activity put the popover one inset
+    // off the row (and the window-size clamp below was computed for the wrong window). In an activity
+    // the two are the same view, so this changes nothing outside the dialog.
+    val rowWindowRoot = LocalView.current.rootView
     var rowCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     Box {
         HapiMenuDateRow(
@@ -242,7 +249,7 @@ private fun DateRow(
                     val screenPosition = if (row.isAttached) row.localToScreen(Offset.Zero) else Offset.Unspecified
                     if (screenPosition == Offset.Unspecified) null else {
                         val origin = IntArray(2)
-                        activityDecor?.getLocationOnScreen(origin)
+                        rowWindowRoot.getLocationOnScreen(origin)
                         IntRect(screenPosition.round() - IntOffset(origin[0], origin[1]), row.size)
                     }
                 },
