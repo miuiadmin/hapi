@@ -36,11 +36,25 @@ readonly HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly IOS="$(cd "$HERE/.." && pwd)"
 readonly PKG="$IOS/Packages/HapiKit"
 readonly MODEL="$IOS/Hapi/Features/Sessions/SessionListModel.swift"
-# `swift build --show-bin-path` rather than the literal `.build/debug`: that symlink is a
-# convenience of a build this machine performed, and it is absent after `swift test` has built
-# the *test* product in the same checkout — which is exactly what CI does before this script
-# runs, so the first CI run failed here with "no built modules" while it passed locally
-# (2026-12-12).
+# Where the build put things, asked of the build rather than assumed. `swift build --show-bin-path`
+# answers with whatever layout this toolchain uses — `.build/debug` on this machine, `.build/out/Products/Debug`
+# under CI's Xcode — and neither necessarily has `Modules/` or `<Target>.build/` beside it, so both are looked
+# up by name under `.build` and the bin path is only the first candidate. Two CI runs failed here while the
+# scripts passed locally, each time for a different layout reason (2026-12-12).
+find_modules_dir() {
+    local candidate module
+    for candidate in "$1/Modules" "$PKG/.build/debug/Modules" "$PKG/.build/Modules"; do
+        if [ -d "$candidate" ]; then printf '%s' "$candidate"; return 0; fi
+    done
+    module="$(find "$PKG/.build" -name 'HapiClient.swiftmodule' -print -quit 2>/dev/null)"
+    if [ -n "$module" ]; then dirname "$module"; return 0; fi
+    return 1
+}
+
+find_objects() {
+    find "$PKG/.build" -path "*/$1.build/*" -name '*.o' -print 2>/dev/null | LC_ALL=C sort
+}
+
 readonly BUILD_DIR="$(swift build --package-path "$PKG" --show-bin-path 2>/dev/null || printf '%s' "$PKG/.build/debug")"
 
 if [ ! -f "$MODEL" ]; then
@@ -55,12 +69,15 @@ if ! swift build --package-path "$PKG" >/dev/null; then
     exit 1
 fi
 
-MODULES="$BUILD_DIR/Modules"
+# Resolved *after* the build above: on a cold `.build` there is nothing to find yet, and a harness
+# that "fails to find modules" before it has built them reports the wrong problem.
+readonly MODULES_DIR="$(find_modules_dir "$BUILD_DIR" || true)"
+MODULES="$MODULES_DIR"
 OBJECTS=()
 for target in HapiProtocol HapiClient; do
     while IFS= read -r object; do
         OBJECTS+=("$object")
-    done < <(find "$BUILD_DIR/$target.build" -name '*.o' -print 2>/dev/null | LC_ALL=C sort)
+    done < <(find_objects "$target")
 done
 if [ "${#OBJECTS[@]}" -eq 0 ] || [ ! -d "$MODULES" ]; then
     printf 'FAIL  session-list-job-states  no built modules under %s\n' "$BUILD_DIR"
