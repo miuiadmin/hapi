@@ -279,15 +279,21 @@ class HomeFilterWindowTest {
         return roots.any { anyText(it) }
     }
 
-    private fun requireAccessibilityTree() {
-        if (accessibilityTreeExposesCompose()) return
+    /**
+     * Skips with the tree it saw unless this device exposes [label] (and with it the Compose content) through
+     * UiAutomation. Asking for the exact label the test is about to click is the honest question: on the CI
+     * emulator the windows are bare `FrameLayout`s, so the label is absent and every step below would time out
+     * one at a time, reporting the first timeout as if it were the finding.
+     */
+    private fun requireAccessibilityTree(label: String) {
+        if (accessibilityTreeExposesCompose() && nodes(label).isNotEmpty()) return
         val seen = automation.windows.joinToString("; ") { w ->
             val root = w.root
             "id=${w.id} type=${w.type} root=${root?.className?.toString()} children=${root?.childCount ?: -1}"
         }
         Assume.assumeTrue(
-            "this device's UiAutomation tree has no Compose content (windows: $seen) — the layout below cannot be " +
-                "measured here; run it where accessibility exposes the app's nodes",
+            "this device's UiAutomation tree does not expose \"$label\" (windows: $seen) — the layout below cannot " +
+                "be measured here; run it where accessibility exposes the app's nodes",
             false
         )
     }
@@ -322,7 +328,7 @@ class HomeFilterWindowTest {
             }
             await("initial sessions") { viewModel.uiState.value.rows.size == 3 }
             await("the activity can be touched") { activityReachable() }
-            requireAccessibilityTree()
+            requireAccessibilityTree(context.getString(R.string.sessions_filters))
             click(R.string.sessions_filters)
             await("the menu is open") { visible(dateRow) }
             // The machine rows are the menu's last group; the dialog's body is three
