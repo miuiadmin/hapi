@@ -73,6 +73,18 @@ jobs:
             # Android SDK is preinstalled on GitHub ubuntu runners (licenses
             # accepted); AGP auto-installs any missing platform/build-tools.
             - uses: gradle/actions/setup-gradle@v4
+            # Robolectric fetches an `android-all` jar per SDK level on first use.
+            # `build.yml` has kept these since it grew this job; this gate did not,
+            # so its very first run failed eighteen Robolectric tests with
+            # `MavenArtifactFetcher ... java.io.IOException` — a download error that
+            # reads exactly like a code failure in a test report. Same cache, same
+            # key, so the two gates share the jars instead of racing for them.
+            - name: Keep the android-all jars Robolectric downloads
+              uses: actions/cache@v4
+              with:
+                  path: ~/.m2/repository/org/robolectric
+                  key: robolectric-${{ hashFiles('android/gradle/libs.versions.toml', 'android/**/build.gradle.kts', 'android/gradle.properties') }}
+                  restore-keys: robolectric-
             - name: Protocol tests (pure JVM, fixtures-driven)
               run: ./gradlew :core:protocol:test :core:data:testDebugUnitTest :app:testDebugUnitTest
             - name: Assemble debug APK and lint

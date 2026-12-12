@@ -678,7 +678,7 @@ struct SessionListStoreTests {
         let (_, cold) = try makeStore(snapshotDirectory: directory)
         #expect(cold.sessions.map(\.id) == ["meter"], "the row itself is restored")
         #expect(cold.hubClock.hubNowMs() == nil, "no sample survives a cold start: it lives in memory")
-        #expect(cold.sessions.first?.runningJob != nil, "the meter chip is the projection — a fact, not a claim")
+        #expect(cold.sessions.first?.attachedJob != nil, "the meter chip is the projection — a fact, not a claim")
         #expect(cold.sessions.first?.attachedJobState == nil, "the snapshot carried no verdict to restore")
         #expect(
             cold.sessions.first?.jobClaim(now: cold.hubClock.hubNowMs()) == nil,
@@ -711,7 +711,7 @@ struct SessionListStoreTests {
         #expect(text.contains("attachedJob"), "the projection stays: the meter chip draws it offline")
         let restored = try HapiJSON.decoder.decode([SessionSummary].self, from: data)
         #expect(restored.first?.attachedJobState == nil)
-        #expect(restored.first?.runningJob?.key == "import")
+        #expect(restored.first?.attachedJob?.key == "import")
     }
 
     /// **Assertions 2 and 3** — the first answer that carries a clock puts the verdict
