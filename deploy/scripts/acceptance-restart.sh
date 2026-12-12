@@ -860,6 +860,13 @@ step_restart_session() {
     fi
     code="$(request POST "/api/sessions/$RESTART_SESSION/restart" "$body" '{}')"
     if [ "$code" != "200" ]; then
+        # 429 `restart_too_soon` is the hub's own rate limiter (30 s per session), and it is not a defect: running
+        # this acceptance twice in a row hits it, and calling that a FAIL teaches the operator to ignore the step.
+        # It is a SKIP with the hub's sentence, because the build was never given the chance to answer.
+        if [ "$code" = "429" ] && [ "$(json_eval "$body" 'd.get("code")' 2>/dev/null)" = "restart_too_soon" ]; then
+            skip "restart-session" "the hub refused a second restart inside its own 30 s window: $(why "$code" "$body")"
+            return
+        fi
         # 409 is the hub's answer for "not this one, and here is why" (a live meter, a turn in the air, a build
         # that changed under the run). It is a FAIL here: the step was asked for by name and did not happen.
         fail "restart-session" "POST /sessions/$RESTART_SESSION/restart answered $code: $(why "$code" "$body")"
